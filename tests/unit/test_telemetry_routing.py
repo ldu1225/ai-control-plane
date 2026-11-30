@@ -446,6 +446,14 @@ class GetRoutingFastPathTest(unittest.TestCase):
         self.assertEqual(vol.call_count, 0)
 
 
+class RoutingWebhookSecurityTests(unittest.TestCase):
+    def test_notify_blocks_redirects(self):
+        from controlplane.services import telemetry_routing
+        h = telemetry_routing._NoRedirectHandler()
+        with self.assertRaises(ValueError):
+            h.redirect_request(None, None, 302, "Found", {}, "http://169.254.169.254/computeMetadata/v1/")
+
+
 if __name__ == "__main__":
     unittest.main()
 
