@@ -83,7 +83,20 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 ---
 
+## 데모 영상: 순수 REST API로 고객사 콘솔에 Gemini 거버넌스 붙이기
+
+![Gemini 거버넌스 REST API 실환경 데모 영상 (8분 21초)](docs/assets/video/gov-demo-poster.jpg)
+
+[`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console)(고객사 거버넌스 콘솔)가 Caps REST API(`v1.4.3`)만으로 허브·스포크 프로젝트의 **Google Gemini**와 **Anthropic Claude Opus 5.5** 사용량·비용을 프록시와 빌링 권한 없이 추적하고, 실제 호출을 IAM Deny로 HTTP 403 차단했다가 복구하는 과정을 실환경 그대로 촬영했습니다. 아키텍처, API 명세서 6개 영역(75경로 · 100오퍼레이션 · 빌링 권한 0 · 27/27 PASS), 콘솔 투어(사용량 원장 · 빌링 권한 불필요 정책 탭), 5개 실환경 케이스(즉시 차단 · 예산 초과 + G1~G7 · Anthropic `claude-opus-5-5` 금지 모델 실시간 403 차단 · Claude 조직 정책 영향도 미리보기 · `v1.4.3` 빌링 권한 0 프로젝트 월간 하드캡 `403 → 당월 해제 200`), 비용과 감사 로그 순서입니다. 모든 조직·프로젝트·계정 식별자는 전면 마스킹되어 있으며 한국어 내레이션과 자막이 들어 있습니다.
+
+영상(MP4, 80 MB)은 저장소 용량 제한 때문에 엔게이지먼트 허브에서 제공합니다. 작성자 데모 환경 주소는 저장소에 싣지 않으니 담당자에게 링크를 요청하세요.
+
+공개 소개 사이트(데모 환경, 링크는 담당자에게 요청): (홈 · AI Control Plane · Caps API · 영상 2편만 담은 외부 공유용 페이지입니다. 덱 · 데모 · 설계 문서 · 디스커버리는 내부 허브에만 있습니다.)
+
+---
+
 ## 화면
+
 
 <table>
   <tr>

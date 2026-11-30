@@ -83,7 +83,20 @@ Shared: project switcher (all or one), light and dark themes, Korean and English
 
 ---
 
+## Demo film: Gemini governance in a customer console through the REST API alone
+
+![Gemini governance REST API live demo (8:21)](docs/assets/video/gov-demo-poster.jpg)
+
+Shot on a live environment with full identifier redaction: the [`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console) customer governance console tracks both **Google Gemini** and **Anthropic Claude Opus 5.5** usage and official-SKU costs across hub and spoke projects using only the Caps REST API (`v1.4.3`, zero proxy, zero Cloud Billing permissions), then blocks real model calls with IAM Deny (HTTP 403) and restores them. It covers the architecture, the six areas of the API spec (75 paths / 100 operations / 27/27 live E2E PASS), a console tour (usage ledger & billing-free policies tab), five live cases (instant block, user budget overrun with G1–G7 gates, real-time Anthropic `claude-opus-5-5` forbidden-model 403 block, Org Policy impact preview on Claude, and the `v1.4.3` billing-free project monthly hard cap `403 → lift → 200`), plus cost and audit logs. Korean narration with subtitles.
+
+The video (MP4, 80 MB) is served from the engagement hub because of repository size limits. The author's demo environment URLs are not published in the repository; ask your contact for the link.
+
+Public showcase (demo environment, ask your contact for the link): (home, AI Control Plane, Caps API and both films only, for sharing outside the team; decks, demo, design and discovery documents stay on the internal hub.)
+
+---
+
 ## Screens
+
 
 <table>
   <tr>
