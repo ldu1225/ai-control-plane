@@ -1,30 +1,27 @@
 # AI Control Plane - Cloud Run deployment with a least-privilege service identity.
 #
 # - Read paths (dashboards) need only viewer-level roles.
-# - Governance write actions (Antigravity caps, per-user allow/disallow, marker role setup) are
-#   optional and disabled by default (var.enable_governance_actions).
+# - Per-user Antigravity usage, caps and their enforcement run in the Caps API, installed first. The service calls it
+#   at var.caps_api_base_url with an API key read from the existing Secret Manager secret var.caps_api_key_secret
+#   (default SERVICE_NAME-caps-api-key, mounted as CAPS_API_KEY; scripts/deploy.sh issues and stores it). Only the
+#   runtime service account may read that secret.
+# - The governance write role (Project IAM Admin, for one more release: it releases marker roles left by the retired
+#   local enforcement engine) is optional and disabled by default (var.enable_governance_actions).
 # - Settings edited in the UI are persisted to a private, versioned GCS bucket (SETTINGS_BUCKET).
 # - Identity-Aware Proxy is enabled directly on the Cloud Run service (no load balancer needed).
 #   The application verifies the signed IAP header (x-goog-iap-jwt-assertion) itself.
-# - Optional deny-policy enforcement (var.enforcement_backend = "iam_deny", README 8.9): a Cloud Run job from the
-#   same image applies Antigravity suspensions with an IAM deny policy on a Cloud Scheduler schedule, as its own
-#   service account. Organization roles are granted only with var.grant_org_roles. Off by default.
-# - Optional real-time enforcement (var.realtime_enforcement): Log Router sink -> Pub/Sub -> push subscription. Only for
-#   deployments behind an external HTTPS load balancer with IAP (enable_iap = false), because IAP on the Cloud Run
-#   service blocks the Pub/Sub OIDC token and this module deploys IAP mode only.
+# - The enforcement job, its schedule and service accounts, the real-time Pub/Sub pipeline and the organization deny
+#   roles of earlier versions are gone (section 8: removed blocks forget them without destroying anything).
 #
 # Not created by this module (scripts/deploy.sh does these; do them by hand or keep using the script for them):
 # - the container image (build it, then set container_image), the Artifact Registry repository;
 # - the BigQuery audit dataset and the Log Router sink of the AI logs (README 6.1), Data Access audit logs and the
 #   Gemini Enterprise observability / prompt logging switches;
-# - Secret Manager secrets and the Google sign-in modes: this module deploys IAP mode only;
-# - Cloud Scheduler jobs that call the dashboard (the web enforcement schedule of iam_allow_swap / notify_only and the
-#   maintenance tick): IAP rejects Cloud Scheduler's OIDC token. With IAP the maintenance work runs in-process while
-#   an instance is up, and users suspended with iam_allow_swap are restored when an administrator selects Run
-#   enforcement now after a period reset. For scheduled restores behind IAP use enforcement_backend = "iam_deny",
-#   whose job is run through the Cloud Run Admin API;
-# - the custom roles: marker roles (created from the dashboard with Create marker roles when governance actions are
-#   on), the Gemini Enterprise license reader (CustomAiControlPlaneLicenseReader) and the Agent Gateway manager
+# - Secret Manager secrets and their values (the Caps API key secret must exist before apply) and the Google sign-in
+#   modes: this module deploys IAP mode only;
+# - the Cloud Scheduler maintenance tick that calls the dashboard: IAP rejects Cloud Scheduler's OIDC token, so with IAP
+#   the maintenance work runs in-process while an instance is up;
+# - the custom roles: the Gemini Enterprise license reader (CustomAiControlPlaneLicenseReader) and the Agent Gateway manager
 #   (CustomAiControlPlaneGatewayManager) and the Gemini Enterprise feature manager
 #   (CustomAiControlPlaneGeFeatureManager); without the license reader, Gemini Enterprise seats stay hidden, and without
 #   the feature manager the Gemini Enterprise feature matrix is read-only;
@@ -39,7 +36,7 @@
 #   terraform init && terraform plan && terraform apply
 
 terraform {
-  required_version = ">= 1.5.0"
+  required_version = ">= 1.7.0" # removed blocks (section 8)
   required_providers {
     google = {
       source = "hashicorp/google"
@@ -99,8 +96,7 @@ locals {
   ] : []
 
   # APIs the dashboards call (BigQuery, Cloud Logging and Monitoring, Gemini Enterprise, Gemini Platform,
-  # IAM policy reads, the settings bucket and the public price list used for per-user cost caps).
-  # Deny-policy enforcement adds Cloud Scheduler, which runs the enforcement job.
+  # IAM policy reads, the settings bucket, the public price list and Secret Manager for the Caps API key).
   required_apis = concat([
     "bigquery.googleapis.com",
     "logging.googleapis.com",
@@ -113,42 +109,21 @@ locals {
     "storage.googleapis.com",
     "cloudbilling.googleapis.com",
     "serviceusage.googleapis.com",
-  ], var.enable_iap ? ["iap.googleapis.com"] : [], local.deny_enabled ? ["cloudscheduler.googleapis.com"] : [], local.realtime_enabled ? ["pubsub.googleapis.com"] : [], local.optional_apis)
+    "secretmanager.googleapis.com",
+  ], var.enable_iap ? ["iap.googleapis.com"] : [], local.optional_apis)
 
-  # Optional governance write roles (Antigravity cap enforcement and marker role setup).
+  # Optional governance write role, kept for ONE more release only (removed in a later release): Project IAM Admin
+  # releases the marker roles the retired local enforcement engine left on users. roles/iam.roleAdmin is no longer
+  # granted (marker roles are not created any more); applying this version removes that binding.
   governance_roles = [
-    "roles/resourcemanager.projectIamAdmin", # atomic etag-guarded setIamPolicy
-    "roles/iam.roleAdmin",                   # create marker custom roles
+    "roles/resourcemanager.projectIamAdmin", # atomic etag-guarded setIamPolicy (marker role release)
   ]
 
-  # Deny-policy enforcement (README 8.9): the Cloud Run job SERVICE_NAME-enforcer runs one enforcement cycle per
-  # execution as its own service account. That account reads usage, logs, BigQuery, licenses and the settings object
-  # and writes audit entries; its only IAM write access is Deny Admin on the organization (grant_org_roles).
-  deny_enabled = var.enforcement_backend == "iam_deny"
-  # Real-time pushes start enforcement runs, which need either the deny-policy job or the governance write roles
-  # (as in scripts/deploy.sh); notify_only never changes access.
-  realtime_enabled        = var.realtime_enforcement && var.enforcement_backend != "notify_only" && (local.deny_enabled || var.enable_governance_actions)
-  usage_events_topic_name = "${var.service_name}-agy-usage"
-  usage_events_sub_id     = "${var.service_name}-agy-usage-push"
-  usage_events_sub_name   = "projects/${var.project_id}/subscriptions/${local.usage_events_sub_id}"
-  usage_event_path        = "/api/v1/governance/antigravity/usage-event"
-  # Deterministic Cloud Run URL (https://SERVICE-PROJECT_NUMBER.REGION.run.app), known before the service exists. The
-  # application accepts scheduled and Pub/Sub push calls only with a Google token whose audience is PUBLIC_BASE_URL.
-  run_url                = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
-  public_base_url        = var.public_base_url != "" ? trimsuffix(var.public_base_url, "/") : local.run_url
-  enforcement_job_region = var.enforcement_job_region != "" ? var.enforcement_job_region : var.region
-  enforcer_job_name      = "${var.service_name}-enforcer"
-  enforcement_job_name   = "projects/${var.project_id}/locations/${local.enforcement_job_region}/jobs/${local.enforcer_job_name}"
-  enforcement_schedule   = contains(["", "off"], trimspace(var.enforcement_schedule)) ? "" : trimspace(var.enforcement_schedule)
-  enforcer_roles = [
-    "roles/bigquery.dataViewer",               # audit/telemetry datasets and the billing export (prices)
-    "roles/bigquery.jobUser",                  # run parameterized queries
-    "roles/discoveryengine.viewer",            # licenses
-    "roles/logging.viewer",                    # inference logs
-    "roles/logging.privateLogViewer",          # Data Access audit logs
-    "roles/logging.logWriter",                 # governance audit entries (logging.logEntries.create)
-    "roles/serviceusage.serviceUsageConsumer", # required because every call sends x-goog-user-project
-  ]
+  # Caps API key: an existing Secret Manager secret (this module never manages secret values).
+  caps_api_key_secret = var.caps_api_key_secret != "" ? var.caps_api_key_secret : "${var.service_name}-caps-api-key"
+  # Deterministic Cloud Run URL (https://SERVICE-PROJECT_NUMBER.REGION.run.app), known before the service exists.
+  run_url         = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
+  public_base_url = var.public_base_url != "" ? trimsuffix(var.public_base_url, "/") : local.run_url
 
   # Environment overrides read by the application. Empty values are omitted so that
   # config.yaml defaults apply. PORT is reserved and injected by Cloud Run.
@@ -173,14 +148,10 @@ locals {
     SETTINGS_BUCKET            = google_storage_bucket.settings.name
     AI_DEFAULT_MODEL           = var.ai_default_model
     AI_LOCATION                = var.ai_location
-    # Enforcement backend: set only when it is not the default, so existing deployments keep their revision.
-    ENFORCEMENT_BACKEND       = var.enforcement_backend != "iam_allow_swap" ? var.enforcement_backend : ""
-    DENY_ATTACHMENT           = local.deny_enabled ? var.deny_attachment : ""
-    ENFORCEMENT_JOB           = local.deny_enabled ? local.enforcement_job_name : ""
-    RUNTIME_SERVICE_ACCOUNT   = local.realtime_enabled ? google_service_account.dashboard_sa.email : ""
-    USAGE_EVENTS_SUBSCRIPTION = local.realtime_enabled ? local.usage_events_sub_name : ""
-    # Scheduled and Pub/Sub push calls are accepted only with a token for this URL (security.public_base_url).
-    PUBLIC_BASE_URL = var.public_base_url != "" || local.realtime_enabled ? local.public_base_url : ""
+    # Caps API (usage, caps and enforcement); its key is the CAPS_API_KEY secret mount below.
+    CAPS_API_BASE_URL = trimsuffix(var.caps_api_base_url, "/")
+    # Scheduled calls are accepted only with a token for this URL (security.public_base_url).
+    PUBLIC_BASE_URL = var.public_base_url != "" ? local.public_base_url : ""
   }
 }
 
@@ -315,6 +286,17 @@ resource "google_cloud_run_v2_service" "dashboard" {
           value = env.value
         }
       }
+
+      # Caps API key from Secret Manager (never a plain environment value).
+      env {
+        name = "CAPS_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = data.google_secret_manager_secret.caps_api_key.secret_id
+            version = "latest"
+          }
+        }
+      }
     }
   }
 
@@ -328,7 +310,22 @@ resource "google_cloud_run_v2_service" "dashboard" {
     google_project_iam_member.read,
     google_project_iam_member.governance,
     google_storage_bucket_iam_member.settings_object_admin,
+    google_secret_manager_secret_iam_member.caps_api_key_accessor,
   ]
+}
+
+# Caps API key secret: must exist before apply (scripts/deploy.sh issues the key with the Caps bootstrap key and stores
+# it; or create it and add the key as a version by hand). Only the runtime service account may read it.
+data "google_secret_manager_secret" "caps_api_key" {
+  project   = var.project_id
+  secret_id = local.caps_api_key_secret
+}
+
+resource "google_secret_manager_secret_iam_member" "caps_api_key_accessor" {
+  project   = var.project_id
+  secret_id = data.google_secret_manager_secret.caps_api_key.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = local.sa_member
 }
 
 # 7. IAP: the IAP service agent invokes the service; listed principals may pass IAP.
@@ -350,272 +347,156 @@ resource "google_iap_web_cloud_run_service_iam_member" "access" {
   member                 = each.value
 }
 
-# 8. Optional deny-policy enforcement (enforcement_backend = "iam_deny", README 8.9). Nothing below exists by default.
-resource "google_service_account" "enforcer_sa" {
-  count        = local.deny_enabled ? 1 : 0
-  account_id   = var.enforcer_service_account_id
-  display_name = "AI Control Plane enforcement job"
-  description  = "Identity of the ${local.enforcer_job_name} Cloud Run job: applies Antigravity cap suspensions with an IAM deny policy"
-  project      = var.project_id
-}
-
-# Read access for usage, logs, BigQuery and licenses plus audit entries; nothing else at project level.
-resource "google_project_iam_member" "enforcer" {
-  for_each = local.deny_enabled ? toset(local.enforcer_roles) : toset([])
-  project  = var.project_id
-  role     = each.value
-  member   = "serviceAccount:${google_service_account.enforcer_sa[0].email}"
-}
-
-resource "google_bigquery_dataset_iam_member" "enforcer_billing_reader" {
-  count      = local.deny_enabled && local.billing_project != var.project_id ? 1 : 0
-  project    = local.billing_project
-  dataset_id = var.billing_dataset_id
-  role       = "roles/bigquery.dataViewer"
-  member     = "serviceAccount:${google_service_account.enforcer_sa[0].email}"
-}
-
-resource "google_project_iam_member" "enforcer_quota_consumer" {
-  count   = local.deny_enabled && local.quota_project != var.project_id ? 1 : 0
-  project = local.quota_project
-  role    = "roles/serviceusage.serviceUsageConsumer"
-  member  = "serviceAccount:${google_service_account.enforcer_sa[0].email}"
-}
-
-# The job reads the administrators' policy from the settings object and records suspensions and runs in it.
-resource "google_storage_bucket_iam_member" "enforcer_settings_object_admin" {
-  count  = local.deny_enabled ? 1 : 0
-  bucket = google_storage_bucket.settings.name
-  role   = "roles/storage.objectAdmin"
-  member = "serviceAccount:${google_service_account.enforcer_sa[0].email}"
-}
-
-# The same image runs one enforcement cycle per execution with the dashboard's configuration. It serves no requests,
-# so it gets no secrets; PYTHONPATH lets `python -m controlplane.enforce_job` find the package in /app/src.
-resource "google_cloud_run_v2_job" "enforcer" {
-  count    = local.deny_enabled ? 1 : 0
-  name     = local.enforcer_job_name
-  location = local.enforcement_job_region
-  project  = var.project_id
-  # Stateless: switching enforcement_backend away from iam_deny removes it in the same apply.
-  deletion_protection = false
-
-  template {
-    task_count = 1
-
-    template {
-      service_account = google_service_account.enforcer_sa[0].email
-      max_retries     = 0
-      timeout         = "600s"
-
-      containers {
-        image   = var.container_image
-        command = ["python"]
-        args    = ["-m", "controlplane.enforce_job"]
-
-        resources {
-          limits = {
-            cpu    = var.cpu
-            memory = var.memory
-          }
-        }
-
-        dynamic "env" {
-          for_each = { for name, value in merge(local.env, { PYTHONPATH = "/app/src" }) : name => value if value != "" }
-          content {
-            name  = env.key
-            value = env.value
-          }
-        }
-      }
-    }
-  }
+# 8. Retired local enforcement engine. The Caps API (installed first) runs per-user usage, caps and their enforcement:
+# deny policies, schedules, real-time usage events and the organization Deny Admin / Deny Reviewer roles belong to it.
+# Earlier versions of this module created the resources below; these removed blocks (Terraform >= 1.7) only drop them
+# from the state and never destroy them, so an upgrade cannot cut off a live deployment. Delete them once the Caps API
+# has taken over with scripts/acp_freeze_enforcement.sh --delete (dry run first, then --apply); the service accounts
+# and the organization bindings are removed by hand (scripts/deploy.sh prints the commands).
+removed {
+  from = google_service_account.enforcer_sa
 
   lifecycle {
-    precondition {
-      condition     = !var.grant_org_roles || var.organization_id != ""
-      error_message = "grant_org_roles needs organization_id (the numeric organization id): Deny Admin and Deny Reviewer can be granted on an organization only."
-    }
+    destroy = false
   }
-
-  depends_on = [
-    google_project_service.apis,
-    google_project_iam_member.enforcer,
-    google_storage_bucket_iam_member.enforcer_settings_object_admin,
-  ]
 }
 
-# Who may run the job, on this job only: the dashboard ("Run enforcement now", and reading the job and its executions
-# for the status card) and the scheduler's service account.
-resource "google_cloud_run_v2_job_iam_member" "dashboard_runner" {
-  for_each = local.deny_enabled ? toset(["roles/run.jobsExecutor", "roles/run.viewer"]) : toset([])
-  project  = var.project_id
-  location = local.enforcement_job_region
-  name     = google_cloud_run_v2_job.enforcer[0].name
-  role     = each.value
-  member   = local.sa_member
-}
-
-resource "google_service_account" "scheduler_sa" {
-  count        = local.deny_enabled && local.enforcement_schedule != "" ? 1 : 0
-  account_id   = var.scheduler_service_account_id
-  display_name = "AI Control Plane enforcement scheduler"
-  description  = "Cloud Scheduler identity that may only run the ${local.enforcer_job_name} Cloud Run job"
-  project      = var.project_id
-}
-
-resource "google_cloud_run_v2_job_iam_member" "scheduler_runner" {
-  count    = local.deny_enabled && local.enforcement_schedule != "" ? 1 : 0
-  project  = var.project_id
-  location = local.enforcement_job_region
-  name     = google_cloud_run_v2_job.enforcer[0].name
-  role     = "roles/run.jobsExecutor"
-  member   = "serviceAccount:${google_service_account.scheduler_sa[0].email}"
-}
-
-# Cloud Scheduler runs the job through the Cloud Run Admin API with an OAuth token (the dashboard is not called, so
-# IAP never applies).
-resource "google_cloud_scheduler_job" "enforcer" {
-  count            = local.deny_enabled && local.enforcement_schedule != "" ? 1 : 0
-  name             = local.enforcer_job_name
-  project          = var.project_id
-  region           = local.enforcement_job_region
-  description      = "Runs the ${local.enforcer_job_name} Cloud Run job (Antigravity deny-policy enforcement)"
-  schedule         = local.enforcement_schedule
-  time_zone        = var.workspace_timezone
-  attempt_deadline = "180s"
-
-  retry_config {
-    retry_count = 1
-  }
-
-  http_target {
-    http_method = "POST"
-    uri         = "https://run.googleapis.com/v2/${local.enforcement_job_name}:run"
-    body        = base64encode("{}")
-    headers = {
-      "Content-Type" = "application/json"
-    }
-
-    oauth_token {
-      service_account_email = google_service_account.scheduler_sa[0].email
-      scope                 = "https://www.googleapis.com/auth/cloud-platform"
-    }
-  }
-
-  depends_on = [
-    google_project_service.apis,
-    google_cloud_run_v2_job_iam_member.scheduler_runner,
-  ]
-}
-
-# Deny Admin (manage deny policies) for the job only, Deny Reviewer (read them for the status card) for the dashboard.
-# Both can be granted on an organization only; applying needs Organization Administrator there.
-# TODO(security): Deny Admin is organization-wide; the job's invariants confine its writes to the fixed
-# ai-control-plane-* policy. Narrow it with an IAM condition on the policy name if IAM supports one for deny policies.
-resource "google_organization_iam_member" "enforcer_deny_admin" {
-  count  = local.deny_enabled && var.grant_org_roles ? 1 : 0
-  org_id = var.organization_id
-  role   = "roles/iam.denyAdmin"
-  member = "serviceAccount:${google_service_account.enforcer_sa[0].email}"
-}
-
-resource "google_organization_iam_member" "dashboard_deny_reviewer" {
-  count  = local.deny_enabled && var.grant_org_roles ? 1 : 0
-  org_id = var.organization_id
-  role   = "roles/iam.denyReviewer"
-  member = local.sa_member
-}
-
-# 9. Optional real-time Antigravity cap enforcement (realtime_enforcement = true). Routes each Antigravity
-# inference log entry through Pub/Sub push to /api/v1/governance/antigravity/usage-event with an OIDC token
-# of the runtime service account. Only for deployments behind an external HTTPS load balancer with IAP: it requires
-# enable_iap = false because IAP on the Cloud Run service blocks Pub/Sub OIDC tokens, and enable_governance_actions =
-# true or enforcement_backend = "iam_deny" (otherwise nothing is created). Linked projects need their own sink to this
-# topic (scripts/deploy.sh creates them; Terraform does not).
-resource "google_pubsub_topic" "usage_events" {
-  count   = local.realtime_enabled ? 1 : 0
-  name    = local.usage_events_topic_name
-  project = var.project_id
+removed {
+  from = google_project_iam_member.enforcer
 
   lifecycle {
-    precondition {
-      condition     = !var.enable_iap
-      error_message = "realtime_enforcement requires enable_iap = false (IAP on the Cloud Run service blocks Pub/Sub OIDC push tokens): use it behind an external HTTPS load balancer with IAP."
-    }
+    destroy = false
   }
-
-  depends_on = [google_project_service.apis]
 }
 
-resource "google_logging_project_sink" "usage_events" {
-  count                  = local.realtime_enabled ? 1 : 0
-  name                   = local.usage_events_topic_name
-  project                = var.project_id
-  destination            = "pubsub.googleapis.com/projects/${var.project_id}/topics/${google_pubsub_topic.usage_events[0].name}"
-  filter                 = "log_id(\"businessaicode.googleapis.com/inference_response\")"
-  description            = "AI Control Plane real-time Antigravity usage events"
-  unique_writer_identity = true
+removed {
+  from = google_bigquery_dataset_iam_member.enforcer_billing_reader
 
-  depends_on = [google_pubsub_topic.usage_events]
-}
-
-resource "google_pubsub_topic_iam_member" "usage_events_sink_publisher" {
-  count   = local.realtime_enabled ? 1 : 0
-  project = var.project_id
-  topic   = google_pubsub_topic.usage_events[0].name
-  role    = "roles/pubsub.publisher"
-  member  = google_logging_project_sink.usage_events[0].writer_identity
-}
-
-resource "google_service_account_iam_member" "pubsub_token_creator" {
-  count              = local.realtime_enabled ? 1 : 0
-  service_account_id = google_service_account.dashboard_sa.name
-  role               = "roles/iam.serviceAccountTokenCreator"
-  member             = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-pubsub.iam.gserviceaccount.com"
-
-  depends_on = [google_project_service.apis]
-}
-
-resource "google_cloud_run_v2_service_iam_member" "usage_events_invoker" {
-  count    = local.realtime_enabled ? 1 : 0
-  project  = var.project_id
-  location = var.region
-  name     = google_cloud_run_v2_service.dashboard.name
-  role     = "roles/run.invoker"
-  member   = local.sa_member
-}
-
-resource "google_pubsub_subscription" "usage_events_push" {
-  count                      = local.realtime_enabled ? 1 : 0
-  name                       = local.usage_events_sub_id
-  project                    = var.project_id
-  topic                      = google_pubsub_topic.usage_events[0].name
-  ack_deadline_seconds       = 60
-  message_retention_duration = "600s"
-
-  retry_policy {
-    minimum_backoff = "10s"
-    maximum_backoff = "60s"
+  lifecycle {
+    destroy = false
   }
-
-  push_config {
-    # The run.app URL is reachable without IAP (enable_iap = false) even when users come through a load balancer; the
-    # token names PUBLIC_BASE_URL, the only audience the application accepts.
-    push_endpoint = "${local.run_url}${local.usage_event_path}"
-
-    oidc_token {
-      service_account_email = google_service_account.dashboard_sa.email
-      audience              = "${local.public_base_url}${local.usage_event_path}"
-    }
-  }
-
-  depends_on = [
-    google_cloud_run_v2_service.dashboard,
-    google_service_account_iam_member.pubsub_token_creator,
-    google_cloud_run_v2_service_iam_member.usage_events_invoker,
-  ]
 }
+
+removed {
+  from = google_project_iam_member.enforcer_quota_consumer
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_storage_bucket_iam_member.enforcer_settings_object_admin
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_cloud_run_v2_job.enforcer
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_cloud_run_v2_job_iam_member.dashboard_runner
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_service_account.scheduler_sa
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_cloud_run_v2_job_iam_member.scheduler_runner
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_cloud_scheduler_job.enforcer
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_organization_iam_member.enforcer_deny_admin
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_organization_iam_member.dashboard_deny_reviewer
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_pubsub_topic.usage_events
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_logging_project_sink.usage_events
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_pubsub_topic_iam_member.usage_events_sink_publisher
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_service_account_iam_member.pubsub_token_creator
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_cloud_run_v2_service_iam_member.usage_events_invoker
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_pubsub_subscription.usage_events_push
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 
 output "service_url" {
   value       = google_cloud_run_v2_service.dashboard.uri
@@ -637,27 +518,9 @@ output "iap_audience" {
   description = "Audience the application expects in the signed IAP header (IAP_AUDIENCE)."
 }
 
-output "enforcement_job" {
-  value       = local.deny_enabled ? local.enforcement_job_name : ""
-  description = "Cloud Run job that applies deny-policy enforcement (enforcement_backend = iam_deny); empty otherwise."
-}
-
-output "enforcer_service_account_email" {
-  value       = local.deny_enabled ? google_service_account.enforcer_sa[0].email : ""
-  description = "Service account of the enforcement job (the only identity that needs Deny Admin); empty without iam_deny."
-}
-
-output "usage_events_subscription" {
-  value       = local.realtime_enabled ? local.usage_events_sub_name : ""
-  description = "Pub/Sub push subscription for real-time Antigravity cap enforcement (realtime_enforcement = true); empty otherwise."
-}
-
-output "organization_role_commands" {
-  value = local.deny_enabled && !var.grant_org_roles ? [
-    "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.enforcer_sa[0].email} --role=roles/iam.denyAdmin --condition=None",
-    "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=${local.sa_member} --role=roles/iam.denyReviewer --condition=None",
-  ] : []
-  description = "With iam_deny and grant_org_roles = false: the commands an organization administrator runs (until then every enforcement run stops at the safety gates)."
+output "caps_api_key_secret" {
+  value       = local.caps_api_key_secret
+  description = "Secret Manager secret holding the Caps API key (mounted as CAPS_API_KEY; only the runtime service account may read it)."
 }
 
 
