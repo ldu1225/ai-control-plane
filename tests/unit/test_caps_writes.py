@@ -983,6 +983,100 @@ class ChargebackTest(CapsWriteBase):
         alice = next(u for u in model["users"] if u["person"] == ALICE)
         self.assertEqual(alice["credit"], 10.0)          # the Caps credit, not the control plane's 99
 
+    def test_non_antigravity_only_users_are_dropped_from_chargeback(self):
+        from controlplane.services import caps_chargeback
+        other_user = "vertexonly@example.com"
+        self.state.atoms.append(fact(other_user, "gemini_platform", "gemini-3.8-pro", "2026-11-06T05:00:00Z",
+                                     requests=5, input_tokens=500000, output_tokens=10000))
+        ctx = self.ctx(params={"month": "2026-11"})
+        report = caps_chargeback.governance_billing_report(ctx)
+        emails = {u["email"] for u in report["users"]}
+        self.assertIn(ALICE, emails)
+        self.assertNotIn(other_user, emails)
+        self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
+
+
+class CapsGovernanceTelemetryAndHistoryTest(CapsWriteBase):
+    """Status lastRun, 30-day telemetry lookback across period resets, and historical Antigravity usage lookup."""
+
+    def test_status_populates_last_run_and_scheduler_run_from_caps_audit(self):
+        self.state.audit.extend([
+            {"id": "aud_1", "timestamp": "2026-11-28T05:00:05Z", "action": "caps.enforce",
+             "actor": "enforcement-job", "auth_type": "job", "target": "global",
+             "details": {"at": "2026-11-28T05:00:01Z", "trigger": "scheduler", "mode": "apply",
+                         "result": "success", "suspended": 1, "blocked": 0, "restored": 2, "review": 0}},
+            {"id": "aud_2", "timestamp": "2026-11-28T05:10:05Z", "action": "user.rule_updated",
+             "actor": "key:acp-bff", "auth_type": "api_key", "target": ALICE, "details": {}},
+        ])
+        payload, _ = caps_governance.compute_status(
+            self.ctx(), now=dt.datetime(2026, 11, 28, 6, 0, tzinfo=dt.timezone.utc))
+        last = payload["enforcement"]["lastRun"]
+        sched = payload["enforcement"]["scheduler"]["lastRun"]
+        self.assertIsNotNone(last)
+        self.assertEqual(last["at"], "2026-11-28T05:00:01Z")
+        self.assertEqual(last["result"], "success")
+        self.assertEqual(last["trigger"], "scheduler")
+        self.assertEqual((last["blocked"], last["restored"], last["disallowed"]), (1, 2, 0))
+        self.assertEqual(sched, last)
+
+    def test_status_detects_recent_telemetry_when_new_month_window_is_empty(self):
+        # Period rolled over to Dec 1: current window has 0 logs, but Nov 28 has Antigravity logs within 30 days.
+        self.state.window = ("2026-12-01T00:00:00Z", "2027-01-01T00:00:00Z")
+        self.state.atoms = [
+            fact(ALICE, "antigravity", "gemini-3.8-flash", "2026-11-28T03:00:00Z",
+                 requests=12, input_tokens=50000, output_tokens=5000),
+        ]
+        payload, _ = caps_governance.compute_status(
+            self.ctx(), now=dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(payload["users"], [])
+        prereq = payload["prerequisites"]
+        self.assertTrue(prereq["telemetryDetected"])
+        self.assertEqual(prereq["recentRequests"], 12)
+        self.assertEqual(prereq["recentUsers"], 1)
+        self.assertEqual(prereq["lastActivityAt"], "2026-11-28T03:00:00Z")
+        self.assertEqual(prereq["inferenceLog"], caps_governance.DEFAULT_INFERENCE_LOG)
+
+    def test_status_reports_telemetry_false_when_no_logs_in_30_days(self):
+        self.state.window = ("2026-12-01T00:00:00Z", "2027-01-01T00:00:00Z")
+        self.state.atoms = []
+        payload, _ = caps_governance.compute_status(
+            self.ctx(), now=dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc))
+        prereq = payload["prerequisites"]
+        self.assertIs(prereq["telemetryDetected"], False)
+        self.assertEqual(prereq["recentRequests"], 0)
+        self.assertIsNone(prereq["lastActivityAt"])
+
+    def test_historical_usage_reads_past_month_and_filters_to_antigravity(self):
+        self.state.atoms = [
+            fact(ALICE, "antigravity", "gemini-3.8-flash", "2026-11-20T05:00:00Z",
+                 requests=10, input_tokens=100000, output_tokens=20000, project="demo-project"),
+            fact(BOB, "gemini_platform", "gemini-3.8-pro", "2026-11-20T05:00:00Z",
+                 requests=50, input_tokens=200000, output_tokens=40000, project="demo-project"),
+        ]
+        now = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(governance, "utcnow", return_value=now):
+            out = caps_governance.historical_usage(self.ctx(params={"month": "2026-11"}))
+        self.assertEqual(out["period"], "2026-11")
+        self.assertEqual((out["start"], out["end"]), ("2026-11-01", "2026-11-30"))
+        self.assertEqual(out["totals"]["users"], 1)
+        self.assertEqual(out["totals"]["requests"], 10)
+        self.assertEqual(len(out["users"]), 1)
+        self.assertEqual(out["users"][0]["email"], ALICE)
+        self.assertEqual(out["users"][0]["uid"], uid_for(ALICE))
+        self.assertEqual(out["users"][0]["lastActive"], "2026-11-20T05:00:00Z")
+
+    def test_historical_usage_validates_inputs(self):
+        now = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(governance, "utcnow", return_value=now):
+            for bad in ({"month": "2026-13"}, {"month": "2027-01"}, {"month": "2020-01"},
+                        {"days": "0"}, {"days": "999"}, {"days": "abc"},
+                        {"start": "2026-11-10"}, {"start": "2026-11-10", "end": "2026-11-01"},
+                        {"start": "2026-11-01", "end": "2026-12-05"},
+                        {"start": "2025-01-01", "end": "2026-11-01"}):
+                with self.assertRaises(ApiError) as cm:
+                    caps_governance.historical_usage(self.ctx(params=bad))
+                self.assertEqual(cm.exception.code, "bad_request", bad)
+
 
 if __name__ == "__main__":
     unittest.main()

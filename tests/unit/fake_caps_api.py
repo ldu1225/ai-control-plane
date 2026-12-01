@@ -364,6 +364,8 @@ def start_fake_caps(state=None):
                 if end:
                     hi = (dt.date.fromisoformat(end) + dt.timedelta(days=1)).isoformat() + "T00:00:00Z"
                 atoms = state.window_atoms(lo, hi, email=q.get("email"), surface=q.get("surface"))
+                if q.get("project") and q.get("project") != "all":
+                    atoms = [a for a in atoms if a.get("project") == q["project"]]
                 rows = state.user_rows(atoms)
                 chunk, more, cursor = _page(rows, query, 100, state.page_size)
                 self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
@@ -408,7 +410,14 @@ def start_fake_caps(state=None):
                                  "total": len(chunk), "period": {"start": state.window[0], "end": state.window[1]},
                                  "summary": {"total": len(rows)}})
             elif path == "/v1/audit-logs":
-                chunk, more, cursor = _page(list(reversed(state.audit)), query, 50, state.page_size)
+                items = list(reversed(state.audit))
+                if q.get("action"):
+                    items = [e for e in items if e.get("action") == q["action"]]
+                if q.get("target"):
+                    items = [e for e in items if e.get("target") == q["target"]]
+                if q.get("actor"):
+                    items = [e for e in items if e.get("actor") == q["actor"]]
+                chunk, more, cursor = _page(items, query, 50, state.page_size)
                 self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor})
             elif path == "/v1/billing/users":
                 rows = state.billing_rows(q.get("month"))

@@ -4099,6 +4099,17 @@ const KO = {
   "Google Cloud accepts changes to these settings only in Cloud Console.": "이 설정은 Google Cloud 정책상 Cloud Console에서만 변경할 수 있습니다.",
   "Allowed Gemini and third-party models per project and location.": "프로젝트·위치별로 허용된 Gemini 및 서드파티 모델입니다.",
   "Enablement, logging, security, web access, MCP and plugins per location.": "위치별 사용 여부, 로깅, 보안, 웹 액세스, MCP 및 플러그인 설정입니다.",
+  "Current cap period": "현재 정산 기간",
+  "{start} – {end} ({tz}) · historical view (caps enforce on the current period)": "{start} – {end} ({tz}) · 과거 조회 (한도 차단은 현재 정산 기간 기준)",
+  "Historical view · caps enforce on the current period": "과거 조회 · 한도 차단은 현재 정산 기간 기준",
+  "{users} users · {requests} requests · {tokens} tokens · Estimated cost {cost}": "{users}명 · {requests}건 · {tokens} 토큰 · 추정 비용 {cost}",
+  "No Antigravity usage was recorded in this period.": "이 기간에 기록된 Antigravity 사용량이 없습니다.",
+  "View last 30 days": "최근 30일 보기",
+  "View {month}": "{month} 보기",
+  "No Antigravity usage in the current cap period yet": "현재 정산 기간에 기록된 Antigravity 사용량이 아직 없습니다",
+  "Recent activity exists ({users} users · {requests} requests in the last {days} days, last active {when}). Switch the period below to inspect historical usage.": "최근 {days}일 이내에 {users}명 · {requests}건의 사용 기록이 있습니다 (마지막 활동: {when}). 아래에서 이전 기간 사용량을 바로 확인할 수 있습니다.",
+  "View {month} report": "{month} 리포트 보기",
+  "Detected · last active {when}": "감지됨 · 마지막 활동 {when}",
 };
 
 export default KO;

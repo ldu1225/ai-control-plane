@@ -139,6 +139,7 @@ class CapsWriteContractTest(unittest.TestCase):
             state.policy.update(token_cap=1000, enforcement_mode="manual")
             ctx = case.ctx
             caps_governance.status(ctx())
+            caps_governance.historical_usage(ctx(params={"days": "30", "project": "demo-project"}))
             caps_governance.exception_save(ctx(body={"email": tw.BOB, "type": "limit", "tokenCap": 9}))
             caps_governance.exception_save(ctx(body={"email": tw.CAROL, "type": "block", "note": "x"}))
             caps_governance.exception_delete(ctx(body={"email": tw.CAROL, "restoreAccess": False}))

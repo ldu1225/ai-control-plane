@@ -100,16 +100,17 @@ export const fmt = {
     const right = df({ month: 'short', day: 'numeric', year: yearOpt, timeZone: 'UTC' }).format(b);
     return `${left} \u2013 ${right}`;
   },
-  /** ISO timestamp -> date/time in the workspace timezone. */
-  dateTime(iso, withSeconds = false) {
+  /** ISO timestamp -> date/time in the workspace timezone (or `tz` when provided). */
+  dateTime(iso, withSeconds = false, tz = null) {
     if (!iso) return DASH;
     const dt = new Date(iso);
     if (Number.isNaN(dt.getTime())) return String(iso);
-    const yearOf = (d) => df({ year: 'numeric', timeZone: timezone }).format(d);
+    const zone = tz || timezone;
+    const yearOf = (d) => df({ year: 'numeric', timeZone: zone }).format(d);
     const sameYear = yearOf(dt) === yearOf(new Date());
     return df({
       year: sameYear ? undefined : 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-      second: withSeconds ? '2-digit' : undefined, hour12: false, timeZone: timezone,
+      second: withSeconds ? '2-digit' : undefined, hour12: false, timeZone: zone,
     }).format(dt);
   },
   /**

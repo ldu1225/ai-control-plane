@@ -4,7 +4,7 @@
 import { h, mount, append } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
-import { fmt, change, isNum, DASH } from '../core/format.js';
+import { fmt, change, isNum, DASH, getTimezone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { store, rangeParams, isAdmin, session } from '../core/state.js';
 import {
@@ -694,8 +694,9 @@ export function capPeriodText(p) {
   const start = p && (p.start || p.windowStart);
   if (!start) return null;
   const tz = p && (p.resetTimezone || p.timezone);
-  if (p.nextReset) return `${fmt.dateTimeDay(start, tz)} \u2013 ${fmt.dateTimeDay(p.nextReset, tz)}`;
-  return t('Rolling window since {time}', { time: fmt.dateTimeDay(start, tz) });
+  const suffix = tz && tz !== getTimezone() ? ` (${tz})` : '';
+  if (p.nextReset) return `${fmt.dateTimeDay(start, tz)} \u2013 ${fmt.dateTimeDay(p.nextReset, tz)}${suffix}`;
+  return `${t('Rolling window since {time}', { time: fmt.dateTimeDay(start, tz) })}${suffix}`;
 }
 
 /** What removing a rule does, in the confirmation and in the toast. */

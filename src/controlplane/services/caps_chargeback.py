@@ -65,14 +65,17 @@ def billing_report(ctx, month, project=None):
             continue
         models = [m for m in item.get("by_model") or [] if isinstance(m, dict)]
         agy = [m for m in models if str(m.get("surface") or SURFACE) == SURFACE]
-        other_cost = sum(_num(m.get("estimated_cost")) or 0.0 for m in models
-                         if str(m.get("surface") or SURFACE) != SURFACE)
+        other_models = [m for m in models if str(m.get("surface") or SURFACE) != SURFACE]
+        if other_models and not agy:
+            other_people += 1
+            continue
+        other_cost = sum(_num(m.get("estimated_cost")) or 0.0 for m in other_models)
         cost = _num(item.get("cost"))
         credit = _num(item.get("credit_applied"))
         chargeable = _num(item.get("chargeable"))
-        if other_cost > 0:
+        if other_models:
             other_people += 1
-            if cost is not None:
+            if other_cost > 0 and cost is not None:
                 cost = round(max(0.0, cost - other_cost), 2)
                 chargeable = round(max(0.0, cost - (credit or 0.0)), 2) if chargeable is not None else None
         requests = sum(to_int(m.get("requests")) for m in agy) if models else to_int(item.get("requests"))

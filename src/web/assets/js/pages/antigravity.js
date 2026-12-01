@@ -7,7 +7,7 @@
 import { h, mount, append } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
-import { fmt, isNum, DASH } from '../core/format.js';
+import { fmt, isNum, DASH, getTimezone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { isAdmin, rangeParams, store } from '../core/state.js';
 import {
@@ -192,7 +192,9 @@ function capsText(policy) {
 
 function windowText(policy) {
   if (!policy.windowStart) return DASH;
-  return `${fmt.dateTime(policy.windowStart)} \u2013 ${fmt.dateTime(policy.windowEnd)}`;
+  const tz = policy.resetTimezone || null;
+  const range = `${fmt.dateTime(policy.windowStart, false, tz)} \u2013 ${fmt.dateTime(policy.windowEnd, false, tz)}`;
+  return tz && tz !== getTimezone() ? `${range} (${tz})` : range;
 }
 
 function money(v, ccy) {
@@ -545,10 +547,173 @@ function renderStatus(ctx, body, s, hooks) {
     },
     { key: 'state', label: t('Status'), render: (u) => userStatusCell(u, ctx, s), value: (u) => u.state || '' },
   ];
-  const peopleState = { view: 'user', user: 'all', model: 'all' };
+  const months = monthOptions(6);
+  const prevMonth = months[1] || null;
+  const periodOptions = [
+    { value: 'current', label: t('Current cap period') },
+    { value: 'days:30', label: t('Last 30 days') },
+    { value: 'days:90', label: t('Last 90 days') },
+    ...months.map((m) => ({ value: `month:${m}`, label: m })),
+  ];
+  const peopleState = { period: 'current', view: 'user', user: 'all', model: 'all' };
+  const historyCache = new Map();
+  let historySeq = 0;
+  let historyAbort = null;
   const peopleHost = h('div');
+  const peopleSub = h('span');
   const flatPeopleModels = flattenUserModels(usersList);
-  const renderPeopleCard = () => {
+
+  const currentSubtitle = () => (credit
+    ? t('This week {range} \u00b7 paid this month from the 1st', { range: capPeriodText(policy) || windowText(policy) })
+    : t('Cap period {range} \u00b7 usage as of {time}', { range: capPeriodText(policy) || DASH, time: fmt.dateTime(policy.windowEnd, false, policy.resetTimezone) }));
+
+  let periodSel = null;
+  const selectPeriod = (next) => {
+    if (peopleState.period === next) return;
+    peopleState.period = next;
+    peopleState.user = 'all';
+    peopleState.model = 'all';
+    const selEl = periodSel && periodSel.querySelector('select');
+    if (selEl && selEl.value !== next) selEl.value = next;
+    renderPeopleCard();
+  };
+
+  const historyColumns = (histCcy) => [
+    { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
+    {
+      key: 'models', label: t('Models & cost'), sortable: false,
+      render: (u) => modelCostCell(u.byModel, histCcy),
+      csv: (u) => (u.byModel || []).map((m) => `${m.model}:${isNum(m.cost) ? m.cost : m.tokens}`).join('|'),
+    },
+    {
+      key: 'tokens', label: t('Tokens'), align: 'num',
+      render: (u) => (isNum(u.tokens)
+        ? h('div', { class: 'cell-stack' },
+          h('span', { class: 'fw-600' }, fmt.compact(u.tokens)),
+          h('span', { class: 'cell-sub' }, t('{n} requests', { n: fmt.int(u.requests) })))
+        : h('span', { class: 'text-muted' }, DASH)),
+      value: (u) => u.tokens,
+    },
+    {
+      key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
+      render: (u) => h('span', { class: 'fw-600', title: u.costPartial ? t('Some models have no unit price') : null }, money(u.estimatedCost, histCcy), u.costPartial ? ' *' : ''),
+      value: (u) => u.estimatedCost,
+    },
+    {
+      key: 'lastActive', label: t('Last active'), align: 'num',
+      render: (u) => (u.lastActive
+        ? h('div', { class: 'cell-stack' },
+          h('span', null, fmt.dateTime(u.lastActive, false, policy.resetTimezone)),
+          h('span', { class: 'cell-sub' }, fmt.relative(u.lastActive)))
+        : h('span', { class: 'text-muted' }, DASH)),
+      value: (u) => u.lastActive || '',
+    },
+  ];
+
+  const renderHistoricalData = (res) => {
+    const d = (res && res.data) || {};
+    const histCcy = d.currency || ccy;
+    const rows = Array.isArray(d.users) ? d.users : [];
+    const notice = warningsNotice(res && res.meta && res.meta.warnings);
+    const totals = d.totals || {};
+    peopleSub.textContent = d.start && d.end
+      ? t('{start} \u2013 {end} ({tz}) \u00b7 historical view (caps enforce on the current period)', {
+        start: fmt.date(d.start, 'long'), end: fmt.date(d.end, 'long'), tz: d.timezone || policy.resetTimezone || 'UTC',
+      })
+      : t('Historical view \u00b7 caps enforce on the current period');
+    const summaryBar = rows.length ? h('div', { class: 'card-body flush-top' },
+      h('div', { class: 'row wrap muted' },
+        h('span', null, t('{users} users \u00b7 {requests} requests \u00b7 {tokens} tokens \u00b7 Estimated cost {cost}', {
+          users: fmt.int(totals.users),
+          requests: fmt.int(totals.requests),
+          tokens: fmt.compact(totals.tokens),
+          cost: money(totals.estimatedCost, histCcy),
+        })))) : null;
+    const exportBase = `antigravity-usage-${d.period || peopleState.period.replace(':', '-')}`;
+    let content;
+    if (!rows.length) {
+      content = emptyState({
+        icon: 'file-text', compact: true,
+        title: t('No Antigravity usage was recorded in this period.'),
+        body: t('Usage appears when Antigravity for organizations writes its inference log with Metadata logging turned on.'),
+      });
+    } else if (peopleState.view === 'models') {
+      content = userModelBreakdownTable(ctx, flattenUserModels(rows), {
+        state: peopleState,
+        onFilter: () => renderHistoricalData(res),
+        ccy: histCcy,
+        showCreditTag: credit,
+        exportName: `${exportBase}-by-model`,
+      });
+    } else {
+      content = dataTable({
+        columns: historyColumns(histCcy),
+        rows, pageSize: 15, exportName: exportBase,
+        initialSort: { key: 'tokens', dir: 'desc' },
+        emptyText: t('No Antigravity usage was recorded in this period.'),
+        onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, onChanged: () => ctx.rerender() }),
+      });
+    }
+    mount(peopleHost, notice ? h('div', { class: 'card-body flush-top' }, notice) : null, summaryBar, content);
+  };
+
+  const loadHistoricalPeriod = async (periodKey) => {
+    const cached = historyCache.get(periodKey);
+    if (cached) {
+      renderHistoricalData(cached);
+      return;
+    }
+    if (historyAbort) historyAbort.abort();
+    historyAbort = new AbortController();
+    const seq = ++historySeq;
+    const onPageAbort = () => historyAbort && historyAbort.abort();
+    if (ctx.signal) ctx.signal.addEventListener('abort', onPageAbort, { once: true });
+    peopleSub.textContent = t('Historical view \u00b7 caps enforce on the current period');
+    mount(peopleHost, h('div', { class: 'card-body' }, skeleton('table')));
+    const params = {};
+    if (periodKey.startsWith('days:')) params.days = periodKey.slice(5);
+    else if (periodKey.startsWith('month:')) params.month = periodKey.slice(6);
+    if (store.project && store.project !== 'all') params.project = store.project;
+    try {
+      const res = await api.get('/api/v1/governance/antigravity/usage', params, { signal: historyAbort.signal });
+      if (seq !== historySeq || ctx.signal.aborted) return;
+      historyCache.set(periodKey, res);
+      renderHistoricalData(res);
+    } catch (err) {
+      if (isAbort(err) || seq !== historySeq || ctx.signal.aborted) return;
+      mount(peopleHost, h('div', { class: 'card-body' }, errorState(err, { compact: true, onRetry: () => loadHistoricalPeriod(periodKey) })));
+    }
+  };
+
+  function renderPeopleCard() {
+    if (peopleState.period !== 'current') {
+      loadHistoricalPeriod(peopleState.period);
+      return;
+    }
+    if (historyAbort) { historyAbort.abort(); historyAbort = null; }
+    historySeq += 1;
+    peopleSub.textContent = currentSubtitle();
+    if (Array.isArray(s.users) && !s.users.length && isNum(prereq.recentRequests) && prereq.recentRequests > 0) {
+      const actions = [
+        button({ label: t('View last 30 days'), size: 'sm', variant: 'primary', onClick: () => selectPeriod('days:30') }),
+      ];
+      if (prevMonth) {
+        actions.push(button({ label: t('View {month}', { month: prevMonth }), size: 'sm', onClick: () => selectPeriod(`month:${prevMonth}`) }));
+      }
+      mount(peopleHost, emptyState({
+        icon: 'calendar',
+        compact: true,
+        title: t('No Antigravity usage in the current cap period yet'),
+        body: t('Recent activity exists ({users} users \u00b7 {requests} requests in the last {days} days, last active {when}). Switch the period below to inspect historical usage.', {
+          users: fmt.int(prereq.recentUsers || 0),
+          requests: fmt.int(prereq.recentRequests),
+          days: fmt.int(prereq.recentLookbackDays || 30),
+          when: prereq.lastActivityAt ? fmt.relative(prereq.lastActivityAt) : DASH,
+        }),
+        action: h('div', { class: 'row wrap' }, actions),
+      }));
+      return;
+    }
     if (peopleState.view === 'models') {
       mount(peopleHost, userModelBreakdownTable(ctx, flatPeopleModels, {
         state: peopleState,
@@ -567,17 +732,16 @@ function renderStatus(ctx, body, s, hooks) {
       unavailableText: t('Usage and IAM data could not be read, so the user population is unknown.'),
       onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, onChanged: () => ctx.rerender() }),
     }));
-  };
+  }
+  periodSel = selectInput(periodOptions, peopleState.period, (v) => selectPeriod(v), { 'aria-label': t('Period') });
   const peopleToggle = segmented(
     [{ value: 'user', label: t('By user') }, { value: 'models', label: t('By user & model') }],
     'user', (v) => { peopleState.view = v; renderPeopleCard(); }, { label: t('View by') });
   renderPeopleCard();
   panels.usage.append(card({
     title: t('Users & model costs'),
-    subtitle: credit
-      ? t('This week {range} \u00b7 paid this month from the 1st', { range: capPeriodText(policy) || windowText(policy) })
-      : t('Cap period {range} \u00b7 usage as of {time}', { range: capPeriodText(policy) || DASH, time: fmt.dateTime(policy.windowEnd) }),
-    actions: peopleToggle,
+    subtitle: peopleSub,
+    actions: h('div', { class: 'row wrap' }, periodSel, peopleToggle),
     flush: true, source: prereq.inferenceLog || undefined,
     body: peopleHost,
   }));
@@ -860,7 +1024,21 @@ function billingReportCard(ctx) {
     const creditCaps = r.capModel === 'credit_budget';
     let content;
     if (!rows.length) {
-      content = emptyState({ icon: 'file-text', compact: true, title: t('No Antigravity usage in {month}', { month: r.month || state.month }), body: t('Usage appears when Antigravity for organizations writes its inference log with Metadata logging turned on.') });
+      const prev = state.month === months[0] && months[1] ? months[1] : null;
+      content = emptyState({
+        icon: 'file-text', compact: true,
+        title: t('No Antigravity usage in {month}', { month: r.month || state.month }),
+        body: t('Usage appears when Antigravity for organizations writes its inference log with Metadata logging turned on.'),
+        action: prev ? button({
+          label: t('View {month} report', { month: prev }), size: 'sm', variant: 'primary',
+          onClick: () => {
+            state.month = prev;
+            const selEl = monthSel.querySelector('select');
+            if (selEl) selEl.value = prev;
+            refresh();
+          },
+        }) : null,
+      });
     } else if (state.view === 'models') {
       content = userModelBreakdownTable(ctx, flattenUserModels(rows), {
         state,
@@ -915,7 +1093,7 @@ function billingReportCard(ctx) {
       creditCaps
         ? h('p', { class: 'muted' }, t('Free credit: {w} per person per week ({m} a month / 4), for Gemini models only; unused credit does not carry over. Claude is always paid. Amount to charge = Claude + Gemini beyond the weekly free share. Google bills the project and applies the credit as a shared pool, so the invoice can be lower than the sum.', { w: usd(r.creditPerWeek), m: usd(r.creditPerUserMonthUsd) }))
         : (state.credit ? h('p', { class: 'muted' }, t('Credit: {v} per person per month (Gemini Enterprise Antigravity credit, Settings > Governance).', { v: money(r.creditPerUser, ccy) })) : null));
-    append(host, [notice ? h('div', { class: 'card-body flush-top' }, notice) : null, content, foot]);
+    mount(host, notice ? h('div', { class: 'card-body flush-top' }, notice) : null, content, foot);
   }
   function refresh() {
     load(host, () => api.get('/api/v1/governance/antigravity/billing-report', { month: state.month }, { signal: ctx.signal }), (res) => {
@@ -1706,7 +1884,10 @@ function prerequisites(ctx, p) {
       items.push([false, t('Metadata logging (by location)'), t('AI developer tools not enabled in any scanned project')]);
     }
   }
-  items.push([p.telemetryDetected, t('Antigravity inference telemetry'), p.telemetryDetected ? t('Detected') : t('Not detected'),
+  const telSub = p.telemetryDetected
+    ? (p.lastActivityAt ? t('Detected \u00b7 last active {when}', { when: fmt.relative(p.lastActivityAt) }) : t('Detected'))
+    : t('Not detected');
+  items.push([p.telemetryDetected, t('Antigravity inference telemetry'), telSub,
     p.telemetryDetected ? null : t('Counted only when Antigravity for organizations writes businessaicode.googleapis.com/inference_response logs in a scanned project. Antigravity used with a personal account writes no such log.')]);
   return h('div', { class: 'stack' },
     h('div', { class: 'checklist' }, items.map(([ok, label, sub, hint]) => h('div', { class: 'check-item' },

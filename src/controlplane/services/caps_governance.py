@@ -34,9 +34,11 @@ from __future__ import annotations
 # This module reuses governance helpers (rule validation, ledgers, evaluation) that are private to the local path.
 # pylint: disable=protected-access
 
+import calendar
 import copy
 import datetime as dt
 import logging
+import re
 import types
 import urllib.parse
 
@@ -73,6 +75,10 @@ USAGE_MAX_PAGES = 10
 FRESH_AFTER_WRITE = 60      # seconds: status reads after a write pass fresh=true
 MAX_AUDIT_CALLS = 120
 MAX_BYMODEL_DAYS = 92
+TELEMETRY_LOOKBACK_DAYS = 30
+DEFAULT_INFERENCE_LOG = "businessaicode.googleapis.com/inference_response"
+MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SURFACE = "antigravity"     # the control plane meters and caps Antigravity only (plan section 3)
 SOURCE = "caps_api"
 
@@ -296,10 +302,12 @@ def caps_rows(ctx, client=None, fresh=False):
     return out
 
 
-def _usage_rows(client, start, end):
+def _usage_rows(client, start, end, project=None):
     """{person: Caps UserUsage row} of the Antigravity surface for local dates start..end (CapsReply, rows)."""
-    reply = client.get_all(USAGE_USERS_PATH, {"start": start.isoformat(), "end": end.isoformat(), "surface": SURFACE,
-                                              "limit": USAGE_PAGE}, max_pages=USAGE_MAX_PAGES)
+    params = {"start": start.isoformat(), "end": end.isoformat(), "surface": SURFACE, "limit": USAGE_PAGE}
+    if project and project != "all":
+        params["project"] = project
+    reply = client.get_all(USAGE_USERS_PATH, params, max_pages=USAGE_MAX_PAGES)
     rows = {}
     for row in (reply.data or {}).get("data") or []:
         if isinstance(row, dict):
@@ -307,6 +315,67 @@ def _usage_rows(client, start, end):
             if identity.is_person_key(email):
                 rows[email] = row
     return reply, rows
+
+
+def _parse_enforce_run(entry):
+    """Maps a Caps API caps.enforce audit entry into the control plane's lastRun summary shape, or None."""
+    if not isinstance(entry, dict) or entry.get("action") != "caps.enforce":
+        return None
+    details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+    at = iso(parse_rfc3339(details.get("at") or entry.get("timestamp"))) or entry.get("timestamp")
+    if not isinstance(at, str) or not at:
+        return None
+    raw_result = str(details.get("result") or details.get("status") or "success").lower()
+    result = governance._RESULT_MAP.get(raw_result, raw_result or "success")
+    actor = entry.get("actor") if isinstance(entry.get("actor"), str) else None
+    is_job = entry.get("auth_type") == "job" or actor == "enforcement-job"
+    trigger = str(details.get("trigger") or "").strip() or ("scheduler" if is_job else "admin")
+    return {
+        "at": at,
+        "result": result,
+        "trigger": trigger,
+        "mode": details.get("mode") or "apply",
+        "blocked": to_int(details.get("suspended")),
+        "restored": to_int(details.get("restored")),
+        "disallowed": to_int(details.get("blocked")),
+        "review": to_int(details.get("review")),
+        "actor": actor,
+    }
+
+
+def _extract_last_runs(audit_data):
+    """Returns (latest_run, latest_scheduler_run) from a Caps /v1/audit-logs payload."""
+    last_run = None
+    sched_run = None
+    for entry in (audit_data or {}).get("data") or []:
+        parsed = _parse_enforce_run(entry)
+        if parsed is None:
+            continue
+        if last_run is None:
+            last_run = parsed
+        if sched_run is None and (parsed["trigger"] == "scheduler" or parsed.get("actor") == "enforcement-job"):
+            sched_run = parsed
+        if last_run is not None and sched_run is not None:
+            break
+    return last_run, sched_run
+
+
+def _latest_active_iso(*row_maps):
+    """Newest normalized RFC3339 last_active timestamp across Caps cap-row or usage-row dicts."""
+    best_dt = None
+    for rmap in row_maps:
+        if not isinstance(rmap, dict):
+            continue
+        for row in rmap.values():
+            if not isinstance(row, dict):
+                continue
+            cand = row.get("last_active")
+            if not cand and isinstance(row.get("usage"), dict):
+                cand = row["usage"].get("last_active")
+            parsed = parse_rfc3339(cand)
+            if parsed is not None and (best_dt is None or parsed > best_dt):
+                best_dt = parsed
+    return iso(best_dt) if best_dt is not None else None
 
 
 def caps_state(row):
@@ -565,11 +634,13 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     tasks = {"policy": lambda: client.get(POLICY_PATH, fresh=fresh),
              "users": lambda: client.get_all(USERS_PATH, {"limit": USERS_PAGE, "fresh": True if fresh else None},
                                              max_pages=USERS_MAX_PAGES, fresh=fresh),
-             "pricing": lambda: client.get(caps_usage.PRICING_PATH)}
+             "pricing": lambda: client.get(caps_usage.PRICING_PATH),
+             "enforce_audit": lambda: client.get(AUDIT_PATH, {"action": "caps.enforce", "limit": 5})}
     res = client.run_parallel(tasks)
     ok_p, p_reply = res["policy"]
     ok_u, u_reply = res["users"]
     ok_pr, pr_reply = res["pricing"]
+    ok_ea, ea_reply = res["enforce_audit"]
     p = {}
     if ok_p:
         _note(ctx, POLICY_PATH, p_reply)
@@ -582,6 +653,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         pricing = pr_reply.data if isinstance(pr_reply.data, dict) else {}
     else:
         _warn(ctx, caps_usage.PRICING_PATH, pr_reply)
+    last_run, sched_run = _extract_last_runs(ea_reply.data) if ok_ea else (None, None)
+    if ok_ea:
+        _note(ctx, AUDIT_PATH, ea_reply)
     rows, service_rows = {}, {}
     readable = ok_u
     if ok_u:
@@ -597,6 +671,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         _warn(ctx, USERS_PATH, u_reply)
     mode = mode or p.get("enforcement_mode") or ag.get("enforcement_mode") or "manual"
     backend = p.get("enforcement_backend") or "iam_deny"
+    policy_zone = timeutil.get_zone(p.get("reset_timezone") or anchors["tz"])
+    policy_today = now.astimezone(policy_zone).date()
     cw, segs, (month_start, month_end) = _window(p, credit, settings, now)
 
     # Usage reads: the window's model rows (period caps), or the month per weekly cycle (credit caps).
@@ -625,10 +701,10 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     else:
         start = parse_rfc3339(cw.get("start"))
         if start is not None and readable:
-            first = start.astimezone(zone).date()
-            if (today - first).days <= MAX_BYMODEL_DAYS:
+            first = start.astimezone(policy_zone).date()
+            if (policy_today - first).days <= MAX_BYMODEL_DAYS:
                 try:
-                    reply, window_rows = _usage_rows(client, first, today)
+                    reply, window_rows = _usage_rows(client, first, policy_today)
                     _note(ctx, USAGE_USERS_PATH, reply)
                 except CapsApiError as err:
                     _warn(ctx, USAGE_USERS_PATH, err)
@@ -839,6 +915,30 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                        "costMonth": round(sum(r["costMonth"] for r in crows), 6) if usage_ok else None,
                        "budgetUsedUp": sum(1 for r in crows if r["budgetUsedUp"]) if usage_ok else None})
     known_population = readable or usage_ok
+    last_activity_at = _latest_active_iso(rows, window_rows, *seg_rows) if usage_ok else None
+    recent_requests = records if usage_ok else None
+    recent_users = sum(1 for u in users if (u.get("requests") or 0) > 0) if usage_ok else None
+    telemetry_detected = True if (usage_ok and records > 0) else None
+    if usage_ok and records == 0:
+        lookback_start = policy_today - dt.timedelta(days=TELEMETRY_LOOKBACK_DAYS)
+        try:
+            _, recent_map = _usage_rows(client, lookback_start, policy_today)
+            r_reqs = 0
+            r_users = 0
+            for rrow in recent_map.values():
+                sc = caps_usage.surface_counts(rrow, SURFACE)
+                if sc["requests"] or sc["tokens"]:
+                    r_reqs += sc["requests"]
+                    r_users += 1
+            recent_requests = r_reqs
+            recent_users = r_users
+            telemetry_detected = bool(r_reqs > 0 or r_users > 0)
+            if not last_activity_at and recent_map:
+                last_activity_at = _latest_active_iso(recent_map)
+        except CapsApiError as err:
+            LOG.debug("telemetry lookback unavailable: %s", err.code)
+            telemetry_detected = None
+    inference_log = str(ag.get("inference_log_name") or "").strip() or DEFAULT_INFERENCE_LOG
     payload = {
         "policy": policy_out, "usageSource": SOURCE if usage_ok else "unavailable", "gates": gates,
         "population": {"total": len(users) if known_population else None,
@@ -849,14 +949,18 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         "manualActions": [] if readable else None,
         "reviewQueue": review_queue if (readable and usage_ok) else None,
         "exceptions": exception_rows, "totals": totals,
-        "enforcement": {"mode": mode, "backend": backend, "lastRun": None, "source": SOURCE,
-                        "scheduler": {"configured": True, "lastRun": None, "stale": False, "job": None},
+        "enforcement": {"mode": mode, "backend": backend, "lastRun": last_run, "source": SOURCE,
+                        "scheduler": {"configured": True, "lastRun": sched_run, "stale": False, "job": None},
                         "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None,
                                      "lastTriggerVia": None, "triggers": 0},
                         "durable": True},
         "prerequisites": {"markerRoles": [], "permissions": {},
-                          "telemetryDetected": bool(records) if usage_ok else None,
-                          "inferenceLog": ""},
+                          "telemetryDetected": telemetry_detected,
+                          "lastActivityAt": last_activity_at,
+                          "recentRequests": recent_requests,
+                          "recentUsers": recent_users,
+                          "recentLookbackDays": TELEMETRY_LOOKBACK_DAYS,
+                          "inferenceLog": inference_log},
     }
     if budget_status is not None:
         payload["budgets"] = budget_status.public()
@@ -892,6 +996,139 @@ def status(ctx):
 
 def default_status(ctx):
     return compute_status(ctx)
+
+
+def _resolve_history_dates(params, today):
+    """Validates month=YYYY-MM, start/end=YYYY-MM-DD, or days=N (1..365). Returns (period_key, start_date, end_date)."""
+    month = str((params or {}).get("month") or "").strip()
+    start_raw = str((params or {}).get("start") or "").strip()
+    end_raw = str((params or {}).get("end") or "").strip()
+    days_raw = str((params or {}).get("days") or "").strip()
+
+    if month:
+        hit = MONTH_RE.match(month)
+        if not hit:
+            raise ApiError("bad_request", "Parameter 'month' must be in YYYY-MM format.")
+        year, mon = int(hit.group(1)), int(hit.group(2))
+        if (year, mon) > (today.year, today.month):
+            raise ApiError("bad_request", "Parameter 'month' must not be in the future.")
+        if (today.year - year) * 12 + (today.month - mon) > 24:
+            raise ApiError("bad_request", "Parameter 'month' must be within the last 24 months.")
+        first = dt.date(year, mon, 1)
+        last = min(dt.date(year, mon, calendar.monthrange(year, mon)[1]), today)
+        return month, first, last
+
+    if start_raw or end_raw:
+        if not (start_raw and end_raw) or not DATE_RE.match(start_raw) or not DATE_RE.match(end_raw):
+            raise ApiError("bad_request", "Parameters 'start' and 'end' must both be YYYY-MM-DD dates.")
+        try:
+            first = dt.date.fromisoformat(start_raw)
+            last = dt.date.fromisoformat(end_raw)
+        except ValueError:
+            raise ApiError("bad_request", "Parameters 'start' and 'end' must be valid calendar dates.")
+        if first > last:
+            raise ApiError("bad_request", "Parameter 'start' must be on or before 'end'.")
+        if last > today:
+            raise ApiError("bad_request", "Parameter 'end' must not be in the future.")
+        if (last - first).days > 366:
+            raise ApiError("bad_request", "Date range must not exceed 366 days.")
+        return "%s..%s" % (first.isoformat(), last.isoformat()), first, last
+
+    if days_raw:
+        try:
+            days = int(days_raw)
+        except ValueError:
+            raise ApiError("bad_request", "Parameter 'days' must be an integer between 1 and 365.")
+        if days < 1 or days > 365:
+            raise ApiError("bad_request", "Parameter 'days' must be between 1 and 365.")
+    else:
+        days = TELEMETRY_LOOKBACK_DAYS
+    first = today - dt.timedelta(days=days - 1)
+    return "last_%dd" % days, first, today
+
+
+def historical_usage(ctx):
+    """GET /api/v1/governance/antigravity/usage: read-only Antigravity-only usage for any past month, trailing N days,
+    or date range (backed directly by Caps API GET /v1/usage/users?surface=antigravity)."""
+    client = _require_client(ctx)
+    ag = ctx.settings["governance"]["antigravity"]
+    anchors = governance.period_anchor(ctx.settings)
+    try:
+        policy = caps_policy(ctx, client=client)
+    except CapsApiError as err:
+        _warn(ctx, POLICY_PATH, err)
+        policy = {}
+    tz_name = str(policy.get("reset_timezone") or anchors["tz"] or "UTC")
+    zone = timeutil.get_zone(tz_name)
+    today = governance.utcnow().astimezone(zone).date()
+    period_key, start_date, end_date = _resolve_history_dates(ctx.params, today)
+    project = getattr(ctx, "selected_project", "all")
+    proj_arg = None if not project or project == "all" else project
+    try:
+        reply, raw_rows = _usage_rows(client, start_date, end_date, project=proj_arg)
+    except CapsApiError as err:
+        _warn(ctx, USAGE_USERS_PATH, err)
+        raise caps_client.api_error_for(err)
+    _note(ctx, USAGE_USERS_PATH, reply)
+    data = reply.data if isinstance(reply.data, dict) else {}
+    currency = str(data.get("currency") or policy.get("currency") or ag.get("currency") or "USD").upper()
+    prefixes = governance.credit_prefixes(ag)
+
+    users = []
+    tot_req = tot_tok = tot_in = tot_out = tot_cached = 0
+    tot_cost = 0.0
+    cost_known = True
+    for email, row in sorted(raw_rows.items()):
+        sc = caps_usage.surface_counts(row, SURFACE)
+        if sc["requests"] == 0 and sc["tokens"] == 0:
+            continue
+        by_model = [m for m in caps_usage.model_entries(row, prefixes, currency) if m.get("surface") == SURFACE]
+        priced = [m["cost"] for m in by_model if m.get("cost") is not None]
+        est_cost = round(sum(priced), 6) if priced else None
+        cost_partial = any(bool(m.get("costPartial")) for m in by_model)
+        last_active = iso(parse_rfc3339(row.get("last_active"))) if row.get("last_active") else None
+        users.append({
+            "uid": uid_for(email),
+            "email": email,
+            "requests": sc["requests"],
+            "tokens": sc["tokens"],
+            "promptTokens": sc["promptTokens"],
+            "candidateTokens": sc["outputTokens"],
+            "cachedTokens": sc["cachedTokens"],
+            "estimatedCost": est_cost,
+            "costPartial": cost_partial,
+            "lastActive": last_active,
+            "models": sorted({m["model"] for m in by_model}),
+            "byModel": by_model,
+        })
+        tot_req += sc["requests"]
+        tot_tok += sc["tokens"]
+        tot_in += sc["promptTokens"]
+        tot_out += sc["outputTokens"]
+        tot_cached += sc["cachedTokens"]
+        if est_cost is None:
+            cost_known = False
+        else:
+            tot_cost += est_cost
+    users.sort(key=lambda u: (-(u["tokens"] or 0), -(u["requests"] or 0), u["email"]))
+    return {
+        "period": period_key,
+        "start": start_date.isoformat(),
+        "end": end_date.isoformat(),
+        "timezone": tz_name,
+        "currency": currency,
+        "usageSource": SOURCE,
+        "totals": {
+            "users": len(users),
+            "requests": tot_req,
+            "tokens": tot_tok,
+            "promptTokens": tot_in,
+            "candidateTokens": tot_out,
+            "cachedTokens": tot_cached,
+            "estimatedCost": round(tot_cost, 6) if cost_known else None,
+        },
+        "users": users,
+    }
 
 
 # ---------------------------------------------------------------------------------------------------------------

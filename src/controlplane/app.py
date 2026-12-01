@@ -151,6 +151,8 @@ _route("POST", "/api/v1/users/access-action", users.access_action, module="users
 _CAPS = caps_governance.require
 _route("GET", "/api/v1/governance/antigravity/status", _CAPS(caps_governance.status), module="antigravity", cache=True,
        ttl=60)
+_route("GET", "/api/v1/governance/antigravity/usage", _CAPS(caps_governance.historical_usage), module="antigravity",
+       cache=True, ttl=120)
 _route("GET", "/api/v1/governance/antigravity/billing-report", _CAPS(caps_chargeback.governance_billing_report),
        module="antigravity", cache=True, ttl=300)
 # Retired with the local enforcement engine (410 Gone): the ad hoc cap run and the marker role setup (D2).
