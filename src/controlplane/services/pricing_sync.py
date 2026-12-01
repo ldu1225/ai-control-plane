@@ -36,7 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .. import config, timeutil
+from .. import caps_client, config, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
 from . import models, pricing
@@ -1131,7 +1131,16 @@ def get_pricing(ctx):
     settings_mgr = getattr(ctx.app, "settings", None)
     state = settings_mgr.pricing_state() if settings_mgr is not None else {}
     req_cur = (ctx.params or {}).get("currency") if hasattr(ctx, "params") else None
-    return format_pricing_response(state, ctx.settings, currency=req_cur)
+    out = format_pricing_response(state, ctx.settings, currency=req_cur)
+    if caps_client.client_for(ctx) is not None:
+        # The token price list is the one the Caps API prices usage with (list price or contract overrides); alerts,
+        # acknowledgements, page sources, media and storage prices and the schedule stay here.
+        from . import caps_usage
+        rows = caps_usage.price_rows(ctx, out["displayRate"])
+        if rows is not None:
+            out["models"] = rows
+            out["priceListSource"] = "caps_api"
+    return out
 
 
 def trigger_sync(ctx, scheduled=False):
