@@ -169,15 +169,9 @@ function scheduleJobRefresh(ctx, run) {
   });
 }
 
-function realtimeSub(rt) {
-  if (!rt || !rt.configured) return t('Schedule only. Redeploy with REALTIME_ENFORCEMENT=true to trigger enforcement as soon as usage logs arrive.');
-  const parts = [];
-  if (rt.lastEventAt) parts.push(t('Last usage event {when}', { when: fmt.relative(rt.lastEventAt) }));
-  if (rt.lastTriggerAt) {
-    parts.push(t('Last triggered {when} ({n} total)', { when: fmt.relative(rt.lastTriggerAt), n: fmt.int(rt.triggers || 0) }));
-  }
-  if (!parts.length) return t('Listening for Antigravity usage logs. Scheduled runs remain the safety net for period resets.');
-  return parts.join(' \u00b7 ');
+// Real-time and scheduled enforcement run in the Caps API (its usage-event pipeline and scheduler), never here.
+function realtimeSub() {
+  return t('Real-time and scheduled enforcement run in the Caps API.');
 }
 
 /** Weekly per-person cap that keeps everyone inside the Antigravity credit pool: the monthly credit per licensed
@@ -1064,7 +1058,6 @@ function backendLabel(backend) {
   switch (backend) {
     case 'iam_deny': return t('IAM deny policy');
     case 'notify_only': return t('Notify only');
-    case 'iam_allow_swap': return t('Allow policy swap');
     default: return backend ? String(backend) : DASH;
   }
 }
@@ -1073,7 +1066,6 @@ function backendSub(backend) {
   switch (backend) {
     case 'iam_deny': return t('Suspended people are listed in a deny policy, which also stops access through groups and inherited roles.');
     case 'notify_only': return t('Runs plan and notify only; nobody loses access.');
-    case 'iam_allow_swap': return t('The direct role binding is swapped for a marker role in the primary project.');
     default: return null;
   }
 }
@@ -1282,38 +1274,26 @@ function spendCapSection(sc) {
 
 function renderEnforcementStatus(host, e, warnings, fallbackRealtime = null) {
   const backend = e.backend || null;
-  const job = e.job || {};
-  const rt = e.realtime || fallbackRealtime || {};
-  const latest = job.latest || null;
   const perms = Array.isArray(e.permissions) ? e.permissions.filter(Boolean) : [];
   let where = DASH;
   let whereSub = null;
   if (backend === 'iam_deny') {
     where = attachmentLabel(e.attachment);
     whereSub = e.policyId ? t('Deny policy {id}', { id: e.policyId }) : null;
-  } else if (backend === 'iam_allow_swap') {
-    where = t('Primary project');
   }
-  let lastValue = job.configured ? t('Not run yet') : DASH;
-  if (latest) lastValue = executionBadge(latest);
-  const rtBadge = rt.configured
-    ? badge(t('Active'), 'success', { dot: true, size: 'sm' })
-    : badge(t('Schedule only'), 'neutral', { size: 'sm' });
   append(host, [
     warningsNotice(warnings),
     h('div', { class: 'stack' },
       h('div', { class: 'enf-grid' },
         enfItem(t('Enforcement method'), backendLabel(backend), backendSub(backend)),
         enfItem(t('Applied at'), where, whereSub),
-        enfItem(t('Applied by'), job.configured ? t('Enforcement job') : t('Dashboard service'), job.configured ? (shortName(job.job) || null) : t('No enforcement job is set, so the dashboard applies suspensions itself.')),
-        enfItem(t('Latest job run'), lastValue, latest ? executionSub(latest) : null),
-        enfItem(t('Real-time detection'), rtBadge, realtimeSub(rt))),
+        enfItem(t('Applied by'), t('Caps API enforcer job'), t('The Caps API applies suspensions with its own enforcer job and IAM deny policy; this control plane holds no IAM deny role.')),
+        enfItem(t('Real-time detection'), badge(t('Caps API'), 'success', { dot: true, size: 'sm' }), realtimeSub())),
       backend === 'iam_deny' && (perms.length || e.geApp || e.agentPlatform) ? h('div', { class: 'row wrap' },
         h('span', { class: 'muted' }, t('Denied permissions')),
         h('div', { class: 'chips' }, perms.map((p) => h('span', { class: 'chip cell-mono' }, p))),
         e.geApp ? badge(t('Gemini Enterprise app also denied'), 'warning', { size: 'sm' }) : null,
         e.agentPlatform ? badge(t('Gemini Platform model calls also denied'), 'warning', { size: 'sm' }) : null) : null,
-      job.error ? banner({ tone: 'warning', title: t('The enforcement job could not be read'), text: gcpErrorText(job.error) }) : null,
       denySection(e),
       spendCapSection(e.spendCaps)),
   ]);
@@ -1324,8 +1304,8 @@ function enforcementStatusCard(ctx, s, hooks) {
   const host = h('div', null, skeleton('lines'));
   const refreshBtn = button({ icon: 'refresh', size: 'sm', title: t('Refresh') });
   const out = card({
-    title: t('Enforcement method and job'),
-    subtitle: t('How suspensions are applied, where, and the latest run of the enforcement job'),
+    title: t('Enforcement method'),
+    subtitle: t('How the Caps API applies suspensions, where, and the project caps'),
     actions: refreshBtn,
     body: host,
   });
@@ -1710,7 +1690,6 @@ function formatLocationList(entries) {
 
 function prerequisites(ctx, p) {
   const items = [];
-  (p.markerRoles || []).forEach((r) => items.push([r.exists, t('Marker role {role}', { role: r.role }), r.exists ? t('Present in project') : t('Missing')]));
   Object.entries(p.permissions || {}).forEach(([perm, ok]) => items.push([ok, perm, ok ? t('Granted') : t('Not granted to the control plane identity')]));
   const ml = p.metadataLogging || {};
   if (ml.checked) {
@@ -1729,35 +1708,11 @@ function prerequisites(ctx, p) {
   }
   items.push([p.telemetryDetected, t('Antigravity inference telemetry'), p.telemetryDetected ? t('Detected') : t('Not detected'),
     p.telemetryDetected ? null : t('Counted only when Antigravity for organizations writes businessaicode.googleapis.com/inference_response logs in a scanned project. Antigravity used with a personal account writes no such log.')]);
-  const missingRoles = (p.markerRoles || []).some((r) => !r.exists);
-  const btn = missingRoles ? button({ label: t('Create marker roles'), icon: 'key', size: 'sm' }) : null;
-  if (btn) {
-    btn.addEventListener('click', async () => {
-      if (!requireAdmin(t('Create marker roles'), 'iam.roles.create')) return;
-      const ok = await confirmDialog({
-        title: t('Create marker roles'),
-        message: t('Custom roles will be created in the project with the permissions of the access role minus businessaicode.* permissions.'),
-        confirmLabel: t('Create roles'),
-      });
-      if (!ok) return;
-      setBusy(btn, true, t('Creating'));
-      try {
-        const res = await api.post('/api/v1/governance/antigravity/setup', {});
-        const failed = (res.data.results || []).filter((r) => r.status === 'failed');
-        toast({ title: failed.length ? t('Some roles could not be created') : t('Marker roles ready'), text: (res.data.results || []).map((r) => `${r.role}: ${serverText(r.message) || r.status}`).join(' '), tone: failed.length ? 'warning' : 'success', timeout: 8000 });
-        ctx.rerender();
-      } catch (err) {
-        setBusy(btn, false);
-        toast({ title: t('Setup failed'), text: errorText(err), tone: 'danger' });
-      }
-    });
-  }
   return h('div', { class: 'stack' },
     h('div', { class: 'checklist' }, items.map(([ok, label, sub, hint]) => h('div', { class: 'check-item' },
       h('span', { class: ['ci-icon', ok ? 'ok' : 'no'] }, icon(ok ? 'check-circle' : 'x-circle', { size: 15 })),
       h('div', { class: 'ci-text' }, h('div', { class: 'cell-mono' }, label), h('div', { class: 'ci-sub' }, sub),
-        hint ? h('div', { class: 'ci-sub' }, hint) : null)))),
-    btn);
+        hint ? h('div', { class: 'ci-sub' }, hint) : null)))));
 }
 
 /** Values the browser knows for an Intl key ('currency', 'timeZone'); [] in browsers without Intl.supportedValuesOf. */

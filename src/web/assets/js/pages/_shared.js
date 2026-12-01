@@ -888,15 +888,17 @@ function iamCard(drawer, d, onChanged) {
 }
 
 async function allAiAccessAction(drawer, d, action, onChanged) {
-  if (!requireAdmin(action === 'block_all' ? t('Block all AI access') : t('Restore AI access'), 'resourcemanager.projects.setIamPolicy')) return;
+  if (!requireAdmin(action === 'block_all' ? t('Block all AI access') : t('Restore AI access'), 'Caps API users:write')) return;
   const email = d.user.email;
   const blocking = action === 'block_all';
-  const restoreRoles = ((d.iam && d.iam.aiBlocked && d.iam.aiBlocked.restoreRoles) || []).join(', ');
+  const blocked = (d.iam && d.iam.aiBlocked) || {};
+  // Only a block made before the Caps API took over removed project roles; those are given back on restore.
+  const legacyRoles = (blocked.removedRoles || []).length ? (blocked.restoreRoles || []).join(', ') : '';
   const message = blocking
-    ? t('Every direct AI IAM role (Gemini Enterprise, Gemini Notebook, Antigravity, Gemini Platform and marker roles) on this project will be removed for {email}, active dashboard sessions will end immediately, and future dashboard sign-ins will be blocked until restored.', { email })
-    : (restoreRoles
-      ? t('Dashboard sign-in and project AI IAM roles ({roles}) will be restored for {email}.', { email, roles: restoreRoles })
-      : t('Dashboard sign-in and the default Gemini Enterprise access role will be restored for {email}.', { email }));
+    ? t('The Caps API will deny {email} Antigravity, Gemini Platform and Gemini Enterprise with an IAM deny policy (project roles are not removed). Active dashboard sessions end immediately and dashboard sign-ins are blocked until access is restored.', { email })
+    : (legacyRoles
+      ? t('The Caps API block is lifted and dashboard sign-in is restored for {email}. Project AI IAM roles removed before the Caps API took over ({roles}) are given back.', { email, roles: legacyRoles })
+      : t('The Caps API block is lifted and dashboard sign-in is restored for {email}. No project role is changed.', { email }));
   const ok = await confirmDialog({
     title: blocking ? t('Block all AI access') : t('Restore AI access'),
     message,

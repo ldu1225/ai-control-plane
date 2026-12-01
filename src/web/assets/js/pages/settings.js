@@ -1258,9 +1258,6 @@ function governance(ctx, panel, data, editable) {
     { path: ['request_cap'], label: t('Request cap per user'), type: 'number', min: 0, step: 10, help: t('0 disables the request cap.') },
     { path: ['cost_cap'], label: t('Cost cap per person'), type: 'number', min: 0, step: 'any', help: t('Amount in the currency below. 0 disables it. Individual amounts are set on the Antigravity Controls page.') },
     { path: ['currency'], label: t('Currency'), type: 'currency', emptyLabel: t('Billing account currency'), help: t('Cost caps and estimates are shown in this currency') },
-    { path: ['pricing_source'], label: t('Token prices'), type: 'select', options: [{ value: 'auto', label: t('Automatic (recommended)') }, { value: 'manual', label: t('Enter prices') }], help: t('Automatic uses what your billing account paid per token, then the public Google price list.') },
-    { path: ['input_price_per_million'], label: t('Input price per 1M tokens'), type: 'number', min: 0, step: 0.01, help: t('Used only when token prices are entered') },
-    { path: ['output_price_per_million'], label: t('Output price per 1M tokens'), type: 'number', min: 0, step: 0.01, help: t('Used only when token prices are entered') },
     { path: ['period'], label: t('Settlement period'), type: 'select', options: [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['custom', 'Custom cycle'], ['all', 'Last 90 days']].map(([v, l]) => ({ value: v, label: t(l) })) },
     { path: ['window'], label: t('Window'), type: 'select', options: [{ value: 'calendar', label: t('Calendar (fixed reset)') }, { value: 'rolling', label: t('Rolling') }] },
     { path: ['reset_timezone'], label: t('Reset time zone'), type: 'timezone', keep: [workspaceTz], help: t('Empty uses the workspace time zone') },
@@ -1269,19 +1266,11 @@ function governance(ctx, panel, data, editable) {
     { path: ['cycle_days'], label: t('Cycle length (days)'), type: 'number', min: 1, max: 92, integer: true, help: t('Used when the settlement period is Custom cycle (1-92 days).') },
     { path: ['cycle_start'], label: t('Custom cycle start date'), type: 'date', help: t('Anchor date (YYYY-MM-DD) for custom cycles.') },
     { path: ['reset_time'], label: t('Reset time'), mono: true, placeholder: '00:00', help: t('HH:MM in the reset time zone') },
-    { path: ['change_budget_min'], label: t('Change budget minimum'), type: 'number', min: 1, help: t('Most people suspended in one run: the larger of this value and the ratio below. The rest follow in the next runs; restores are never limited.') },
-    { path: ['change_budget_ratio'], label: t('Change budget ratio'), type: 'number', min: 0, max: 1, step: 0.05 },
-    { path: ['usage_source'], label: t('Usage source'), type: 'select', options: [{ value: 'auto', label: t('Automatic') }, { value: 'bigquery', label: t('BigQuery log sink') }, { value: 'logging', label: t('Cloud Logging API') }] },
-    { path: ['max_log_entries'], label: t('Maximum log entries per evaluation'), type: 'number', min: 1000, step: 1000 },
-    { path: ['access_role'], label: t('Access role'), mono: true },
-    { path: ['cap_marker_role'], label: t('Cap marker role'), mono: true },
-    { path: ['admin_marker_role'], label: t('Admin marker role'), mono: true },
-    { path: ['privileged_roles'], label: t('Privileged roles'), type: 'list', mono: true },
-    { path: ['extra_access_roles'], label: t('Other access roles'), type: 'list', mono: true, help: t('Custom roles that also grant Antigravity access.') },
-    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, help: t('HTTPS Slack or Google Chat webhook for enforcement notifications.'), placeholder: 'https://chat.googleapis.com/...' },
+    { path: ['usage_source'], label: t('FinOps token readings'), type: 'select', options: [{ value: 'auto', label: t('Automatic') }, { value: 'bigquery', label: t('BigQuery log sink') }, { value: 'logging', label: t('Cloud Logging API') }] },
+    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, help: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), placeholder: 'https://chat.googleapis.com/...' },
   ];
   panel.append(sectionForm(ctx, {
-    title: t('Antigravity cap policy'), subtitle: t('Defaults for cap evaluation and enforcement cycles.'), section: 'governance', data, editable,
+    title: t('Antigravity cap policy'), subtitle: t('Synced to the Caps API policy on save; the Caps API evaluates and enforces the caps.'), section: 'governance', data, editable,
     // Three cards share the governance section: this one resets its own keys and the cap keys that no card shows,
     // never the credit or enforcement settings below.
     resetKeys: capFields.map((f) => f.path.join('.')).concat(['model_prices', 'credit_model_prefixes', 'legacy_marker_roles', 'inference_log', 'audit_log_name']),
@@ -1320,31 +1309,19 @@ function governance(ctx, panel, data, editable) {
 
 /* ------------------------------------------------------------------ enforcement, credit and chargeback settings */
 
-const BACKENDS = ['iam_allow_swap', 'iam_deny', 'notify_only'];
-const ENFORCEMENT_KEYS = ['enforcement_backend', 'deny_attachment', 'deny_ge_app', 'deny_agent_platform', 'surge_guard_min', 'surge_guard_ratio', 'spend_caps'];
+const BACKENDS = ['iam_deny', 'notify_only'];
+const ENFORCEMENT_KEYS = ['enforcement_backend', 'deny_ge_app', 'deny_agent_platform', 'spend_caps'];
 const KNOWN_TIERS = ['SUBSCRIPTION_TIER_ENTERPRISE', 'SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT', 'SUBSCRIPTION_TIER_ENTERPRISE_EMERGING', 'SUBSCRIPTION_TIER_CONSUMPTION_ONLY'];
 const TIER_RE = /^SUBSCRIPTION_TIER_[A-Z0-9_]{1,60}$/;
 const OTHER_TIER = 'other';
 const LABEL_KEY_RE = /^([a-z][a-z0-9_-]{0,62})?$/;
 const DATASET_REF_RE = /^(?:[a-z][a-z0-9-]{4,61}[a-z0-9][.:])?[A-Za-z0-9_]{1,1024}$/;
 
-/** True when caps, rules and blocks are managed through the Caps API (the allow-policy swap is then not offered). */
-function capsMode() {
-  return Boolean(store.boot && store.boot.capsApi && store.boot.capsApi.configured);
-}
-
 function backendOptions() {
-  const swap = capsMode() ? [] : [
-    {
-      value: 'iam_allow_swap', label: t('Allow policy swap'),
-      desc: t('Replaces the direct role binding of the person with a marker role in the allow policy of the primary project. One project only, and only for people who were granted access directly, not through a group or an inherited role.'),
-    },
-  ];
   return [
-    ...swap,
     {
       value: 'iam_deny', label: t('IAM deny policy'),
-      desc: t('Lists suspended people in one deny policy at each attachment point. Works for many projects and also stops access granted through groups, folders, the organization or a workforce identity provider.'),
+      desc: t('The Caps API lists suspended people in its IAM deny policy. Works for many projects and also stops access granted through groups, folders, the organization or a workforce identity provider.'),
     },
     {
       value: 'notify_only', label: t('Notify only'),
@@ -1358,8 +1335,7 @@ function denyWarning() {
     tone: 'warning',
     title: t('Before you use the deny policy'),
     text: h('ul', { class: 'stack-sm' },
-      h('li', null, t('The identity that applies suspensions needs Deny Admin (roles/iam.denyAdmin) on the organization: the service account of the enforcement job, or the dashboard service account when no job is set. Google grants this role only on the organization.')),
-      h('li', null, t('To show the deny policy state on the Antigravity Controls page, the dashboard service account needs Deny Reviewer (roles/iam.denyReviewer) on the organization.')),
+      h('li', null, t('The Caps API enforcer job holds Deny Admin (roles/iam.denyAdmin) on the organization; the Caps API installer grants it. This control plane holds no IAM deny role.')),
       h('li', null, t('A deny policy lists at most 2,500 people per attachment point.')),
       h('li', null, t('Changes take a few minutes to reach every Google Cloud service.'))),
   });
@@ -1368,8 +1344,7 @@ function denyWarning() {
 /** Enforcement method as radio cards with a plain explanation of each, plus the deny policy requirements. */
 function backendChooser({ value, set, editable }) {
   const group = `backend-${Math.random().toString(36).slice(2, 8)}`;
-  let current = BACKENDS.includes(value) ? value : 'iam_allow_swap';
-  if (capsMode() && current === 'iam_allow_swap') current = 'iam_deny';
+  let current = BACKENDS.includes(value) ? value : 'iam_deny';
   const denyBox = h('div', { hidden: current !== 'iam_deny' ? true : null }, denyWarning());
   const notifyBox = h('div', { hidden: current !== 'notify_only' ? true : null },
     banner({ tone: 'info', text: t('Nobody is suspended with Notify only: enforcement runs plan, notify and record what they would do.') }));
@@ -1409,16 +1384,16 @@ function agentPlatformToggle({ value, set, editable }) {
 
 function enforcementForm(ctx, data, editable) {
   const ag = getPath(data.effective, ['governance', 'antigravity']) || {};
-  const job = typeof ag.enforcement_job === 'string' ? ag.enforcement_job : '';
-  const policyId = typeof ag.deny_policy_id === 'string' ? ag.deny_policy_id : '';
-  const usageSub = typeof ag.usage_events_subscription === 'string' ? ag.usage_events_subscription : '';
+  const caps = (store.boot && store.boot.capsApi) || {};
+  let capsText = t('Not configured: set CAPS_API_BASE_URL and the API key secret (CAPS_API_KEY)');
+  if (caps.configured) {
+    capsText = caps.reachable === false ? t('Configured, not reachable (see the Health page)')
+      : (caps.version ? t('Connected, version {v}', { v: caps.version }) : t('Configured'));
+  }
   const intro = h('div', { class: 'form-status' },
-    h('span', { class: 'form-status-text' }, icon('server', { size: 14 }), h('span', null, t('Enforcement job')),
-      job ? h('span', { class: 'cell-mono' }, job) : h('span', { class: 'muted' }, t('Not set: the dashboard service applies suspensions itself'))),
-    h('span', { class: 'form-status-text' }, icon('shield', { size: 14 }), h('span', null, t('Deny policy ID')), h('span', { class: 'cell-mono' }, policyId || DASH)),
-    h('span', { class: 'form-status-text' }, icon('zap', { size: 14 }), h('span', null, t('Real-time usage events')),
-      usageSub ? h('span', { class: 'cell-mono' }, usageSub) : h('span', { class: 'muted' }, t('Schedule only (not set)'))),
-    h('span', { class: 'muted' }, t('These are set at deployment (config.yaml or environment variables).')));
+    h('span', { class: 'form-status-text' }, icon('server', { size: 14 }), h('span', null, t('Caps API')),
+      h('span', { class: caps.configured ? null : 'muted' }, capsText)),
+    h('span', { class: 'muted' }, t('The Caps API applies every suspension and block (its enforcer job, scheduler and real-time usage events). Surge guard and change budget are set in the Caps API.')));
   return sectionForm(ctx, {
     title: t('Enforcement'),
     subtitle: t('How a suspension reaches a person, where it is applied and the guards around it. Applies to the Antigravity usage caps.'),
@@ -1435,21 +1410,10 @@ function enforcementForm(ctx, data, editable) {
     },
     fields: [
       { path: ['enforcement_backend'], label: t('Enforcement method'), type: 'custom', wide: true, options: backendOptions(), render: backendChooser },
-      {
-        path: ['deny_attachment'], label: t('Deny policy attachment'), type: 'select',
-        options: [
-          { value: 'projects', label: t('Every workspace project') },
-          { value: 'scope', label: t('The folders or organization of the workspace scope') },
-        ],
-        help: t('Used with the IAM deny policy. The folder or organization choice attaches one policy there, inherited by every project below; without a folder or organization scope it falls back to every project.'),
-      },
       { path: ['deny_ge_app'], label: t('Also deny the Gemini Enterprise app'), type: 'custom', render: geAppToggle, help: t('Used with the IAM deny policy. Off: only Antigravity is denied.') },
       { path: ['deny_agent_platform'], label: t('Also deny Gemini Platform model calls'), type: 'custom', render: agentPlatformToggle, help: t('Used with the IAM deny policy. Antigravity signed in with Application Default Credentials or pay-as-you-go calls Gemini Platform models directly, which the Antigravity permission does not stop. On: suspended people are denied aiplatform.googleapis.com/endpoints.predict as well.') },
-      { heading: t('Surge guard (gate G7)') },
-      { path: ['surge_guard_min'], label: t('Minimum new suspensions'), type: 'number', min: 1, max: 100000, integer: true, range: true, help: t('A run that would newly suspend at least this many people, and at least the share below of everyone evaluated, suspends nobody and asks for an administrator review.') },
-      { path: ['surge_guard_ratio'], label: t('Minimum share of people'), type: 'number', min: 0.01, max: 1, step: 0.01, range: true, help: t('From 0.01 to 1, for example 0.5 for half of everyone evaluated.') },
       { heading: t('Project hard caps') },
-      { path: ['spend_caps'], label: t('Manage Google spend caps'), type: 'switch', help: t('Lets project budgets set to Hard cap (Chargeback > Monthly budgets) create a Google Cloud spend cap. A spend cap stops the Gemini Platform usage of one project when its budget is spent; it counts list prices and is not instant. Needs the billing account ID (Workspace settings) and budget permissions on the billing account.') },
+      { path: ['spend_caps'], label: t('Manage project hard caps'), type: 'switch', help: t('Lets project budgets set to Hard cap (Chargeback > Monthly budgets) create a Caps API project hard cap. The Caps API then stops the AI usage of that project when its budget is spent (list prices; not instant). Off: project budgets only notify.') },
     ],
   });
 }
