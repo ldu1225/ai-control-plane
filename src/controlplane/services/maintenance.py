@@ -5,8 +5,10 @@ MAINTENANCE_SCHEDULE in scripts/deploy.sh) and from an in-process monitor, alway
   workspace timezone), so the schedule is changed in Settings without touching Cloud Scheduler;
 - the telemetry route budget guard on every tick (pause routes over budget, resume them at the next local day);
 - once a day, after the price check: retention re-application and group following for telemetry routes;
-- with the iam_deny or notify_only enforcement method: the hand-over of marker roles left by iam_allow_swap
-  (governance.release_markers), so that switching the method never leaves anyone suspended.
+- with the iam_deny or notify_only enforcement method, or the Caps API: the hand-over of marker roles left by
+  iam_allow_swap (governance.release_markers), so that switching the method never leaves anyone suspended;
+- with the Caps API and credit caps in automatic mode: the credit cap run (caps_governance.credit_run, D1) every
+  CAPS_CREDIT_SECONDS, because the Caps API does not evaluate the control plane's credit budgets itself.
 
 Each task is claimed in the maintenance document before it runs, so several instances and the in-process monitor
 never run the same task at the same time; a failed run is retried on a later tick.
@@ -35,6 +37,8 @@ MONITOR_SECONDS = 300
 # someone is waiting for the current enforcement method or the last check failed.
 MARKERS_IDLE_SECONDS = 3600
 MARKERS_PENDING_SECONDS = 600
+# Credit caps with the Caps API (caps_governance.credit_run): how often the maintenance tick runs them.
+CAPS_CREDIT_SECONDS = 900
 
 
 def _now():
@@ -108,11 +112,17 @@ def _system_ctx(app, actor):
     return Ctx(app, settings, version, Identity(actor, "admin", "scheduler", "maintenance:%s" % actor))
 
 
+def _caps_mode(app):
+    client = getattr(app, "caps_client", None)
+    return bool(client is not None and getattr(client, "configured", False))
+
+
 def _release_markers(app, settings, actor, trigger, out):
     """Task antigravity_markers (governance.release_markers) when the enforcement method is not iam_allow_swap."""
     from . import governance
+    caps_mode = _caps_mode(app)
     if not (settings.get("modules") or {}).get("antigravity", True) or \
-            governance.enforcement_backend(settings) == "iam_allow_swap":
+            (governance.enforcement_backend(settings) == "iam_allow_swap" and not caps_mode):
         return
 
     def due(rec):
@@ -134,6 +144,35 @@ def _release_markers(app, settings, actor, trigger, out):
         LOG.warning("marker role release failed: %s", type(err).__name__)
         out["antigravity_markers"] = {"error": type(err).__name__}
         _finish(app, "antigravity_markers", False, error=type(err).__name__)
+
+
+def _caps_credit(app, settings, actor, trigger, out):
+    """Task caps_credit: credit caps (cap_model credit_budget) in automatic mode with the Caps API (D1)."""
+    from . import caps_governance, governance
+    ag = (settings.get("governance") or {}).get("antigravity") or {}
+    if not (settings.get("modules") or {}).get("antigravity", True) or not governance.credit_mode(ag) or \
+            (ag.get("enforcement_mode") or "manual") != "auto" or not _caps_mode(app):
+        return
+
+    def due(rec):
+        if trigger == "manual":
+            return True
+        last = parse_rfc3339(rec.get("finishedAt"))
+        return last is None or (_now() - last).total_seconds() >= CAPS_CREDIT_SECONDS
+
+    if not _claim(app, "caps_credit", due):
+        return
+    try:
+        res = caps_governance.credit_run(_system_ctx(app, actor), dry_run=False, trigger="scheduled")
+        changes = res.get("changes") or []
+        summary = {"suspended": sum(1 for c in changes if c.get("action") == "block"),
+                   "restored": sum(1 for c in changes if c.get("action") == "restore"), "result": res.get("result")}
+        out["caps_credit"] = summary
+        _finish(app, "caps_credit", True, summary)
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("credit cap run failed: %s", type(err).__name__)
+        out["caps_credit"] = {"error": type(err).__name__}
+        _finish(app, "caps_credit", False, error=type(err).__name__)
 
 
 def tick(app, actor="system:maintenance", trigger="scheduled"):
@@ -160,6 +199,8 @@ def tick(app, actor="system:maintenance", trigger="scheduled"):
     # 1b. Marker roles left by the allow-policy method after a switch to the deny policy or notify only: hourly, every
     #     tick while someone is waiting, and on every manual run (governance.release_markers).
     _release_markers(app, settings, actor, trigger, out)
+    # 1c. Credit caps with the Caps API in automatic mode (caps_governance.credit_run).
+    _caps_credit(app, settings, actor, trigger, out)
 
     if not (settings.get("modules") or {}).get("telemetry", True):
         return out

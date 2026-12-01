@@ -246,6 +246,10 @@ def iam_context(ctx):
     if not ctx.settings["modules"].get("antigravity", True):
         return None, None
     try:
+        if caps_client.client_for(ctx) is not None:
+            # Caps mode: the drawer's access state comes from the same Caps status as the Antigravity page.
+            from . import caps_governance
+            return ctx.memo("gov_default_status", "caps", lambda c: caps_governance.default_status(c), ttl=60)
         return ctx.memo("gov_default_status", "default", lambda c: governance.default_status(c), ttl=60)
     except GcpError as err:
         ctx.warn_error("api:cloudresourcemanager.projects.getIamPolicy", err, "The project IAM policy")
@@ -865,4 +869,7 @@ def access_action(ctx):
         raise ApiError("bad_request", "Field 'uid' is invalid.")
     if uid is None and not isinstance(email, str):
         raise ApiError("bad_request", "Field 'uid' or 'email' is required.")
+    if caps_client.client_for(ctx) is not None:
+        from . import caps_governance
+        return caps_governance.access_action(ctx, action, uid=uid, email=email, note=ctx.body.get("note"))
     return governance.set_user_ai_access(ctx, action, uid=uid, email=email, note=ctx.body.get("note"))

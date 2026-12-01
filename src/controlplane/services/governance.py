@@ -4131,7 +4131,17 @@ def _marker_candidates(ctx, backend, idx, cfg, holders, now):
     exceptions = active_exceptions(gstate, now)
     records = {s["email"]: s for s in gstate.get("suspensions") or []}
     listed, rows, usage_ok = set(), {}, False
-    if backend == "iam_deny":
+    if _caps_mode(ctx):
+        # Caps mode (D2): the Caps API status decides; people it suspends or blocks are denied by its deny policy.
+        from . import caps_governance
+        payload, internal = caps_governance.compute_status(ctx, mode="manual")
+        rows = {u["email"]: u for u in payload["users"] or []}
+        listed = {e for e, u in rows.items() if u["state"] in (CAPPED, BLOCKED)}
+        exceptions = {r["email"]: r for r in payload.get("exceptions") or []}
+        records = {}
+        usage = internal.get("usage")
+        usage_ok = bool(usage is not None and usage.ok)
+    elif backend == "iam_deny":
         ag = ctx.settings["governance"]["antigravity"]
         payload, internal = compute_status(ctx, ag["period"], ag["window"], ag["token_cap"], ag["request_cap"],
                                            mode="manual")
@@ -4166,6 +4176,12 @@ def _marker_candidates(ctx, backend, idx, cfg, holders, now):
     return release, waiting, manual
 
 
+def _caps_mode(ctx):
+    """True when the Caps API client is configured (marker roles are then released against the Caps status)."""
+    from .. import caps_client
+    return caps_client.client_for(ctx) is not None
+
+
 def _save_markers(ctx, summary):
     try:
         mutate_state(ctx, lambda state: state.__setitem__("markers", summary))
@@ -4187,7 +4203,7 @@ def release_markers(ctx, trigger="scheduled"):
     changes. Never raises for an upstream failure. Run by the maintenance tick (services/maintenance.py); the summary
     (counts only) is kept in the governance state for the enforcement status. Returns {"at", "holders", "released",
     "waiting", "manual", "error"}, or None with iam_allow_swap."""
-    backend = enforcement_backend(ctx.settings)
+    backend = "iam_deny" if _caps_mode(ctx) else enforcement_backend(ctx.settings)
     if backend == "iam_allow_swap":
         return None
     cfg = gov_config(ctx.settings)
