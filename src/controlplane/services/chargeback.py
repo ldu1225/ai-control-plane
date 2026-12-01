@@ -216,7 +216,12 @@ def _amounts(acc, unknown=False):
 # ---------------------------------------------------------------------------
 
 def _billing_report(ctx, month):
-    """governance.billing_report of `month` over every workspace project."""
+    """governance.billing_report of `month` over every workspace project; in Caps mode the Caps chargeback figures
+    (services/caps_chargeback.py: GET /v1/billing/users, Caps credit, no local credit ledger on top)."""
+    from .. import caps_client
+    if caps_client.client_for(ctx) is not None:
+        from . import caps_chargeback
+        return caps_chargeback.billing_report(ctx, month)
     child = ctx.child()
     child.params = dict(ctx.params or {}, month=month, project="all")
     report = governance.billing_report(child)
@@ -357,6 +362,7 @@ def _rollup(month, report, org, facts, rows, index, mode, currency, seat_pricing
     _check_invariants(total, people, units, projects)
     summary = {
         "month": month, "currency": currency, "allocationMode": mode, "basis": "computed",
+        "costBasis": report.get("costBasis"),
         "complete": bool(report.get("complete")), "usageSource": report.get("usageSource") or "unavailable",
         "seatPricing": seat_pricing, "totals": totals, "units": unit_rows, "projects": project_rows,
         "orgModel": {"version": org.version, "updatedAt": org.updated_at, "empty": org.empty,
