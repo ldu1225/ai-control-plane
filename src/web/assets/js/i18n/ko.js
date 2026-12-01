@@ -373,6 +373,7 @@ const KO = {
   "Monitoring": "Monitoring",
   "Antigravity": "Antigravity",
   "Cloud Monitoring and Billing export": "Cloud Monitoring 및 결제 내보내기",
+  "Usage logs (Caps API)": "사용량 로그(Caps API)",
   "Tracking enabled": "추적 활성",
   "Tracking disabled": "추적 비활성",
   "{p} of model spend": "모델 비용의 {p}",

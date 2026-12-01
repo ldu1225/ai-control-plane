@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 
-from .. import timeutil
+from .. import caps_client, timeutil
 from ..gcp import GcpError
 from ..security import uid_for
 from .base import (ARMOR_OPS, AUDIT_DATA_ACCESS, bucket_values, iso, to_int)
 from . import agents as agents_service
+from . import caps_usage
 from . import finops as finops_service
 from . import gemini_enterprise as ge_service
 from . import governance
@@ -60,8 +61,13 @@ def summary(ctx):
             return nb_service.nb_totals(ctx, src, rng) if src else None
         tasks["nb"] = nb_part
     if mods.get("antigravity"):
-        tasks["agy"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
-        tasks["agy_prev"] = lambda: governance.antigravity_usage(ctx, prev.start_ts(), prev.end_ts())
+        if caps_client.client_for(ctx) is not None:
+            # Antigravity tokens per person from the Caps API (Usage-shaped, so the KPI code below is unchanged).
+            tasks["agy"] = lambda: caps_usage.usage_object(ctx, rng)
+            tasks["agy_prev"] = lambda: caps_usage.usage_object(ctx, prev)
+        else:
+            tasks["agy"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
+            tasks["agy_prev"] = lambda: governance.antigravity_usage(ctx, prev.start_ts(), prev.end_ts())
         tasks["actions"] = lambda: governance.audit_entries(ctx, 10)
     res = ctx.run_composite(tasks)
 

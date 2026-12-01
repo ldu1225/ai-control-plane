@@ -14,7 +14,7 @@ import { errorText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES } from '../core/charts.js';
 import { pageFlow, fetchRange, rangeText, chartCard, mountCharts } from './_shared.js';
 
-const SOURCE_LABELS = { billing: 'Billing', monitoring: 'Monitoring', antigravity: 'Antigravity' };
+const SOURCE_LABELS = { billing: 'Billing', monitoring: 'Monitoring', antigravity: 'Antigravity', logs: 'Usage logs (Caps API)' };
 const sourceItems = () => [
   { key: 'billing', short: 'BIL', label: t('Billing') },
   { key: 'monitoring', short: 'MON', label: t('Monitoring') },
@@ -153,7 +153,7 @@ function renderPage(ctx, body, d) {
 }
 
 function tokenSourceLabel(src) {
-  return { monitoring: t('Cloud Monitoring'), billing: t('Cloud Billing export'), mixed: t('Cloud Monitoring and Billing export') }[src] || t('Cloud Billing export');
+  return { monitoring: t('Cloud Monitoring'), billing: t('Cloud Billing export'), mixed: t('Cloud Monitoring and Billing export'), logs: t('Usage logs (Caps API)') }[src] || t('Cloud Billing export');
 }
 
 function openModelDrawer(m, d) {

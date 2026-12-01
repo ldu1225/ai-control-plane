@@ -6,11 +6,12 @@ import datetime as dt
 import logging
 import re
 
-from .. import timeutil
+from .. import caps_client, timeutil
 from ..cache import TTLCache
 from ..gcp import GcpError
 from .base import (AGY_SINK, bucket_sql, money, range_params, ratio, to_float, to_int)
 from .billing import ai_clause, billing_fields, excluded_clause, is_excluded
+from . import caps_usage
 from . import monitoring
 
 LOG = logging.getLogger("controlplane.models")
@@ -334,15 +335,30 @@ def antigravity_rows(ctx, rng):
 
 
 def usage_data(ctx, rng):
-    """Collects and merges all model usage for a range (internal structure)."""
+    """Collects and merges all model usage for a range (internal structure).
+
+    With the Caps API configured, the Antigravity part comes from Caps usage facts instead of the local inference-log
+    sink, and the Gemini Platform tokens come from Caps when Caps reads them from inference logs (token source
+    "logs"); otherwise Cloud Monitoring stays the Gemini Platform token source. Billing export rows (cost, SKUs,
+    products, other units) and Monitoring invocations are read as before."""
     bsrc = ctx.billing_source()
+    caps = caps_client.client_for(ctx) is not None
     tasks = {}
     if bsrc is not None:
         tasks["billing"] = lambda: billing_rows(ctx, bsrc, rng)
     tasks["tokens"] = lambda: monitoring.token_counts(ctx, rng.start_ts(), rng.end_ts())
     tasks["invocations"] = lambda: monitoring.invocation_counts(ctx, rng.start_ts(), rng.end_ts())
-    tasks["agy"] = lambda: antigravity_rows(ctx, rng)
+    if caps:
+        tasks["caps"] = lambda: caps_usage.model_facts(ctx, rng)
+    else:
+        tasks["agy"] = lambda: antigravity_rows(ctx, rng)
     res = ctx.run(tasks)
+    caps_data = None
+    if caps:
+        ok, caps_data = res["caps"]
+        if not ok:
+            raise caps_data
+    caps_platform = bool(caps_data and caps_data.get("platformTokens"))
     models = {}
     products = {}
     currency = None
@@ -356,14 +372,14 @@ def usage_data(ctx, rng):
                      "billingTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
                      "billingTokenDaily": {}, "other": {}, "named": authoritative,
                      "unmonitoredTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
-                     "unmonitoredDaily": {}}
+                     "unmonitoredDaily": {}, "logs": {}}
             models[key] = entry
         elif name and authoritative and not entry["named"]:
             entry["name"] = name
             entry["named"] = True
         return entry
 
-    status = {"billing": bsrc is not None, "monitoring": False, "invocations": False, "agy": False}
+    status = {"billing": bsrc is not None, "monitoring": False, "invocations": False, "agy": False, "logs": False}
     if "billing" in res:
         ok, rows = res["billing"]
         if ok and rows is not None:
@@ -416,7 +432,9 @@ def usage_data(ctx, rng):
             status["billing"] = False
     ok, value = res["tokens"]
     label_tokens = "monitoring:%s" % monitoring.TOKEN_METRIC
-    if ok:
+    if ok and caps_platform:
+        pass  # Gemini Platform tokens come from the Caps API (inference logs); Monitoring would count them again
+    elif ok:
         status["monitoring"] = True
         counts, split = value
         if counts:
@@ -456,30 +474,35 @@ def usage_data(ctx, rng):
             entry["inv"] = cur
     else:
         ctx.warn_error(label_inv, value, "Cloud Monitoring invocation metrics")
-    ok, value = res["agy"]
-    if ok:
-        rows, src = value
-        if rows is not None:
-            status["agy"] = True
-            ctx.add_source(src.label)
-            for row in rows:
-                if not row.get("model"):
-                    continue
-                key = normalize_model_id(row["model"])
-                entry = model(key, display_name_for_id(row["model"]), authoritative=True)
-                entry["sources"].add("antigravity")
-                day = row.get("bucket")
-                agy = entry["agy"].setdefault(day, {"tokens": 0, "prompt": 0, "candidate": 0})
-                agy["tokens"] += to_int(row.get("tokens"))
-                agy["prompt"] += to_int(row.get("prompt_tokens"))
-                agy["candidate"] += to_int(row.get("candidate_tokens"))
+    if caps:
+        if caps_data is not None:
+            _merge_caps_facts(caps_data, model, status, caps_platform)
     else:
-        ctx.warn_error("bigquery:%s.%s" % (ctx.audit_dataset, AGY_SINK), value, "Antigravity inference logs")
+        ok, value = res["agy"]
+        if ok:
+            rows, src = value
+            if rows is not None:
+                status["agy"] = True
+                ctx.add_source(src.label)
+                for row in rows:
+                    if not row.get("model"):
+                        continue
+                    key = normalize_model_id(row["model"])
+                    entry = model(key, display_name_for_id(row["model"]), authoritative=True)
+                    entry["sources"].add("antigravity")
+                    day = row.get("bucket")
+                    agy = entry["agy"].setdefault(day, {"tokens": 0, "prompt": 0, "candidate": 0})
+                    agy["tokens"] += to_int(row.get("tokens"))
+                    agy["prompt"] += to_int(row.get("prompt_tokens"))
+                    agy["candidate"] += to_int(row.get("candidate_tokens"))
+        else:
+            ctx.warn_error("bigquery:%s.%s" % (ctx.audit_dataset, AGY_SINK), value, "Antigravity inference logs")
     for entry in models.values():
         if is_excluded(entry["key"].replace("-", " "), ctx.excluded_patterns):
             entry["excluded"] = True
     models = {k: v for k, v in models.items() if not v.get("excluded")}
-    return {"models": models, "products": products, "currency": currency or "USD", "status": status}
+    return {"models": models, "products": products, "currency": currency or "USD", "status": status,
+            "capsApi": caps and caps_data is not None}
 
 
 def _monitored_service(service):
@@ -492,13 +515,44 @@ def _monitored_service(service):
             or _is_model_service(service))
 
 
+def _merge_caps_facts(caps_data, model, status, platform_tokens):
+    """Adds Caps API usage facts (caps_usage.model_facts) to the model entries: Antigravity tokens into the per-day
+    "agy" slot (as the local inference-log sink did), Gemini Platform tokens into the per-day "logs" slot when Caps
+    reads them from inference logs. Input is stored without the cached part, like the Monitoring slots."""
+    status["agy"] = True
+    if platform_tokens:
+        status["logs"] = True
+    for row in caps_data.get("rows") or []:
+        key = normalize_model_id(row["model"])
+        if not key:
+            continue
+        day = row["day"]
+        if row["surface"] == "antigravity":
+            entry = model(key, display_name_for_id(row["model"]), authoritative=True)
+            entry["sources"].add("antigravity")
+            agy = entry["agy"].setdefault(day, {"tokens": 0, "prompt": 0, "candidate": 0})
+            agy["tokens"] += row["total"]
+            agy["prompt"] += row["input"]
+            agy["candidate"] += row["output"]
+        elif platform_tokens:
+            entry = model(key, display_name_for_id(row["model"]), authoritative=True)
+            entry["sources"].add("logs")
+            slot = entry["logs"].setdefault(day, {"input": 0, "output": 0, "cached": 0, "total": 0})
+            slot["input"] += max(0, row["input"] - row["cached"])
+            slot["output"] += row["output"]
+            slot["cached"] += row["cached"]
+            slot["total"] += row["total"]
+
+
 def _model_tokens(entry):
     """Token figures for one model. Monitoring covers Gemini Platform traffic; billing token SKUs of services that
-    Monitoring does not report (Gemini API) are added on top. Without Monitoring, all billing token SKUs are
-    used. Antigravity inference tokens are added in every case."""
+    Monitoring does not report (Gemini API) are added on top. With the Caps API, Gemini Platform tokens from inference
+    logs ("logs") take Monitoring's place. Without either, all billing token SKUs are used. Antigravity inference
+    tokens are added in every case."""
     agy_total = sum(v["tokens"] for v in entry["agy"].values())
     agy_prompt = sum(v["prompt"] for v in entry["agy"].values())
     agy_cand = sum(v["candidate"] for v in entry["agy"].values())
+    logs = entry.get("logs") or {}
     if entry["mon"] is not None:
         mon = entry["mon"]
         u = entry["unmonitoredTokens"]
@@ -507,6 +561,14 @@ def _model_tokens(entry):
                   "output": int(mon["output"] + u["output"]) + agy_cand,
                   "cached": int(mon["cached"] + u["cached"]), "total": int(mon["total"] + extra) + agy_total}
         source = "mixed" if extra else "monitoring"
+    elif logs:
+        u = entry["unmonitoredTokens"]
+        extra = u["input"] + u["output"] + u["cached"] + u["tokens"]
+        sums = {k: sum(v[k] for v in logs.values()) for k in ("input", "output", "cached", "total")}
+        tokens = {"input": int(sums["input"] + u["input"]) + agy_prompt,
+                  "output": int(sums["output"] + u["output"]) + agy_cand,
+                  "cached": int(sums["cached"] + u["cached"]), "total": int(sums["total"] + extra) + agy_total}
+        source = "logs"
     else:
         b = entry["billingTokens"]
         tokens = {"input": int(b["input"]) + agy_prompt, "output": int(b["output"]) + agy_cand,
@@ -523,6 +585,11 @@ def _daily_tokens(entry):
             daily[day] = daily.get(day, 0) + v
         for day, v in entry["unmonitoredDaily"].items():
             daily[day] = daily.get(day, 0) + v
+    elif entry.get("logs"):
+        for day, v in entry["logs"].items():
+            daily[day] = daily.get(day, 0) + v["total"]
+        for day, v in entry["unmonitoredDaily"].items():
+            daily[day] = daily.get(day, 0) + v
     else:
         for day, v in entry["billingTokenDaily"].items():
             daily[day] = daily.get(day, 0) + v
@@ -533,6 +600,7 @@ def _daily_tokens(entry):
 
 def _first_seen(entry):
     days = set(entry["costDaily"]) | set(entry["billingTokenDaily"]) | set(entry["agy"])
+    days |= {d for d, v in (entry.get("logs") or {}).items() if v.get("total")}
     if entry["mon"]:
         days |= {d for d, v in entry["mon"]["daily"].items() if v}
     days = [d for d in days if isinstance(d, dt.date)]
@@ -615,6 +683,10 @@ def _estimated_model_cost(entry, rate):
         cand = agy.get("candidate", 0)
         rem = max(0, agy.get("tokens", 0) - prompt - cand)
         daily[day] = daily.get(day, 0.0) + prompt * inp_r + (cand + rem) * out_r
+    if entry.get("mon") is None:
+        for day, slot in (entry.get("logs") or {}).items():
+            daily[day] = daily.get(day, 0.0) + (slot.get("input", 0) * inp_r + slot.get("output", 0) * out_r
+                                                + slot.get("cached", 0) * cache_r)
     return sum(daily.values()), daily
 
 
@@ -623,7 +695,7 @@ def build_usage(ctx, rng, data=None):
     entries = data["models"]
     enabled, is_new = model_flags(ctx, sorted(entries))
     status = data["status"]
-    any_tokens = bool(status["monitoring"] or status["billing"] or status["agy"])
+    any_tokens = bool(status["monitoring"] or status["billing"] or status["agy"] or status.get("logs"))
     any_source = any_tokens or bool(status["invocations"])
     estimate_mode = bool(not status["billing"] and any_tokens)
     rates_map = {}
@@ -721,8 +793,11 @@ def build_usage(ctx, rng, data=None):
         token_source = "monitoring"
     elif "monitoring" in token_sources:
         token_source = "mixed"
+    elif "logs" in token_sources:
+        token_source = "logs"  # Caps API usage logs (Antigravity and Gemini Platform inference logs)
     elif not token_sources:
-        token_source = "monitoring" if status["monitoring"] else "billing"
+        token_source = "monitoring" if status["monitoring"] else ("logs" if status.get("logs") or (
+            status["agy"] and not status["billing"] and data.get("capsApi")) else "billing")
     else:
         token_source = "billing"
     products = None

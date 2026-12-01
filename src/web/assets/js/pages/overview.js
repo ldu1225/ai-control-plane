@@ -63,7 +63,7 @@ function renderOverview(ctx, body, d) {
     kpi({
       label: t('Model tokens'), value: fmt.compact(k.modelTokens && k.modelTokens.value), delta: deltaOf(k.modelTokens),
       disabled: k.modelTokens && k.modelTokens.disabled,
-      meta: k.modelTokens && k.modelTokens.source ? h('span', null, k.modelTokens.source === 'monitoring' ? t('Cloud Monitoring') : t('Billing export')) : null,
+      meta: k.modelTokens && k.modelTokens.source ? h('span', null, k.modelTokens.source === 'monitoring' ? t('Cloud Monitoring') : (k.modelTokens.source === 'logs' ? t('Usage logs (Caps API)') : t('Billing export'))) : null,
       spark: sumSeries(d.tokenTrend), sparkColor: TONES.violet,
       tip: t('Input and output tokens consumed by all enabled models in the catalog.'), onClick: nav('#/models'),
     }),
@@ -117,7 +117,7 @@ function renderOverview(ctx, body, d) {
   });
   spendCard.classList.add('span-7');
   const tokenCard = chartCard({
-    title: t('Token usage by model'), subtitle: rangeText(), source: k.modelTokens && k.modelTokens.source === 'monitoring' ? t('Cloud Monitoring') : t('Cloud Billing export'),
+    title: t('Token usage by model'), subtitle: rangeText(), source: k.modelTokens && k.modelTokens.source === 'monitoring' ? t('Cloud Monitoring') : (k.modelTokens && k.modelTokens.source === 'logs' ? t('Usage logs (Caps API)') : t('Cloud Billing export')),
     actions: button({ label: t('Models'), size: 'xs', variant: 'ghost', iconRight: 'arrow-right', onClick: nav('#/models') }),
     build: (host) => barChart(host, { ...fromTimeline(d.tokenTrend), stacked: true, height: 250, valueFormat: fmt.compact }),
   });
