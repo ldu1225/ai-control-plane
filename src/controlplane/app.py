@@ -30,6 +30,7 @@ from .services import (agents, analyst, finops, gateway, gemini_enterprise, gove
                        model_armor, models, notebooklm, overview, pricing_sync, system, telemetry, telemetry_routing,
                        users)
 from .services import budgets, chargeback, org_model, scope, spend_caps
+from .services import caps_budgets, caps_governance
 from .services import usage_events
 from .services import ge_features
 
@@ -145,38 +146,48 @@ _route("GET", "/api/v1/users/detail", users.detail, module="users", range=True, 
        mask={"restrict": ("text", "fileName", "fileId")}, viewer_view=users.detail_viewer_view)
 _route("POST", "/api/v1/users/access-action", users.access_action, module="users", admin=True, rate="governance",
        mask=False)
-_route("GET", "/api/v1/governance/antigravity/status", governance.status, module="antigravity", cache=True, ttl=60)
+# Caps mode (the Caps API client is configured): caps_governance.dispatch runs the Caps API path of each route below;
+# without the client the local path runs unchanged. Scheduler / Pub/Sub enforcement entry points answer 410 in Caps mode.
+_GOV = caps_governance.dispatch
+_route("GET", "/api/v1/governance/antigravity/status", _GOV(governance.status, caps_governance.status),
+       module="antigravity", cache=True, ttl=60)
 _route("GET", "/api/v1/governance/antigravity/billing-report", governance.billing_report, module="antigravity",
        cache=True, ttl=300)
-_route("POST", "/api/v1/governance/antigravity/cap", governance.cap, module="antigravity", admin=True,
+_route("POST", "/api/v1/governance/antigravity/cap",
+       _GOV(governance.cap, caps_governance.gone(caps_governance.GONE_CAP)), module="antigravity", admin=True,
        rate="governance")
-_route("POST", "/api/v1/governance/antigravity/user-action", governance.user_action, module="antigravity",
-       admin=True, rate="governance")
-_route("POST", "/api/v1/governance/antigravity/setup", governance.setup, module="antigravity", admin=True,
+_route("POST", "/api/v1/governance/antigravity/user-action", _GOV(governance.user_action, caps_governance.user_action),
+       module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/setup",
+       _GOV(governance.setup, caps_governance.gone(caps_governance.GONE_SETUP)), module="antigravity", admin=True,
        rate="governance")
 # Per-user caps: scheduled/administrator enforcement runs, manual review decisions, exception rules.
-_route("POST", ENFORCE_PATH, governance.enforce, module="antigravity", admin=True, rate="governance",
-       scheduler=True)
-_route("POST", "/api/v1/governance/antigravity/review", governance.review, module="antigravity", admin=True,
-       rate="governance")
-_route("POST", "/api/v1/governance/antigravity/exceptions", governance.exception_save, module="antigravity",
-       admin=True, rate="governance")
-_route("POST", "/api/v1/governance/antigravity/exceptions/delete", governance.exception_delete,
+_route("POST", ENFORCE_PATH, _GOV(governance.enforce, caps_governance.enforce), module="antigravity", admin=True,
+       rate="governance", scheduler=True)
+_route("POST", "/api/v1/governance/antigravity/review", _GOV(governance.review, caps_governance.review),
        module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/exceptions",
+       _GOV(governance.exception_save, caps_governance.exception_save), module="antigravity", admin=True,
+       rate="governance")
+_route("POST", "/api/v1/governance/antigravity/exceptions/delete",
+       _GOV(governance.exception_delete, caps_governance.exception_delete), module="antigravity", admin=True,
+       rate="governance")
 # Current and next cap periods for period settings being edited (computation only, no data).
 _route("GET", "/api/v1/governance/antigravity/period-preview", governance.period_preview, module="antigravity",
        mask=False)
 # Pub/Sub push of every Antigravity inference log entry (real-time enforcement in automatic mode). Only a Google OIDC
 # token of the push subscription's service account is accepted (usage_events.handle refuses sessions); the route uses
 # its own rate bucket instead of the general one (one call per Antigravity request of every user).
-_route("POST", usage_events.PATH, usage_events.handle, module="antigravity", admin=True, scheduler=True,
-       general="usage_event", mask=False)
+_route("POST", usage_events.PATH, _GOV(usage_events.handle, caps_governance.usage_event), module="antigravity",
+       admin=True, scheduler=True, general="usage_event", mask=False)
 # Enforcement method, deny policy attachment points, enforcement job and spend caps. Viewers and guests get only whether
 # spend caps are on (viewer_view, after the cache): budget names carry the billing account id, caps are keyed by project.
 # Cached like the status: the IAM policy API allows only 10 policy reads per minute per project by default.
-_route("GET", "/api/v1/governance/antigravity/enforcement", governance.enforcement_status, module="antigravity",
+_route("GET", "/api/v1/governance/antigravity/enforcement",
+       _GOV(governance.enforcement_status, caps_governance.enforcement_status), module="antigravity",
        mask={"nulls": ("budget", "etag")}, cache=True, ttl=60, viewer_view=governance.enforcement_viewer_view)
-_route("GET", "/api/v1/governance/audit-log", governance.audit_log, module="antigravity", cache=True, ttl=30)
+_route("GET", "/api/v1/governance/audit-log", _GOV(governance.audit_log, caps_governance.audit_log),
+       module="antigravity", cache=True, ttl=30)
 _route("GET", "/api/v1/governance/antigravity/agent-activity", agent_activity.summary, module="antigravity", range=True,
        cache=True)
 _route("GET", "/api/v1/finops/summary", finops.summary, module="finops", range=True, cache=True)
@@ -199,14 +210,17 @@ _route("GET", "/api/v1/chargeback/report", chargeback.report, module="chargeback
 _route("POST", "/api/v1/chargeback/close", chargeback.close, module="chargeback", admin=True, rate="governance")
 # Monthly budgets of organization units and projects (5,000 budgets are about 850 KB) and the Google Cloud spend caps of
 # hard-capped projects. Spend cap budget names carry the billing account id, so only administrators read them.
-_route("GET", "/api/v1/budgets", budgets.get_budgets, module="chargeback", cache=True, ttl=60)
-_route("POST", "/api/v1/budgets", budgets.save_budgets, module="chargeback", admin=True, rate="governance",
+_route("GET", "/api/v1/budgets", _GOV(budgets.get_budgets, caps_budgets.get_budgets), module="chargeback", cache=True,
+       ttl=60)
+_route("POST", "/api/v1/budgets", _GOV(budgets.save_budgets, caps_budgets.save_budgets), module="chargeback",
+       admin=True, rate="governance",
        max_body=2 * 1024 * 1024)
-_route("GET", "/api/v1/budgets/spend-caps", spend_caps.get_spend_caps, module="chargeback", admin_read=True)
-_route("POST", "/api/v1/budgets/spend-caps/apply", spend_caps.apply_spend_caps, module="chargeback", admin=True,
-       rate="governance")
-_route("POST", "/api/v1/budgets/spend-caps/lift", spend_caps.lift_spend_cap, module="chargeback", admin=True,
-       rate="governance")
+_route("GET", "/api/v1/budgets/spend-caps", _GOV(spend_caps.get_spend_caps, caps_budgets.get_spend_caps),
+       module="chargeback", admin_read=True)
+_route("POST", "/api/v1/budgets/spend-caps/apply", _GOV(spend_caps.apply_spend_caps, caps_budgets.apply_spend_caps),
+       module="chargeback", admin=True, rate="governance")
+_route("POST", "/api/v1/budgets/spend-caps/lift", _GOV(spend_caps.lift_spend_cap, caps_budgets.lift_spend_cap),
+       module="chargeback", admin=True, rate="governance")
 # Scope picker: projects, folders and organizations the service identity can see (administrators).
 _route("GET", "/api/v1/scope/candidates", scope.candidates, admin_read=True)
 _route("GET", "/api/v1/telemetry/discover", telemetry.discover, module="telemetry")
