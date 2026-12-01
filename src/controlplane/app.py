@@ -30,7 +30,7 @@ from .services import (agents, analyst, finops, gateway, gemini_enterprise, gove
                        model_armor, models, notebooklm, overview, pricing_sync, system, telemetry, telemetry_routing,
                        users)
 from .services import budgets, chargeback, org_model, scope, spend_caps
-from .services import caps_budgets, caps_governance
+from .services import caps_budgets, caps_chargeback, caps_governance
 from .services import usage_events
 from .services import ge_features
 
@@ -151,7 +151,8 @@ _route("POST", "/api/v1/users/access-action", users.access_action, module="users
 _GOV = caps_governance.dispatch
 _route("GET", "/api/v1/governance/antigravity/status", _GOV(governance.status, caps_governance.status),
        module="antigravity", cache=True, ttl=60)
-_route("GET", "/api/v1/governance/antigravity/billing-report", governance.billing_report, module="antigravity",
+_route("GET", "/api/v1/governance/antigravity/billing-report",
+       _GOV(governance.billing_report, caps_chargeback.governance_billing_report), module="antigravity",
        cache=True, ttl=300)
 _route("POST", "/api/v1/governance/antigravity/cap",
        _GOV(governance.cap, caps_governance.gone(caps_governance.GONE_CAP)), module="antigravity", admin=True,

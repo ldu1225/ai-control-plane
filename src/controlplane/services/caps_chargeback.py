@@ -17,13 +17,14 @@ changes:
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 
-from .. import caps_client, identity
+from .. import caps_client, identity, timeutil
 from ..caps_client import CapsApiError
 from ..security import uid_for
-from . import caps_governance, caps_usage
-from .base import to_int
+from . import caps_governance, caps_usage, credit_ledger, governance
+from .base import iso, to_int
 
 LOG = logging.getLogger("controlplane.caps_chargeback")
 
@@ -38,13 +39,14 @@ def _num(value):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def billing_report(ctx, month):
+def billing_report(ctx, month, project=None):
     """The billing report of `month` ({"month", "currency", "complete", "usageSource", "users": [...], "totals"}) in
     the shape chargeback.build reads, from GET /v1/billing/users. Raises ApiError when the Caps API cannot be read
     (chargeback has no other source in Caps mode)."""
     client = caps_client.client_for(ctx)
     try:
-        reply = client.get_all(BILLING_PATH, {"month": month, "limit": PAGE}, max_pages=MAX_PAGES)
+        reply = client.get_all(BILLING_PATH, {"month": month, "limit": PAGE, "project": project},
+                               max_pages=MAX_PAGES)
     except CapsApiError as err:
         caps_governance._warn(ctx, BILLING_PATH, err)  # pylint: disable=protected-access
         raise caps_client.api_error_for(err)
@@ -117,3 +119,50 @@ def billing_report(ctx, month):
     return {"month": data.get("month") or month, "complete": bool(data.get("complete")), "currency": currency,
             "usageSource": caps_governance.SOURCE, "allocationMode": data.get("allocation_mode"),
             "costBasis": "list_price", "users": rows, "totals": totals}
+
+
+def governance_billing_report(ctx):
+    """GET /api/v1/governance/antigravity/billing-report in Caps mode: the same Caps ledger as the chargeback pages
+    (GET /v1/billing/users, Antigravity scope, Caps credit), in the local report's shape (the union of the period and
+    credit report fields, so both page variants render). month= selects the month (default: the running month in the
+    reset time zone); project= narrows the report to one project."""
+    ag = ctx.settings["governance"]["antigravity"]
+    anchor = governance.period_anchor(ctx.settings)
+    tz = timeutil.get_zone(anchor["tz"])
+    now = governance.utcnow()
+    start_local, end_local = governance._report_month(ctx, tz, now)  # pylint: disable=protected-access
+    month = start_local.strftime("%Y-%m")
+    project = getattr(ctx, "selected_project", "all")
+    report = billing_report(ctx, month, project=None if project == "all" else project)
+    prefixes = governance.credit_prefixes(ag)
+    totals = dict(report["totals"], gemini=0.0, other=0.0, credit=0.0)
+    known = True
+    for row in report["users"]:
+        gemini = sum(m["cost"] or 0.0 for m in row["byModel"] if credit_ledger.credit_eligible(m["model"], prefixes))
+        cost = row.get("cost")
+        row.update(gemini=round(gemini, 6) if cost is not None else None,
+                   other=round(max(0.0, cost - gemini), 6) if cost is not None else None,
+                   budget=None, creditWeek=None, weeks=None, creditMonth=None)
+        total = sum(m["cost"] or 0.0 for m in row["byModel"])
+        for m in row["byModel"]:
+            m["credit"] = credit_ledger.credit_eligible(m["model"], prefixes)
+            m["costShare"] = round(m["cost"] / total, 4) if (m["cost"] is not None and total > 0) else None
+        if cost is None or row.get("credit") is None:
+            known = False
+            continue
+        totals["gemini"] += row["gemini"]
+        totals["other"] += row["other"]
+        totals["credit"] += row["credit"]
+    for key in ("gemini", "other", "credit"):
+        totals[key] = round(totals[key], 6) if known else None
+    credit_usd = float(ag.get("credit_per_user_month") or 0)
+    return {"month": month, "start": iso(start_local.astimezone(dt.timezone.utc)),
+            "end": iso(end_local.astimezone(dt.timezone.utc)), "complete": report["complete"],
+            "timezone": anchor["tz"], "currency": report["currency"],
+            "pricing": {"configured": True, "currency": report["currency"], "source": caps_governance.SOURCE,
+                        "inputPerMillion": 0.0, "outputPerMillion": 0.0, "models": [], "fx": None, "counts": None,
+                        "used": [], "costBasis": "list_price"},
+            "capModel": governance.PERIOD_MODEL, "creditPerUserMonthUsd": credit_usd, "creditPerUser": None,
+            "creditPerWeek": None, "paidBudgetMonth": None, "creditModels": list(prefixes),
+            "usageSource": caps_governance.SOURCE, "costBasis": "list_price", "creditSource": "caps_api",
+            "users": report["users"], "totals": totals}
