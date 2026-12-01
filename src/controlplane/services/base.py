@@ -33,7 +33,9 @@ BUILTIN_PAGES = {
     AGY_SINK: ("antigravity", "models", "users"),
 }
 
-TRANSIENT_CODES = {"timeout", "query_failed", "upstream_unavailable", "credentials_unavailable", "api_error"}
+TRANSIENT_CODES = {"timeout", "query_failed", "upstream_unavailable", "credentials_unavailable", "api_error",
+                   # Caps API outage / degraded-mode copy (services/caps_usage.py): never cached as a good answer.
+                   "caps_api_unavailable", "caps_api_stale"}
 
 
 def discovery_host(location):
