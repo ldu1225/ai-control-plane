@@ -9,7 +9,9 @@ MAINTENANCE_SCHEDULE in scripts/deploy.sh) and from an in-process monitor, alway
   so that the move to the Caps API never leaves anyone suspended by a leftover marker role. This cleanup path stays for
   one more release and is then removed together with the runtime's project IAM write role;
 - with the Caps API and credit caps in automatic mode: the credit cap run (caps_governance.credit_run, D1) every
-  CAPS_CREDIT_SECONDS, because the Caps API does not evaluate the control plane's credit budgets itself.
+  CAPS_CREDIT_SECONDS, because the Caps API does not evaluate the control plane's credit budgets itself;
+- with the Caps API: organization unit and project budget threshold alerts (budget_alerts.run, D4) every
+  BUDGET_ALERT_SECONDS, and on every tick while the last delivery failed.
 
 Each task is claimed in the maintenance document before it runs, so several instances and the in-process monitor
 never run the same task at the same time; a failed run is retried on a later tick.
@@ -40,6 +42,8 @@ MARKERS_IDLE_SECONDS = 3600
 MARKERS_PENDING_SECONDS = 600
 # Credit caps with the Caps API (caps_governance.credit_run): how often the maintenance tick runs them.
 CAPS_CREDIT_SECONDS = 900
+# Budget threshold alerts (budget_alerts.run): how often they are checked when the last check succeeded.
+BUDGET_ALERT_SECONDS = 900
 
 
 def _now():
@@ -175,6 +179,31 @@ def _caps_credit(app, settings, actor, trigger, out):
         _finish(app, "caps_credit", False, error=type(err).__name__)
 
 
+def _budget_alerts(app, settings, actor, trigger, out):
+    """Task budget_alerts: thresholds of organization unit and project budgets announced once per month (D4). The
+    summary notes why it was skipped (no Caps API, no webhook, no budgets); a failed delivery is retried next tick."""
+    from . import budget_alerts
+    if not (settings.get("modules") or {}).get("chargeback", True):
+        return
+
+    def due(rec):
+        if trigger == "manual" or rec.get("status") == "error":
+            return True
+        last = parse_rfc3339(rec.get("finishedAt"))
+        return last is None or (_now() - last).total_seconds() >= BUDGET_ALERT_SECONDS
+
+    if not _claim(app, "budget_alerts", due):
+        return
+    try:
+        res = budget_alerts.run(_system_ctx(app, actor)) or {}
+        out["budget_alerts"] = res
+        _finish(app, "budget_alerts", "error" not in res, res, error=res.get("error"))
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("budget alerts failed: %s", type(err).__name__)
+        out["budget_alerts"] = {"error": type(err).__name__}
+        _finish(app, "budget_alerts", False, error=type(err).__name__)
+
+
 def tick(app, actor="system:maintenance", trigger="scheduled"):
     """Runs every task that is due. Returns {task: summary or error}."""
     from . import pricing_sync, telemetry, telemetry_routing
@@ -201,6 +230,8 @@ def tick(app, actor="system:maintenance", trigger="scheduled"):
     _release_markers(app, settings, actor, trigger, out)
     # 1c. Credit caps with the Caps API in automatic mode (caps_governance.credit_run).
     _caps_credit(app, settings, actor, trigger, out)
+    # 1d. Budget threshold alerts (organization units and projects, on the Caps chargeback figures).
+    _budget_alerts(app, settings, actor, trigger, out)
 
     if not (settings.get("modules") or {}).get("telemetry", True):
         return out

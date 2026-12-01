@@ -1005,7 +1005,7 @@ These three behaviors do not exist in the Caps API. AI Control Plane computes th
 
 - **Credit budgets (D1)**: weekly free credit (monthly credit ÷ 4), the personal monthly paid budget and monthly credit by license tier (`credit_by_tier`) are computed from Caps API usage. When a budget is used up, AI Control Plane sends `POST /v1/users/{email}/block` until the next restore time (`until`), and an `unblock` when access must come back.
 - **Review queue (D3)**: in manual review mode, people over their cap go to the queue; when an administrator approves a suspension, the Caps API blocks them.
-- **Organization unit budgets (D4)**: Caps API billing amounts are rolled up over the organization CSV tree ([7.12](#712-chargeback-people-projects-organization)); when a budget is used up, its suspend, review or notify action runs through the same block and review path. Spend attributed only by a project label never triggers a suspension or review.
+- **Organization unit budgets (D4)**: Caps API billing amounts are rolled up over the organization CSV tree ([7.12](#712-chargeback-people-projects-organization)); when a budget is used up, its suspend, review or notify action runs through the same block and review path. Spend attributed only by a project label never triggers a suspension or review. Threshold alerts (default 50, 80, 100 %) are sent once per month to the governance webhook (Slack or Google Chat only) by the maintenance tick, measured on the same Caps API figures; a threshold is recorded only after the webhook accepted the message, so a failed delivery is retried on the next tick. Without the Caps API the alert task is skipped and the maintenance status says why.
 
 ### 8.5 Cost basis
 

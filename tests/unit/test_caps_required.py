@@ -166,6 +166,92 @@ class NotConfiguredMixedPagesTest(CapsBase):
         self.assertEqual(err.exception.status, 503)
 
 
+class _Status:
+    """A budgets.BudgetStatus stand-in: one unit budget over its 50 % and 80 % thresholds."""
+    NODE = {"id": "b_00000000a1", "scope": "unit", "unitId": "u_sales", "thresholds": [50, 80, 100]}
+
+    def __init__(self, crossed=(50, 80)):
+        self.units = {"u_sales": {"node": self.NODE, "crossed": list(crossed)}}
+        self.projects = {}
+
+
+class BudgetAlertsTest(CapsBase):
+    """D4: organization unit budget thresholds announced once per month from the Caps chargeback figures."""
+    HOOK = "https://hooks.slack.com/services/T000/B000/XXXX"
+
+    def setUp(self):
+        super().setUp()
+        from controlplane import settings_store
+        self.aux = settings_store.AuxDocStore(settings_store.MemoryStore())
+
+    def actx(self, caps=True, hook=HOOK):
+        ctx = self.ctx(caps=caps)
+        ctx.settings["governance"]["antigravity"]["webhook_url"] = hook
+        ctx.app.aux_docs = self.aux
+        return ctx
+
+    def run_alerts(self, ctx, status, post_status=200):
+        from controlplane.services import budget_alerts, budgets, governance, org_model
+        posts = []
+
+        def post(url, json=None, timeout=None, allow_redirects=None):   # pylint: disable=redefined-outer-name
+            posts.append((url, json, allow_redirects))
+            return mock.Mock(status_code=post_status)
+        tree = mock.Mock(units={"u_sales": {}}, projects={})
+        with mock.patch.object(budgets, "load", return_value=tree), \
+                mock.patch.object(governance, "_unit_budgets", return_value=({}, status)), \
+                mock.patch.object(org_model, "load", return_value=None), \
+                mock.patch.object(budgets, "alert_text",
+                                  side_effect=lambda node, th, st, org: "Unit <!channel> reached %d%%." % th), \
+                mock.patch.object(governance, "write_audit", return_value=True), \
+                mock.patch("requests.post", side_effect=post):
+            return budget_alerts.run(ctx), posts
+
+    def test_a_crossed_threshold_is_sent_once(self):
+        out, posts = self.run_alerts(self.actx(), _Status())
+        self.assertEqual(out["sent"], 2)
+        self.assertEqual(len(posts), 1)
+        url, body, redirects = posts[0]
+        self.assertEqual((url, redirects), (self.HOOK, False))
+        self.assertNotIn("<", body["text"])                 # mentions neutralised
+        self.assertIn("\u2039!channel\u203a", body["text"])
+        again, posts = self.run_alerts(self.actx(), _Status())
+        self.assertEqual((again["sent"], posts), (0, []))
+        more, posts = self.run_alerts(self.actx(), _Status(crossed=(50, 80, 100)))
+        self.assertEqual((more["sent"], len(posts)), (1, 1))   # only the new threshold
+
+    def test_a_failed_delivery_is_not_recorded_and_retried(self):
+        out, posts = self.run_alerts(self.actx(), _Status(), post_status=500)
+        self.assertEqual((out["error"], out["pending"], len(posts)), ("webhook_failed", 2, 1))
+        out, posts = self.run_alerts(self.actx(), _Status())
+        self.assertEqual((out["sent"], len(posts)), (2, 1))
+
+    def test_skipped_without_the_caps_api_or_an_allowed_webhook(self):
+        out, posts = self.run_alerts(self.actx(caps=False), _Status())
+        self.assertEqual(out["skipped"], "caps_api_not_configured")
+        self.assertIn("Caps API", out["note"])
+        self.assertEqual(posts, [])
+        out, posts = self.run_alerts(self.actx(hook="https://evil.example.com/hook"), _Status())
+        self.assertEqual((out["skipped"], posts), ("no_webhook", []))
+
+    def test_maintenance_task_retries_after_a_failure_and_notes_a_skip(self):
+        from controlplane import settings_store
+        app = support.FakeApp()
+        app.settings = settings_store.SettingsManager(support.make_settings(), settings_store.MemoryStore())
+        app.gcp = None
+        with mock.patch("controlplane.services.budget_alerts.run", return_value={"error": "webhook_failed"}) as run:
+            maintenance._budget_alerts(app, app.settings.snapshot()[0], "system", "scheduled", {})   # pylint: disable=protected-access
+            maintenance._budget_alerts(app, app.settings.snapshot()[0], "system", "scheduled", {})   # pylint: disable=protected-access
+        self.assertEqual(run.call_count, 2)                  # an error is retried on the next tick
+        with mock.patch("controlplane.services.budget_alerts.run",
+                        return_value={"skipped": "caps_api_not_configured", "note": "x"}) as run:
+            maintenance._budget_alerts(app, app.settings.snapshot()[0], "system", "scheduled", {})   # pylint: disable=protected-access
+            maintenance._budget_alerts(app, app.settings.snapshot()[0], "system", "scheduled", {})   # pylint: disable=protected-access
+        self.assertEqual(run.call_count, 1)                  # a successful (skipped) check waits BUDGET_ALERT_SECONDS
+        rec = maintenance.status(app)["budget_alerts"]
+        self.assertEqual((rec["status"], rec["summary"]["skipped"]), ("ok", "caps_api_not_configured"))
+
+
 class LocalMonitorTest(unittest.TestCase):
     """F6: a local run starts the in-process maintenance monitor only with MAINTENANCE_MONITOR=1."""
 

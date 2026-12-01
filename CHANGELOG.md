@@ -18,6 +18,7 @@ AI Control Plane now always uses the Caps API ([`gcp-ai-usage-caps-api`](https:/
 - Unchanged: billing-export FinOps (invoiced cost with credits and discounts, services, SKUs, spikes), Gemini Enterprise, Gemini Notebook, Model Armor, Gemini Platform agents and Agent Gateway, telemetry routing, AI Analyst, IAP, OAuth and password access, and the maintenance scheduler (`SERVICE_NAME-maintenance`).
 
 ### Added
+- Organization unit and project budget threshold alerts (D4) run as a maintenance task on the Caps API chargeback figures: once per threshold and month, recorded only after the webhook accepted the message (a failed delivery is retried on the next tick), skipped with a status note without the Caps API.
 
 - `CAPS_API_BASE_URL` (flag `--caps-api-url`), required. Without it and the API key, the caps screens (Antigravity Controls status, rules, review, Run enforcement now, enforcement card and audit log; budgets; project caps; live chargeback months; access actions on the Users pages) answer HTTP 503 `caps_api_not_configured` with a remediation message. Overview, Users and Models keep working and show a `caps_api_not_configured` warning for the Antigravity part.
 - `CAPS_API_PROJECT` (flag `--caps-api-project`), optional: the deployment issues the key with the Caps API bootstrap key (`POST /v1/admin/api-keys` with the scopes above) into the Secret Manager secret `SERVICE_NAME-caps-api-key`, which is reused on re-runs; `ROTATE_CAPS_API_KEY=1` issues a new one. The secret is mounted as `CAPS_API_KEY`.
