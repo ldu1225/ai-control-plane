@@ -5,16 +5,23 @@ Used only when the Caps API client is configured; budgets.py and spend_caps.py k
 - Organization unit budgets (D4) stay in the control plane (HR tree rollup, thresholds, suspend / review / notify):
   they are stored in the aux document as before and measured on the Caps chargeback figures (chargeback.py in Caps
   mode); their suspend and review actions act through the Caps status adapter (caps_governance).
-- Project budgets become Caps project caps: POST /api/v1/budgets stores every node in the aux document (thresholds and
-  the rollback copy) and, before that, syncs the project nodes to the Caps API (PUT /v1/caps/projects/{id} with
-  apply=false for new or changed ones, DELETE for project nodes the save removed). Nothing is saved when a Caps call
-  fails (HTTP 503, fail closed).
+- Project budgets: POST /api/v1/budgets stores every node in the aux document (thresholds and the rollback copy) and,
+  before that, syncs only the project nodes that map to a Caps project cap (caps_action): a notify budget becomes a
+  Caps cap with action "notify" (alerts, never an IAM deny), and a hard_cap budget becomes a Caps cap with action
+  "hard_cap" only when the administrator turned spend caps on (governance.antigravity.spend_caps). A Caps hard cap
+  denies every identity in the project (also service accounts), so a budget save never creates one otherwise; such a
+  node stays in the control plane (alerts only). The action is always sent explicitly (the Caps API defaults to
+  hard_cap). Caps project caps of earlier project nodes that no longer map are deleted. Nothing is saved when a Caps
+  call fails (HTTP 503, fail closed).
 - Spend caps: GET reads GET /v1/caps/projects, apply sends PUT /v1/caps/projects/{id} {apply: true, dryRun} for every
   hard-capped project, lift sends POST /v1/caps/projects/{id}/lift.
 Every forwarded write is audited by the control plane with the administrator as the actor and the Caps request ids.
 """
 
 from __future__ import annotations
+
+# Reuses private helpers of budgets.py and caps_governance.py (admin check, spend caps flag, Caps reads).
+# pylint: disable=protected-access
 
 import logging
 
@@ -36,9 +43,9 @@ def _path(template, project):
 
 def caps_projects(ctx, fresh=False):
     """The GET /v1/caps/projects answer (dict)."""
-    client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
+    client = caps_governance._require_client(ctx)
     reply = client.get(PROJECTS_PATH, {"fresh": True if fresh else None}, fresh=fresh)
-    caps_governance._note(ctx, PROJECTS_PATH, reply)  # pylint: disable=protected-access
+    caps_governance._note(ctx, PROJECTS_PATH, reply)
     return reply.data if isinstance(reply.data, dict) else {}
 
 
@@ -68,6 +75,18 @@ def _call(fw, method, template, project, body=None, ok_statuses=()):
     return data if isinstance(data, dict) else {}
 
 
+def caps_action(ctx, node):
+    """The Caps project cap action of a budget node, or None when the node stays in the control plane: notify ->
+    "notify"; hard_cap -> "hard_cap" only with spend caps on; unit budgets and anything else -> None."""
+    if node.get("scope") != "project":
+        return None
+    if node.get("action") == "notify":
+        return "notify"
+    if node.get("action") == "hard_cap" and budgets._spend_caps_on(ctx):
+        return "hard_cap"
+    return None
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # GET / POST /api/v1/budgets
 # ---------------------------------------------------------------------------------------------------------------
@@ -78,13 +97,13 @@ def get_budgets(ctx):
     try:
         configured = _configured(caps_projects(ctx))
     except CapsApiError as err:
-        caps_governance._warn(ctx, PROJECTS_PATH, err)  # pylint: disable=protected-access
+        caps_governance._warn(ctx, PROJECTS_PATH, err)
         return out
-    nodes = {n["project"]: n for n in out.get("nodes") or [] if n.get("scope") == "project"}
+    nodes = {n["project"]: n for n in out.get("nodes") or [] if caps_action(ctx, n)}
     differ = []
     for project, node in nodes.items():
         rec = configured.get(project)
-        if rec is None or rec.get("action") != node.get("action") or \
+        if rec is None or rec.get("action") != caps_action(ctx, node) or \
                 round(float(rec.get("monthly_usd") or rec.get("amount") or 0), 2) != round(float(node.get(
                     "monthlyPaidUsd") or 0), 2):
             differ.append(project)
@@ -100,7 +119,7 @@ def get_budgets(ctx):
 def save_budgets(ctx):
     """POST /api/v1/budgets in Caps mode: validated like the local path; project nodes are synced to the Caps API
     first, then every node is saved in the aux document."""
-    budgets._require_admin(ctx)  # pylint: disable=protected-access
+    budgets._require_admin(ctx)
     body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
     if "nodes" not in body:
         raise ApiError("bad_request", "Field 'nodes' is required.")
@@ -110,7 +129,8 @@ def save_budgets(ctx):
     nodes = budgets.validate_nodes(raw, org_model.load(ctx),
                                    workspace=budgets.workspace_projects(ctx) if hard else None)
     previous = {n["project"] for n in budgets.load(ctx).nodes if n.get("scope") == "project"}
-    wanted = {n["project"]: n for n in nodes if n["scope"] == "project"}
+    wanted = {n["project"]: n for n in nodes if caps_action(ctx, n)}
+    local_only = sorted(n["project"] for n in nodes if n["scope"] == "project" and not caps_action(ctx, n))
     try:
         configured = _configured(caps_projects(ctx, fresh=True))
     except CapsApiError as err:
@@ -121,10 +141,11 @@ def save_budgets(ctx):
         for project, node in sorted(wanted.items()):
             rec = configured.get(project) or {}
             amount = round(float(node["monthlyPaidUsd"]), 2)
-            if rec and rec.get("action") == node["action"] and round(float(rec.get("monthly_usd") or -1), 2) == amount:
+            action = caps_action(ctx, node)
+            if rec and rec.get("action") == action and round(float(rec.get("monthly_usd") or -1), 2) == amount:
                 synced["unchanged"] += 1
                 continue
-            _call(fw, "PUT", PROJECT_PATH, project, {"monthly_usd": amount, "action": node["action"], "apply": False,
+            _call(fw, "PUT", PROJECT_PATH, project, {"monthly_usd": amount, "action": action, "apply": False,
                                                     "dryRun": False})
             synced["put"] += 1
         for project in sorted((previous - set(wanted)) & set(configured)):
@@ -136,7 +157,7 @@ def save_budgets(ctx):
     if fw.calls:
         fw.audit("caps_project_caps_sync", {"result": "success", "target": "%d projects" % len(wanted), **synced})
     caps_governance.after_write(ctx)
-    out["capsSync"] = synced
+    out["capsSync"] = dict(synced, localOnly=local_only)
     return out
 
 
@@ -172,7 +193,8 @@ def spend_caps_status(ctx):
         plan.append({"project": project, "amount": amount, "current": cur.get("amount"), "currency": "USD",
                      "state": cur.get("outputState"), "op": op, "blocked": None})
     sync = data.get("billing_sync") if isinstance(data.get("billing_sync"), dict) else {}
-    return {"enabled": True, "accountConfigured": bool(data.get("billing_account_configured")),
+    return {"enabled": budgets._spend_caps_on(ctx),
+            "accountConfigured": bool(data.get("billing_account_configured")),
             "desired": desired, "caps": caps, "currency": currency, "plan": plan,
             "error": data.get("sync_error") or None, "mode": data.get("enforcement_mode"),
             "billingSync": sync.get("status"), "source": caps_governance.SOURCE}
@@ -182,21 +204,25 @@ def get_spend_caps(ctx):
     try:
         return spend_caps_status(ctx)
     except CapsApiError as err:
-        caps_governance._warn(ctx, PROJECTS_PATH, err)  # pylint: disable=protected-access
-        return {"enabled": True, "accountConfigured": False, "desired": {}, "caps": {}, "currency": None,
+        caps_governance._warn(ctx, PROJECTS_PATH, err)
+        return {"enabled": budgets._spend_caps_on(ctx), "accountConfigured": False, "desired": {}, "caps": {},
+                "currency": None,
                 "plan": [], "error": "The Caps API could not be read: %s" % err.message}
 
 
 def apply_spend_caps(ctx):
     """POST .../spend-caps/apply {dryRun (default true)} in Caps mode: PUT /v1/caps/projects/{id} with apply=true for
     every hard-capped project budget."""
-    budgets._require_admin(ctx)  # pylint: disable=protected-access
+    budgets._require_admin(ctx)
     body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
     dry_run = body.get("dryRun")
     if dry_run is None:
         dry_run = True
     if not isinstance(dry_run, bool):
         raise ApiError("bad_request", "Field 'dryRun' must be true or false.")
+    if not budgets._spend_caps_on(ctx):
+        raise ApiError("not_configured", "Spend caps are off. A Caps API hard cap denies every identity in the "
+                                         "project, so turn spend caps on in Settings first.")
     desired = [(n["project"], n["monthlyPaidUsd"]) for n in budgets.load(ctx).nodes
                if n.get("scope") == "project" and n.get("action") == "hard_cap"]
     fw = caps_governance.Forwarder(ctx)
@@ -227,7 +253,7 @@ def apply_spend_caps(ctx):
 
 def lift_spend_cap(ctx):
     """POST .../spend-caps/lift {project} in Caps mode: POST /v1/caps/projects/{id}/lift."""
-    budgets._require_admin(ctx)  # pylint: disable=protected-access
+    budgets._require_admin(ctx)
     body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
     project = str(body.get("project") or "").strip().lower()
     from .. import config
