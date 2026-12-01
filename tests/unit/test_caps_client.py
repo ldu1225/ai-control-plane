@@ -227,6 +227,29 @@ class RetryTest(Base):
         with self.assertRaises(ValueError):
             self.client().write("GET", "/v1/caps/policy")
 
+    def test_write_ex_returns_the_caps_request_id(self):
+        c = self.client()
+        self.assertFalse(c.written_within(60))
+        data, request_id = c.write_ex("PUT", "/v1/caps/policy", {"cost_cap": 2})
+        self.assertEqual(data["object"], "cap_policy")
+        self.assertRegex(request_id, r"^req_\d{4}$")
+        self.assertEqual(request_id, self.state.request_ids[-1])
+        self.assertTrue(c.written_within(60))
+        self.clock.now += 61
+        self.assertFalse(c.written_within(60))
+
+    def test_failed_writes_carry_the_request_id(self):
+        with self.assertRaises(CapsApiError) as cm:
+            self.client().write_ex("DELETE", "/v1/caps/users/nobody%40example.com")
+        self.assertEqual(cm.exception.status, 404)
+        self.assertRegex(cm.exception.request_id, r"^req_\d{4}$")
+
+    def test_request_id_header_is_validated(self):
+        self.assertIsNone(caps_client._request_id({"X-Request-Id": "bad id\\nwith newline"}))
+        self.assertIsNone(caps_client._request_id({"X-Request-Id": "x" * 81}))
+        self.assertEqual(caps_client._request_id({"X-Request-Id": "req_0001"}), "req_0001")
+        self.assertIsNone(caps_client._request_id(None))
+
 
 class CacheTest(Base):
     def test_identical_gets_within_the_ttl_hit_the_cache(self):

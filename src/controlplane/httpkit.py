@@ -42,6 +42,7 @@ ERROR_STATUS = {
     "conflict": 409,
     "module_disabled": 409,
     "not_configured": 409,
+    "gone": 410,
     "rate_limited": 429,
     "upstream_error": 502,
     "unavailable": 503,

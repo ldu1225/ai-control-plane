@@ -62,6 +62,7 @@ class CapsApiError(Exception):
         self.code = str(code)
         self.err_type = str(err_type)
         self.message = sanitize_message(message)
+        self.request_id = None  # X-Request-Id of the failed answer, when the Caps API sent one
 
     @property
     def unavailable(self):
@@ -171,6 +172,9 @@ class CapsClient:
         self._key_locks = {}
         self._generation = 0
         self.upstream_calls = 0  # number of HTTP attempts (tests and diagnostics)
+        # Monotonic time of the last write (successful or not): status reads shortly after a write ask the Caps API for
+        # fresh data (fresh=true), so the page shows the change at once.
+        self.last_write_at = None
 
     def __repr__(self):  # never shows the key
         return "CapsClient(base_url=%r, configured=%s)" % (self.base_url, self.configured)
@@ -250,9 +254,10 @@ class CapsClient:
             self._store(key, data, generation)
             return CapsReply(data, False, 0)
 
-    def get_all(self, path, params=None, data_key="data", max_pages=20):
+    def get_all(self, path, params=None, data_key="data", max_pages=20, fresh=False):
         """GET every page of a Caps list (has_more / next_cursor). Returns a CapsReply whose data is the first page's
-        envelope with `data` holding all items and `truncated` True when max_pages was reached."""
+        envelope with `data` holding all items and `truncated` True when max_pages was reached. fresh skips the local
+        cache only; callers add the fresh=true query parameter themselves where the operation declares it."""
         items = []
         stale = False
         age = 0
@@ -263,7 +268,7 @@ class CapsClient:
             page_params = dict(params or {})
             if cursor:
                 page_params["cursor"] = cursor
-            reply = self.get(path, page_params)
+            reply = self.get(path, page_params, fresh=fresh)
             stale = stale or reply.stale
             age = max(age, reply.age_seconds)
             page = reply.data if isinstance(reply.data, dict) else {}
@@ -283,15 +288,29 @@ class CapsClient:
     def write(self, method, path, body=None, headers=None):
         """PUT / POST / DELETE: one attempt (never retried), 60 s timeout, raises CapsApiError on any failure
         (fail closed). On success the read cache is invalidated."""
+        return self.write_ex(method, path, body=body, headers=headers)[0]
+
+    def write_ex(self, method, path, body=None, headers=None):
+        """write() that also returns the Caps request id: (data, request_id). request_id is the X-Request-Id answer
+        header (the id the Caps API logs the call under), or None without one. A failed call raises CapsApiError whose
+        request_id is set the same way."""
         method = method.upper()
         if method not in ("PUT", "POST", "DELETE", "PATCH"):
             raise ValueError("write() is for PUT, POST, PATCH and DELETE")
         self._require(path)
+        meta = {}
         try:
-            return self._call(method, path, body=body, headers=headers)
+            data = self._call(method, path, body=body, headers=headers, meta=meta)
+            return data, meta.get("request_id")
         finally:
             # Even a failed write may have changed state upstream (for example a timeout after the commit).
+            self.last_write_at = self._clock()
             self.invalidate()
+
+    def written_within(self, seconds):
+        """True when this client made a write in the last `seconds` seconds."""
+        at = self.last_write_at
+        return at is not None and self._clock() - at < seconds
 
     def run_parallel(self, tasks, max_workers=MAX_PARALLEL):
         """Runs {name: fn} on a small thread pool (at most 6 Caps calls at a time) and returns
@@ -331,7 +350,7 @@ class CapsClient:
                 return CapsReply(hit[1], True, age)
         raise err
 
-    def _call(self, method, path, params=None, body=None, headers=None):
+    def _call(self, method, path, params=None, body=None, headers=None, meta=None):
         query = ""
         if params:
             clean = {str(k): _param_text(v) for k, v in params.items() if v is not None and v != ""}
@@ -359,6 +378,8 @@ class CapsClient:
                 self.upstream_calls += 1
             try:
                 with self._opener.open(req, timeout=timeout) as resp:  # nosec B310 - https or loopback only
+                    if meta is not None:
+                        meta["request_id"] = _request_id(resp.headers)
                     raw = resp.read()
                     try:
                         return json.loads(raw.decode("utf-8")) if raw else {}
@@ -367,6 +388,9 @@ class CapsClient:
                                            "upstream_error")
             except urllib.error.HTTPError as err:
                 last = self._http_error(err)
+                last.request_id = _request_id(err.headers)
+                if meta is not None:
+                    meta["request_id"] = last.request_id
                 if read and err.code in RETRY_STATUSES:
                     delay = _retry_after(err.headers)
                 else:
@@ -406,6 +430,15 @@ class CapsClient:
         code = str(info.get("code") or "http_%d" % err.code)
         return CapsApiError(err.code, code, info.get("message") or "The Caps API request failed (HTTP %d)." % err.code,
                             str(info.get("type") or "api_error"))
+
+
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,80}$")
+
+
+def _request_id(headers):
+    """The X-Request-Id of a Caps answer when it looks like an id (letters, digits, . _ : -; at most 80), else None."""
+    raw = ((headers.get("X-Request-Id") if headers is not None else None) or "").strip()
+    return raw if _REQUEST_ID_RE.match(raw) else None
 
 
 def api_error_for(err):
