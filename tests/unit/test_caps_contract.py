@@ -154,7 +154,7 @@ class CapsWriteContractTest(unittest.TestCase):
             system.settings_post(ctx(body={"section": "governance", "values": {"token_cap": 1200, "period": "weekly"}}))
             users.access_action(ctx(body={"email": tw.ALICE, "action": "block_all"}))
             bctx = ctx(body={"nodes": [{"scope": "project", "project": "demo-project", "monthlyPaidUsd": 5,
-                                        "action": "hard_cap"}]})
+                                        "action": "hard_cap"}]}, settings=case.settings(spend_caps=True))
             caps_budgets.save_budgets(bctx)
             caps_budgets.get_budgets(bctx)
             caps_budgets.get_spend_caps(bctx)
@@ -165,6 +165,7 @@ class CapsWriteContractTest(unittest.TestCase):
             bctx.body = {"nodes": []}
             caps_budgets.save_budgets(bctx)
             chargeback.build(ctx(), "2026-11")
+            caps_chargeback.governance_billing_report(ctx(params={"month": "2026-11", "project": "demo-project"}))
             mspec = importlib.util.spec_from_file_location(
                 "migrate_acp_to_caps", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
                                                     "scripts", "migrate_acp_to_caps.py"))

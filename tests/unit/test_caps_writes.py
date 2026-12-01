@@ -708,7 +708,7 @@ class EnforcementAndAuditTest(CapsWriteBase):
         self.assertEqual(out["backend"], "iam_deny")
         self.assertIsNone(out["deny"])
         self.assertEqual(out["leftover"]["policyId"], "ai-control-plane-caps")
-        self.assertTrue(out["spendCaps"]["enabled"])
+        self.assertFalse(out["spendCaps"]["enabled"])      # follows governance.antigravity.spend_caps (off)
         viewer = governance.enforcement_viewer_view(out)
         self.assertEqual(set(viewer["spendCaps"]), {"enabled", "accountConfigured", "error", "adminOnly"})
 
@@ -728,6 +728,8 @@ class EnforcementAndAuditTest(CapsWriteBase):
 # ---------------------------------------------------------------------------------------------------------------
 
 class BudgetsTest(CapsWriteBase):
+    GOVERNANCE = {"spend_caps": True}
+
     def nodes(self):
         return [{"scope": "project", "project": "demo-project", "monthlyPaidUsd": 25, "action": "hard_cap"},
                 {"scope": "unit", "unitId": SALES, "monthlyPaidUsd": 10, "action": "review"}]
@@ -739,7 +741,7 @@ class BudgetsTest(CapsWriteBase):
         put = self.writes("PUT", "/v1/caps/projects/")[-1]
         self.assertEqual(put[1], "/v1/caps/projects/demo-project")
         self.assertEqual(put[2], {"monthly_usd": 25.0, "action": "hard_cap", "apply": False, "dryRun": False})
-        self.assertEqual(out["capsSync"], {"put": 1, "deleted": 0, "unchanged": 0})
+        self.assertEqual(out["capsSync"], {"put": 1, "deleted": 0, "unchanged": 0, "localOnly": []})
         self.assertEqual(len(budgets.load(ctx).nodes), 2)
         self.assert_actor_audit("caps_project_caps_sync")
         # idempotent
@@ -791,6 +793,44 @@ class BudgetsTest(CapsWriteBase):
         ctx.body = {"project": "other-project"}
         self.assertEqual(caps_budgets.lift_spend_cap(ctx)["status"], "not_found")
         self.assert_actor_audit("spend_cap_lift")
+
+    def test_notify_and_review_budgets_never_create_a_caps_hard_cap(self):
+        nodes = [{"scope": "project", "project": "demo-project", "monthlyPaidUsd": 25, "action": "notify"},
+                 {"scope": "unit", "unitId": SALES, "monthlyPaidUsd": 10, "action": "review"},
+                 {"scope": "unit", "unitId": COMPANY, "monthlyPaidUsd": 10, "action": "suspend"}]
+        out = caps_budgets.save_budgets(self.ctx(body={"nodes": nodes}))
+        puts = self.writes("PUT", "/v1/caps/projects/")
+        self.assertEqual([(p, b["action"]) for _, p, b in puts], [("/v1/caps/projects/demo-project", "notify")])
+        self.assertFalse(any(b.get("action", "hard_cap") == "hard_cap" for _, _, b in puts))
+        self.assertEqual(self.state.project_caps["demo-project"]["action"], "notify")
+        self.assertEqual(out["capsSync"]["localOnly"], [])
+
+    def test_hard_cap_budget_without_spend_caps_stays_local(self):
+        ctx = self.ctx(body={"nodes": self.nodes()}, settings=self.settings(spend_caps=False))
+        out = caps_budgets.save_budgets(ctx)
+        self.assertEqual(self.writes("PUT", "/v1/caps/projects/"), [])        # zero Caps calls for it
+        self.assertEqual(out["capsSync"]["localOnly"], ["demo-project"])
+        self.assertEqual(len(budgets.load(ctx).nodes), 2)                      # still saved for alerts
+        ctx.body = {"dryRun": False}
+        with self.assertRaises(ApiError) as err:
+            caps_budgets.apply_spend_caps(ctx)
+        self.assertEqual(err.exception.code, "not_configured")
+        self.assertEqual(self.writes("PUT", "/v1/caps/projects/"), [])
+
+    def test_turning_spend_caps_off_removes_the_caps_hard_cap(self):
+        ctx = self.ctx(body={"nodes": self.nodes()})
+        caps_budgets.save_budgets(ctx)
+        self.assertEqual(self.state.project_caps["demo-project"]["action"], "hard_cap")
+        off = self.ctx(body={"nodes": self.nodes()}, settings=self.settings(spend_caps=False))
+        off.app = ctx.app
+        caps_budgets.save_budgets(off)
+        self.assertNotIn("demo-project", self.state.project_caps)
+        self.assertEqual(self.writes("DELETE")[-1][1], "/v1/caps/projects/demo-project")
+
+    def test_every_project_cap_put_sends_its_action(self):
+        caps_budgets.save_budgets(self.ctx(body={"nodes": self.nodes()}))
+        for _, _, body in self.writes("PUT", "/v1/caps/projects/"):
+            self.assertIn(body.get("action"), ("hard_cap", "notify"))
 
     def test_spend_caps_apply_defaults_to_dry_run(self):
         ctx = self.ctx(body={"nodes": self.nodes()})
@@ -861,6 +901,41 @@ class ChargebackTest(CapsWriteBase):
         bob = next(u for u in model["users"] if u["person"] == BOB)
         self.assertEqual(bob["cost"], 1.0)
         self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
+
+    def test_governance_billing_report_uses_the_caps_ledger_in_the_local_shape(self):
+        from controlplane.services import caps_chargeback
+        route = app_module.ROUTER.routes[("GET", "/api/v1/governance/antigravity/billing-report")][0]
+        self.assertIs(route.caps, caps_chargeback.governance_billing_report)
+        ctx = self.ctx(params={"month": "2026-11"})
+        out = route(ctx)
+        for key in ("month", "start", "end", "complete", "timezone", "currency", "pricing", "capModel",
+                    "creditPerUserMonthUsd", "creditPerUser", "creditPerWeek", "usageSource", "users", "totals"):
+            self.assertIn(key, out)
+        self.assertEqual(out["month"], "2026-11")
+        for key in ("cost", "chargeable", "credit", "gemini", "other", "requests", "tokens"):
+            self.assertIn(key, out["totals"])
+        alice = next(u for u in out["users"] if u["email"] == ALICE)
+        for key in ("uid", "email", "requests", "tokens", "promptTokens", "cachedTokens", "outputTokens", "cost",
+                    "credit", "chargeable", "costPartial", "gemini", "other", "budget", "byModel", "byProject"):
+            self.assertIn(key, alice)
+        self.assertEqual(alice["uid"], uid_for(ALICE))
+        self.assertEqual((alice["cost"], alice["credit"], alice["chargeable"]), (14.0, 10.0, 4.0))
+        self.assertEqual((alice["gemini"], alice["other"]), (12.0, 2.0))
+        for m in alice["byModel"]:
+            for key in ("model", "cost", "tokens", "requests", "costShare", "promptTokens", "cachedTokens",
+                        "outputTokens", "costPartial", "credit"):
+                self.assertIn(key, m)
+        # the same ledger as the chargeback pages
+        model = chargeback.build(self.ctx(), "2026-11")
+        cb_alice = next(u for u in model["users"] if u["person"] == ALICE)
+        self.assertEqual(cb_alice["chargeable"], alice["chargeable"])
+        self.assertTrue(all(q.get("month") == "2026-11" for m, p, q in self.state.calls if p == "/v1/billing/users"))
+
+    def test_governance_billing_report_project_filter(self):
+        from controlplane.services import caps_chargeback
+        caps_chargeback.governance_billing_report(self.ctx(params={"month": "2026-11", "project": "demo-project"}))
+        q = [q for m, p, q in self.state.calls if p == "/v1/billing/users"][-1]
+        self.assertEqual(q.get("project"), "demo-project")
 
     def test_local_credit_ledger_is_not_stacked(self):
         ctx = self.ctx(settings=self.settings(cap_model="credit_budget", credit_per_user_month=99))
