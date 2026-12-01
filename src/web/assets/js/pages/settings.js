@@ -1328,12 +1328,20 @@ const OTHER_TIER = 'other';
 const LABEL_KEY_RE = /^([a-z][a-z0-9_-]{0,62})?$/;
 const DATASET_REF_RE = /^(?:[a-z][a-z0-9-]{4,61}[a-z0-9][.:])?[A-Za-z0-9_]{1,1024}$/;
 
+/** True when caps, rules and blocks are managed through the Caps API (the allow-policy swap is then not offered). */
+function capsMode() {
+  return Boolean(store.boot && store.boot.capsApi && store.boot.capsApi.configured);
+}
+
 function backendOptions() {
-  return [
+  const swap = capsMode() ? [] : [
     {
       value: 'iam_allow_swap', label: t('Allow policy swap'),
       desc: t('Replaces the direct role binding of the person with a marker role in the allow policy of the primary project. One project only, and only for people who were granted access directly, not through a group or an inherited role.'),
     },
+  ];
+  return [
+    ...swap,
     {
       value: 'iam_deny', label: t('IAM deny policy'),
       desc: t('Lists suspended people in one deny policy at each attachment point. Works for many projects and also stops access granted through groups, folders, the organization or a workforce identity provider.'),
@@ -1361,6 +1369,7 @@ function denyWarning() {
 function backendChooser({ value, set, editable }) {
   const group = `backend-${Math.random().toString(36).slice(2, 8)}`;
   let current = BACKENDS.includes(value) ? value : 'iam_allow_swap';
+  if (capsMode() && current === 'iam_allow_swap') current = 'iam_deny';
   const denyBox = h('div', { hidden: current !== 'iam_deny' ? true : null }, denyWarning());
   const notifyBox = h('div', { hidden: current !== 'notify_only' ? true : null },
     banner({ tone: 'info', text: t('Nobody is suspended with Notify only: enforcement runs plan, notify and record what they would do.') }));

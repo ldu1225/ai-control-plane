@@ -72,8 +72,15 @@ def bootstrap(ctx, handler):
         "persistence": {"backend": persistence["backend"], "durable": persistence["durable"]},
         "deployment": {"service": os.environ.get("K_SERVICE", ""), "revision": os.environ.get("K_REVISION", ""),
                        "region": ""},
+        # Caps mode: caps, rules and blocks are managed through the Caps API (the pages hide the allow-policy swap).
+        "capsApi": {"configured": _caps_mode(ctx)},
     }
     return data, [("Set-Cookie", cookie)]
+
+
+def _caps_mode(ctx):
+    from .. import caps_client  # local import: the client is only needed to read the feature flag
+    return caps_client.client_for(ctx) is not None
 
 
 def auth_state(ctx, handler):
@@ -341,6 +348,10 @@ def settings_payload(ctx):
     """Full settings payload. GET /api/v1/settings declares settings_viewer_view for viewers in the registry;
     the write routes that also return this payload are administrator-only."""
     effective, _ = ctx.app.settings.snapshot()
+    if _caps_mode(ctx):
+        # Caps mode: the cap policy shown is the Caps API policy (the source of truth), not older saved overrides.
+        from . import caps_governance
+        caps_governance.overlay_settings(ctx, effective)
     # defaults = built-in defaults + config.yaml + environment, i.e. what a field returns to when its saved value is reset.
     return {"effective": effective, "overrides": ctx.app.settings.overrides(),
             "defaults": copy.deepcopy(getattr(ctx.app.settings, "base", None) or {}),
@@ -367,6 +378,8 @@ def settings_get(ctx):
 def settings_post(ctx):
     section = ctx.body.get("section")
     values = ctx.body.get("values")
+    if section == "governance" and isinstance(values, dict) and _caps_mode(ctx):
+        _caps_policy_first(ctx, values)
     ctx.app.settings.update_section(section, values, ctx.identity.email, check=admin_guard(ctx.identity))
     ctx.app.on_settings_changed()
     LOG.info("settings updated section=%s", section if section in config.EDITABLE_SECTIONS else "invalid")
@@ -376,7 +389,40 @@ def settings_post(ctx):
     return out
 
 
+def _caps_policy_first(ctx, values=None, reset_keys=None):
+    """Caps mode: the governance policy change goes to the Caps API (PUT /v1/caps/policy, only the fields it changes)
+    before it is saved here, so a refused or failed Caps call (HTTP 503, fail closed) leaves both unchanged. values is a
+    settings save; reset_keys the setting names a reset returns to their defaults (None = the whole section)."""
+    from . import caps_governance
+    mgr = ctx.app.settings
+    effective, _ = mgr.snapshot()
+    base = getattr(mgr, "base", None) or {}
+    merged = copy.deepcopy(effective)
+    if values is not None:
+        caps_governance.check_backend(values)
+        changes = config.validate_section_update("governance", values, effective, base)
+        keys = list(values)
+    else:
+        changes = {}
+        for dotted in config.reset_keys("governance", reset_keys):
+            if dotted == config.section_prefix("governance"):
+                for name, value in (config.get_path(base, dotted) or {}).items():
+                    changes["%s.%s" % (dotted, name)] = value
+            else:
+                changes[dotted] = config.get_path(base, dotted)
+        keys = [d.rsplit(".", 1)[-1] for d in changes]
+        if (config.get_path(base, "governance.antigravity.enforcement_backend") == "iam_allow_swap"
+                and "governance.antigravity.enforcement_backend" in changes):
+            changes.pop("governance.antigravity.enforcement_backend")   # the Caps API has no allow-policy swap
+    for dotted, value in changes.items():
+        config.set_path(merged, dotted, value)
+    caps_governance.sync_policy(ctx, merged["governance"]["antigravity"], merged["workspace"]["timezone"], keys)
+
+
 def settings_reset(ctx):
+    keys = ctx.body.get("keys")
+    if ctx.body.get("section") == "governance" and _caps_mode(ctx):
+        _caps_policy_first(ctx, reset_keys=keys if isinstance(keys, list) and keys else None)
     ctx.app.settings.reset(ctx.body.get("section"), ctx.body.get("keys"), ctx.identity.email,
                            check=admin_guard(ctx.identity))
     ctx.app.on_settings_changed()
@@ -395,7 +441,11 @@ def _apply_policy_change(ctx, keys, out):
     settings, version = ctx.app.settings.snapshot()
     fresh = Ctx(ctx.app, settings, version, ctx.identity, params={}, body={})
     try:
-        result = governance.after_policy_change(fresh, [str(k) for k in keys if isinstance(k, str)])
+        if _caps_mode(ctx):
+            from . import caps_governance
+            result = caps_governance.after_policy_change(fresh, [str(k) for k in keys if isinstance(k, str)])
+        else:
+            result = governance.after_policy_change(fresh, [str(k) for k in keys if isinstance(k, str)])
     except (ApiError, GcpError) as err:
         LOG.warning("policy change not applied at once: %s", getattr(err, "code", None) or getattr(err, "kind", "error"))
         result = {"via": None, "started": False, "error": "internal"}
