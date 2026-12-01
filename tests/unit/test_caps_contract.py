@@ -12,11 +12,17 @@ from fake_caps_api import API_KEY, FakeCapsState, fact, start_fake_caps
 
 from controlplane import timeutil
 from controlplane.caps_client import CapsClient
-from controlplane.services import caps_usage
+from controlplane.services import caps_budgets, caps_chargeback, caps_governance, caps_usage
 
 SPEC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "caps_api_openapi.yaml")
-# Writes exercised by the client tests (test_caps_client.py); S4 will add the real write call sites here.
+# Writes exercised by the client tests (test_caps_client.py).
 CLIENT_WRITES = (("PUT", "/v1/caps/policy"), ("POST", "/v1/users/{email}/block"))
+# Body fields the Caps API v1.4.9 implementation accepts but its OpenAPI document does not declare (sent only for custom
+# cap periods; see caps_governance.policy_body).
+KNOWN_UNDECLARED = {("PUT", "/v1/caps/policy"): {"cycle_days", "cycle_start"}}
+# Every Caps API operation the control plane calls (S2 reads, S4 writes, S7 chargeback).
+DECLARED = tuple(caps_usage.ENDPOINTS) + tuple(caps_governance.ENDPOINTS) + tuple(caps_budgets.ENDPOINTS) + \
+    tuple(caps_chargeback.ENDPOINTS)
 
 
 def load_spec():
@@ -42,6 +48,16 @@ def operations(spec):
     return out
 
 
+def body_properties(spec, method, template):
+    """The declared request body property names of an operation (None when it declares no object schema)."""
+    op = spec["paths"][template][method.lower()]
+    schema = (((op.get("requestBody") or {}).get("content") or {}).get("application/json") or {}).get("schema") or {}
+    if "$ref" in schema:
+        schema = spec["components"]["schemas"][schema["$ref"].rsplit("/", 1)[-1]]
+    props = schema.get("properties")
+    return set(props) if isinstance(props, dict) else None
+
+
 def match(ops, method, path):
     """The (METHOD, template) a concrete path matches, or None."""
     for (m, template), _ in ops.items():
@@ -63,7 +79,7 @@ class CapsContractTest(unittest.TestCase):
         self.assertEqual(self.spec["info"]["version"], "1.4.9")
 
     def test_declared_endpoints_exist(self):
-        for method, template in tuple(caps_usage.ENDPOINTS) + CLIENT_WRITES:
+        for method, template in DECLARED + CLIENT_WRITES:
             self.assertIn((method, template), self.ops, "%s %s is not in the Caps OpenAPI document" % (method,
                                                                                                      template))
 
@@ -99,6 +115,86 @@ class CapsContractTest(unittest.TestCase):
             seen.add(hit)
         for endpoint in caps_usage.ENDPOINTS:
             self.assertIn(endpoint, seen, "declared endpoint never exercised: %s %s" % endpoint)
+
+
+
+class CapsWriteContractTest(unittest.TestCase):
+    """Every call of the S4 write paths, the S7 chargeback and the S5 migration script, made against the fake, is an
+    operation of the Caps OpenAPI document; query parameters and request body fields are declared there; every
+    declared endpoint is exercised; enforcement runs always send an explicit dryRun."""
+
+    def test_every_write_path_call_is_in_the_contract(self):
+        import importlib.util
+        import io
+        import test_caps_writes as tw
+        from controlplane.security import uid_for
+        from controlplane.services import chargeback, system, users
+
+        spec = load_spec()
+        ops = operations(spec)
+        case = tw.CapsWriteBase("run")
+        case.setUp()
+        try:
+            state = case.state
+            state.policy.update(token_cap=1000, enforcement_mode="manual")
+            ctx = case.ctx
+            caps_governance.status(ctx())
+            caps_governance.exception_save(ctx(body={"email": tw.BOB, "type": "limit", "tokenCap": 9}))
+            caps_governance.exception_save(ctx(body={"email": tw.CAROL, "type": "block", "note": "x"}))
+            caps_governance.exception_delete(ctx(body={"email": tw.CAROL, "restoreAccess": False}))
+            caps_governance.exception_delete(ctx(body={"email": tw.BOB}))
+            caps_governance.review(ctx(body={"decision": "suspend", "uids": [uid_for(tw.ALICE)]}))
+            caps_governance.review(ctx(body={"decision": "allow", "uids": [uid_for(tw.ALICE)]}))
+            caps_governance.user_action(ctx(body={"uid": uid_for(tw.ALICE), "action": "disallow"}))
+            caps_governance.user_action(ctx(body={"uid": uid_for(tw.ALICE), "action": "allow"}))
+            caps_governance.enforce(ctx(body={}))
+            caps_governance.enforce(ctx(body={"dryRun": True}))
+            caps_governance.enforcement_status(ctx())
+            caps_governance.audit_log(ctx(params={"limit": "5"}))
+            system.settings_post(ctx(body={"section": "governance", "values": {"token_cap": 1200, "period": "weekly"}}))
+            users.access_action(ctx(body={"email": tw.ALICE, "action": "block_all"}))
+            bctx = ctx(body={"nodes": [{"scope": "project", "project": "demo-project", "monthlyPaidUsd": 5,
+                                        "action": "hard_cap"}]})
+            caps_budgets.save_budgets(bctx)
+            caps_budgets.get_budgets(bctx)
+            caps_budgets.get_spend_caps(bctx)
+            bctx.body = {"dryRun": False}
+            caps_budgets.apply_spend_caps(bctx)
+            bctx.body = {"project": "demo-project"}
+            caps_budgets.lift_spend_cap(bctx)
+            bctx.body = {"nodes": []}
+            caps_budgets.save_budgets(bctx)
+            chargeback.build(ctx(), "2026-11")
+            mspec = importlib.util.spec_from_file_location(
+                "migrate_acp_to_caps", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                                                    "scripts", "migrate_acp_to_caps.py"))
+            mod = importlib.util.module_from_spec(mspec)
+            mspec.loader.exec_module(mod)
+            policy, rows, projects = mod.caps_state(case.client)
+            plan = mod.build_plan({"governance": {"suspensions": [{"email": "z@example.com",
+                                                                  "until": "2999-01-01T00:00:00Z"}]}},
+                                  {}, policy, rows, projects, apply_policy=True)
+            self.assertEqual(mod.apply_plan(case.client, plan, out=io.StringIO()), 0)
+        finally:
+            case.tearDown()
+        seen = set()
+        for method, path, query in state.calls:
+            hit = match(ops, method, path)
+            self.assertIsNotNone(hit, "%s %s is not in the Caps OpenAPI document" % (method, path))
+            self.assertEqual(set(query) - ops[hit], set(), "%s %s sends undeclared query parameters" % hit)
+            seen.add(hit)
+        for method, path, body in state.writes:
+            hit = match(ops, method, path)
+            props = body_properties(spec, *hit)
+            if props is not None and isinstance(body, dict):
+                extra = set(body) - props - KNOWN_UNDECLARED.get(hit, set())
+                self.assertEqual(extra, set(), "%s %s sends undeclared body fields" % hit)
+            if hit == ("POST", "/v1/caps/enforce"):
+                self.assertIn("dryRun", body)          # never rely on the Caps default (a dry run)
+        for endpoint in tuple(caps_governance.ENDPOINTS) + tuple(caps_budgets.ENDPOINTS) + \
+                tuple(caps_chargeback.ENDPOINTS):
+            self.assertIn(endpoint, seen, "declared endpoint never exercised: %s %s" % endpoint)
+        self.assertIn({"dryRun": False}, state.enforce_bodies)
 
 
 if __name__ == "__main__":
