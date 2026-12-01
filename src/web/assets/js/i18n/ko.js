@@ -4110,6 +4110,9 @@ const KO = {
   "Recent activity exists ({users} users · {requests} requests in the last {days} days, last active {when}). Switch the period below to inspect historical usage.": "최근 {days}일 이내에 {users}명 · {requests}건의 사용 기록이 있습니다 (마지막 활동: {when}). 아래에서 이전 기간 사용량을 바로 확인할 수 있습니다.",
   "View {month} report": "{month} 리포트 보기",
   "Detected · last active {when}": "감지됨 · 마지막 활동 {when}",
+  "Caps API price list": "Caps API 가격표",
+  "Per-person cap state read from the Caps API.": "Caps API에서 사용자별 한도 상태를 읽었습니다.",
+  "The Caps API could not be read, so the cap state is unknown.": "Caps API를 읽지 못해 한도 상태를 알 수 없습니다.",
 };
 
 export default KO;

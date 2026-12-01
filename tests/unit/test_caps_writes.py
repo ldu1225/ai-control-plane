@@ -995,6 +995,31 @@ class ChargebackTest(CapsWriteBase):
         self.assertNotIn(other_user, emails)
         self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
 
+    def test_requests_only_non_antigravity_rows_are_dropped(self):
+        from controlplane.services import caps_chargeback
+        ge_only = "geonly@example.com"
+        orig = self.client.get_all
+
+        def fake_get_all(path, params=None, **kw):
+            reply = orig(path, params, **kw)
+            if path == "/v1/billing/users":
+                data = dict(reply.data)
+                data["data"] = list(data.get("data") or []) + [{
+                    "email": ge_only, "requests": 6, "input_tokens": 0, "output_tokens": 0,
+                    "cached_tokens": 0, "total_tokens": 0, "cost": 0.0, "credit_applied": 0.0,
+                    "chargeable": 0.0, "cost_partial": False, "by_model": [], "projects": [],
+                }]
+                reply = type(reply)(data=data, stale=reply.stale, age_seconds=reply.age_seconds)
+            return reply
+
+        ctx = self.ctx(params={"month": "2026-11"})
+        with mock.patch.object(self.client, "get_all", side_effect=fake_get_all):
+            report = caps_chargeback.governance_billing_report(ctx)
+        emails = {u["email"] for u in report["users"]}
+        self.assertIn(ALICE, emails)
+        self.assertNotIn(ge_only, emails)
+        self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
+
 
 class CapsGovernanceTelemetryAndHistoryTest(CapsWriteBase):
     """Status lastRun, 30-day telemetry lookback across period resets, and historical Antigravity usage lookup."""

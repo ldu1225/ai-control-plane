@@ -801,7 +801,7 @@ function renderStatus(ctx, body, s, hooks) {
         policy.tokenCap || policy.requestCap ? [t('Weekly token and request caps'), weeklyCapsText(policy)] : null,
         [t('Token prices'), pricingSummary(pricing, 'USD')],
         [t('Change budget'), t('At most {n} suspensions per run', { n: fmt.int(policy.changeBudget) })],
-        [t('Usage source'), { bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
+        [t('Usage source'), { caps_api: 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
       ]) : kv([
         [t('Caps'), t('Fixed caps per period')],
         [t('Token cap'), policy.tokenCap ? fmt.int(policy.tokenCap) : t('Disabled')],
@@ -811,7 +811,7 @@ function renderStatus(ctx, body, s, hooks) {
         [t('Settlement period'), periodLabel(policy)],
         [t('Period reset'), resetText(policy)],
         [t('Change budget'), t('At most {n} suspensions per run', { n: fmt.int(policy.changeBudget) })],
-        [t('Usage source'), { bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
+        [t('Usage source'), { caps_api: 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
       ]),
     });
     const priceTable = usedPriceTable(pricing, ccy);
@@ -1975,6 +1975,14 @@ function amountPicker({ value, currency, pricing = null, allowDefault = false, i
 
 function pricingSummary(pricing, ccy) {
   if (!pricing) return DASH;
+  if (pricing.source === 'caps_api') {
+    const c = pricing.counts || {};
+    const parts = [t('Caps API price list')];
+    if (pricing.configured && c.catalog) parts.push(t('{n} models', { n: fmt.int(c.catalog) }));
+    else if (!pricing.configured) parts.push(t('no prices found'));
+    if (pricing.fx && pricing.fx.rate) parts.push(t('1 USD = {rate} (Google rate, {date})', { rate: fmt.currency(pricing.fx.rate, ccy), date: pricing.fx.asOf ? fmt.date(String(pricing.fx.asOf).slice(0, 10), 'long') : DASH }));
+    return parts.join(' \u00b7 ');
+  }
   if (pricing.source === 'auto') {
     const c = pricing.counts || {};
     const parts = [t('Automatic')];

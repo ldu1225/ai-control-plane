@@ -66,7 +66,7 @@ def billing_report(ctx, month, project=None):
         models = [m for m in item.get("by_model") or [] if isinstance(m, dict)]
         agy = [m for m in models if str(m.get("surface") or SURFACE) == SURFACE]
         other_models = [m for m in models if str(m.get("surface") or SURFACE) != SURFACE]
-        if other_models and not agy:
+        if not agy and (other_models or to_int(item.get("total_tokens")) == 0):
             other_people += 1
             continue
         other_cost = sum(_num(m.get("estimated_cost")) or 0.0 for m in other_models)
