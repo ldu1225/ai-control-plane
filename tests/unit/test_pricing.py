@@ -7,10 +7,7 @@ from unittest import mock
 import support
 
 from controlplane.gcp import GcpError
-from controlplane.services import governance as gov
 from controlplane.services import pricing
-from test_governance_actions import Harness, make_usage
-from test_governance_caps import ctx_with
 
 
 def catalog_sku(description, price, rate=1.0, unit="count", effective="2026-10-20T07:00:00Z"):
@@ -134,30 +131,6 @@ class CombineTest(unittest.TestCase):
         self.assertEqual((table.currency, table.prices), ("KRW", {}))
         codes = {w["code"] for w in ctx.warnings}
         self.assertIn("no_prices", codes)
-
-
-class AutoPricedStatusTest(unittest.TestCase):
-    def test_cost_in_won_from_the_automatic_table(self):
-        table = pricing.PriceTable("KRW", {"gemini-3.8-pro": {"input": 2717.5, "output": 16305.0, "source": "billing"}},
-                                   {"from": "USD", "to": "KRW", "rate": 1358.75, "asOf": "2026-10-20T07:00:00Z"},
-                                   {"billing": 1, "catalog": 0})
-        usage = make_usage([("heavy@example.com", 2_000_000, 40)])
-        usage.users["heavy@example.com"]["byModel"] = {
-            "gemini-3.8-pro": {"tokens": 2_000_000, "promptTokens": 1_000_000, "candidateTokens": 900_000}}
-        ctx = ctx_with(currency="KRW", cost_cap=10000.0, token_cap=0, request_cap=0)
-        with Harness(usage=usage) as h:
-            h.price_table.return_value = table
-            payload, _ = gov.compute_status(ctx, "monthly", "calendar", 0, 0)
-        heavy = next(u for u in payload["users"] if u["email"] == "heavy@example.com")
-        self.assertEqual(heavy["estimatedCost"], 2717.5 + 16305.0)  # 1M input + 1M output tokens
-        self.assertEqual((heavy["overCap"], heavy["overCapReasons"]), (True, ["cost"]))
-        pub = payload["policy"]["pricing"]
-        self.assertEqual((pub["source"], pub["currency"], pub["fx"]["rate"]), ("auto", "KRW", 1358.75))
-        self.assertEqual(pub["used"], [{"model": "gemini-3.8-pro", "price": {"input": 2717.5, "output": 16305.0,
-                                                                            "source": "billing", "complete": True}}])
-        self.assertEqual(payload["policy"]["currency"], "KRW")
-        h.price_table.assert_called_once()
-        self.assertEqual(h.price_table.call_args.args[1], "KRW")
 
 
 if __name__ == "__main__":

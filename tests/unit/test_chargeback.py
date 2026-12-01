@@ -102,8 +102,9 @@ class Patched:
         self.patchers = []
 
     def __enter__(self):
-        for target, value in ((gov, {"billing_report": mock.MagicMock(side_effect=lambda c: self.report),
-                                     "utcnow": mock.MagicMock(return_value=NOW),
+        # The Caps chargeback ledger (caps_chargeback.billing_report via chargeback._billing_report).
+        for target, value in ((cb, {"_billing_report": mock.MagicMock(side_effect=lambda c, month: self.report)}),
+                              (gov, {"utcnow": mock.MagicMock(return_value=NOW),
                                      "write_audit": mock.MagicMock(return_value=True)}),
                               (org_model, {"load": mock.MagicMock(side_effect=lambda c: self.org)})):
             for name, fake in value.items():
@@ -372,7 +373,7 @@ class OrgModelIntegrationTest(unittest.TestCase):
                     "%s,Company/R&D,\n" % WF)
         ctx = make_ctx(body={"csv": csv_text, "dryRun": False})
         with mock.patch.object(gov, "write_audit", return_value=True), \
-                mock.patch.object(gov, "billing_report", side_effect=lambda c: REPORT), \
+                mock.patch.object(cb, "_billing_report", side_effect=lambda c, month: REPORT), \
                 mock.patch.object(gov, "utcnow", return_value=NOW):
             applied = org_model.import_csv(ctx)
             self.assertTrue(applied["applied"])

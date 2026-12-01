@@ -105,8 +105,7 @@ class UsageAssemblyTest(unittest.TestCase):
         self.rng = timeutil.parse_range({"start": "2026-10-18", "end": "2026-10-19"}, "UTC", 14)
         denied = GcpError("denied", status=403)
         self.patches = [mock.patch.object(monitoring, "token_counts", side_effect=denied),
-                        mock.patch.object(monitoring, "invocation_counts", side_effect=denied),
-                        mock.patch.object(models, "antigravity_rows", return_value=(None, None))]
+                        mock.patch.object(monitoring, "invocation_counts", side_effect=denied)]
         for p in self.patches:
             p.start()
 
@@ -222,7 +221,6 @@ class TokenMergeTest(unittest.TestCase):
         ctx.billing_source = lambda: _Src()
         with mock.patch.object(monitoring, "token_counts", return_value=(counts, True)), \
                 mock.patch.object(monitoring, "invocation_counts", return_value={}), \
-                mock.patch.object(models, "antigravity_rows", return_value=(None, None)), \
                 mock.patch.object(models, "billing_rows", return_value=billing):
             return models.build_usage(ctx, self.rng)
 

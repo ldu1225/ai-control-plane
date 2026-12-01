@@ -1,6 +1,6 @@
 """Write-path cutover to the Caps API (S4): every switched route against the offline fake Caps API.
 
-Covers the route dispatch (local path without the client), the status adapter's shape, each write's Caps calls
+Covers the Caps API requirement (503 caps_api_not_configured without the client), the status adapter's shape, each write's Caps calls
 (dryRun always explicit), the control plane's own audit entry with the administrator as the actor and the Caps request
 ids (D5), cache invalidation and fresh reads after a write, 410 Gone for the scheduler / Pub/Sub entry points, policy
 sync from the settings page, budgets and spend caps, the users access action, and the D1 (credit caps), D3 (review
@@ -14,13 +14,13 @@ from unittest import mock
 import support
 from fake_caps_api import API_KEY, FakeCapsState, fact, start_fake_caps
 
-from controlplane import app as app_module, config
+from controlplane import app as app_module
 from controlplane.caps_client import CapsClient
 from controlplane.httpkit import ApiError
 from controlplane.security import Identity, uid_for
 from controlplane.settings_store import MemoryStore, SettingsManager, aux_docs
 from controlplane.services import (budgets, caps_budgets, caps_governance, chargeback, governance, org_model,
-                                   spend_caps, system, usage_events, users)
+                                   system, users)
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -158,37 +158,38 @@ class CapsWriteBase(unittest.TestCase):
 # ---------------------------------------------------------------------------------------------------------------
 
 class DispatchTest(CapsWriteBase):
-    def test_every_switched_route_dispatches_on_the_client(self):
+    def test_every_caps_route_requires_the_client(self):
         routes = app_module.ROUTER.routes
-        switched = [("GET", "/api/v1/governance/antigravity/status"),
-                    ("POST", "/api/v1/governance/antigravity/cap"),
+        required = [("GET", "/api/v1/governance/antigravity/status"),
+                    ("GET", "/api/v1/governance/antigravity/billing-report"),
                     ("POST", "/api/v1/governance/antigravity/user-action"),
-                    ("POST", "/api/v1/governance/antigravity/setup"),
                     ("POST", "/api/v1/governance/antigravity/enforce"),
                     ("POST", "/api/v1/governance/antigravity/review"),
                     ("POST", "/api/v1/governance/antigravity/exceptions"),
                     ("POST", "/api/v1/governance/antigravity/exceptions/delete"),
-                    ("POST", usage_events.PATH),
                     ("GET", "/api/v1/governance/antigravity/enforcement"),
                     ("GET", "/api/v1/governance/audit-log"),
                     ("GET", "/api/v1/budgets"), ("POST", "/api/v1/budgets"),
                     ("GET", "/api/v1/budgets/spend-caps"), ("POST", "/api/v1/budgets/spend-caps/apply"),
                     ("POST", "/api/v1/budgets/spend-caps/lift")]
-        for key in switched:
+        for key in required:
             fn = routes[key][0]
-            self.assertTrue(hasattr(fn, "local") and hasattr(fn, "caps"), key)
-        self.assertIs(routes[("GET", "/api/v1/budgets")][0].local, budgets.get_budgets)
-        self.assertIs(routes[("POST", "/api/v1/budgets/spend-caps/lift")][0].local, spend_caps.lift_spend_cap)
-        # period-preview stays a local computation
-        self.assertFalse(hasattr(routes[("GET", "/api/v1/governance/antigravity/period-preview")][0], "caps"))
-
-    def test_local_path_without_the_client(self):
-        fn = app_module.ROUTER.routes[("POST", "/api/v1/governance/antigravity/enforce")][0]
-        ctx = self.ctx(body={"dryRun": True}, caps=False)
-        with mock.patch.object(governance, "enforce", return_value={"local": True}) as local:
-            fn.local = local
-            self.assertEqual(caps_governance.dispatch(local, caps_governance.enforce)(ctx), {"local": True})
+            self.assertTrue(hasattr(fn, "caps") and not hasattr(fn, "local"), key)
+            with self.assertRaises(ApiError) as err:
+                fn(self.ctx(body={}, caps=False))
+            self.assertEqual((err.exception.code, err.exception.status), ("caps_api_not_configured", 503), key)
+            self.assertIn("CAPS_API_BASE_URL", err.exception.message)
+        self.assertIs(routes[("GET", "/api/v1/budgets")][0].caps, caps_budgets.get_budgets)
         self.assertEqual(self.state.calls, [])
+        # period-preview stays a computation (Caps policy defaults when configured)
+        self.assertIs(routes[("GET", "/api/v1/governance/antigravity/period-preview")][0],
+                      caps_governance.period_preview)
+
+    def test_access_action_needs_the_client(self):
+        ctx = self.ctx(body={"uid": uid_for(ALICE), "action": "block_all"}, caps=False)
+        with self.assertRaises(ApiError) as err:
+            users.access_action(ctx)
+        self.assertEqual(err.exception.status, 503)
 
     def test_scheduler_and_pubsub_entry_points_answer_410(self):
         sched = self.ctx(body={}, auth_mode="scheduler")
@@ -199,7 +200,7 @@ class DispatchTest(CapsWriteBase):
         with self.assertRaises(ApiError) as err:
             caps_governance.usage_event(self.ctx(body={"message": {}}, auth_mode="scheduler"))
         self.assertEqual(err.exception.status, 410)
-        route = app_module.ROUTER.routes[("POST", usage_events.PATH)][0]
+        route = app_module.ROUTER.routes[("POST", caps_governance.USAGE_EVENT_ROUTE)][0]
         with self.assertRaises(ApiError) as err:
             route(self.ctx(body={}, auth_mode="scheduler"))
         self.assertEqual(err.exception.status, 410)
@@ -704,13 +705,52 @@ class EnforcementAndAuditTest(CapsWriteBase):
             state["deny"] = {"attachments": ["cloudresourcemanager.googleapis.com/projects/demo-project"],
                              "policyId": "ai-control-plane-caps"}
         st.mutate_governance(record, "admin@example.com")
+        urls = []
+        ctx.rest = lambda method, url, **kw: urls.append(url) or {"name": "policies/x/denypolicies/ai-control-plane-caps"}
         out = caps_governance.enforcement_status(ctx)
         self.assertEqual(out["backend"], "iam_deny")
         self.assertIsNone(out["deny"])
         self.assertEqual(out["leftover"]["policyId"], "ai-control-plane-caps")
+        self.assertEqual(out["leftover"]["found"], ["cloudresourcemanager.googleapis.com/projects/demo-project"])
+        self.assertEqual(urls, ["https://iam.googleapis.com/v2/policies/cloudresourcemanager.googleapis.com%2Fprojects"
+                                "%2Fdemo-project/denypolicies/ai-control-plane-caps"])
         self.assertFalse(out["spendCaps"]["enabled"])      # follows governance.antigravity.spend_caps (off)
-        viewer = governance.enforcement_viewer_view(out)
+        viewer = caps_governance.enforcement_viewer_view(out)
         self.assertEqual(set(viewer["spendCaps"]), {"enabled", "accountConfigured", "error", "adminOnly"})
+
+    def _record_leftover(self, ctx):
+        def record(state):
+            state["deny"] = {"attachments": ["cloudresourcemanager.googleapis.com/projects/demo-project",
+                                             "cloudresourcemanager.googleapis.com/projects/other-project"],
+                             "policyId": "ai-control-plane-caps"}
+        ctx.app.settings.mutate_governance(record, "admin@example.com")
+
+    def test_leftover_deny_policy_not_found_everywhere_is_cleared(self):
+        from controlplane.gcp import GcpError
+        ctx = self.ctx()
+        self._record_leftover(ctx)
+
+        def missing(method, url, **kw):
+            raise GcpError("not_found", status=404)
+        ctx.rest = missing
+        out = caps_governance.enforcement_status(ctx)
+        self.assertIsNone(out["leftover"])
+        self.assertNotIn("partial_data", {w["code"] for w in ctx.warnings})
+        self.assertIsNone(governance.governance_state(ctx).get("deny"))   # the record is gone
+
+    def test_leftover_deny_policy_that_cannot_be_read_stays_unverified(self):
+        from controlplane.gcp import GcpError
+        ctx = self.ctx()
+        self._record_leftover(ctx)
+
+        def denied(method, url, **kw):
+            raise GcpError("denied", status=403)
+        ctx.rest = denied
+        out = caps_governance.enforcement_status(ctx)
+        self.assertEqual(out["leftover"]["found"], [])
+        self.assertEqual(len(out["leftover"]["unverified"]), 2)
+        self.assertIn("could not be checked", " ".join(w["message"] for w in ctx.warnings))
+        self.assertIsNotNone(governance.governance_state(ctx).get("deny"))   # kept until verified
 
     def test_audit_log_merges_both_trails(self):
         caps_governance.exception_save(self.ctx(body={"email": BOB, "type": "allow"}))

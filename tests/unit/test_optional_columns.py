@@ -138,7 +138,7 @@ class AssistTokenColumnTest(unittest.TestCase):
 class UsersTableTest(unittest.TestCase):
     def test_optional_columns_read_zero_not_unknown(self):
         ctx = Ctx({GE_ACTIVITY: activity_source(), ARMOR_OPS: armor_source()})
-        _ctes, parts, labels, _agy, available = users.long_ctes(ctx)
+        _ctes, parts, labels, available = users.long_ctes(ctx)
         self.assertTrue({"agentCalls", "armorBlocks"} <= available)
         joined = "\n".join(parts)
         self.assertNotIn("agent_id IS NOT NULL", joined)  # no column to count yet
@@ -147,7 +147,7 @@ class UsersTableTest(unittest.TestCase):
 
     def test_columns_are_counted_once_they_exist(self):
         ctx = Ctx({GE_ACTIVITY: activity_source(agent=True, token=True), ARMOR_OPS: armor_source()})
-        _ctes, parts, labels, _agy, available = users.long_ctes(ctx)
+        _ctes, parts, labels, available = users.long_ctes(ctx)
         self.assertTrue({"agentCalls", "armorBlocks"} <= available)
         joined = "\n".join(parts)
         self.assertIn("agent_id IS NOT NULL", joined)
@@ -156,7 +156,7 @@ class UsersTableTest(unittest.TestCase):
 
     def test_no_method_column_keeps_agent_calls_unknown(self):
         ctx = Ctx({GE_ACTIVITY: activity_source(method=False)})
-        available = users.long_ctes(ctx)[4]
+        available = users.long_ctes(ctx)[3]
         self.assertNotIn("agentCalls", available)
 
 

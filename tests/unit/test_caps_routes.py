@@ -1,5 +1,6 @@
-"""Read-path cutover to the Caps API (S2): each switched route returns the same keys and value types the pages read
-as its local path, using the offline fake Caps API. Also covers uid recomputation, field renames, surface ids,
+"""Read paths over the Caps API: each mixed route (Users, Overview, Models, Pricing) returns the same keys and value
+types with the Caps API as without it (then the Antigravity part is missing and a caps_api_not_configured warning is
+shown), using the offline fake Caps API. Also covers uid recomputation, field renames, surface ids,
 time-zone re-bucketing, costBasis, degraded mode and Caps call fan-out."""
 
 import datetime as dt
@@ -99,48 +100,14 @@ class CapsRouteBase(unittest.TestCase):
         return ctx
 
 
-def local_usage(email_filter=None, rng=None):
-    """The local governance.antigravity_usage answer for the seeded data (what the sink would give)."""
-    usage = governance.Usage("bigquery")
-    usage.ok = True
-    rows = [(ALICE, "gemini-3.8-flash", 3, 1200, 1000, 200, 400, "antigravity_cli", dt.date(2026, 11, 3)),
-            (ALICE, "claude-sonnet-5-5", 1, 600, 500, 100, 0, "antigravity_ide", dt.date(2026, 11, 4)),
-            (BOB, "gemini-3.8-flash", 5, 2500, 2000, 500, 0, "antigravity_cli", dt.date(2026, 11, 6))]
-    for email, model, req, tok, prompt, cand, cached, client, day in rows:
-        if email_filter and email != email_filter:
-            continue
-        rec = usage.user(email)
-        rec["requests"] += req
-        rec["tokens"] += tok
-        rec["last"] = dt.datetime(2026, 11, 6, tzinfo=dt.timezone.utc)
-        governance.Usage.add_model(rec, model, req, tok, prompt, cand, cached)
-        agg = usage.by_model.setdefault(model, {"requests": 0, "tokens": 0, "promptTokens": 0, "candidateTokens": 0,
-                                                "cachedTokens": 0})
-        agg["requests"] += req
-        agg["tokens"] += tok
-        agg["promptTokens"] += prompt
-        agg["candidateTokens"] += cand
-        agg["cachedTokens"] += cached
-        c = usage.by_client.setdefault(client, {"requests": 0, "tokens": 0})
-        c["requests"] += req
-        c["tokens"] += tok
-        usage.daily[(email, day)] = (req, tok)
-    return usage
-
-
-PRICING = governance.Pricing(currency="USD", models=(("gemini-3.8-flash", 0.3, 2.5), ("claude-sonnet-5-5", 3.0, 15.0)),
-                             source="manual")
 AP_ROWS = [{"email": ALICE, "model": "gemini-3.8-pro", "requests": 2, "lastUsed": "2026-11-05T09:00:00Z"}]
 
 
 def local_patches():
-    return [mock.patch.object(governance, "antigravity_usage",
-                              side_effect=lambda ctx, start, end, email=None, rng=None, fresh=False:
-                              local_usage(email, rng)),
-            mock.patch.object(users, "_agent_platform_models",
+    """Without the Caps API: Gemini Platform model calls from the audit logs (AP_ROWS), no Antigravity usage."""
+    return [mock.patch.object(users, "_agent_platform_models",
                               side_effect=lambda ctx, rng, email=None: [r for r in AP_ROWS
                                                                         if email in (None, r["email"])]),
-            mock.patch.object(users, "_user_pricing", return_value=PRICING),
             mock.patch.object(users, "iam_context", return_value=(None, None))]
 
 
@@ -164,10 +131,8 @@ def run_local(fn, ctx):
 
 
 def run_caps(fn, ctx):
-    # The local Antigravity reader must not be used on the Caps path.
-    with _Patched([mock.patch.object(governance, "antigravity_usage", side_effect=AssertionError("local read")),
-                   mock.patch.object(users, "_agent_platform_models", side_effect=AssertionError("local read")),
-                   mock.patch.object(users, "_user_pricing", side_effect=AssertionError("local read")),
+    # The audit-log reader of Gemini Platform calls must not be used on the Caps path.
+    with _Patched([mock.patch.object(users, "_agent_platform_models", side_effect=AssertionError("local read")),
                    mock.patch.object(users, "iam_context", return_value=(None, None))]):
         return fn(ctx)
 
@@ -177,12 +142,14 @@ def run_caps(fn, ctx):
 # ---------------------------------------------------------------------------------------------------------------
 
 class UsersListTest(CapsRouteBase):
-    def test_not_configured_keeps_the_local_path(self):
+    def test_not_configured_warns_and_has_no_antigravity_usage(self):
         ctx = self.ctx(caps=False)
         out = run_local(users.list_users, ctx)
         self.assertEqual(self.state.calls, [])
-        self.assertNotIn("costBasis", out["users"][0])
-        self.assertEqual({u["email"] for u in out["users"]}, {ALICE, BOB})
+        self.assertIn(("caps_api", "caps_api_not_configured"), {(w["source"], w["code"]) for w in ctx.warnings})
+        # No other source in this test workspace: the list is unknown (null), never Antigravity rows from elsewhere.
+        self.assertIsNone(out["users"])
+        self.assertIsNone(out["kpis"]["antigravityUsers"])
 
     def test_shape_matches_the_local_path(self):
         local = run_local(users.list_users, self.ctx(caps=False))
@@ -246,11 +213,14 @@ class UsersListTest(CapsRouteBase):
         self.assertIn("caps_api_stale", {w["code"] for w in ctx.warnings})
         self.assertEqual(next(u for u in out["users"] if u["email"] == ALICE)["antigravityTokens"], 1800)
 
-    def test_timezone_mismatch_is_reported(self):
+    def test_timezone_mismatch_is_reported_once_by_the_health_status_not_on_the_page(self):
+        from controlplane.services import caps_governance
         self.state.timezone = "America/New_York"
         ctx = self.ctx()
         run_caps(users.list_users, ctx)
-        self.assertIn("caps_api_timezone", {w["code"] for w in ctx.warnings})
+        self.assertNotIn("caps_api_timezone", {w["code"] for w in ctx.warnings})
+        status = caps_governance.caps_api_status(ctx, probe=False)
+        self.assertEqual((status["timezone"], status["timezoneMismatch"]), ("America/New_York", True))
 
     def test_antigravity_module_off_drops_antigravity_rows(self):
         out = run_caps(users.list_users, self.ctx(antigravity=False))
@@ -270,12 +240,21 @@ class UserDetailTest(CapsRouteBase):
             p["part"] = part
         return p
 
-    def test_shape_matches_the_local_path_for_each_part(self):
+    def test_every_part_has_the_page_keys(self):
+        keys = {"user", "metrics", "activity", "antigravity", "models", "modelTotals", "agents", "files",
+                "armorEvents", "iam"}
         for part in (None, "core", "activity"):
-            local = run_local(users.detail, self.ctx(caps=False, params=self.params(part)))
             caps = run_caps(users.detail, self.ctx(params=self.params(part)))
-            assert_same_shape(self, local, caps)
-            self.assertEqual(sorted(local), sorted(caps), part)
+            self.assertEqual(set(caps) - {"part"}, keys, part)
+
+    def test_not_configured_shows_gemini_platform_calls_only(self):
+        ctx = self.ctx(caps=False, params=self.params("core"))
+        out = run_local(users.detail, ctx)
+        self.assertIn("caps_api_not_configured", {w["code"] for w in ctx.warnings})
+        self.assertEqual({m["surface"] for m in out["models"]}, {"agent_platform"})
+        self.assertIsNone(out["antigravity"]["byModel"])
+        self.assertIsNone(out["metrics"]["antigravityTokens"])
+        self.assertEqual(self.state.calls, [])
 
     def test_core_values_from_caps(self):
         out = run_caps(users.detail, self.ctx(params=self.params("core")))
@@ -359,26 +338,11 @@ class _Src:
     label = "bigquery:ge_analytics.businessaicode_googleapis_com_inference_response"
 
 
-def agy_rows(ctx, rng):
-    return ([{"bucket": dt.date(2026, 11, 3), "model": "gemini-3.8-flash", "tokens": 1200, "prompt_tokens": 1000,
-              "candidate_tokens": 200},
-             {"bucket": dt.date(2026, 11, 4), "model": "claude-sonnet-5-5", "tokens": 600, "prompt_tokens": 500,
-              "candidate_tokens": 100},
-             {"bucket": dt.date(2026, 11, 6), "model": "gemini-3.8-flash", "tokens": 2500, "prompt_tokens": 2000,
-              "candidate_tokens": 500}], _Src())
-
-
 def model_patches(local):
     patches = [mock.patch("controlplane.services.monitoring.token_counts", return_value=MON_COUNTS),
                mock.patch("controlplane.services.monitoring.invocation_counts", return_value=MON_INV),
                mock.patch.object(governance, "audit_entries", return_value=[])]
-    if local:
-        patches.append(mock.patch.object(models, "antigravity_rows", side_effect=agy_rows))
-        patches.append(mock.patch.object(governance, "antigravity_usage",
-                                         side_effect=lambda ctx, start, end, **kw: local_usage()))
-    else:
-        patches.append(mock.patch.object(models, "antigravity_rows", side_effect=AssertionError("local read")))
-        patches.append(mock.patch.object(governance, "antigravity_usage", side_effect=AssertionError("local read")))
+    del local   # the Antigravity part has no local reader any more (the Caps API only)
     return patches
 
 

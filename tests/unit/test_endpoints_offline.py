@@ -109,19 +109,25 @@ ENDPOINTS = [
     "/api/v1/models/catalog", "/api/v1/agent-platform/gateway", "/api/v1/agent-platform/gateways",
     "/api/v1/agent-platform/gateways/traffic", "/api/v1/agent-platform/registry",
     "/api/v1/agent-platform/deployments", "/api/v1/model-armor/summary",
-    "/api/v1/model-armor/events?verdict=all&filter=sdp", "/api/v1/users", "/api/v1/governance/antigravity/status",
-    "/api/v1/governance/antigravity/status?period=weekly&window=rolling", "/api/v1/governance/audit-log",
+    "/api/v1/model-armor/events?verdict=all&filter=sdp", "/api/v1/users",
     "/api/v1/finops/summary", "/api/v1/finops/summary?project=demo-project", "/api/v1/telemetry/discover",
     "/api/v1/telemetry/connectors", "/api/v1/telemetry/connectors/data?id=conn_0000abcd",
     "/api/v1/telemetry/connectors/data?id=conn_0000beef", "/api/v1/health",
-    "/api/v1/scope/projects", "/api/v1/org/tree", "/api/v1/chargeback/summary",
-    "/api/v1/chargeback/summary?month=2026-10", "/api/v1/chargeback/report?level=user",
-    "/api/v1/chargeback/report?level=unit&month=2026-10", "/api/v1/chargeback/report?level=project",
-    "/api/v1/budgets", "/api/v1/budgets/spend-caps", "/api/v1/governance/antigravity/enforcement",
+    "/api/v1/scope/projects", "/api/v1/org/tree",
     "/api/v1/governance/antigravity/period-preview",
     "/api/v1/governance/antigravity/period-preview?period=monthly&day=31",
     "/api/v1/governance/antigravity/period-preview?period=custom&cycleDays=14&cycleStart=2026-10-01",
     "/api/v1/scope/candidates?kind=project&query=sales", "/api/v1/scope/candidates?kind=organization",
+]
+
+# Screens that need the Caps API (503 caps_api_not_configured in this workspace without one).
+CAPS_ENDPOINTS = [
+    "/api/v1/governance/antigravity/status", "/api/v1/governance/antigravity/status?period=weekly&window=rolling",
+    "/api/v1/governance/audit-log", "/api/v1/governance/antigravity/enforcement",
+    "/api/v1/governance/antigravity/billing-report", "/api/v1/budgets", "/api/v1/budgets/spend-caps",
+    # live chargeback months read the Caps API ledger (closed months are served from their snapshot)
+    "/api/v1/chargeback/summary", "/api/v1/chargeback/summary?month=2026-10", "/api/v1/chargeback/report?level=user",
+    "/api/v1/chargeback/report?level=unit&month=2026-10", "/api/v1/chargeback/report?level=project",
 ]
 
 
@@ -242,6 +248,12 @@ class OfflineEndpointsTest(unittest.TestCase):
 
     def run_all(self):
         results = {}
+        for path in CAPS_ENDPOINTS:
+            # This workspace has no Caps API: the caps screens answer 503 with a remediation message.
+            status, payload = self.get(path)
+            self.assertEqual(status, 503, "%s -> %s" % (path, payload))
+            self.assertEqual(payload["error"]["code"], "caps_api_not_configured", path)
+            self.assertIn("CAPS_API_BASE_URL", payload["error"]["message"])
         for path in ENDPOINTS:
             status, payload = self.get(path)
             self.assertEqual(status, 200, "%s -> %s" % (path, payload))
@@ -293,6 +305,17 @@ class OfflineEndpointsTest(unittest.TestCase):
         """The drawer asks for the core and the activity part at once, with the address of the opened row."""
         email = "alice@example.com"
         uid = uid_for(email)
+        if self.mode == "empty":
+            # Without the Caps API and without log rows nobody has a trace: "not found", also for a single part (a
+            # part sees only some traces and relies on the uid lookup alongside, so it cannot probe an address).
+            for who in (email, "nobody@example.com"):
+                status, _ = self.get("/api/v1/users/detail?uid=%s&email=%s" % (uid_for(who), who))
+                self.assertEqual(status, 404, who)
+                for part in ("core", "activity"):
+                    status, payload = self.get("/api/v1/users/detail?uid=%s&email=%s&part=%s"
+                                               % (uid_for(who), who, part))
+                    self.assertEqual(status, 404, (who, part, payload))
+            return
         parts = {}
         for part in ("core", "activity"):
             status, payload = self.get("/api/v1/users/detail?uid=%s&email=%s&part=%s" % (uid, email, part))
@@ -312,16 +335,6 @@ class OfflineEndpointsTest(unittest.TestCase):
         status, payload = self.get("/api/v1/users/detail?uid=%s&email=bob@example.com&part=core" % uid)
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["data"]["user"]["email"], email)
-        if self.mode == "empty":
-            # An address without any trace is "not found", also for a single part: a part sees only some traces, so it
-            # relies on the uid lookup that runs alongside, and cannot be used to probe an arbitrary address.
-            nobody = "nobody@example.com"
-            status, _ = self.get("/api/v1/users/detail?uid=%s&email=%s" % (uid_for(nobody), nobody))
-            self.assertEqual(status, 404)
-            for part in ("core", "activity"):
-                status, payload = self.get("/api/v1/users/detail?uid=%s&email=%s&part=%s"
-                                           % (uid_for(nobody), nobody, part))
-                self.assertEqual(status, 404, (part, payload))
 
 
 class OfflineEndpointsWithRowsTest(OfflineEndpointsTest):

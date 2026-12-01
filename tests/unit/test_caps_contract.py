@@ -151,6 +151,7 @@ class CapsWriteContractTest(unittest.TestCase):
             caps_governance.enforce(ctx(body={"dryRun": True}))
             caps_governance.enforcement_status(ctx())
             caps_governance.audit_log(ctx(params={"limit": "5"}))
+            caps_governance.caps_api_status(ctx())   # the health probe (GET /v1/health)
             system.settings_post(ctx(body={"section": "governance", "values": {"token_cap": 1200, "period": "weekly"}}))
             users.access_action(ctx(body={"email": tw.ALICE, "action": "block_all"}))
             bctx = ctx(body={"nodes": [{"scope": "project", "project": "demo-project", "monthlyPaidUsd": 5,

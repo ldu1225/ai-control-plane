@@ -28,6 +28,7 @@ def make_app(**sections):
     return app
 
 
+
 class ScheduleTest(unittest.TestCase):
     def test_midnight_in_the_workspace_timezone_by_default(self):
         settings = support.make_settings(workspace={"timezone": "Asia/Seoul"})

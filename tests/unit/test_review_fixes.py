@@ -19,6 +19,7 @@ import support  # noqa: F401  (puts src/ on sys.path)
 from controlplane import app as app_module
 from controlplane.httpkit import ApiError
 from controlplane.security import Identity, uid_for
+from controlplane.services import caps_governance
 from controlplane.services import governance as gov
 from controlplane.services import users
 
@@ -39,7 +40,7 @@ ACCOUNT = "000000-111111-222222"
 BUDGET = "billingAccounts/%s/budgets/b-0001" % ACCOUNT
 ENFORCEMENT_PATH = "/api/v1/governance/antigravity/enforcement"
 DETAIL_PATH = "/api/v1/users/detail"
-# Shaped like governance.enforcement_status with spend caps on (spend_caps.get_spend_caps).
+# Shaped like caps_governance.enforcement_status with spend caps on.
 ENFORCEMENT = {"backend": "iam_deny", "spendCaps": {
     "enabled": True, "accountConfigured": True, "error": None, "currency": "USD",
     "desired": {"finance-secret": 25.0},
@@ -52,14 +53,14 @@ DETAIL = {"user": {"uid": uid_for("alice@example.com"), "email": "alice@example.
 class ViewerViewTest(unittest.TestCase):
     def test_enforcement_status_keeps_only_whether_spend_caps_are_on(self):
         original = copy.deepcopy(ENFORCEMENT)
-        out = gov.enforcement_viewer_view(ENFORCEMENT)
+        out = caps_governance.enforcement_viewer_view(ENFORCEMENT)
         self.assertEqual(out["spendCaps"], {"enabled": True, "accountConfigured": True, "error": None,
                                             "adminOnly": True})
         self.assertEqual(out["backend"], "iam_deny")
         for hidden in (ACCOUNT, "finance-secret"):   # dict keys are project ids, which guest redaction never scrubs
             self.assertNotIn(hidden, json.dumps(out))
         self.assertEqual(ENFORCEMENT, original)   # the cached response is shared by every role: never changed
-        self.assertEqual(gov.enforcement_viewer_view({"backend": "notify_only", "spendCaps": None}),
+        self.assertEqual(caps_governance.enforcement_viewer_view({"backend": "notify_only", "spendCaps": None}),
                          {"backend": "notify_only", "spendCaps": None})
 
     def test_user_details_lose_the_access_actions(self):
@@ -171,34 +172,11 @@ class ReportMonthTest(unittest.TestCase):
         self.assertEqual(self.month(" 2026-10 ")[0], dt.datetime(2026, 10, 1, tzinfo=dt.timezone.utc))
 
     def test_other_number_parameters_take_ascii_digits_only(self):
-        # The same int() failure: the period preview and the status caps are read from the query string.
+        # The same int() failure: the period preview parameters are read from the query string.
         for bad in ("\u00b2", "1\u00b9", "\u0661\u0662"):
             with self.assertRaises(ApiError, msg=repr(bad)):
                 gov._preview_int({"day": bad}, "day", 1, 1, 31)  # pylint: disable=protected-access
-            with self.assertRaises(ApiError, msg=repr(bad)):
-                gov.policy_params(support.FakeCtx(), {"tokenCap": bad})
         self.assertEqual(gov._preview_int({"day": "12"}, "day", 1, 1, 31), 12)  # pylint: disable=protected-access
-        self.assertEqual(gov.policy_params(support.FakeCtx(), {"tokenCap": "500"})[2], 500)
-
-
-class WebhookTextTest(unittest.TestCase):
-    def test_markup_in_names_stays_plain_text(self):
-        # Unit paths come from the HR CSV: <!channel>, <users/all> or a <url|label> link must not reach the chat as
-        # markup (Slack and Google Chat read <...> as mentions and links).
-        self.assertEqual(gov.webhook_text("Unit <!channel> & <https://evil.example|Sales> reached 100%."),
-                         "Unit \u2039!channel\u203a & \u2039https://evil.example|Sales\u203a reached 100%.")
-        self.assertEqual(gov.webhook_text("AI Control Plane budgets: Unit Sales/Korea reached 50%."),
-                         "AI Control Plane budgets: Unit Sales/Korea reached 50%.")
-        # Google Chat shows entities as written, so & stays plain ("R&D", not "R&amp;D").
-        self.assertEqual(gov.webhook_text("Unit R&D reached 80%."), "Unit R&D reached 80%.")
-
-    def test_send_webhook_posts_the_neutralised_text(self):
-        ctx = support.FakeCtx()
-        ctx.settings["governance"]["antigravity"]["webhook_url"] = "https://chat.googleapis.com/v1/spaces/AAAA/messages"
-        with mock.patch("requests.post", return_value=mock.Mock(status_code=200)) as post:
-            self.assertTrue(gov.send_webhook(ctx, "Unit <users/all> reached 100%."))
-        self.assertEqual(post.call_args.kwargs["json"], {"text": "Unit \u2039users/all\u203a reached 100%."})
-        self.assertIs(post.call_args.kwargs["allow_redirects"], False)
 
 
 class DiscoveryHealthCheckTest(unittest.TestCase):
@@ -220,6 +198,7 @@ class DiscoveryHealthCheckTest(unittest.TestCase):
         ctx.rest = fake_rest
         ctx.max_bytes = 10**9
         ctx.app = mock.Mock()
+        ctx.app.caps_client = None   # the Caps API check answers "not configured" without a network call
         ctx.app.ai.client.return_value = mock.Mock()
         ctx.app.ai.client.return_value.models.get.return_value = mock.Mock()
         ctx.registry = mock.Mock()

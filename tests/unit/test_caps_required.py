@@ -1,0 +1,215 @@
+"""The Caps API is required (S6): 503 caps_api_not_configured, the Caps API health status, Caps access states on the
+Users pages (persons and service accounts), Caps policy windows, the local maintenance monitor opt-in and the fresh
+monotonic clock."""
+
+import copy
+import datetime as dt
+import time
+import unittest
+from unittest import mock
+
+import support
+from fake_caps_api import API_KEY, FakeCapsState, fact, start_fake_caps
+
+from controlplane.caps_client import CapsClient
+from controlplane.httpkit import ApiError
+from controlplane.security import Identity, uid_for
+from controlplane.services import caps_chargeback, caps_governance, maintenance, system, users
+
+ALICE = "alice@example.com"
+ROBOT = "robot@demo-project.iam.gserviceaccount.com"
+
+
+class CapsBase(unittest.TestCase):
+    def setUp(self):
+        self.server, self.state, self.base = start_fake_caps(FakeCapsState())
+        self.client = CapsClient(self.base, API_KEY, environ={}, sleep=lambda s: None)
+        self.state.window = ("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")
+        self.state.atoms.append(fact(ALICE, "antigravity", "gemini-3.8-flash", "2026-11-03T05:00:00Z", requests=3,
+                                     input_tokens=1000, output_tokens=200))
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def ctx(self, caps=True, params=None, body=None, tz="Asia/Seoul"):
+        settings = support.make_settings()
+        settings["workspace"]["timezone"] = tz
+        settings["governance"]["antigravity"]["reset_timezone"] = tz   # the control plane's own saved value
+        ctx = support.FakeCtx(settings=settings, params=params or {}, body=body or {})
+        ctx.identity = Identity("admin@example.com", "admin", "iap", "iap:admin@example.com")
+        if caps:
+            ctx.app.caps_client = self.client
+        return ctx
+
+
+class HealthStatusTest(CapsBase):
+    def test_not_configured(self):
+        status = caps_governance.caps_api_status(self.ctx(caps=False))
+        self.assertEqual((status["configured"], status["reachable"], status["error"]),
+                         (False, None, "caps_api_not_configured"))
+
+    def test_reachable_with_version_and_probe_cache(self):
+        ctx = self.ctx()
+        self.assertEqual(caps_governance.caps_api_status(ctx, probe=False)["reachable"], None)   # never probed
+        status = caps_governance.caps_api_status(ctx)
+        self.assertEqual((status["configured"], status["reachable"], status["version"]), (True, True, "1.4.9"))
+        caps_governance.caps_api_status(ctx)
+        self.assertEqual(self.state.count("GET", "/v1/health"), 1)        # cached for HEALTH_TTL
+        self.assertTrue(caps_governance.caps_api_status(ctx, probe=False)["reachable"])   # bootstrap: no call
+        self.assertEqual(self.state.count("GET", "/v1/health"), 1)
+
+    def test_unreachable(self):
+        self.state.fail(503, times=10, path_prefix="/v1/health")
+        status = caps_governance.caps_api_status(self.ctx())
+        self.assertFalse(status["reachable"])
+        self.assertTrue(status["error"])
+
+    def test_health_check_row_and_capsapi_object(self):
+        ctx = self.ctx()
+        system_status = system._caps_status(ctx)   # pylint: disable=protected-access
+        self.assertEqual(set(system_status), {"configured", "reachable", "version", "timezone", "timezoneMismatch"})
+        self.assertTrue(system_status["reachable"])
+
+    def test_not_configured_message_has_a_remediation(self):
+        err = caps_governance.not_configured_error()
+        self.assertEqual((err.code, err.status), ("caps_api_not_configured", 503))
+        self.assertIn("CAPS_API_BASE_URL", err.message)
+        self.assertIn("Install the Caps API first", err.message)
+
+
+class AccessStateTest(CapsBase):
+    """F1/F2: access states come from the Caps API rows, never from the project allow policy."""
+
+    def internal(self):
+        payload, internal = caps_governance.default_status(self.ctx())
+        return payload, internal
+
+    def test_person_without_a_caps_row_is_allowed_and_suspended_rows_are_capped(self):
+        self.state.suspensions["carol@example.com"] = {"until": "2026-12-01T00:00:00Z"}
+        payload, internal = self.internal()
+        self.assertTrue(internal["readable"])
+        out = users.iam_for("dave@example.com", payload, internal, ctx=self.ctx(), blocked_map={})
+        self.assertEqual((out["state"], out["reason"]), ("ENFORCEABLE_ALLOWED", None))
+        carol = users.iam_for("carol@example.com", payload, internal, ctx=self.ctx(), blocked_map={})
+        self.assertEqual(carol["state"], "CAPPED_BY_TOOL")
+        self.assertEqual(carol["restoreAt"], "2026-12-01T00:00:00Z")
+
+    def test_people_with_usage_but_no_cap_row_are_in_the_status_population(self):
+        self.state.policy["metered_surfaces"] = ["gemini_platform"]    # the fake then lists no cap row for alice
+        payload, _ = self.internal()
+        alice = next(u for u in payload["users"] if u["email"] == ALICE)
+        self.assertEqual(alice["state"], "ENFORCEABLE_ALLOWED")
+        self.assertEqual(alice["requests"], 3)
+        self.assertEqual(payload["population"]["total"], 1)
+
+    def test_service_account_is_shown_read_only(self):
+        self.state.suspensions[ROBOT] = {"until": "2027-01-01T00:00:00Z"}
+        payload, internal = self.internal()
+        self.assertNotIn(ROBOT, {u["email"] for u in payload["users"]})   # never acted on from the status
+        out = users.iam_for(ROBOT, payload, internal, ctx=self.ctx(), blocked_map={})
+        self.assertEqual(out["state"], "CAPPED_BY_TOOL")
+        self.assertTrue(out["serviceAccount"])
+        iam, _, _, _ = users._detail_iam(self.ctx(), ROBOT, (True, (payload, internal)))  # pylint: disable=protected-access
+        self.assertEqual(iam["actions"], {"allow": False, "disallow": False, "blockAll": False, "unblockAll": False})
+        self.assertIn("read-only", iam["note"])
+        self.assertIsNone(iam["remediation"])
+
+    def test_caps_unreadable_is_unknown_without_the_iam_remediation(self):
+        out = users.caps_access_state(ALICE, {"readable": False})
+        self.assertEqual((out["state"], out["reason"]), ("UNKNOWN", "CAPS_API_UNAVAILABLE"))
+        self.assertNotIn("POLICY_UNREADABLE", str(out))
+
+
+class CapsPolicyWindowTest(CapsBase):
+    """F4: the period preview and the billing-report month follow the Caps policy (reset time zone UTC here),
+    not the workspace time zone (Asia/Seoul)."""
+
+    def test_period_preview_defaults_come_from_the_caps_policy(self):
+        out = caps_governance.period_preview(self.ctx())
+        self.assertEqual(out["timezone"], "UTC")
+        local = caps_governance.period_preview(self.ctx(caps=False))
+        self.assertEqual(local["timezone"], "Asia/Seoul")
+        sent = caps_governance.period_preview(self.ctx(params={"tz": "Europe/Paris"}))
+        self.assertEqual(sent["timezone"], "Europe/Paris")             # the page's unsaved value still wins
+
+    def test_billing_report_month_uses_the_caps_reset_time_zone(self):
+        ctx = self.ctx(params={"month": "2026-11"})
+        seen = {}
+
+        def fake_report(c, month, project=None):
+            seen["month"] = month
+            return {"currency": "USD", "month": month, "complete": True, "users": [],
+                    "totals": {"requests": 0, "tokens": 0, "promptTokens": 0, "cachedTokens": 0, "outputTokens": 0,
+                               "cost": 0.0, "chargeable": 0.0}}
+        with mock.patch.object(caps_chargeback, "billing_report", side_effect=fake_report):
+            out = caps_chargeback.governance_billing_report(ctx)
+        self.assertEqual(seen["month"], "2026-11")
+        self.assertEqual(out["timezone"], "UTC")
+
+    def test_policy_settings_leave_the_request_settings_unchanged(self):
+        ctx = self.ctx()
+        before = copy.deepcopy(ctx.settings)
+        merged = caps_governance.policy_settings(ctx)
+        self.assertEqual(merged["governance"]["antigravity"]["reset_timezone"], "UTC")
+        self.assertEqual(ctx.settings, before)
+
+
+class NotConfiguredMixedPagesTest(CapsBase):
+    def test_access_action_and_chargeback_need_the_caps_api(self):
+        with self.assertRaises(ApiError) as err:
+            users.access_action(self.ctx(caps=False, body={"uid": uid_for(ALICE), "action": "block_all"}))
+        self.assertEqual(err.exception.code, "caps_api_not_configured")
+        from controlplane.services import chargeback
+        with self.assertRaises(ApiError) as err:
+            chargeback._billing_report(self.ctx(caps=False), "2026-11")   # pylint: disable=protected-access
+        self.assertEqual(err.exception.status, 503)
+
+
+class LocalMonitorTest(unittest.TestCase):
+    """F6: a local run starts the in-process maintenance monitor only with MAINTENANCE_MONITOR=1."""
+
+    def app(self, mode):
+        settings = support.make_settings()
+        settings["security"]["auth_mode"] = mode
+        mgr = mock.Mock()
+        mgr.snapshot.return_value = (settings, 1)
+        return mock.Mock(settings=mgr)
+
+    def test_local_needs_the_opt_in(self):
+        app = self.app("local")
+        self.assertFalse(maintenance.local_monitor_allowed(app, {}))
+        self.assertTrue(maintenance.local_monitor_allowed(app, {"MAINTENANCE_MONITOR": "1"}))
+        monitor = maintenance.MaintenanceMonitor(app, environ={})
+        self.assertFalse(monitor.start())
+        self.assertIsNone(monitor._thread)   # pylint: disable=protected-access
+
+    def test_shared_modes_are_unchanged(self):
+        self.assertTrue(maintenance.local_monitor_allowed(self.app("iap"), {}))
+        self.assertTrue(maintenance.local_monitor_allowed(self.app("google"), {"K_SERVICE": ""}))
+
+
+class FreshClockTest(unittest.TestCase):
+    """A just-started sandbox has time.monotonic() near 0: "never happened" must not read as "just happened"."""
+
+    def test_caps_client_has_no_write_until_one_happens(self):
+        client = CapsClient("https://caps.example.com", API_KEY, environ={}, clock=lambda: 0.5)
+        self.assertFalse(client.written_within(60))
+
+    def test_adc_failure_memory_starts_empty(self):
+        from controlplane.gcp import Gcp
+        gcp = Gcp(max_workers=1)
+        try:
+            self.assertIsNone(gcp._base_error_at)   # pylint: disable=protected-access
+        finally:
+            gcp.pool.shutdown(wait=False)
+            gcp.subpool.shutdown(wait=False)
+            gcp.orchestrator.shutdown(wait=False)
+
+    def test_monotonic_is_usable(self):
+        self.assertGreaterEqual(time.monotonic(), 0.0)
+        self.assertIsInstance(dt.datetime.now(dt.timezone.utc), dt.datetime)
+
+
+if __name__ == "__main__":
+    unittest.main()
