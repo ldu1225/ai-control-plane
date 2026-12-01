@@ -113,7 +113,7 @@ class Gcp:
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._base = None
-        self._base_error_at = 0.0
+        self._base_error_at = None   # monotonic time of the last ADC failure; None = never failed
         self._scoped = {}
         self._bq = {}
         self._local = threading.local()
@@ -128,7 +128,7 @@ class Gcp:
     def credentials(self, quota_project):
         with self._lock:
             if self._base is None:
-                if self._base_error_at and time.monotonic() - self._base_error_at < 30:
+                if self._base_error_at is not None and time.monotonic() - self._base_error_at < 30:
                     raise GcpError("credentials", message="Application Default Credentials unavailable")
                 try:
                     import google.auth

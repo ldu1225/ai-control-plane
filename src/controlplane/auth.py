@@ -229,7 +229,7 @@ class GoogleSignIn:
             if version in self._secret_values:
                 return self._secret_values[version]
             failed = self._secret_failures.get(version)
-            if failed and time.monotonic() - failed < self.SECRET_RETRY_SECONDS:
+            if failed is not None and time.monotonic() - failed < self.SECRET_RETRY_SECONDS:
                 return None
         value = None
         if self.secret_reader is not None:
