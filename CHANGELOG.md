@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
+
+## 2.3.0 — 2026-12-01
+
+AI Control Plane now always uses the Caps API ([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api)) for per-user usage, caps, blocks and enforcement. Install the Caps API first, then this release. See README section 8 and the upgrade recipe in README section 14.3.
+
+### Changed
+
+- Per-user usage, caps, blocks, review and exception rules, enforcement, model catalog usage and the price list come from the Caps API. AI Control Plane is a backend-for-frontend (BFF) over the public Caps API and calls it with a scoped API key (`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`; never `admin`). The browser never talks to the Caps API.
+- There is one enforcement engine: the Caps API. Its enforcer job holds IAM Deny Admin, and its scheduler and Pub/Sub usage-event pipeline enforce. **Run enforcement now** sends `POST /v1/caps/enforce` with `dryRun: false`.
+- Users pages: the access state of everyone comes from the Caps API rows (`active` or `over_cap` → allowed, `suspended` or a time-limited manual block → capped, `block` → blocked, no row → allowed). When the Caps API cannot be read, the state is `UNKNOWN` with reason `CAPS_API_UNAVAILABLE`. Service accounts capped by the Caps API are shown read-only with a note. **Block all AI access** and **Restore AI access** act through Caps API blocks.
+- The period preview and the month of the Antigravity billing report follow the Caps policy period and reset time zone.
+- Credit budgets (D1), the review queue (D3) and organization unit budgets (D4) stay as BFF logic in AI Control Plane and act through Caps API block and unblock. Project budgets are synced to Caps project caps.
+- Cost basis: per-person cost from the Caps API is a list-price estimate (or a contract price set in the Caps API) and is labeled as such. Invoiced cost with credits and discounts stays on the Cost & FinOps page.
+- Local runs: `AUTH_MODE=local` no longer starts the in-process maintenance monitor unless `MAINTENANCE_MONITOR=1`, so a local run does not touch a live settings bucket.
+- Unchanged: billing-export FinOps (invoiced cost with credits and discounts, services, SKUs, spikes), Gemini Enterprise, Gemini Notebook, Model Armor, Gemini Platform agents and Agent Gateway, telemetry routing, AI Analyst, IAP, OAuth and password access, and the maintenance scheduler (`SERVICE_NAME-maintenance`).
+
+### Added
+
+- `CAPS_API_BASE_URL` (flag `--caps-api-url`), required. Without it and the API key, the caps screens (Antigravity Controls status, rules, review, Run enforcement now, enforcement card and audit log; budgets; project caps; live chargeback months; access actions on the Users pages) answer HTTP 503 `caps_api_not_configured` with a remediation message. Overview, Users and Models keep working and show a `caps_api_not_configured` warning for the Antigravity part.
+- `CAPS_API_PROJECT` (flag `--caps-api-project`), optional: the deployment issues the key with the Caps API bootstrap key (`POST /v1/admin/api-keys` with the scopes above) into the Secret Manager secret `SERVICE_NAME-caps-api-key`, which is reused on re-runs; `ROTATE_CAPS_API_KEY=1` issues a new one. The secret is mounted as `CAPS_API_KEY`.
+- Deployment preflight: `GET /v1/health` and a key check with `GET /v1/caps/policy`.
+- `GET /api/v1/health` has a Caps API check and a `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`); `GET /api/v1/bootstrap` returns the same object from the last check. The Caps API counts days in its own workspace time zone; a mismatch is reported once on the health page instead of on every page.
+- Terraform variables `caps_api_base_url` and `caps_api_key_secret`, and `removed {}` blocks for the deleted resources.
+- CI runs the unit suite a second time with a fresh monotonic clock (`tests/freshclock`).
+- Upgrade tools: `scripts/acp_freeze_enforcement.sh` (freeze, then `--delete`) and `scripts/migrate_acp_to_caps.py` (dry run by default, `--apply`, `--apply-policy`).
+
+### Removed
+
+- The local enforcement engine: the allow-policy marker swap (`iam_allow_swap`), the IAM deny policy writer, the enforcement Cloud Run job, the enforcement scheduler, real-time Pub/Sub usage events, the Cloud Billing spend-cap engine and the caps drill (`scripts/caps_drill.py`). The old entry points answer `410 Gone`.
+- Resources the deployment no longer creates: the service account `SERVICE_NAME-enforcer` and its grants; the Cloud Run job `SERVICE_NAME-enforcer` and its job IAM; the Cloud Scheduler job `SERVICE_NAME-enforcer` (and the older `SERVICE_NAME-enforce`); the scheduler service account `SERVICE_NAME-scheduler` when it was used only for enforcement; the Pub/Sub topic `SERVICE_NAME-agy-usage`, the subscription `SERVICE_NAME-agy-usage-push`, the log sinks `SERVICE_NAME-agy-usage` (hub and linked projects) with their `roles/pubsub.publisher` grants and the Pub/Sub agent's token creator grant; the organization roles `roles/iam.denyAdmin` (enforcer) and `roles/iam.denyReviewer` (runtime); the marker custom roles.
+- Flags `--enforcement-backend`, `--deny-attachment`, `--enforcement-schedule`, `--no-enforcement-schedule`, `--realtime-enforcement`, `--no-realtime-enforcement`, `--enforcement-job-region` and `--grant-org-roles` are accepted with a warning and ignored.
+
+### Security
+
+- The runtime service account holds no IAM Deny role and no `roles/iam.roleAdmin`. `roles/resourcemanager.projectIamAdmin` stays for one more release only, to release leftover marker roles of the retired allow-policy swap and to give back roles removed by the old "block all AI access"; it will be removed in a later release.
+- The Caps API key lives only in Secret Manager (`SERVICE_NAME-caps-api-key`), readable only by the runtime service account, and is read only from the `CAPS_API_KEY` environment variable. It is never printed, logged or stored in settings.
+
+### Upgrade notes
+
+- Existing deployments are not changed automatically. The deployment prints a notice that points to `scripts/acp_freeze_enforcement.sh --delete`.
+- Order: install the Caps API; freeze ACP enforcement with `scripts/acp_freeze_enforcement.sh --apply`; migrate with `scripts/migrate_acp_to_caps.py --apply`; deploy this release with `--caps-api-url` (and `--caps-api-project`); run `scripts/acp_freeze_enforcement.sh --apply --delete`; then remove the IAM bindings listed in README section 14.3.
+
+## 2.2.1 — 2026-11-26
+
+Previous release. See the [GitHub release notes](https://github.com/ldu1225/ai-control-plane/releases/tag/v2.2.1).

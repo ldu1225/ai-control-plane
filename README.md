@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.2.1-18181B?style=flat-square)](https://github.com/ldu1225/ai-control-plane/releases/tag/v2.2.1)
+[![Release](https://img.shields.io/badge/release-v2.3.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -34,7 +34,7 @@ AI Control Plane은 고객의 Google Cloud 프로젝트 안에 Cloud Run 서비�
 |---|---|
 | 가시성 | Gemini Enterprise, Gemini Notebook, Gemini Platform, Antigravity 사용량과 모델별 토큰·호출량, 멀티 프로젝트 현황 |
 | 보안 | Model Armor 프롬프트 인젝션·민감 정보 차단(사람 입력과 자동 실행 구분), Agent Gateway 인가 정책, 휴면 에이전트 폐기 권고 |
-| 거버넌스 | Gemini Enterprise 앱별 기능·모델 일괄 제어, Antigravity 사용자별 비용·토큰 한도와 실시간 정지, 5단계 안전 게이트 |
+| 거버넌스 | Gemini Enterprise 앱별 기능·모델 일괄 제어, Caps API로 집행하는 Antigravity 사용자별 비용·토큰 한도·차단 관리 |
 | 비용 | 결제 내보내기 기반 청구액, 미연결 시 공식 단가 기반 역산 추정, 사람·프로젝트·조직별 비용 정산, 비용 급증 원인 분석 |
 | 분석 | 자연어 질문을 검증된 읽기 전용 BigQuery SQL로 변환해 표·차트·요약으로 답하는 AI 애널리스트 |
 
@@ -48,20 +48,24 @@ AI Control Plane은 고객의 Google Cloud 프로젝트 안에 Cloud Run 서비�
 
 ## 설치
 
-Cloud Shell 또는 macOS/Linux 터미널에서 실행합니다. 신규 프로젝트와 기존 프로젝트 모두 지원하며, 설치 스크립트가 API 활성화, 결제 연결 확인, 전용 서비스 계정과 최소 권한 IAM, 설정 버킷, BigQuery 감사 로그 싱크, Data Access 로그, Gemini Enterprise 프롬프트 로깅, 컨테이너 빌드, Cloud Run 배포, Cloud Scheduler와 Pub/Sub 실시간 집행 구성을 순서대로 처리합니다.
+AI Control Plane은 사용자별 사용량, 한도, 차단, 집행을 **Caps API**([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api))에 맡깁니다. 그래서 **Caps API를 먼저 따로 설치**하고, 그 주소를 넘겨 AI Control Plane을 설치합니다. Cloud Shell 또는 macOS/Linux 터미널에서 실행합니다.
 
 ```bash
-# 대화형 설치 (Enter로 기본값 사용)
-bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh)
+# 1. Caps API 설치 (대표 프로젝트). IAM Deny 차단에 필요한 조직 역할은 조직 관리자 권한으로 부여합니다.
+bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
+  --project YOUR_PROJECT_ID --grant-org-roles
 
-# 단일 프로젝트 바로 배포 (--link-projects로 여러 프로젝트 통합)
+# 2. AI Control Plane 설치 (--link-projects로 여러 프로젝트 통합)
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-  --project YOUR_PROJECT_ID
+  --project YOUR_PROJECT_ID \
+  --caps-api-url https://CAPS_API_URL --caps-api-project YOUR_PROJECT_ID
 ```
+
+AI Control Plane 설치 스크립트는 API 활성화, 결제 연결 확인, 전용 서비스 계정과 최소 권한 IAM, 설정 버킷, BigQuery 감사 로그 싱크, Data Access 로그, Gemini Enterprise 프롬프트 로깅, Caps API 키 발급과 Secret Manager 저장, 컨테이너 빌드, Cloud Run 배포, 유지관리 Cloud Scheduler 구성을 순서대로 처리합니다. 배포 전에 Caps API가 응답하는지(`GET /v1/health`)와 키로 정책을 읽을 수 있는지(`GET /v1/caps/policy`)를 먼저 확인합니다.
 
 [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/ldu1225/ai-control-plane.git&cloudshell_tutorial=TUTORIAL.md)
 
-멀티 프로젝트 허브, 조회 전용 모드(`--read-only`), 거부 정책 집행(`--enforcement-backend iam_deny`), 조직 정책 대응 등 전체 옵션은 [3. 빠른 시작](#3-빠른-시작-명령-한-번으로-배포)을 참고하세요.
+멀티 프로젝트 허브, 조회 전용 모드(`--read-only`), Caps API 연결(`--caps-api-url`, `--caps-api-project`), 조직 정책 대응 등 전체 옵션은 [3. 빠른 시작](#3-빠른-시작-명령-한-번으로-배포)을 참고하세요.
 
 ---
 
@@ -76,7 +80,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | Model Armor | 판정 추이, 필터별 차단, 애플리케이션·사용자별 이벤트 |
 | 모델 및 토큰 | 결제 SKU, Cloud Monitoring, Antigravity 로그에서 모델을 자동 발견하고 입력·출력·캐시 토큰과 비용을 추적 |
 | 비용 및 FinOps · 정산 | 서비스·SKU별 비용, 크레딧, 공식 단가·환율 동기화, 급증 원인 분석, 사람·프로젝트·조직별 배부와 월 마감 |
-| 사용자 및 액세스 · Antigravity 통제 | 사용자 360 뷰, 사용자별 기간 한도와 자동 정지, 허용·거부 정책 집행, 예외 규칙, 월간 리포트 |
+| 사용자 및 액세스 · Antigravity 통제 | 사용자 360 뷰, Caps API로 집행하는 사용자별 기간 한도·차단·예외 규칙, 검토 대기열, 월간 리포트 |
 | 텔레메트리 확장 · AI 애널리스트 | 기존 로그 자동 프로파일링과 비용 제어형 라우팅, 자연어 기반 BigQuery 분석 |
 
 공통: 프로젝트 전환(전체·개별), 라이트·다크 테마, 한국어·영어, 명령 팔레트(Ctrl/Cmd+K), 기간 선택, 표 검색·정렬·CSV 내보내기, 데이터 소스 상태 확인.
@@ -211,8 +215,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | 하드코딩 없음 | 모델 목록과 버전을 코드에 두지 않습니다. 결제 SKU, Cloud Monitoring, Antigravity 로그에서 자동으로 발견하므로 Gemini 4 Carbon, Gemini 4 Argon 등 새 모델이 나와도 배포 없이 추적됩니다. |
 | 스키마 적응형 | BigQuery 테이블과 컬럼은 `INFORMATION_SCHEMA`로 확인한 뒤 존재하는 것만 조회합니다. 날짜 분할(sharded) 테이블과 파티션 테이블을 모두 지원합니다. |
 | 모든 기능은 켜고 끔 | 모듈, 모델, 커넥터 단위로 켜고 끕니다. 꺼진 모듈은 데이터 소스를 조회하지 않습니다. |
-| 통제 기능은 안전장치 우선 | IAM 변경은 시뮬레이션, 안전 게이트, 변경 예산, etag 기반 원자적 갱신, 감사 로그를 거칩니다. |
-| 최소 권한 | 조회 기능은 읽기 역할만 씁니다. IAM 쓰기 역할은 통제 기능을 켤 때만 부여합니다. 서비스 계정 키를 쓰지 않습니다. |
+| 통제 기능은 안전장치 우선 | Antigravity 한도 집행은 Caps API 한 곳에서만 일어나고(시뮬레이션, 안전 게이트, 감사 로그), 대시보드가 Caps API로 보낸 변경은 관리자와 Caps API 요청 ID로 감사 로그에 남습니다. |
+| 최소 권한 | 조회 기능은 읽기 역할만 씁니다. IAM 쓰기 역할은 통제 기능을 켤 때만 부여하고, IAM Deny 역할은 받지 않습니다. 서비스 계정 키를 쓰지 않으며, Caps API는 범위를 제한한 API 키로 호출합니다. |
 
 ### 1.2 모듈
 
@@ -227,9 +231,9 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | Model Armor | `model_armor` | 판정 추이, 필터 일치, 애플리케이션과 사용자별 차단, 이벤트 상세 | BigQuery `modelarmor_googleapis_com_sanitize_operations` |
 | 모델 및 토큰 | `model_usage` | 모델 자동 탐지, 모델별 입력/출력/캐시 토큰, 호출 수, 오류율, 비용, 카탈로그 관리 | Cloud Monitoring, 결제 내보내기, Antigravity 로그, 공개 가격표 |
 | 비용 및 FinOps | `finops` | 총 비용, 크레딧, 순 비용, 서비스·SKU별 청구액 또는 모델별 토큰 역산 비용, 자정(`00:00`, 설정 가능) 공식 단가·다중 통화 환율 동기화 및 변동 알림, 급증 감지와 AI 원인 분석 | 결제 내보내기 (미연결 시 실측 토큰 × 공식 공개 단가·환율 역산) |
-| 비용 정산 | `chargeback` | 사람·프로젝트·조직(HR CSV 트리)별 Antigravity 사용 금액과 좌석 비용 배부, 미지정 목록, 월 마감(불변 스냅샷, 선택적 BigQuery 사본), 조직·프로젝트 월 예산, Google 지출 상한 | Antigravity 로그(월간 사용 리포트와 같은 장부), Discovery Engine 라이선스 API, Resource Manager 프로젝트 라벨, Cloud Billing Budget API |
-| 사용자 및 액세스 | `users` | 사용자 360 뷰(서비스 전체 사용량), Antigravity IAM 상태, Antigravity 허용과 차단, 전체 AI 접근 차단과 복원 | 전체 소스, Resource Manager IAM |
-| Antigravity 통제 | `antigravity` | 사용자별 기간 한도(비용/토큰/요청) 또는 크레딧 한도, 자동(실시간) 또는 수동 정지, 집행 방식(허용 정책 교체, 거부 정책, 알림만), 예외 규칙, 정산 기간, 안전 게이트, 월간 사용 리포트, 클라우드에서 에이전트가 실행한 작업, 감사 로그 | Cloud Logging 또는 BigQuery, Pub/Sub(실시간 집행), IAM 허용·거부 정책, 결제 내보내기, Cloud Billing Catalog API |
+| 비용 정산 | `chargeback` | 사람·프로젝트·조직(HR CSV 트리)별 Antigravity 사용 금액과 좌석 비용 배부, 미지정 목록, 월 마감(불변 스냅샷, 선택적 BigQuery 사본), 조직·프로젝트 월 예산, 프로젝트 하드 캡 | Caps API 정산 장부(`/v1/billing/users`, 월간 사용 리포트와 같은 장부)와 프로젝트 한도(`/v1/caps/projects`), Discovery Engine 라이선스 API, Resource Manager 프로젝트 라벨 |
+| 사용자 및 액세스 | `users` | 사용자 360 뷰(서비스 전체 사용량), Antigravity 접근 상태, Antigravity 허용과 차단, 전체 AI 접근 차단과 복원(모두 Caps API로 실행) | 전체 소스, Caps API |
+| Antigravity 통제 | `antigravity` | Caps API 콘솔: 사용자별 기간 한도(비용/토큰/요청) 또는 크레딧 한도, 자동 정지 또는 수동 검토, 예외 규칙, 검토 대기열, 정산 기간, 지금 집행 실행, 월간 사용 리포트, 감사 로그. 클라우드에서 에이전트가 실행한 작업 | Caps API, Cloud Logging 또는 BigQuery(에이전트 작업 감사 로그) |
 | 텔레메트리 확장 | `telemetry` | 스키마·필드 통계 + Gemini 기반 동적 로그·테이블 분석 및 그룹 묶음 대시보드, 비용 제어형(샘플링·심각도·제외 필터·보존 기간·일일 GiB 한도 자동 일시 중지/재개) Log Router → BigQuery 자동 라우팅 | BigQuery, Cloud Logging, Cloud Monitoring, Gemini on Gemini Platform |
 | AI 애널리스트 | `analyst` | 자연어 질문, 검증된 읽기 전용 SQL, 결과 표와 차트, 요약 | BigQuery, Gemini on Gemini Platform |
 
@@ -257,22 +261,21 @@ flowchart LR
   run --> rm["Resource Manager / IAM API"]
   run --> catalog["Cloud Billing Catalog API (공개 가격표)"]
   run --> gcs["Cloud Storage: 설정 저장소"]
-  run --> sm["Secret Manager: 세션 서명 키, 관리자 초기 비밀번호"]
+  run --> sm["Secret Manager: 세션 서명 키, 관리자 초기 비밀번호, Caps API 키"]
   sink["Log Router 싱크: AI 로그"] --> bq
-  sched["Cloud Scheduler: 한도 집행 (기본 5분), 유지관리 (기본 15분)"] -- "OIDC 토큰" --> run
-  usage["Log Router 싱크: Antigravity 추론 로그"] --> pubsub["Pub/Sub 푸시 구독 (실시간 집행)"]
-  pubsub -- "OIDC 토큰" --> run
-  run -. "iam_deny: 작업 실행 요청" .-> job["Cloud Run 작업: 집행 작업 (iam_deny)"]
-  sched -. "iam_deny: OAuth 토큰" .-> job
-  job --> deny["IAM 거부 정책"]
+  sched["Cloud Scheduler: 유지관리 (기본 15분)"] -- "OIDC 토큰" --> run
+  run -- "REST, 범위 제한 API 키" --> caps["Caps API (gcp-ai-usage-caps-api)"]
+  caps --> capsenf["Caps API: 집행 작업, 스케줄러, Pub/Sub 사용 이벤트"]
+  capsenf -- "Deny Admin (Caps API 집행 작업만)" --> deny["IAM 거부 정책"]
 ```
 
 - **단일 컨테이너**: Python 표준 라이브러리 HTTP 서버가 정적 SPA(`src/web`)와 REST API(`/api/v1`)를 함께 제공합니다. 웹 프레임워크와 프런트엔드 빌드 단계가 없어 감사와 수정이 쉽습니다. 런타임 의존성은 6개입니다(`requirements.txt`).
 - **프런트엔드**: 의존성 없는 ES Module SPA입니다. `innerHTML`을 쓰지 않고 텍스트 노드로만 렌더링합니다.
 - **데이터 접근**: BigQuery는 매개변수화된 쿼리만 사용하고 쿼리마다 `maximum_bytes_billed`로 비용 상한을 둡니다. REST API는 Application Default Credentials(런타임 서비스 계정)와 quota project 헤더로 호출합니다.
-- **설정 저장소**: 화면에서 바꾼 설정, 예외 규칙, 정지 기록은 변경분만 Cloud Storage 버킷에 저장합니다. 여러 인스턴스가 30초 주기로 다시 읽어 일관성을 유지합니다. 사람별 위젯 배치는 같은 버킷의 `users/` 폴더에 사람마다 문서 하나로 저장하며, 파일 이름은 이메일이 아닌 해시입니다.
-- **캐시**: 엔드포인트와 조회 조건 단위 TTL 캐시(기본 120초)를 쓰고, 설정이 바뀌면 즉시 무효화합니다.
-- **정기 작업과 실시간 집행**: Cloud Scheduler가 Antigravity 한도 집행(`SERVICE_NAME-enforce`, 기본 5분)과 유지관리(`SERVICE_NAME-maintenance`, 기본 15분: 공식 단가·환율 일일 동기화, 텔레메트리 라우팅 예산 점검)를 OIDC 토큰으로 호출합니다. Antigravity 추론 로그는 Pub/Sub 푸시로 들어와 자동 집행 모드에서 한도 초과를 바로 집행합니다([8.2](#82-시작하기)). 거부 정책 방식(`iam_deny`)에서는 같은 이미지로 만든 Cloud Run 작업 `SERVICE_NAME-enforcer`가 집행합니다([8.9](#89-거부-정책-집행과-집행-작업)).
+- **Caps API (BFF)**: 사용자별 사용량, 한도, 차단, 검토·예외 규칙, 집행, 모델 사용량, 가격표는 항상 Caps API에서 읽고 씁니다. AI Control Plane은 공개 Caps API 위의 백엔드 포 프런트엔드(BFF)이며, 범위를 제한한 API 키(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `admin` 없음)로 호출합니다. 브라우저는 Caps API를 직접 호출하지 않습니다. 집행 엔진은 Caps API 하나입니다. IAM Deny Admin은 Caps API의 집행 작업만 갖고, Caps API의 스케줄러와 Pub/Sub 사용 이벤트 파이프라인이 집행합니다([8장](#8-antigravity-사용자별-한도와-정지)).
+- **설정 저장소**: 화면에서 바꾼 설정, 예산, 조직 트리는 변경분만 Cloud Storage 버킷에 저장합니다. 여러 인스턴스가 30초 주기로 다시 읽어 일관성을 유지합니다. 사람별 위젯 배치는 같은 버킷의 `users/` 폴더에 사람마다 문서 하나로 저장하며, 파일 이름은 이메일이 아닌 해시입니다.
+- **캐시**: 엔드포인트와 조회 조건 단위 TTL 캐시(기본 120초)를 쓰고, 설정이 바뀌면 즉시 무효화합니다. Caps API 읽기는 60초 동안 캐시하고, Caps API로 보낸 쓰기 뒤에는 비웁니다.
+- **정기 작업**: Cloud Scheduler가 유지관리(`SERVICE_NAME-maintenance`, 기본 15분: 공식 단가·환율 일일 동기화, 텔레메트리 라우팅 예산 점검)를 OIDC 토큰으로 호출합니다. 한도 집행 스케줄러, 집행 작업, 실시간 Pub/Sub 경로는 AI Control Plane에 더 이상 없습니다.
 
 ### 2.2 저장소 구조
 
@@ -280,6 +283,7 @@ flowchart LR
 .
 |-- deploy.env.example          # 배포 설정 템플릿 (선택 — CLI 옵션만으로도 바로 배포 가능)
 |-- TUTORIAL.md                 # Open in Cloud Shell 대화형 설치 튜토리얼
+|-- CHANGELOG.md                # 릴리스별 변경 내역
 |-- config.yaml                 # 기본 설정 (자리표시자만 포함)
 |-- config.local.yaml.example   # 로컬 개발용 설정 템플릿 (복사해서 config.local.yaml로 사용, Git 제외)
 |-- requirements.txt            # 버전 고정 의존성
@@ -291,7 +295,8 @@ flowchart LR
 |   |-- deploy.sh               # 명령 한 번 무중단 배포 (빈 프로젝트 기반 구성부터 헬스체크까지)
 |   |-- teardown.sh             # 배포한 리소스 삭제
 |   |-- test.sh                 # 오프라인 전체 검증, 선택형 라이브 검증 (16.1)
-|   |-- caps_drill.py           # Antigravity 한도 한 달 드릴 (8.8)
+|   |-- acp_freeze_enforcement.sh # 업그레이드: 이전 릴리스의 집행 동결과 삭제 (14.3)
+|   |-- migrate_acp_to_caps.py  # 업그레이드: 예외·정지·예산을 Caps API로 이관 (14.3)
 |   |-- lib/common.sh           # install / prepare / deploy 공통 자동화 모듈
 |   |-- prepublish_scan.py      # 배포 전 검사: 비밀 정보와 배포 식별자 (CI에서도 실행)
 |   `-- git-hooks/pre-push      # 푸시마다 검사를 실행하는 선택형 훅
@@ -307,15 +312,13 @@ flowchart LR
 |   |   |-- httpkit.py          # 응답 봉투, 보안 헤더, CSRF, 정적 파일
 |   |   |-- schema.py           # 스키마 적응형 BigQuery 접근
 |   |   |-- settings_store.py   # 설정 저장소 (gcs, file, memory)
-|   |   |-- enforce_job.py      # 거부 정책 집행 작업 진입점 (Cloud Run 작업, 8.9)
-|   |   |-- caps_drill.py       # 집행 엔진 드릴 (8.8)
+|   |   |-- caps_client.py      # Caps API 클라이언트 (표준 라이브러리, TLS 1.2 이상, 리디렉션 거부, 캐시)
 |   |   |-- gcp.py, ai.py, cache.py, timeutil.py
 |   |   `-- services/           # 모듈별 서비스
-|   |       |-- governance.py   # Antigravity 한도, 정산 기간, 안전 게이트, 집행 실행
-|   |       |-- enforcers.py    # 집행 방식 (허용 정책 교체, 거부 정책, 알림만)
-|   |       |-- jobs.py         # 집행 작업 실행 요청과 최근 실행 상태
-|   |       |-- usage_events.py # Pub/Sub 푸시 실시간 집행
-|   |       |-- budgets.py, spend_caps.py     # 조직·프로젝트 월 예산, Google 지출 상한
+|   |       |-- caps_governance.py # Antigravity 통제 화면과 모든 쓰기를 Caps API로 (D1·D3·D4 포함)
+|   |       |-- caps_usage.py, caps_chargeback.py, caps_budgets.py   # Caps API 사용량, 정산 장부, 프로젝트 한도
+|   |       |-- governance.py   # Antigravity 한도 정책 헬퍼 (정산 기간, 규칙 검증, 크레딧 장부)
+|   |       |-- budgets.py      # 조직·프로젝트 월 예산
 |   |       |-- chargeback.py, org_model.py   # 비용 정산, 조직 CSV 트리
 |   |       |-- scope.py        # 워크스페이스 범위 (프로젝트, 폴더, 조직)
 |   |       |-- agent_detail.py, agent_gateway.py, users.py, maintenance.py, pricing_sync.py
@@ -324,6 +327,7 @@ flowchart LR
 |       `-- assets/fonts/       # Google Sans Flex 웹 글꼴과 OFL.txt (17장)
 |-- eval/analyst/               # AI 애널리스트 골든 데이터셋과 평가 하네스 (16.1)
 |-- tests/unit/                 # 단위 테스트 (1,000개 이상)
+|-- tests/freshclock/           # 새 단조 시계(time.monotonic() 0 근처)로 단위 테스트를 다시 돌리는 CI 보조 모듈
 `-- .github/workflows/tests.yml # 푸시마다 단위 테스트, 배포 전 검사, 데이터셋 검증 실행
 ```
 
@@ -336,7 +340,8 @@ flowchart LR
 | 항목 | 내용 |
 |---|---|
 | Google Cloud 프로젝트 | 프로젝트 **ID**(소문자, 숫자, 하이픈. 표시 이름이 아님). 방금 생성한 빈(깡통) 프로젝트도 그대로 사용 가능합니다. 결제가 미연결 상태여도 열려 있는 결제 계정이 1개이거나 같은 폴더 내 다른 프로젝트에 결제가 연결되어 있으면 자동으로 연결합니다(`--billing-account ID` 직접 지정도 가능). |
-| 권한 | 배포하는 계정에 프로젝트 `Owner`(또는 IAM 관리자 권한이 있으면 누락된 세부 배포 역할을 스크립트가 스스로 부여). 거부 정책 집행(`iam_deny`)의 조직 역할을 배포가 부여하려면 조직 관리자 권한도 필요합니다([8.9](#89-거부-정책-집행과-집행-작업)). |
+| 권한 | 배포하는 계정에 프로젝트 `Owner`(또는 IAM 관리자 권한이 있으면 누락된 세부 배포 역할을 스크립트가 스스로 부여). AI Control Plane은 조직 역할이 필요 없습니다. |
+| Caps API | **먼저 설치한** Caps API(`gcp-ai-usage-caps-api`)의 주소(`--caps-api-url`, `CAPS_API_BASE_URL`, https). API 키는 `--caps-api-project`(`CAPS_API_PROJECT`)를 주면 배포가 Caps API 부트스트랩 키로 발급해 Secret Manager 시크릿 `SERVICE_NAME-caps-api-key`에 저장합니다. 이때 배포 계정이 Caps API 프로젝트의 부트스트랩 키 시크릿(`gcp-ai-usage-caps-api-bootstrap-key`)을 읽을 수 있어야 합니다. IAM Deny 차단에 필요한 조직 역할(조직이 있어야 함)은 Caps API 설치가 맡습니다([8장](#8-antigravity-사용자별-한도와-정지)). |
 | 실행 환경 | **Google Cloud Shell 권장** (`gcloud`, `bq`, `python3`, `git`, `docker` 모두 기본 내장). macOS / Linux 터미널에서도 동일하게 동작합니다. |
 
 ### 3.2 배포 (원클릭 / 명령 한 줄)
@@ -348,13 +353,15 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 **방법 B — 단일 프로젝트 무인(Non-interactive) 명령 한 줄 배포**
 ```bash
-bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project my-project-id
+bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project my-project-id \
+  --caps-api-url https://CAPS_API_URL --caps-api-project my-project-id
 ```
 
 **방법 C — 여러 프로젝트를 하나의 대시보드에서 통합 관제 (멀티 프로젝트 허브, 권장)**
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-  --project hub-project-id --link-projects project-b,project-c
+  --project hub-project-id --link-projects project-b,project-c \
+  --caps-api-url https://CAPS_API_URL --caps-api-project hub-project-id
 ```
 *(대표 프로젝트 `hub-project-id`에 대시보드 1개를 배포하고, 연동 프로젝트(`project-b,project-c`)에 읽기 전용 IAM 및 감사 로그 싱크를 자동 연결합니다. 화면 상단 프로젝트 선택기에서 **전체 프로젝트 합산** 또는 **개별 프로젝트**를 클릭 한 번으로 전환해 볼 수 있습니다. `--link-projects`가 없어도 런타임 서비스 계정이 읽을 수 있는 다른 프로젝트를 자동으로 찾습니다(모두 합쳐 최대 25개, 끄려면 `--no-auto-discover-projects`). 만약 프로젝트마다 별도의 독립된 Cloud Run 대시보드를 각각 배포하려면 `--projects project-a,project-b` 옵션을 사용하세요.)*
 
@@ -365,7 +372,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 git clone https://github.com/ldu1225/ai-control-plane.git
 cd ai-control-plane
 
-scripts/deploy.sh --project my-project-id --link-projects project-b,project-c
+scripts/deploy.sh --project my-project-id --link-projects project-b,project-c \
+  --caps-api-url https://CAPS_API_URL --caps-api-project my-project-id
 # 또는 cp deploy.env.example deploy.env 편집 후 scripts/deploy.sh 실행
 ```
 
@@ -373,15 +381,15 @@ scripts/deploy.sh --project my-project-id --link-projects project-b,project-c
 
 | 단계 | 내용 |
 |---|---|
-| 0. 사전 권한·결제 점검 | 기반 제어 API를 먼저 켜고, 호출자 IAM 권한 확인 및 자동 보강(Self-bootstrap), 결제 계정 연결 확인·자동 연결, 조직 정책·VPC Service Controls 사전 점검([14.4](#144-고객-프로젝트-사전-점검-조직-정책vpc-service-controls))을 수행합니다. |
-| 1. 필수 API & 서비스 에이전트 | Cloud Run, Cloud Build, Artifact Registry, BigQuery, Logging, Monitoring, Cloud Trace, Discovery Engine, Gemini Platform, Model Armor, Storage, Secret Manager, IAP, Cloud Scheduler, Cloud Billing Budget, 실시간 집행용 Pub/Sub 등 API와 Google 관리형 서비스 에이전트(`service-PROJECT_NUMBER@...`)를 즉시 생성합니다. |
+| 0. 사전 권한·결제 점검 | 기반 제어 API를 먼저 켜고, 호출자 IAM 권한 확인 및 자동 보강(Self-bootstrap), 결제 계정 연결 확인·자동 연결, 조직 정책·VPC Service Controls 사전 점검([14.4](#144-고객-프로젝트-사전-점검-조직-정책vpc-service-controls)), Caps API 점검(`GET /v1/health`, 키로 `GET /v1/caps/policy`)을 수행합니다. |
+| 1. 필수 API & 서비스 에이전트 | Cloud Run, Cloud Build, Artifact Registry, BigQuery, Logging, Monitoring, Cloud Trace, Discovery Engine, Gemini Platform, Model Armor, Storage, Secret Manager, IAP, Cloud Scheduler 등 API와 Google 관리형 서비스 에이전트(`service-PROJECT_NUMBER@...`)를 즉시 생성합니다. |
 | 2. 설정 버킷 | 공개 접근이 차단되고 버전 관리가 켜진 Cloud Storage 버킷을 생성합니다. |
-| 3. 전용 서비스 계정 & IAM | 런타임 SA, 로그인 브리지 SA, **전용 Cloud Build 빌더 SA**(Compute Engine 기본 SA에 의존하지 않음), `iam_deny`이면 집행 작업 SA를 만들고 최소 권한(`CustomAiControlPlaneLicenseReader` 포함)을 부여합니다([6.6](#66-런타임-서비스-계정-권한)). 통제 기능(`ENABLE_GOVERNANCE_ACTIONS=true`, 기본)이면 IAM 쓰기 역할과 Antigravity 마커 역할(`CustomAntigravityCapBlocked`, `CustomAntigravityAdminBlocked`), Gemini Enterprise 기능 관리 커스텀 역할(`CustomAiControlPlaneGeFeatureManager`), Agent Gateway 관리 커스텀 역할(`CustomAiControlPlaneGatewayManager`)을 만듭니다. `--link-projects`로 지정한 연동 프로젝트에도 읽기 전용 스캔 권한과 기능 관리 역할(통제 기능 사용 시)을 자동 부여하며, BigQuery 결제 내보내기 테이블이 있으면 자동으로 탐지합니다. |
+| 3. 전용 서비스 계정 & IAM | 런타임 SA, 로그인 브리지 SA, **전용 Cloud Build 빌더 SA**(Compute Engine 기본 SA에 의존하지 않음)를 만들고 최소 권한(`CustomAiControlPlaneLicenseReader` 포함)을 부여합니다([6.6](#66-런타임-서비스-계정-권한)). 통제 기능(`ENABLE_GOVERNANCE_ACTIONS=true`, 기본)이면 Gemini Enterprise 기능 관리 커스텀 역할(`CustomAiControlPlaneGeFeatureManager`), Agent Gateway 관리 커스텀 역할(`CustomAiControlPlaneGatewayManager`)을 만들고, 이번 릴리스에 한해 `roles/resourcemanager.projectIamAdmin`을 유지합니다(이전 릴리스의 마커 역할 정리용). IAM Deny 역할, `roles/iam.roleAdmin`, 마커 역할은 만들거나 부여하지 않습니다. `--link-projects`로 지정한 연동 프로젝트에도 읽기 전용 스캔 권한과 기능 관리 역할(통제 기능 사용 시)을 자동 부여하며, BigQuery 결제 내보내기 테이블이 있으면 자동으로 탐지합니다. |
 | 4. 컨테이너 이미지 | Artifact Registry 저장소를 만들고 전용 빌더 SA로 Cloud Build 이미지를 빌드합니다(리전 워커 제한 시 글로벌 Cloud Build -> Cloud Shell/로컬 Docker로 3단계 자동 전환). |
-| 5. 시크릿 | 세션 서명 키, 기본 `admin` 계정의 무작위 초기 비밀번호, 화면에서 연결할 OAuth 클라이언트 보안 비밀 자리(`google`, `password` 방식)를 리전 제한 조직 정책(`constraints/gcp.resourceLocations`)에 맞춰 Secret Manager에 만듭니다. |
+| 5. 시크릿 | 세션 서명 키, 기본 `admin` 계정의 무작위 초기 비밀번호, 화면에서 연결할 OAuth 클라이언트 보안 비밀 자리(`google`, `password` 방식), Caps API 키(`SERVICE_NAME-caps-api-key`: `CAPS_API_PROJECT`가 있으면 부트스트랩 키로 발급, 다시 실행하면 재사용, `ROTATE_CAPS_API_KEY=1`이면 새로 발급)를 리전 제한 조직 정책(`constraints/gcp.resourceLocations`)에 맞춰 Secret Manager에 만듭니다. |
 | 6. 데이터 소스 일괄 활성화 | BigQuery 데이터셋(`ge_analytics`)과 파티션 Log Router 싱크 생성, **AI 서비스 Data Access 감사 로그 활성화**, 모든 Gemini Enterprise 앱의 **사용 로그 + 프롬프트·사용자 식별 로깅 활성화**, 연동 프로젝트 로그 싱크 온보딩(권한 보유 시), 조직명 및 Gemini Platform 엔드포인트 자동 탐지를 수행합니다. |
-| 7. Cloud Run & 인증 자동 대응 | 로그인 브리지(IAP)와 대시보드를 배포하고, `ENFORCEMENT_BACKEND=iam_deny`이면 같은 이미지로 집행 작업(Cloud Run 작업 `SERVICE_NAME-enforcer`)도 배포합니다. 도메인 제한 공유(`iam.allowedPolicyMemberDomains`)나 비인증 호출 차단 조직 정책이 있어도 `--no-invoker-iam-check` -> `--allow-unauthenticated` -> **Direct Cloud Run IAP** 또는 내장 ID/비밀번호 로그인으로 자동 전환하여 실패 없이 배포합니다. |
-| 8. 스케줄, 실시간 집행 & 헬스체크 | Cloud Scheduler에 한도 집행 작업(`SERVICE_NAME-enforce`, 기본 5분마다. `iam_deny`면 집행 작업을 실행하는 `SERVICE_NAME-enforcer`)과 유지관리 작업(`SERVICE_NAME-maintenance`, 기본 15분마다: 공식 단가·환율 일일 동기화(`00:00`, 설정 가능), 텔레메트리 BigQuery 라우팅 일일 예산 점검·다음 날 자동 재개)을 등록합니다. 실시간 집행용 Pub/Sub 토픽·로그 싱크(`SERVICE_NAME-agy-usage`)와 푸시 구독(`SERVICE_NAME-agy-usage-push`)을 만들고, 엔드포인트 응답(`HTTP 200/302/401`)을 확인한 뒤 접속 주소, 관리자 비밀번호 확인 명령, Antigravity 준비 상태를 출력합니다. IAP 방식에서는 대시보드를 호출하는 스케줄러와 Pub/Sub 푸시를 만들지 않습니다. |
+| 7. Cloud Run & 인증 자동 대응 | 로그인 브리지(IAP)와 대시보드를 배포하고, Caps API 주소(`CAPS_API_BASE_URL`)와 키(`CAPS_API_KEY`, 시크릿 마운트)를 대시보드에 설정합니다. 도메인 제한 공유(`iam.allowedPolicyMemberDomains`)나 비인증 호출 차단 조직 정책이 있어도 `--no-invoker-iam-check` -> `--allow-unauthenticated` -> **Direct Cloud Run IAP** 또는 내장 ID/비밀번호 로그인으로 자동 전환하여 실패 없이 배포합니다. |
+| 8. 스케줄 & 헬스체크 | Cloud Scheduler에 유지관리 작업(`SERVICE_NAME-maintenance`, 기본 15분마다: 공식 단가·환율 일일 동기화(`00:00`, 설정 가능), 텔레메트리 BigQuery 라우팅 일일 예산 점검·다음 날 자동 재개)을 등록하고, 엔드포인트 응답(`HTTP 200/302/401`)을 확인한 뒤 접속 주소, 관리자 비밀번호 확인 명령, Antigravity 준비 상태를 출력합니다. IAP 방식에서는 대시보드를 호출하는 스케줄러를 만들지 않습니다. 이전 릴리스의 집행 리소스(집행 스케줄러·작업, `SERVICE_NAME-agy-usage` 토픽·구독·싱크)가 남아 있으면 지우지 않고 `scripts/acp_freeze_enforcement.sh --delete` 안내를 출력합니다([14.3](#143-업그레이드)). |
 
 - **다시 실행해도 안전합니다(멱등성 보장).** 없는 것은 만들고 있는 것은 최신 설정으로 갱신합니다.
 - `install.sh`는 배포할 때 설정을 프로젝트별 스냅샷 `deploy.<PROJECT_ID>.env`(Git 제외)에 저장합니다(리전, 관리자·뷰어, 연동 프로젝트 `SCAN_PROJECTS`, 지정한 옵션). 이후 `install.sh`를 다시 실행하거나 `scripts/deploy.sh --project PROJECT_ID`를 실행하면 옵션으로 새 값을 주지 않는 한 저장된 값을 씁니다. 새 값은 `install.sh`만 파일에 저장하고, 파일에 직접 추가한 줄은 그대로 둡니다([14.3](#143-업그레이드)).
@@ -399,7 +407,8 @@ scripts/deploy.sh --project my-project-id --link-projects project-b,project-c
 2. 상단 바 오른쪽의 **데이터 소스** 아이콘(점 색상이 상태)을 눌러 연결 상태를 확인합니다. 빨간색 항목에 원인(권한, 테이블 없음 등)이 표시됩니다.
 3. 결제 내보내기(Billing Export)가 아직 연결되지 않아도 토큰 기반 역산 비용이 즉시 표시되며, 추후 **설정 > 워크스페이스 및 데이터 소스**에서 결제 내보내기를 연결하면 자동으로 실제 청구액 모드로 전환됩니다.
 4. 감사 로그 싱크를 새로 만들었다면 테이블은 해당 로그가 처음 발생할 때 생깁니다. 처음 몇 분에서 몇 시간 동안은 일부 지표가 비어 있을 수 있습니다.
-5. Antigravity 사용자별 한도를 쓰려면 [8장](#8-antigravity-사용자별-한도와-정지)을 따릅니다.
+5. 데이터 소스 패널(상태 페이지)의 **Caps API** 항목이 연결되어 있는지, 버전과 시간대를 확인합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)).
+6. Antigravity 사용자별 한도를 쓰려면 [8장](#8-antigravity-사용자별-한도와-정지)을 따릅니다.
 
 ### 3.5 배포 전에 로그부터 쌓기 (선택)
 
@@ -437,7 +446,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `PROJECT_ID` | 활성 `gcloud` 프로젝트 (예: `my-project-id`) | 대시보드를 배포할 대표 Google Cloud 프로젝트 ID(`--project`) |
 | `SCAN_PROJECTS` | 비어 있음 (예: `project-b,project-c`) | 하나의 대시보드에 함께 묶어 통합 관제할 추가 프로젝트 ID 목록(`--link-projects`). `none`(대소문자 무관)은 빈 목록이라 `deploy.env`나 설정 스냅샷의 목록을 비웁니다(빈 값은 거절) |
 | `SCAN_ALL_PROJECTS` | `true` | 런타임 서비스 계정이 볼 수 있는 다른 프로젝트를 자동 탐지해 프로젝트 선택기에 표시(대표·연동 프로젝트 포함 최대 25개, `--no-auto-discover-projects`면 `false`). 폴더·조직 단위 범위는 [7.12](#712-비용-정산-사람프로젝트조직) |
-| `PREPARE_LINKED_PROJECTS` | `true` | 배포 시 `SCAN_PROJECTS` 대상 프로젝트에도 감사 로그 싱크, Data Access 로그, Gemini Enterprise 로그, 실시간 집행 로그 싱크를 가능한 범위에서 자동 구성(`--no-prepare-linked-projects`면 `false`) |
+| `PREPARE_LINKED_PROJECTS` | `true` | 배포 시 `SCAN_PROJECTS` 대상 프로젝트에도 감사 로그 싱크, Data Access 로그, Gemini Enterprise 로그를 가능한 범위에서 자동 구성(`--no-prepare-linked-projects`면 `false`) |
 | `REGION` | `asia-northeast3` | Cloud Run, Artifact Registry, 설정 버킷, Secret Manager, Cloud Scheduler 리전(`--region`) |
 | `ADMIN_EMAILS` | 활성 `gcloud` 계정 | 관리자 이메일(쉼표 구분, `*@도메인` 형식 허용, `--admins`) |
 
@@ -445,10 +454,10 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `SERVICE_NAME` | `ai-control-plane` | Cloud Run 서비스 이름(`--service-name`). 서비스 계정, 버킷, 시크릿, 싱크, Pub/Sub, 스케줄러 작업, 집행 작업 이름에도 쓰입니다. |
+| `SERVICE_NAME` | `ai-control-plane` | Cloud Run 서비스 이름(`--service-name`). 서비스 계정, 버킷, 시크릿, 싱크, 스케줄러 작업 이름에도 쓰입니다. |
 | `ORGANIZATION_NAME` | `Your Organization`(GCP 조직/프로젝트 이름 자동 탐지) | 헤더와 로그인 화면에 표시할 조직명(`--org-name`) |
 | `DEFAULT_LOCALE` | `ko` | 기본 언어 `ko` 또는 `en`. 사용자는 화면에서 바꿀 수 있습니다. |
-| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | 날짜 표시, 일별 집계, Antigravity 정산 기간, 집행 스케줄러 시간대 |
+| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | 날짜 표시와 일별 집계 시간대. Antigravity 정산 기간과 초기화 시간대는 Caps API 정책을 따르며, Caps API 시간대와 다르면 상태 페이지에 한 번 표시합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
 | `PRODUCT_NAME` | 비어 있음 | 제품명 변경(화이트라벨). 비우면 `AI Control Plane` |
 | `DISABLED_MODULES` | 비어 있음 | 배포할 때 숨길 모듈(쉼표 구분). 설정 > 모듈에서 다시 켤 수 있습니다. 모듈 ID: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst` |
 
@@ -461,7 +470,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `IAP_MEMBERS` | 비어 있음(`iap` 방식이면 배포 계정) | `iap` 방식에서 접속을 허용할 주체. 예: `group:ai-governance@example.com,user:a@example.com` |
 | `OAUTH_CLIENT_JSON` | 비어 있음 | `google_oauth` 방식에서 내려받은 OAuth 클라이언트 JSON 경로(커밋 금지) |
 | `BRIDGE_MEMBERS` | `allAuthenticatedUsers` | `google` 방식에서 로그인 브리지를 통과할 수 있는 주체. 도메인 제한 공유 조직 정책이 있으면 배포가 `allUsers`·`allAuthenticatedUsers`를 빼고 조직·관리자 도메인을 대신 허용합니다([5.4](#54-google-로그인이-iap-화면에서-막힐-때)). 예: `domain:example.com` |
-| `PUBLIC_BASE_URL` | 비어 있음 | 사용자 지정 도메인. 예: `https://ai-governance.example.com`. 스케줄러와 Pub/Sub 푸시 토큰의 대상(audience)도 이 주소로 정해집니다. |
+| `PUBLIC_BASE_URL` | 비어 있음 | 사용자 지정 도메인. 예: `https://ai-governance.example.com`. 유지관리 스케줄러 토큰의 대상(audience)도 이 주소로 정해집니다. |
 | `GUEST_ACCESS` | `false` | 데모 전용. `true`면 링크만 있으면 로그인 없이 읽기 전용 게스트로 볼 수 있습니다([5.3](#53-게스트-접속-데모-전용)). `google`, `google_oauth`, `password` 방식에서만 |
 | `GUEST_REDACT_TERMS` | `.prepublish-terms` 내용 | 데모 전용. 게스트 화면에서 가릴 단어(프로젝트, 조직, 고객 이름 등, 쉼표 구분) |
 
@@ -488,16 +497,15 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `ENABLE_GOVERNANCE_ACTIONS` | `true` | IAM 쓰기 역할 부여(`--read-only`면 `false`, `--no-read-only`면 `true`). 한도 초과 사용자 정지, 복원, 개별 허용/차단, 마커 역할 생성, Gemini Enterprise 기능 관리, Agent Gateway 관리에 필요 |
-| `ENFORCEMENT_BACKEND` | `iam_allow_swap` | 정지 적용 방식: `iam_allow_swap`, `iam_deny`, `notify_only`([8.9](#89-거부-정책-집행과-집행-작업), `--enforcement-backend`) |
-| `DENY_ATTACHMENT` | `projects` | `iam_deny` 거부 정책 부착점: `projects`, `scope`(`--deny-attachment`) |
-| `ENFORCEMENT_JOB_REGION` | 비어 있음(`REGION`) | `iam_deny` 집행 작업과 그 스케줄러의 리전(`--enforcement-job-region`) |
-| `GRANT_ORG_ROLES` | `false` | `iam_deny`에 필요한 조직 역할(Deny Admin, Deny Reviewer)을 배포가 부여할지(`--grant-org-roles`, `--no-grant-org-roles`). `false`면 조직 관리자가 실행할 명령만 출력 |
-| `ENFORCEMENT_SCHEDULE` | `*/5 * * * *` | Antigravity 한도 집행 일정(cron, `WORKSPACE_TIMEZONE` 기준, `--enforcement-schedule`). 정산 기간이 끝나면 정지된 사용자를 복원하고 실시간 이벤트를 놓친 항목을 잡는 안전망이므로 기본으로 켜져 있습니다. `off`(또는 `--no-enforcement-schedule`)면 끄고 이전 배포의 스케줄러 작업도 지우며, 그러면 기간이 끝난 뒤 관리자가 **지금 집행 실행**을 눌러야 접근이 돌아옵니다. `iam_allow_swap`·`notify_only`는 대시보드의 집행 엔드포인트를 호출하므로 IAP 방식에서는 만들지 않고, `iam_allow_swap`은 `--read-only`에서도 만들지 않습니다(두 경우 모두 값을 직접 지정하면 배포가 멈춤). `iam_deny`는 Cloud Run Admin API로 집행 작업을 실행하므로 IAP 방식과 `--read-only`에서도 만듭니다. |
-| `REALTIME_ENFORCEMENT` | `true` | 실시간 집행. Antigravity 추론 로그(`businessaicode.googleapis.com/inference_response`)를 Log Router 싱크 → Pub/Sub → 푸시 구독으로 `POST /api/v1/governance/antigravity/usage-event`에 전달해, 자동 집행 모드에서 스케줄을 기다리지 않고 바로 집행합니다([8.2](#82-시작하기)). `--no-realtime-enforcement`로 끄면 이전 배포가 만든 구독, 로그 싱크, 토픽을 지웁니다. IAP 방식, `notify_only`, `iam_allow_swap`의 `--read-only` 설치에서는 자동으로 꺼집니다. |
-| `MAINTENANCE_SCHEDULE` | `*/15 * * * *` | 유지관리 작업(`SERVICE_NAME-maintenance`) 주기(cron, UTC). 실행마다 텔레메트리 BigQuery 라우팅의 일일 GiB 한도를 점검·재개하고, 하루 한 번 `PRICING_SYNC_TIME`에 공식 단가·다중 통화 환율을 동기화하며, 집행 방식을 바꾼 뒤의 마커 역할 인계도 맡습니다([8.9](#89-거부-정책-집행과-집행-작업)). `--maintenance-schedule CRON`으로 바꾸고, `off`(또는 `--no-maintenance-schedule`)면 만들지 않으며 이전 배포의 작업도 지웁니다(예전 변수 `PRICING_SYNC_SCHEDULE="off"`도 같음). IAP 방식에서는 만들지 않고 인스턴스가 떠 있는 동안 내부에서 실행합니다. |
+| `CAPS_API_BASE_URL` | 없음(필수) | 먼저 설치한 Caps API 주소(`--caps-api-url`, https). Cloud Run의 `CAPS_API_BASE_URL`로 설정됩니다. 없으면 한도 화면이 `503 caps_api_not_configured`로 답합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
+| `CAPS_API_PROJECT` | 비어 있음 | Caps API가 설치된 프로젝트(`--caps-api-project`). 지정하면 배포가 그 프로젝트의 부트스트랩 키로 `POST /v1/admin/api-keys`를 호출해 범위를 제한한 키(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`)를 발급하고, 화면에 출력하지 않고 시크릿 `SERVICE_NAME-caps-api-key`에 바로 저장합니다. 시크릿이 이미 있으면 다시 발급하지 않고 재사용합니다. |
+| `ROTATE_CAPS_API_KEY` | 비어 있음 | `1`이면 새 키를 발급해 시크릿의 새 버전으로 저장합니다. 이전 키는 Caps API에서 폐기합니다. |
+| `ENABLE_GOVERNANCE_ACTIONS` | `true` | IAM 쓰기 역할 부여(`--read-only`면 `false`, `--no-read-only`면 `true`). Gemini Enterprise 기능 관리와 Agent Gateway 관리에 필요합니다. `roles/resourcemanager.projectIamAdmin`은 이번 릴리스에 한해 이전 허용 정책 교체 방식이 남긴 마커 역할을 풀고 예전 '전체 AI 접근 차단'으로 뺀 역할을 돌려주는 데만 쓰며, 다음 릴리스에서 제거합니다. |
+| `MAINTENANCE_SCHEDULE` | `*/15 * * * *` | 유지관리 작업(`SERVICE_NAME-maintenance`) 주기(cron, UTC). 실행마다 텔레메트리 BigQuery 라우팅의 일일 GiB 한도를 점검·재개하고, 하루 한 번 `PRICING_SYNC_TIME`에 공식 단가·다중 통화 환율을 동기화하며, 이전 릴리스가 남긴 마커 역할을 정리합니다. `--maintenance-schedule CRON`으로 바꾸고, `off`(또는 `--no-maintenance-schedule`)면 만들지 않으며 이전 배포의 작업도 지웁니다(예전 변수 `PRICING_SYNC_SCHEDULE="off"`도 같음). IAP 방식에서는 만들지 않고 인스턴스가 떠 있는 동안 내부에서 실행합니다. |
 | `PRICING_SYNC_TIME` | 비어 있음(`00:00`) | 공식 단가·환율 일일 동기화 시각(`HH:MM`, `WORKSPACE_TIMEZONE` 기준). 설정 > 데이터 수집 및 비용에서도 바꿉니다. |
 | `PRICING_CURRENCY` | 비어 있음(Antigravity 비용 한도 통화, 없으면 `USD`) | 토큰 기반 추정 비용의 표시 통화(ISO 4217 코드, 예: `KRW`) |
+
+제거된 설정: `ENFORCEMENT_BACKEND`, `DENY_ATTACHMENT`, `ENFORCEMENT_JOB_REGION`, `GRANT_ORG_ROLES`, `ENFORCEMENT_SCHEDULE`, `REALTIME_ENFORCEMENT`. 대응하는 플래그(`--enforcement-backend`, `--deny-attachment`, `--enforcement-schedule`, `--no-enforcement-schedule`, `--realtime-enforcement`, `--no-realtime-enforcement`, `--enforcement-job-region`, `--grant-org-roles`)는 경고를 출력하고 무시합니다. 집행은 Caps API가 합니다.
 
 ### 4.6 기타
 
@@ -510,7 +518,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `IMAGE` | 비어 있음 | 미리 빌드한 이미지(`--image`, 이번 실행에만 적용). 비우면 Cloud Build로 빌드(제한 시 로컬 Docker 자동 전환) |
 | `BUILD_SOURCE` | `auto` | Cloud Build 소스 전달 방식: `git`(공개 Git 저장소의 현재 커밋을 Cloud Build가 직접 받음, Cloud Storage 업로드 없음 — VPC-SC가 Storage를 제한해도 통과), `upload`(설정 버킷에 업로드), `auto`(공개 저장소의 깨끗한 체크아웃은 `git`, 로컬 수정본·private pool은 `upload`) |
 | `CLOUD_BUILD_WORKER_POOL` | 비어 있음(기본 풀) | 이미지 빌드에 쓸 Cloud Build private pool(`--worker-pool`, `projects/P/locations/R/workerPools/NAME` 또는 현재 리전의 풀 이름) |
-| `MEMORY`, `CPU` | `1Gi`, `1` | Cloud Run 리소스(집행 작업도 같은 값) |
+| `MEMORY`, `CPU` | `1Gi`, `1` | Cloud Run 리소스 |
 | `MIN_INSTANCES`, `MAX_INSTANCES` | `0`, `3` | 인스턴스 수. 0이면 요청이 없을 때 인스턴스가 내려가고, 정기 작업 호출 때만 잠깐 실행됩니다([13장](#13-비용)). |
 | `AR_REPOSITORY` | `ai-control-plane` | Artifact Registry 저장소 이름 |
 | `SERVICE_ACCOUNT_ID` | `SERVICE_NAME-sa`(서비스 이름 앞 27자) | 런타임 서비스 계정 ID |
@@ -536,7 +544,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 |---|---|---|
 | `google` (권장) | 대시보드 자체 로그인 화면(`/login`)에서 Google 계정으로 로그인합니다. OAuth 클라이언트를 만들 필요가 없습니다. IAP 뒤에 있는 작은 로그인 브리지 서비스가 Google 계정을 확인하고, 대시보드는 승인된 계정만 들여보냅니다. 조직 밖 계정(협력사, 다른 조직 계열사, Gmail)까지 Google로 받으려면 나중에 설정 > 접근 제어에서 OAuth 클라이언트를 연결합니다(재배포 없음, [5.4](#54-google-로그인이-iap-화면에서-막힐-때)). | 대부분의 경우 |
 | `google_oauth` | 같은 로그인 화면을 직접 만든 OAuth 클라이언트로 운영합니다. | 브리지 서비스를 두고 싶지 않거나 OAuth 동의 화면을 직접 관리하려는 경우 |
-| `iap` | Identity-Aware Proxy가 대시보드 앞에서 로그인을 처리합니다. 앱은 IAP 서명 헤더를 검증합니다. IAP가 Cloud Scheduler와 Pub/Sub의 OIDC 호출을 막으므로 대시보드를 호출하는 집행 스케줄과 실시간 집행은 만들지 않습니다(유지관리는 인스턴스 안에서 실행). | 이미 IAP와 그룹 기반 접근 관리를 쓰는 조직 |
+| `iap` | Identity-Aware Proxy가 대시보드 앞에서 로그인을 처리합니다. 앱은 IAP 서명 헤더를 검증합니다. IAP가 Cloud Scheduler의 OIDC 호출을 막으므로 대시보드를 호출하는 유지관리 스케줄러는 만들지 않고, 유지관리는 인스턴스 안에서 실행합니다. | 이미 IAP와 그룹 기반 접근 관리를 쓰는 조직 |
 | `password` | 대시보드 로그인 화면에서 ID/비밀번호로만 로그인합니다. 기본 `admin` 계정의 초기 비밀번호는 처음 배포할 때 무작위로 만들어 Secret Manager에 저장합니다([3.3](#33-첫-로그인)). 나중에 화면에서 OAuth 클라이언트를 연결하면 Google 로그인도 켜집니다. | Google 로그인이나 IAP를 쓸 수 없는 환경 |
 
 그 밖의 `security.auth_mode` 값(`config.yaml` 또는 `AUTH_MODE` 환경 변수로만 설정, 화면에서는 바꿀 수 없음):
@@ -571,7 +579,7 @@ sequenceDiagram
 | 역할 | 할 수 있는 일 |
 |---|---|
 | admin | 모든 화면, 설정 변경, 사용자 승인, 한도 정책, 정지/복원, 예외 규칙, 커넥터 관리 |
-| viewer | 모든 화면 조회. 이메일은 서버에서 마스킹되고(`ad***@example.com`), Model Armor 원문과 업로드 파일명은 제공되지 않습니다. AI 애널리스트는 관리자가 허용한 경우에만 쓸 수 있습니다(`analyst.allow_viewers`). 설정은 읽기 전용이며, 배포 식별자(설정 버킷, OAuth 클라이언트 ID, IAP audience, 결제 계정 ID)는 `***`로 표시되고, 프로젝트별 Google 지출 상한(예산 이름, 계획)과 사용자 조치 버튼은 보이지 않습니다. |
+| viewer | 모든 화면 조회. 이메일은 서버에서 마스킹되고(`ad***@example.com`), Model Armor 원문과 업로드 파일명은 제공되지 않습니다. AI 애널리스트는 관리자가 허용한 경우에만 쓸 수 있습니다(`analyst.allow_viewers`). 설정은 읽기 전용이며, 배포 식별자(설정 버킷, OAuth 클라이언트 ID, IAP audience, 결제 계정 ID)는 `***`로 표시되고, 프로젝트별 하드 캡(한도, 계획)과 사용자 조치 버튼은 보이지 않습니다. |
 | guest (데모 전용) | `GUEST_ACCESS=true`일 때 세션 없이 들어온 방문자. viewer와 같은 화면을 보되, 더 많이 가려지고 아무것도 바꿀 수 없습니다([5.3](#53-게스트-접속-데모-전용)). |
 
 - 관리자 = `ADMIN_EMAILS` + `config.yaml`의 `security.admins` + 화면에서 추가한 관리자.
@@ -710,13 +718,15 @@ Data Access 로그는 양이 많을 수 있고 Cloud Logging 수집 비용이 �
 
 **결제 > 결제 내보내기**에서 **상세 사용량 비용(Detailed usage cost)** 내보내기를 BigQuery로 켭니다. 생성되는 `gcp_billing_export_resource_v1_...` 테이블 이름과 결제 계정 ID를 `deploy.env`(또는 화면 설정)에 넣습니다. 내보내기는 켠 시점부터 쌓이며, 데이터가 처음 들어오기까지 몇 시간이 걸릴 수 있습니다.
 
-결제 내보내기를 쓰는 기능: 비용 및 FinOps, 모델별 비용, 에이전트 런타임 비용(resource 수준 내보내기 필요), Antigravity 1인당 비용 한도의 실제 단가.
+결제 내보내기를 쓰는 기능: 비용 및 FinOps, 모델별 비용, 에이전트 런타임 비용(resource 수준 내보내기 필요). Antigravity 사람별 비용은 Caps API의 정가 기준 추정(또는 Caps API에 설정한 계약 단가)이며 결제 내보내기를 쓰지 않습니다([8.5](#85-비용-기준)).
 
-결제 내보내기가 구성되어 있으면 비용 및 FinOps, 모델별 비용, 에이전트 런타임 비용, Antigravity 1인당 비용 한도에 실제 청구 단가와 할인 내역이 반영됩니다. 결제 내보내기가 구성되지 않은 프로젝트에서는 Cloud Monitoring 및 추론 로그의 토큰 사용량에 Google Cloud 공식 공개 단가(Cloud Billing Catalog API + 공식 가격 문서 + 별칭/수동 단가)와 실시간 다중 통화 환율을 곱해 비용을 자동 역산하며, 매일 자정(`00:00`, 변경 가능) 공식 단가와 환율을 동기화하고 변동 시 알림을 표시합니다(수동 동기화 지원).
+결제 내보내기가 구성되어 있으면 비용 및 FinOps, 모델별 비용, 에이전트 런타임 비용에 실제 청구 단가와 할인 내역이 반영됩니다. 결제 내보내기가 구성되지 않은 프로젝트에서는 Cloud Monitoring 및 추론 로그의 토큰 사용량에 Google Cloud 공식 공개 단가(Cloud Billing Catalog API + 공식 가격 문서 + 별칭/수동 단가)와 실시간 다중 통화 환율을 곱해 비용을 자동 역산하며, 매일 자정(`00:00`, 변경 가능) 공식 단가와 환율을 동기화하고 변동 시 알림을 표시합니다(수동 동기화 지원).
 
 ### 6.5 Antigravity 추론 로그
 
-Antigravity 사용자별 토큰 사용량은 Antigravity for organizations가 프로젝트에 기록하는 `businessaicode.googleapis.com/inference_response` 로그에서 읽습니다. **이 로그는 Gemini Enterprise > 설정 > AI developer tools > 규정 준수의 메타데이터 로깅(Metadata logging)을 켜야 기록됩니다. 기본값은 꺼짐입니다**([공식 문서](https://cloud.google.com/gemini/enterprise/docs/ai-developer-tools-track-token-usage)). 프롬프트·응답 로깅은 켤 필요가 없습니다. 배포 요약이 로그 유무를 점검해 알려 줍니다. 로그 싱크가 만들어진 뒤의 기록부터 BigQuery에 쌓이고(만료 없음), 그 전 기록은 Cloud Logging에 기본 30일까지만 남습니다. 사용량은 BigQuery 싱크 테이블에서 읽고, 테이블이 생기기 전 구간(예: 설치 전에 메타데이터 로깅을 켠 경우)과 싱크 테이블이 없는 프로젝트는 Cloud Logging에서 읽어 합칩니다(`usage_source: auto`, 같은 기록을 두 번 세지 않음). 그래서 설치 직후 첫 주 한도와 첫 달 리포트에도 빠지는 호출이 없습니다. 다만 Cloud Logging 보관 기간(기본 30일)이 지난 설치 전 기록은 읽을 수 없습니다. 싱크 테이블이 없으면 Cloud Logging API만 씁니다. 사용자는 로그의 `labels.user_id`(IAM 주체 형식, 예: `user:alice@example.com`)에서 `user:`를 뺀 이메일로 집계해 프로젝트 IAM의 `user:` 바인딩과 맞추며, 서비스 계정 등 사용자가 아닌 주체는 사용자 목록과 한도에서 제외합니다. 코딩 에이전트가 사용자 자격 증명으로 호출한 Google Cloud API 작업은 Antigravity 통제 화면의 **클라우드에서 에이전트가 실행한 작업**에 감사 로그 기준으로 표시됩니다.
+Antigravity 사용자별 토큰 사용량은 Antigravity for organizations가 프로젝트에 기록하는 `businessaicode.googleapis.com/inference_response` 로그에서 나옵니다. 이 로그는 **Caps API가 수집하고 집계합니다**(Caps API의 로그 싱크와 Pub/Sub 사용 이벤트 파이프라인). AI Control Plane은 사람별·모델별 사용량을 Caps API(`/v1/usage/*`)에서 읽고, 이 로그를 직접 집계하지 않습니다. 수집 범위와 계산 규칙은 Caps API 문서를 따릅니다.
+
+**이 로그는 Gemini Enterprise > 설정 > AI developer tools > 규정 준수의 메타데이터 로깅(Metadata logging)을 켜야 기록됩니다. 기본값은 꺼짐입니다**([공식 문서](https://cloud.google.com/gemini/enterprise/docs/ai-developer-tools-track-token-usage)). 프롬프트·응답 로깅은 켤 필요가 없습니다. 배포 요약이 로그 유무를 점검해 알려 줍니다. 코딩 에이전트가 사용자 자격 증명으로 호출한 Google Cloud API 작업은 Antigravity 통제 화면의 **클라우드에서 에이전트가 실행한 작업**에 감사 로그 기준으로 표시됩니다(이 화면은 AI Control Plane이 직접 읽습니다).
 
 **로그인 방식에 따라 남는 기록이 다릅니다** (ADC 행은 테스트 프로젝트에서 Antigravity CLI 1.5.12로 확인):
 
@@ -727,7 +737,7 @@ Antigravity 사용자별 토큰 사용량은 Antigravity for organizations가 �
 
 - **메타데이터 로깅은 위치(`global`, `us`, `eu`)마다 별도 설정입니다.** `us`나 `eu`에서 켰더라도 `global`이 꺼져 있으면, `locations/global`로 라우팅되는 호출(예: Gemini 4·프리뷰 모델, 기본 Antigravity CLI 라우팅)은 `inference_response` 로그를 남기지 않습니다. 대시보드의 Antigravity 전제 조건 화면은 스캔 대상 프로젝트의 `devToolsConfig`(`global`, `us`, `eu`)를 자동으로 조회해 AI developer tools가 켜진 위치 중 메타데이터 로깅이 꺼진 곳을 바로 경고합니다.
 - ADC·종량제 호출은 Gemini Platform의 Data Access 감사 로그에 사용자와 모델만 남고 토큰 수는 없습니다. 사용자 에이전트(`protoPayload.requestMetadata.callerSuppliedUserAgent`)에 `antigravity/cli/...; auth_method=adc`가 남으므로 Logs Explorer에서 `protoPayload.serviceName="aiplatform.googleapis.com" AND protoPayload.requestMetadata.callerSuppliedUserAgent:"antigravity/"`로 찾을 수 있습니다.
-- Gemini Enterprise 사용자 역할(`roles/discoveryengine.agentspaceUser`)에는 `aiplatform.*` 권한이 없습니다. 그래서 ADC 경로는 Gemini Platform 호출 권한(예: `roles/aiplatform.user`)을 따로 받은 사람만 쓸 수 있습니다. 막으려면 개발자에게 그 권한을 주지 않거나, 정지된 사람에게는 8.9의 `deny_agent_platform`을 켭니다.
+- Gemini Enterprise 사용자 역할(`roles/discoveryengine.agentspaceUser`)에는 `aiplatform.*` 권한이 없습니다. 그래서 ADC 경로는 Gemini Platform 호출 권한(예: `roles/aiplatform.user`)을 따로 받은 사람만 쓸 수 있습니다. 막으려면 개발자에게 그 권한을 주지 않거나, Caps API의 차단 대상 서비스에 Gemini Platform을 넣습니다(Caps API 문서).
 
 ### 6.6 런타임 서비스 계정 권한
 
@@ -739,17 +749,17 @@ Antigravity 사용자별 토큰 사용량은 Antigravity for organizations가 �
 |---|---|
 | `roles/bigquery.jobUser`, `roles/bigquery.user` | 매개변수화된 쿼리 실행, 텔레메트리 라우팅 데이터셋 생성 |
 | `roles/bigquery.dataViewer` | 감사 로그와 결제 내보내기 조회. 결제 데이터셋이 다른 프로젝트에 있으면 그 데이터셋에만 읽기 권한을 줍니다. |
-| `roles/logging.viewer`, `roles/logging.privateLogViewer` | Antigravity 추론 로그, Data Access 감사 로그, 거버넌스 감사 로그, 로그 소스 발견 |
+| `roles/logging.viewer`, `roles/logging.privateLogViewer` | Data Access 감사 로그, 거버넌스 감사 로그, 에이전트 작업 감사 로그, 로그 소스 발견 |
 | `roles/logging.configWriter` | 텔레메트리 확장의 Log Router → BigQuery 라우팅 싱크 생성, 일시 중지, 재개 |
 | `roles/monitoring.viewer` | 모델별 토큰과 호출 지표, 텔레메트리 확장의 로그별 최근 기록 건수 |
 | `roles/discoveryengine.viewer` + `CustomAiControlPlaneLicenseReader` | 엔진, 어시스턴트, 에이전트 및 라이선스 배정 현황(`listUserLicenses` 읽기 전용 커스텀 역할 자동 생성) |
 | `roles/aiplatform.user` | Agent Engine 조회, AI 애널리스트(Gemini) 호출, 에이전트 플레이그라운드 |
-| `roles/iam.securityReviewer` | 프로젝트 IAM 정책 조회(Antigravity 상태 분류) |
+| `roles/iam.securityReviewer` | 프로젝트 IAM 정책 조회(사용자 및 액세스 화면) |
 | `roles/serviceusage.serviceUsageConsumer` | 모든 호출에 quota project 헤더 사용 |
-| `roles/logging.logWriter` | 거버넌스 감사 로그 기록(집행 실행, 시험 실행, 검토 결정, 예외 변경). 통제 기능 사용 여부와 관계없이 부여 |
-| `roles/storage.objectAdmin` (설정 버킷에만) | 화면 설정, 예외 규칙, 정지 기록, 사람별 위젯 배치 저장 |
-| `roles/secretmanager.secretAccessor` (시크릿에만) | 세션 서명 키, 관리자 초기 비밀번호, OAuth 클라이언트 보안 비밀. 화면에서 연결하는 OAuth 클라이언트의 시크릿에는 `roles/secretmanager.secretVersionManager`도 받습니다. |
-| `roles/run.invoker` (대시보드 서비스에만) | 유지관리 스케줄러와 Pub/Sub 푸시가 런타임 서비스 계정의 OIDC 토큰으로 대시보드를 호출 |
+| `roles/logging.logWriter` | 거버넌스 감사 로그 기록(Caps API로 보낸 변경의 관리자와 요청 ID, 검토 결정, 예외 변경). 통제 기능 사용 여부와 관계없이 부여 |
+| `roles/storage.objectAdmin` (설정 버킷에만) | 화면 설정, 예산, 조직 트리, 사람별 위젯 배치 저장 |
+| `roles/secretmanager.secretAccessor` (시크릿에만) | 세션 서명 키, 관리자 초기 비밀번호, OAuth 클라이언트 보안 비밀, Caps API 키(`SERVICE_NAME-caps-api-key`, 그 시크릿에만). 화면에서 연결하는 OAuth 클라이언트의 시크릿에는 `roles/secretmanager.secretVersionManager`도 받습니다. |
+| `roles/run.invoker` (대시보드 서비스에만) | 유지관리 스케줄러가 런타임 서비스 계정의 OIDC 토큰으로 대시보드를 호출 |
 | `roles/iap.admin` | 화면에서 승인한 계정을 IAP 허용 목록에 추가(`google`, `iap` 방식) |
 | 선택: `roles/modelarmor.viewer`, `roles/cloudtrace.user`, `roles/networkservices.viewer`, `roles/networksecurity.viewer` | Model Armor, 에이전트 트레이스·토폴로지, Agent Gateway 조회. 부여하지 못해도 배포는 계속됩니다. |
 
@@ -757,18 +767,17 @@ Antigravity 사용자별 토큰 사용량은 Antigravity for organizations가 �
 
 | 역할 | 용도 |
 |---|---|
-| `roles/resourcemanager.projectIamAdmin` | 한도 초과 정지와 복원, 개별 허용과 차단, 전체 AI 접근 차단(etag 기반 `setIamPolicy`) |
-| `roles/iam.roleAdmin` | 마커 역할 생성과 갱신 |
+| `roles/resourcemanager.projectIamAdmin` | **이번 릴리스까지만**: 이전 허용 정책 교체 방식(`iam_allow_swap`)이 남긴 마커 역할 해제와, 예전 '전체 AI 접근 차단'으로 뺀 역할 돌려주기(etag 기반 `setIamPolicy`). 다음 릴리스에서 제거합니다. |
 | `CustomAiControlPlaneGatewayManager` | Agent Gateway 생성·수정·삭제와 액세스 인가 전환([7.4](#74-agent-gateway)) |
 | `CustomAiControlPlaneGeFeatureManager` | Gemini Enterprise 앱 기능 스위치·모델 선택 변경 및 AI 개발자 도구 조회(`discoveryengine.engines.get/list/update`, `widgetConfigs.get`, `devToolsConfigs.get`, [7.2](#72-gemini-enterprise)). 연동 프로젝트에도 부여 |
 
-**거부 정책 집행 (`ENFORCEMENT_BACKEND=iam_deny`일 때만)**: 런타임 서비스 계정은 조직의 Deny Reviewer와 집행 작업의 `roles/run.jobsExecutor`·`roles/run.viewer`를 받고, 거부 정책 쓰기(Deny Admin)는 집행 작업 서비스 계정만 받습니다([8.9](#89-거부-정책-집행과-집행-작업)).
+**IAM Deny 권한 없음**: 런타임 서비스 계정은 IAM Deny 역할(조직의 `roles/iam.denyAdmin`, `roles/iam.denyReviewer`)과 `roles/iam.roleAdmin`을 받지 않습니다. IAM 거부 정책은 Caps API의 집행 작업 서비스 계정만 씁니다. 집행 작업·스케줄러·Pub/Sub 관련 권한(`roles/run.jobsExecutor`, Pub/Sub 서비스 에이전트의 `roles/iam.serviceAccountTokenCreator`, 싱크 작성자의 `roles/pubsub.publisher`)도 더 이상 부여하지 않습니다.
 
-**연동 프로젝트 (`SCAN_PROJECTS`, `scripts/deploy.sh`)**: `roles/bigquery.dataViewer`, `roles/logging.viewer`, `roles/logging.privateLogViewer`, `roles/monitoring.viewer`, `roles/aiplatform.viewer`, `roles/discoveryengine.viewer`와 `CustomAiControlPlaneLicenseReader`, `roles/iam.securityReviewer`, `roles/modelarmor.viewer`, `roles/networkservices.viewer`, `roles/networksecurity.viewer`, `roles/cloudtrace.user`를 받고, `ENABLE_LINKED_TELEMETRY_ROUTING=true`(기본)이면 `roles/logging.configWriter`를, `ENABLE_GOVERNANCE_ACTIONS=true`(기본)이면 `CustomAiControlPlaneGeFeatureManager`도 받습니다. `iam_deny`이면 집행 작업 서비스 계정도 읽기 역할을 받습니다.
+**연동 프로젝트 (`SCAN_PROJECTS`, `scripts/deploy.sh`)**: `roles/bigquery.dataViewer`, `roles/logging.viewer`, `roles/logging.privateLogViewer`, `roles/monitoring.viewer`, `roles/aiplatform.viewer`, `roles/discoveryengine.viewer`와 `CustomAiControlPlaneLicenseReader`, `roles/iam.securityReviewer`, `roles/modelarmor.viewer`, `roles/networkservices.viewer`, `roles/networksecurity.viewer`, `roles/cloudtrace.user`를 받고, `ENABLE_LINKED_TELEMETRY_ROUTING=true`(기본)이면 `roles/logging.configWriter`를, `ENABLE_GOVERNANCE_ACTIONS=true`(기본)이면 `CustomAiControlPlaneGeFeatureManager`도 받습니다.
 
 **로그인 브리지 (`google` 방식)**: 브리지는 별도 서비스 계정(`SERVICE_NAME-signin`, 서비스 이름은 앞 23자까지)으로 실행됩니다. 프로젝트 역할이 없고 세션 서명 키만 읽을 수 있습니다.
 
-**상속 바인딩 확인 (선택)**: 조직 수준 `roles/iam.securityReviewer`를 주면 폴더와 조직에서 상속된 Antigravity 접근 권한까지 판별합니다(Terraform `organization_id`). 주지 않으면 해당 사용자는 `UNKNOWN / ANCESTOR_UNCHECKED`로 분류되고 변경 대상에서 빠집니다.
+**Antigravity 접근 상태**: 사용자 화면의 접근 상태는 프로젝트 허용 정책이 아니라 Caps API에서 옵니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). Caps API의 IAM 거부 정책은 그룹·상속·Workforce 접근에도 적용됩니다.
 
 ---
 
@@ -872,8 +881,8 @@ Gemini Notebook Data Access 감사 로그에서 활성 노트북, 사용자, 프
 사용자별로 Gemini Enterprise, Gemini Notebook, Agent Gateway, Antigravity 등 모든 서비스 사용량을 한 줄로 모읍니다(사용자별 또는 사용자·모델별 보기). 사용자를 누르면 상세 화면이 열립니다. 아래 조치 버튼은 관리자에게만 보입니다.
 
 - **사용량**: 서비스별 활동 추이, Antigravity와 Gemini Platform의 모델별 토큰과 비용, 에이전트와 업로드 파일. viewer에게는 원문과 파일 이름을 주지 않습니다.
-- **Antigravity 접근(IAM)**: IAM 상태와 사유, 예외 규칙, 정산 기간, 한도 사용률 또는 크레딧 장부, 접근이 돌아오는 시각, **Antigravity 허용**(정지된 사용자는 **지금 복원**)과 **Antigravity 차단**. Gemini Enterprise 웹 채팅은 그대로 둡니다.
-- **AI 서비스와 워크스페이스 접근**: **전체 AI 접근 차단**은 이 프로젝트에서 그 사용자의 직접 AI IAM 역할(Gemini Enterprise, Gemini Notebook, Antigravity, Gemini Platform, 마커 역할)을 모두 빼고, 대시보드 세션을 끊고 다시 로그인하지 못하게 합니다. **AI 접근 복원**은 대시보드 로그인과 뺐던 역할(없으면 기본 Gemini Enterprise 접근 역할)을 돌려줍니다. 대시보드 관리자, 자기 계정, `roles/owner`·`roles/editor`·`roles/resourcemanager.projectIamAdmin`을 가진 사용자는 차단하지 않습니다. 통제 기능(`ENABLE_GOVERNANCE_ACTIONS=true`)이 필요합니다.
+- **Antigravity 접근**: Caps API의 접근 상태(허용, 한도 정지, 차단, 알 수 없음, [8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)), 예외 규칙, 정산 기간, 한도 사용률 또는 크레딧 장부, 접근이 돌아오는 시각, **Antigravity 허용**과 **Antigravity 차단**(Caps API로 실행). 정산 기간 미리 보기는 Caps 정책의 정산 기간과 초기화 시간대를 따릅니다. Caps API가 한도로 정지한 서비스 계정은 읽기 전용으로 보여 주고, 변경은 Caps API에서 하라는 안내를 붙입니다.
+- **AI 서비스와 워크스페이스 접근**: **전체 AI 접근 차단**은 Caps API로 그 사용자의 모든 AI 서비스를 차단하고(IAM 거부 정책이라 그룹·상속 접근도 막힘, 프로젝트 역할은 빼지 않음), 대시보드 세션을 끊고 다시 로그인하지 못하게 합니다. **AI 접근 복원**은 Caps API 차단을 풀고 대시보드 로그인을 돌려주며, 이전 릴리스가 이 조치로 뺐던 역할이 있으면 함께 돌려줍니다. Caps API가 필요합니다.
 
 ### 7.10 텔레메트리 확장
 
@@ -892,11 +901,11 @@ Gemini Notebook Data Access 감사 로그에서 활성 노트북, 사용자, 프
 
 ### 7.12 비용 정산 (사람·프로젝트·조직)
 
-Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고 월마다 마감합니다. 금액은 **계산값**(토큰 × 단가, 8.3과 같은 장부)이며 청구서 줄이 아닙니다. Google 청구서는 프로젝트 단위이고 사용자 정보가 없기 때문입니다. 크레딧을 공유 풀로 적용하는 Google 방식 때문에 사람별 합계는 실제 청구액보다 크거나 같을 수 있습니다. 배부 방식, 조직 단위를 나타내는 프로젝트 라벨, 좌석 단가, 마감 사본 데이터셋은 **설정 > 비용 정산**에서 바꿉니다.
+Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고 월마다 마감합니다. 진행 중인 달의 금액은 Caps API 정산 장부(`GET /v1/billing/users`, 월간 사용 리포트와 같은 장부)의 **정가 기준 추정**이며 청구서 줄이 아닙니다([8.5](#85-비용-기준)). 조직 단위, 좌석 비용, 월 마감은 AI Control Plane이 계산하고, 마감한 달은 저장된 스냅샷을 보여 줍니다. Google 청구서는 프로젝트 단위이고 사용자 정보가 없기 때문입니다. 크레딧을 공유 풀로 적용하는 Google 방식 때문에 사람별 합계는 실제 청구액보다 크거나 같을 수 있습니다. 배부 방식, 조직 단위를 나타내는 프로젝트 라벨, 좌석 단가, 마감 사본 데이터셋은 **설정 > 비용 정산**에서 바꿉니다.
 
 - **배부 방식**(`chargeback.allocation_mode`): `credit_share`(기본)는 사람마다 사용한 포함 크레딧을 뺀 금액(월간 사용 리포트의 청구 금액), `list`는 크레딧을 빼지 않은 정가 금액입니다.
 - **프로젝트 배분**: 사람의 금액을 그 사람이 사용한 프로젝트(추론 로그의 `logName`)별로 나눕니다. 크레딧은 프로젝트별 Gemini 금액 비율로 나눕니다.
-- **조직 귀속 우선순위**: ① 조직 CSV의 사람 매핑 → ② CSV의 `project:` 매핑 → ③ 프로젝트 라벨(`chargeback.project_unit_label`, 라벨 값이 조직의 cost center 또는 조직 ID와 같을 때. 라벨로만 귀속된 금액은 정지·검토를 일으키지 않음, 8.10) → ④ 미지정. 한 사람이 여러 조직에 걸리면 사람 표에 `혼합`으로 표시합니다.
+- **조직 귀속 우선순위**: ① 조직 CSV의 사람 매핑 → ② CSV의 `project:` 매핑 → ③ 프로젝트 라벨(`chargeback.project_unit_label`, 라벨 값이 조직의 cost center 또는 조직 ID와 같을 때. 라벨로만 귀속된 금액은 정지·검토를 일으키지 않음, 8.4) → ④ 미지정. 한 사람이 여러 조직에 걸리면 사람 표에 `혼합`으로 표시합니다.
 - **조직 CSV**: 헤더 `principal,unit_path,cost_center`. principal은 이메일, `user:EMAIL`, Workforce 주체 URI, `project:PROJECT_ID`, 또는 빈 값(조직만 정의)입니다. 상위 조직은 자동으로 만들어집니다. 상한은 5 MB, 200,000행, 깊이 10, 조직 20,000개입니다. 시험 실행으로 오류(행 번호)와 변경 내용을 확인한 뒤 적용하며, 원본 파일은 저장하지 않고 SHA-256만 기록합니다.
 
   ```csv
@@ -908,14 +917,14 @@ Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고
 - **좌석 비용**(선택): `chargeback.seat_prices`에 `SUBSCRIPTION_TIER_ENTERPRISE=21`처럼 구독 등급별 월 단가(USD)를 넣으면 현재 라이선스 배정 기준으로 사람마다 좌석 비용을 더합니다. 단가는 계약서나 결제 내보내기에서 확인해 입력합니다. 과거 달의 배정 이력은 API로 알 수 없어 현재 배정(마감 시점)을 씁니다.
 - **합계 일치**: 사람 합계 = 조직 합계 = 프로젝트 합계 = 총액이 센트 단위까지 같습니다. 모두 같은 정수 센트 행의 합입니다. 단가가 없는 모델을 쓴 사람은 사용량만 표시하고 금액은 `—`로 둡니다.
 - **월 마감**: 지난달만 마감할 수 있습니다. 마감한 달은 스냅샷을 그대로 보여 주고, 다시 마감하면 새 마감 ID로 저장합니다(이전 마감 보존, 감사 로그 기록). `chargeback.close_dataset`을 지정하면 `<dataset>.chargeback_close` 테이블에도 행을 추가합니다(런타임 서비스 계정에 그 데이터셋의 `roles/bigquery.dataEditor` 필요).
-- **조직·프로젝트 월 예산**: **비용 정산 > 월 예산**에서 조직 단위와 프로젝트마다 월 유료 예산을 두고, 소진되면 할 일(조직 단위: 정지·검토·알림, 프로젝트: 알림·하드 캡. 하드 캡은 워크스페이스 프로젝트만)을 고릅니다(8.10).
+- **조직·프로젝트 월 예산**: **비용 정산 > 월 예산**에서 조직 단위와 프로젝트마다 월 유료 예산을 두고, 소진되면 할 일(조직 단위: 정지·검토·알림, 프로젝트: 알림·하드 캡. 하드 캡은 워크스페이스 프로젝트만)을 고릅니다(8.3, 8.4).
 - **API**: `GET /api/v1/chargeback/summary?month=YYYY-MM`, `GET /api/v1/chargeback/report?month=YYYY-MM&level=user|unit|project`, `POST /api/v1/chargeback/close`, `GET /api/v1/org/tree`, `POST /api/v1/org/import`, `GET /api/v1/scope/projects`, `GET /api/v1/scope/candidates?kind=project|folder|organization&query=`, `GET`·`POST /api/v1/budgets`.
 
 여러 프로젝트, 외부 IdP, 에디션을 다루는 기반 설정입니다.
 
 - **범위**: `workspace.scope_type`을 `folder` 또는 `organization`으로 바꾸고 `workspace.scope_ids`에 숫자 ID를 넣으면 하위 프로젝트(중첩 폴더 포함)를 `workspace.scope_max_projects`(기본 300)까지 찾습니다. `workspace.scope_filter: gemini_enterprise`(기본)는 Gemini Enterprise 라이선스 구성이 배포된 프로젝트만 남기며, 권한 문제로 확인할 수 없는 프로젝트는 빼지 않습니다. 런타임 서비스 계정에 범위(폴더·조직) 수준 `roles/browser`가 필요합니다. 범위는 고객이 직접 고릅니다: **설정 > 워크스페이스 및 데이터 소스 > 워크스페이스 범위**에서 서비스 계정이 볼 수 있는 프로젝트·폴더·조직을 이름이나 ID로 검색해 추가하거나(한 번에 최대 500건, 더 있으면 검색어로 좁힘), ID를 직접 입력합니다.
 - **중앙 감사 데이터셋**: 조직·폴더 집계 싱크로 모든 프로젝트의 로그를 한 데이터셋에 모으면 `workspace.audit_project`(`AUDIT_PROJECT`)에 그 프로젝트를 지정합니다. 그 데이터셋 하나만 읽고, 프로젝트를 선택하면 `logName`으로 거릅니다. VPC Service Controls 경계 안이면 싱크 서비스 계정의 인그레스 규칙이 필요합니다.
-- **Workforce ID(외부 IdP) 사용자**: 사용량과 금액은 집계합니다. 기본 집행 방식(`iam_allow_swap`)은 직접 `user:` 바인딩을 교체하므로 Workforce 주체는 정지할 수 없어 `NOT_ENFORCEABLE`(`WORKFORCE_IDENTITY`)로 표시합니다. 거부 정책 집행(`iam_deny`, 8.9)을 쓰면 정지할 수 있습니다. 이때 거부 정책에는 로그에 남은 주체를 그대로 쓰고(Google은 subject의 대소문자를 구분), 예전 버전이 소문자로 쓴 항목은 다음 실행에서 고쳐 씁니다. 한계: 기간 안에 사용 기록이 없는 Workforce 주체(예: 아직 Antigravity를 쓰지 않은 사람의 항상 차단 규칙)는 첫 요청이 기록될 때까지 소문자 형태로 올라가고, 대소문자만 다른 subject는 한 사람으로 셉니다.
+- **Workforce ID(외부 IdP) 사용자**: 사용량과 금액은 집계합니다. 정지와 차단은 Caps API의 IAM 거부 정책이 하며, Workforce 주체를 다루는 방식은 Caps API 문서를 따릅니다.
 - **에디션별 월 크레딧**: `governance.antigravity.credit_source: license`(기본)이면 라이선스 배정의 구독 등급으로 사람별 월 크레딧을 정합니다(`credit_by_tier`, 기본 Standard 10 / Plus 15 / Standard 신흥 시장·종량제 0). 등급을 모르거나 라이선스를 읽지 못하면 `credit_per_user_month`를 쓰고, 개별 한도 규칙에 월 크레딧이 있으면 규칙이 우선합니다. 한도 판단과 리포트가 같은 값을 씁니다.
 - **라이선스 조회 상한**: `workspace.license_max_pages`(기본 200페이지 × 500건 = 프로젝트·위치당 100,000건).
 
@@ -938,321 +947,77 @@ gcloud logging sinks describe ai-control-plane-org-logs --folder=FOLDER_ID --for
 
 ## 8. Antigravity 사용자별 한도와 정지
 
-기본 한도 방식은 **기간별 고정 한도**입니다. 정한 정산 기간(기본: **매월 1일 00:00 ~ 말일**, 작업 공간 시간대) 동안 1인당 비용·토큰·요청 한도를 적용하고, 기간 중간에 한도를 다 쓰면 **그 기간이 끝날 때까지 정지**한 뒤 다음 기간이 시작될 때 자동으로 복원합니다. 매주 월요일 같은 주간 초기화는 없습니다(정산 주기를 직접 **매주**로 고른 경우에만 매주 초기화).
+Antigravity 사용자별 사용량, 한도, 차단, 예외·검토 규칙, 집행은 **Caps API**([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api))가 관리합니다. AI Control Plane은 그 콘솔입니다. 화면의 값은 Caps API에서 읽고, 관리자의 변경은 Caps API로 보냅니다. 한도 방식(기간별 고정 한도, 크레딧), 정산 기간 계산, 안전 게이트, IAM 거부 정책, 쿼터와 한도는 Caps API 문서(README, `openapi.yaml`)에 있습니다.
 
-Gemini Enterprise 라이선스에는 Antigravity 크레딧(1인당 월 Standard $10, Plus $15)이 들어 있고, Google은 이 크레딧을 **7일마다 월 크레딧 ÷ 4씩** 공유 풀로 적용합니다. 크레딧은 **Gemini 모델에만** 쓰이고, **Claude 같은 타사 모델은 처음부터 종량제**입니다([공식 문서](https://cloud.google.com/gemini/enterprise/docs/quotas-and-pay-as-you-go-usage)). 이 주기를 그대로 따르려면 **주간 무료 크레딧 + 월 추가 결제 한도**(크레딧 방식)를 고릅니다. 크레딧 방식은 사람마다 장부를 달러로 계산해, **무료 크레딧은 매주 다시 쓸 수 있게 두고 추가 결제만 월 한도로** 막습니다. 크레딧 방식의 금액은 모두 **USD**입니다.
+### 8.1 구성과 역할 분담
 
-### 8.1 동작 개요
+| 영역 | Caps API | AI Control Plane |
+|---|---|---|
+| 사용량 집계 | `inference_response` 로그를 수집해 사람·모델별로 집계(`/v1/usage/*`) | Caps API에서 읽어 표시 |
+| 한도, 차단, 예외 규칙 | 저장과 판단(`/v1/caps/*`, `/v1/users/{email}/block`) | 화면에서 편집해 Caps API로 보냄 |
+| 집행 | 집행 작업(IAM Deny Admin), 스케줄러, Pub/Sub 사용 이벤트 파이프라인 | 집행하지 않음. **지금 집행 실행**은 Caps API에 집행을 요청 |
+| 모델 사용량, 가격표 | `/v1/models`, `/v1/pricing` | 표시 |
+| 크레딧 예산(D1), 검토 대기열(D3), 조직 단위 예산(D4) | 차단·해제를 실행 | 계산과 결정(BFF 로직, [8.4](#84-ai-control-plane에-남는-로직-d1-d3-d4)) |
+| 실청구액(크레딧·할인 반영) | 없음 | 비용 및 FinOps 화면(결제 내보내기) |
 
-#### 기간별 고정 한도 (기본)
-
-| 항목 | 내용 |
-|---|---|
-| 정산 기간 | 기본 **매월**(1일 00:00 ~ 말일). **매일**, **매주**(요일 선택), **매월**(시작일 `1~31`일), **사용자 지정 주기**(`1~92`일), 고급 옵션의 **롤링 기간**도 고를 수 있습니다. |
-| 한도 | 1인당 예상 비용(`cost_cap`, 예: `1,000,000 KRW`), 토큰(`token_cap`), 요청(`request_cap`). `0`이면 끕니다(설치 직후 모두 `0`). |
-
-- **정지**: 기간 안의 사용량이 한도에 닿으면 정지합니다(자동 정지 모드는 다음 집행 실행, 수동 검토 모드는 검토 대기열).
-- **복원**: 그 **기간이 끝나는 시각**(다음 기간 시작)에 자동으로 복원됩니다. 중간에 매주 월요일에 풀리지 않습니다.
-- 예시(매월 1일 시작, 월 한도 100만 원): 11일에 100만 원을 다 쓰면 정지 → 말일까지 계속 정지 → 다음 달 1일 00:00에 자동 복원되고 100만 원 한도가 새로 생깁니다.
-- 한도를 올리거나 **이번 기간 허용** 예외 규칙을 주면 기간이 끝나기 전에도 다음 집행 실행에서 복원됩니다.
-- **롤링 기간**(고급 옵션)에는 고정 초기화 시각이 없습니다. 최근 24시간·7일·30일·주기 일수(**최근 90일** 옵션은 90일) 동안의 사용량으로 판단하고, 그 사용량이 한도 아래로 내려가면 다음 집행 실행에서 복원합니다.
-
-#### 크레딧 방식 (선택)
-
-사람마다 두 가지 금액을 관리합니다.
-
-| 항목 | 내용 |
-|---|---|
-| 이번 주 무료 몫 | 월 크레딧 ÷ 4 (Standard $2.50, Plus $3.75). Gemini 사용분에서만 차감되고, 남아도 다음 주로 넘어가지 않습니다. |
-| 월 추가 결제 한도 | Claude 사용액 전부 + 무료 몫을 넘은 Gemini 사용액. 예: `$100`. `크레딧만`($0)이나 `제한 없음`(설치 직후 기본값)도 고를 수 있습니다. |
-
-- **정지**: 월 추가 결제 한도를 다 썼고 **지금 무료로 쓸 수 있는 것이 없을 때**만 정지합니다. 즉 이번 주 무료 몫까지 다 썼거나, 한도를 다 쓴 뒤 이번 주에 또 유료로 썼을 때(예: Claude)입니다. 다음 집행 실행(기본 5분 이내)에 정지됩니다.
-- **복원**: **주간 초기화**(새 무료 몫)와 **매월 1일**(새 한도) 가운데 먼저 오면서 실제로 정지를 푸는 시각에 자동으로 복원됩니다. **영구 정지는 없습니다.**
-- 예시(월 한도 $100, Standard): 1주차에 무료 $2.50과 추가 $100을 쓰면 정지 → 2주차 초기화 때 자동 복원 → 무료 $2.50을 다 쓰거나 Claude를 쓰면 다음 실행에서 정지 → 3·4주차도 같음 → 다음 달 1일에 $100 한도가 다시 생깁니다.
-- IAM 권한은 모델을 구분하지 못합니다(`businessaicode.locations.generateContent` 하나). 그래서 정지는 Antigravity 전체에 걸리고, 한도를 다 쓴 사람이 Claude를 쓰면 그 주에 남은 무료 크레딧도 함께 막힙니다. 한도를 다 쓴 사람에게는 Gemini만 쓰도록 안내하세요.
-- **조직 전체 월 추가 결제 한도**(선택): 모두의 추가 결제 합계가 이 금액에 닿으면 다음 달 1일까지 전원이 `크레딧만`으로 바뀝니다.
-- Google 청구서는 프로젝트 단위이고 크레딧을 공유 풀로 적용하므로(덜 쓴 사람의 크레딧이 많이 쓴 사람을 덮음) 실제 청구액은 사람별 추가 결제 합계보다 적을 수 있습니다. 사람별 금액은 사내 정산(차지백) 기준입니다.
-
-```mermaid
-flowchart TD
-  usage["사람별 토큰 사용량 (inference_response 로그)"] --> ledger["장부: 이번 주 무료 몫(Gemini만) + 이번 달 추가 결제"]
-  prices["단가: 실제 청구 단가, 없으면 Google 공개 가격표"] --> ledger
-  ledger --> check{"월 한도 소진 + 지금 무료로 쓸 것 없음?"}
-  rules["예외 규칙: 항상 허용 / 항상 차단 / 개별 한도·크레딧"] --> check
-  check -- "아니요" --> keep["접근 유지"]
-  check -- "예, 자동 모드" --> suspend["정지: 접근 역할을 한도 마커 역할로 교체 (5분 이내)"]
-  check -- "예, 수동 모드" --> queue["검토 대기열: 관리자가 정지 또는 이번 기간 허용"]
-  queue --> suspend
-  suspend --> reset["주간 초기화 또는 매월 1일에 자동 복원"]
-```
+- AI Control Plane은 공개 Caps API 위의 백엔드 포 프런트엔드(BFF)입니다. 범위를 제한한 API 키 하나(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `admin` 없음)로 호출하고, 브라우저는 Caps API를 직접 호출하지 않습니다. 관리자 로그인, CSRF 검사, 뷰어·게스트 마스킹은 AI Control Plane이 그대로 합니다.
+- 읽기는 60초 동안 캐시합니다. Caps API에 연결하지 못하면 마지막 응답을 최대 15분 동안 경고와 함께 보여 주고, 쓰기는 `503`으로 거절합니다(fail closed). AI Control Plane이 Caps API에 닿지 못해도 Caps API의 집행 작업과 스케줄러는 따로 돌므로 집행은 멈추지 않습니다.
+- 관리자가 보낸 모든 변경은 AI Control Plane 감사 로그에 로그인한 관리자와 Caps API 요청 ID로 남습니다.
 
 ### 8.2 시작하기
 
-1. 기본 설치(`ENABLE_GOVERNANCE_ACTIONS="true"`)면 준비가 끝납니다. 설치가 다음을 자동으로 합니다.
-   - **마커 역할 생성**: Gemini Enterprise User 역할에서 `businessaicode.*`만 뺀 `CustomAntigravityCapBlocked`, `CustomAntigravityAdminBlocked`([공식 문서의 AI developer tools 제한용 커스텀 역할](https://cloud.google.com/gemini/enterprise/docs/ai-developer-tools-creating-custom-roles)과 같은 방식). 정지된 사용자는 Gemini Enterprise 앱은 계속 쓰고 Antigravity만 막힙니다.
-   - **실시간 자동 집행(Pub/Sub 푸시)**: 기본으로 켜집니다(`REALTIME_ENFORCEMENT="true"`). Antigravity 추론 로그(`businessaicode.googleapis.com/inference_response`)를 Log Router 싱크(대표 프로젝트, `PREPARE_LINKED_PROJECTS`이면 연동 프로젝트도) → Pub/Sub 토픽 → 푸시 구독(`POST /api/v1/governance/antigravity/usage-event`, 런타임 서비스 계정 OIDC 토큰 인증)으로 전달해 **자동 정지 모드에서 한도를 넘자마자 집행을 시작**합니다. 수동 검토 모드와 `notify_only`에서는 이벤트를 받기만 하고 집행하지 않습니다. `iam_deny`에서는 집행 작업 실행을 요청하고, 그 밖에는 대시보드가 바로 한 번 집행합니다(인스턴스마다 30초에 한 번까지). 자동 모드에서 관리자가 한도 정책이나 예외 규칙을 저장/삭제할 때도 즉시 집행을 트리거합니다. 한도에 닿은 요청과 진행 중이던 요청은 끝까지 처리되고, IAM 변경이 반영되기까지 보통 1~2분, 드물게 7분 이상 걸립니다.
-   - **집행 스케줄러**: 5분마다 집행 실행(`ENFORCEMENT_SCHEDULE` 기본값 `*/5 * * * *`). 초기화 시각이 지나면 정지된 사용자를 **자동으로 복원**하고(수동 검토 모드에서도) 실시간 이벤트를 놓친 항목의 안전망 역할을 합니다. 끄려면 `--no-enforcement-schedule`, 주기를 바꾸려면 `--enforcement-schedule "CRON"`. IAP 접근 모드에서는 만들지 않고, `iam_allow_swap`의 `--read-only` 설치에서도 만들지 않습니다(`iam_deny`는 집행 작업을 실행하므로 항상 만듭니다, [8.9](#89-거부-정책-집행과-집행-작업)).
-   - 2시간 넘게 스케줄 실행이 없으면 화면에 **자동 집행이 멈췄습니다** 경고가 뜹니다.
-2. Gemini Enterprise 관리자가 **메타데이터 로깅**을 켭니다(6.5). 사용량은 그때부터 집계됩니다.
-3. **한도 정책 > 정책 편집**에서 정합니다. 설치 직후에는 모든 한도가 꺼져 있어(`0`) 누구도 정지되지 않습니다.
-   - 한도 방식: **기간별 고정 한도**(기본 — 매월 1일~말일, 기간별 비용·토큰·요청 한도) 또는 **주간 무료 크레딧 + 월 추가 결제 한도**(크레딧 방식). 이전 버전에서 방식을 고르지 않고 추가 결제 한도만 설정해 둔 설치는 관리자가 바꿀 때까지 크레딧 방식을 유지합니다. 크레딧 방식에서 기간별 고정 한도로 바꾸면 저장된 정산 기간(기본 매월)으로 시작하고, 크레딧 방식의 주간 초기화는 넘어오지 않습니다.
-   - **고정 기간 한도 정산 주기**: **매일**(일별), **매주**(초기화 요일 선택), **매월**(기본, 초기화 일자 `1~31`일 선택 — 예: 매월 1일 시작이면 11일에 한도 초과 시 말일까지 차단 후 다음 달 1일 자동 복원; 2월 등 짧은 달은 말일로 자동 보정), **사용자 지정 주기**(`1~92`일 간격 + 기준 시작일 `YYYY-MM-DD`), 고급 옵션의 **롤링 기간**까지 지원하며, 편집 대화상자에서 현재 기간·차단 해제 시각·다음 기간을 실시간 미리보기(`GET /api/v1/governance/antigravity/period-preview`, 저장하지 않은 값으로 집행과 같은 규칙으로 계산)로 확인합니다.
-   - 크레딧 방식 설정: 1인 월 크레딧(`Standard $10` / `Plus $15`), 1인 월 추가 결제 한도(`제한 없음` / `크레딧만` / `월 한도`), 조직 전체 월 추가 결제 한도, 주간 초기화 요일·시각·시간대, 선택적 주간 토큰·요청 한도.
-4. 사람마다 한도를 다르게 주려면 **사용자별 사용량과 한도** 표에서 연필 버튼을 누릅니다. 기간별 고정 한도는 **비용 한도** 열, 크레딧 방식은 **추가 결제 한도** 열(`기본값`, `크레딧만`, `개별 한도`)입니다. 크레딧 방식에서 Plus 라이선스처럼 크레딧이 다른 사람은 예외 규칙의 **개별 한도**에서 월 크레딧을 15로 줍니다.
-5. 상단 **집행** 카드에서 **자동 정지** 또는 **수동 검토**를 고릅니다. 기본은 수동 검토입니다.
-6. **시뮬레이션**으로 IAM을 바꾸지 않고 결과를 미리 본 뒤 **지금 집행 실행**을 누릅니다.
+1. Caps API를 설치합니다(Caps API 저장소의 설치 안내, [설치](#설치)). IAM Deny 차단에 필요한 조직 역할과 사용량 수집(로그 싱크, Pub/Sub)은 Caps API 설치가 구성합니다.
+2. Gemini Enterprise 관리자가 **메타데이터 로깅**을 켭니다([6.5](#65-antigravity-추론-로그)).
+3. AI Control Plane을 `--caps-api-url`(키를 발급하려면 `--caps-api-project`도)과 함께 배포합니다([4.5](#45-거버넌스-및-스케줄)). 배포는 `GET /v1/health`와, 키로 `GET /v1/caps/policy`가 되는지 먼저 확인합니다.
+4. 상태 페이지(상단 바의 데이터 소스)에서 Caps API가 연결되어 있는지, 버전과 시간대를 확인합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)).
+5. **Antigravity 통제 > 한도 정책 > 정책 편집**에서 한도를 정합니다. 저장하면 바뀐 항목만 Caps API 정책(`PUT /v1/caps/policy`)으로 보내고, 화면은 Caps API 정책을 그대로 보여 줍니다.
+6. 상단 **집행** 카드에서 **자동 정지** 또는 **수동 검토**를 고릅니다. 자동 정지면 Caps API가 한도를 넘은 사람을 정지하고, 수동 검토면 검토 대기열에 올립니다.
 
-### 8.3 금액 계산과 단가
+### 8.3 화면별 동작
 
-- 사용자별 금액 = 모델별로 (입력 토큰 − 캐시 토큰) x 입력 단가 + 캐시 토큰(`cachedContentTokenCount`) x 캐시 단가 + 나머지 토큰(응답, thinking) x 출력 단가. Antigravity 세션은 입력 대부분이 프롬프트 캐시에서 나오므로(공식 예시: 입력 70,825 중 69,079), 캐시 단가를 쓰지 않으면 금액이 크게 부풀려집니다. 캐시 단가를 모르는 모델은 입력 단가로 계산해 낮게 잡히지 않게 합니다. 캐시 쓰기 토큰은 로그에 따로 없어 입력으로 계산합니다.
-- 무료 몫은 사용한 순서대로 Gemini 금액에 먼저 적용합니다(모델 ID가 `gemini`로 시작하는 모델, `credit_model_prefixes`). 한 주가 두 달에 걸치면(예: 월요일 초기화인데 1일이 수요일) 그 주의 무료 몫 하나를 두 달이 나눠 쓰고, 추가 결제는 사용한 날짜의 달로 계산합니다.
-- 단가는 모델과 방향(입력/출력)별로 다음 순서로 찾습니다.
-  1. **실제 청구 단가**: 최근 30일 결제 내보내기에서 해당 모델 표준 텍스트 토큰 SKU의 `SUM(cost) / SUM(usage.amount)`. 협상 가격이 반영되며 크레딧은 빼지 않습니다. batch, flex, priority, 캐시, 장문 컨텍스트, 튜닝, 오디오/이미지/비디오 같은 변형 SKU는 제외합니다.
-  2. **Google 공개 가격표**: 청구 기록이 없는 모델은 Cloud Billing Catalog API(Gemini Platform, Gemini API)의 공개 가격을 씁니다.
-- 크레딧 한도는 USD로 계산합니다. 청구 통화가 다르면 Google이 가격표에 게시하는 환율로 환산하고, 화면에 `1 USD = ₩1,359 (Google 환율, 날짜)`처럼 근거를 표시합니다.
-- 단가는 6시간 동안 캐시됩니다. 한도 정책 카드의 **이번 기간에 사용한 모델 단가** 표에 모델별 단가와 출처(청구 단가, Google 가격표, 단가 없음)가 표시됩니다.
-- 어느 쪽에서도 단가를 찾지 못한 모델은 "단가 없음"으로 표시되고, 그 사람의 금액을 계산할 수 없으면 한도 사용률이 `—`로 표시되고 정지되지 않습니다.
-- 결제 내보내기에는 사용자 정보가 없으므로 사람별 금액은 토큰 기반 계산입니다. 토큰 수 자체는 Google이 호출마다 기록한 실측값입니다.
-- **월간 사용 리포트**(Antigravity 통제 화면): 달을 고르면 사람별 요청 수, 토큰, Gemini 금액, Claude 등 타사 모델 금액, 적용된 무료 크레딧, **청구 금액**(= Claude + 주간 무료 몫을 넘은 Gemini), 추가 결제 한도를 보여 주고 CSV로 내려받습니다(`GET /api/v1/governance/antigravity/billing-report?month=YYYY-MM`). 정지 판단과 같은 장부를 쓰므로 화면의 숫자와 리포트가 일치합니다.
-- 계약 단가를 직접 넣고 싶은 조직은 설정 > 거버넌스 정책에서 토큰 단가를 `직접 입력`으로 바꾸거나 `config.yaml`의 `model_prices`를 씁니다(선택).
+| 화면, 버튼 | 동작 (Caps API 호출) |
+|---|---|
+| Antigravity 통제: 상태, 사용자별 사용량과 한도 | Caps API 정책(`GET /v1/caps/policy`), 사람별 행(`GET /v1/caps/users`), 사용량(`/v1/usage/*`)을 합쳐 상태, 사용률, 복원 시각을 표시 |
+| 예외 규칙(항상 허용, 개별 한도, 항상 차단) | 허용·개별 한도: `PUT /v1/caps/users/{email}`(허용이면 차단 해제도). 항상 차단: 차단 규칙과 `POST /v1/users/{email}/block`. 삭제: `DELETE /v1/caps/users/{email}` 또는 `POST /v1/users/{email}/unblock` |
+| 사용자 화면의 Antigravity 허용, 차단 | 허용: 정산 기간 끝까지 허용 규칙과 차단 해제. 차단: 차단 규칙과 차단 |
+| 검토 대기열(D3) | 정지 승인: `POST /v1/users/{email}/block`(다음 초기화까지). 이번 기간 허용: 기간 끝까지 허용 규칙 |
+| 지금 집행 실행 | `POST /v1/caps/enforce`에 `dryRun: false`를 항상 명시(Caps API 기본값은 시험 실행) |
+| 집행 카드 | Caps API 정책(집행 방식, 차단 대상 서비스, 서지 가드), 프로젝트 한도, 이전 릴리스 엔진이 남긴 항목(예: 거부 정책 `ai-control-plane-caps`)이 있는지 |
+| 관리 감사 로그 | Caps API 감사 로그(`GET /v1/audit-logs`) |
+| 월간 사용 리포트 | Caps API 정산 장부(`GET /v1/billing/users`). 달의 경계는 Caps 정책의 정산 기간과 초기화 시간대를 따름 |
+| 정산 기간 미리 보기 | 편집 중인 값을 Caps 정책의 정산 기간 규칙과 초기화 시간대로 계산(데이터 조회 없음) |
+| 비용 정산 > 월 예산 | 조직 단위 예산(D4)은 AI Control Plane에 저장. 프로젝트 예산은 Caps 프로젝트 한도(`PUT /v1/caps/projects/{id}`)로 동기화: 알림 예산은 `notify`, 하드 캡은 **하드 캡 관리**(`governance.antigravity.spend_caps`)를 켰을 때만 `hard_cap` |
+| 비용 정산 > 프로젝트 하드 캡 | 조회 `GET /v1/caps/projects`, 적용 `PUT /v1/caps/projects/{id}`(`apply: true`), 해제 `POST /v1/caps/projects/{id}/lift` |
+| 비용 정산(진행 중인 달) | Caps API `GET /v1/billing/users`에 조직 단위, 좌석 비용, 월 마감을 더함. 마감한 달은 저장된 스냅샷 |
+| 사용자 및 액세스: 전체 AI 접근 차단, 복원 | 차단: 모든 AI 서비스에 Caps API 차단과 대시보드 로그인 차단. 복원: 차단 해제와 로그인 허용(이전 릴리스가 뺀 역할도 돌려줌) |
 
-### 8.4 집행 모드
+Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 계정 포함)를 막으므로, 예산 저장은 관리자가 하드 캡 관리를 켜지 않는 한 하드 캡을 만들지 않습니다.
 
-| 모드 | 정지 조건을 만족하면 | 복원 |
-|---|---|---|
-| 수동 검토 (기본) | 검토 대기열에 올라갑니다. 관리자가 사용자별(또는 일괄)로 **정지**하거나 **이번 기간 허용**합니다. 새 대기 사용자가 생기면 웹훅으로 알립니다. | 설정된 초기화 시각(주간/월간/일간/사용자 지정)에 자동 |
-| 자동 정지 | 실시간 사용 이벤트(`REALTIME_ENFORCEMENT`) 또는 정책 변경 직후 즉시 집행을 시작하며, 스케줄러가 안전망으로 동작합니다. | 설정된 초기화 시각(주간/월간/일간/사용자 지정)에 자동 |
+### 8.4 AI Control Plane에 남는 로직 (D1, D3, D4)
 
-- **집행 실행**은 **실시간 사용 이벤트(Pub/Sub 푸시)**, **관리자 정책 변경(자동 모드)**, **지금 집행 실행** 버튼, 또는 **Cloud Scheduler 작업(`ENFORCEMENT_SCHEDULE`)**으로 일어납니다. 스케줄러와 Pub/Sub 푸시는 각각 지정된 서비스 계정의 Google OIDC 토큰을 사용하며, 앱은 발급자·대상(`PUBLIC_BASE_URL` + 경로)·이메일 검증·허용 목록(`SCHEDULER_INVOKERS` / `RUNTIME_SERVICE_ACCOUNT`)을 확인합니다. 인증 없는 호출과 다른 토큰은 401/403입니다. 집행은 항상 캐시를 쓰지 않고 최신 로그(현재 분의 Cloud Logging 테일 포함)를 읽습니다.
-- 정지 = 접근 역할(`roles/discoveryengine.agentspaceUser`)을 한도 마커 역할(`CustomAntigravityCapBlocked`)로 바꾸는 하나의 etag 기반 `setIamPolicy`(또는 `iam_deny` 백엔드의 IAM 거부 정책)입니다. 정지 기록(시작, 복원 예정 시각, 사유, 실행 주체)이 설정 버킷에 남고, 복원 시각이 지나면 첫 집행 실행이 텔레메트리가 없어도 복원합니다. 기본 스케줄(5분)이면 초기화 후 5분 안에 복원되고, 스케줄을 끈 경우에만 초기화될 때마다 집행을 실행해야 합니다.
-- **영구 정지는 없습니다.** 한도 정지는 항상 설정된 다음 초기화 시각에 풀리고, 계속 막는 것은 관리자가 건 **항상 차단** 규칙뿐입니다. 대시보드를 삭제할 때도 `teardown.sh`가 집행을 먼저 멈추고 한도로 정지된 사용자를 복원합니다(15장).
+다음 세 가지는 Caps API에 없는 동작이라 AI Control Plane이 BFF 로직으로 계산하고, 실행은 Caps API의 차단·해제로 합니다.
 
-### 8.5 예외 규칙
+- **크레딧 예산(D1)**: 주간 무료 크레딧(월 크레딧 ÷ 4), 개인 월 추가 결제 한도, 라이선스 등급별 월 크레딧(`credit_by_tier`)을 Caps API 사용량으로 계산합니다. 한도를 다 쓰면 다음 복원 시각까지 `POST /v1/users/{email}/block`(`until`)을 보내고, 풀어야 하면 `unblock`을 보냅니다.
+- **검토 대기열(D3)**: 수동 검토 모드에서 한도를 넘은 사람을 대기열에 올리고, 관리자가 정지를 승인하면 Caps API로 차단합니다.
+- **조직 단위 예산(D4)**: 조직 CSV 트리([7.12](#712-비용-정산-사람프로젝트조직))로 Caps API 정산 금액을 합산하고, 소진되면 정지·검토·알림 조치를 같은 차단·검토 경로로 실행합니다. 프로젝트 라벨로만 귀속된 금액은 정지나 검토를 일으키지 않습니다.
 
-| 규칙 | 효과 | 기간 |
-|---|---|---|
-| 항상 허용 | 한도를 넘어도 정지하지 않습니다. 정지된 사용자는 바로 복원됩니다. | 이번 정산 기간만 / 만료 없음 |
-| 개별 한도 | 이 사용자에게만 다른 월 추가 결제 한도(0 = 크레딧만), 월 크레딧(예: Plus 15), 주간 토큰/요청 한도를 적용합니다. 비워 둔 항목은 기본값을 따릅니다. 한도를 늘리면 다음 집행 실행에서 바로 복원됩니다. | 이번 정산 기간만 / 만료 없음 |
-| 항상 차단 | 관리자 차단 마커 역할(`CustomAntigravityAdminBlocked`)로 바로 차단하고, 규칙을 지울 때까지 유지합니다. | 만료 없음 |
+### 8.5 비용 기준
 
-규칙은 두 집행 모드 모두에 적용되며, 추가/변경/삭제는 모두 감사 로그에 남습니다.
+- Caps API가 주는 사람별 비용은 **정가 기준 추정**입니다(Caps API에 계약 단가를 넣었으면 그 단가). 화면은 이 금액 옆에 "정가 기준 추정"을 표시합니다.
+- 크레딧·할인이 반영된 **실청구액**은 결제 내보내기를 읽는 비용 및 FinOps 화면([7.8](#78-비용-및-finops))에 그대로 있습니다. 두 숫자는 다를 수 있습니다.
 
-### 8.6 IAM 상태와 안전 게이트
+### 8.6 Caps API를 설정하지 않았거나 연결할 수 없을 때
 
-| 상태 | 의미 | 자동 정지 | 자동 복원 |
-|---|---|:---:|:---:|
-| `ENFORCEABLE_ALLOWED` | 직접 `user:` 바인딩으로만 접근 권한이 있음 | 예 | - |
-| `CAPPED_BY_TOOL` | 한도 초과로 정지됨 | - | 예 |
-| `BLOCKED_BY_ADMIN` | 관리자가 차단함 | - | 아니요 |
-| `NOT_ENFORCEABLE` | 그룹, 도메인, 상속 바인딩, 상위 역할 등으로 접근해 개별 통제 불가 | 아니요 | 아니요 |
-| `NO_ACCESS` | 접근 경로 없음 | 아니요 | 아니요 |
-| `UNKNOWN` | 정책을 읽지 못해 판단 불가 | 아니요 | 아니요 |
+- `CAPS_API_BASE_URL`과 API 키가 없으면 다음 화면은 `HTTP 503`, 코드 `caps_api_not_configured`와 조치 안내로 답합니다: Antigravity 통제(상태, 규칙, 검토, 지금 집행 실행, 집행 카드, 감사 로그), 월 예산, 프로젝트 하드 캡, 비용 정산의 진행 중인 달, 사용자 화면의 접근 조치.
+- 개요, 사용자, 모델처럼 여러 소스를 합치는 화면은 계속 동작하고, Antigravity 부분에만 `caps_api_not_configured` 경고를 표시합니다.
+- 사용자 화면의 접근 상태는 모두 Caps API 행에서 옵니다: `active`·`over_cap` → 허용, `suspended` 또는 기한이 있는 수동 차단 → 한도 정지, `block` → 차단, 행 없음 → 허용. Caps API를 읽지 못하면 `UNKNOWN`(사유 `CAPS_API_UNAVAILABLE`)입니다.
+- `GET /api/v1/health`에는 Caps API 점검과 `capsApi` 객체(`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`)가 있습니다. `GET /api/v1/bootstrap`은 마지막 점검 결과로 같은 객체를 줍니다.
+- Caps API는 자체 워크스페이스 시간대로 날짜만 셉니다. AI Control Plane의 `WORKSPACE_TIMEZONE`과 다르면 화면마다 경고하지 않고 상태 페이지에 한 번 표시합니다.
 
-`NOT_ENFORCEABLE`과 `UNKNOWN` 사용자는 절대 바꾸지 않고, 사유별 조치 방법과 함께 "수동 조치 필요" 목록에 보여 줍니다.
+### 8.7 이전 릴리스에서 없어진 것
 
-| 게이트 | 조건 | 동작 |
-|---|---|---|
-| `G1_POLICY_READABLE` | 프로젝트 IAM 정책을 읽지 못함 | 적용 중단 |
-| `G2_ANY_DETERMINATE` | 판단 가능한 사용자가 없음 | 적용 중단 |
-| `G3_TELEMETRY_HEALTHY` | 사용량 조회 실패, 0건, 또는 Cloud Logging 읽기가 `max_log_entries`(기본 20,000건)에서 잘림 | 정지만 적용, 사용량 기반 복원 보류(복원 예정 시각이 지난 정지는 그대로 복원). 잘린 집계는 하한값이므로 한도 초과 판정은 유효합니다. 사용자가 많으면 추론 로그를 BigQuery로 내보내세요. 사용량을 읽지 못한 달의 장부로는 아무도 정지하지 않습니다. |
-| `G4_CHANGE_BUDGET` | 한 번의 실행에서 정지할 인원이 `max(change_budget_min, ceil(change_budget_ratio x 대상 인원))`(기본 최소 10명, 20%)을 넘음 | 가장 많이 넘은 사람부터 그 인원만 정지하고 나머지는 다음 실행에서 정지합니다(복원은 인원 제한 없음). 조직 한도가 소진되는 순간처럼 여러 명이 한꺼번에 넘어도 몇 번의 실행(5분 간격) 안에 모두 정지되고, 잘못된 데이터 하나로 한 번에 많은 사람이 막히는 일은 막습니다. |
-| `G5_NON_USER_GRANT_ABSENT` | 접근 역할에 그룹 또는 도메인 바인딩 존재 | 경고 |
-| `G6_DENY_CAPACITY` (`iam_deny`) | 부착점의 거부 주체가 2,000명 이상이거나, 이번 실행으로 2,500명을 넘게 됨 | 2,000명부터 경고하고, 2,500명을 넘게 하는 신규 정지는 보류합니다(복원은 진행). |
-| `G7_SURGE_GUARD` (`iam_deny`) | 한 번에 `surge_guard_min`(기본 10)명 이상이면서 대상 인원의 `surge_guard_ratio`(기본 50%) 이상을 새로 정지하게 됨 | 자동 정지를 모두 검토 대기열로 보냅니다(관리자가 승인한 정지와 항상 차단은 적용). |
-
-동시 변경으로 etag가 충돌하면 계획을 다시 계산해 한 번 재시도합니다.
-
-### 8.7 감사, 알림, 영속성
-
-- 모든 집행 실행, 검토 결정, 예외 규칙, 허용/차단은 Cloud Logging 감사 로그(`projects/PROJECT_ID/logs/agy-admin%2Fadmin_actions`)에 기록되고 **관리 감사 로그** 카드에 표시됩니다. 이를 위해 서비스 계정에 `roles/logging.logWriter`가 항상 부여됩니다. 그래도 기록에 실패하면 변경은 유지되고 API 응답에 `auditLogged: false`로 표시됩니다. [agy-admin-cli](https://github.com/terrychahn/agy-admin-cli)와 같은 마커 역할과 감사 로그를 쓰므로 함께 운영할 수 있습니다. 함께 쓸 때는 두 도구의 실행 시각이 겹치지 않게 합니다.
-- `governance.antigravity.webhook_url`(Slack `hooks.slack.com` 또는 Google Chat `chat.googleapis.com`, HTTPS만)을 지정하면 새 검토 대기 사용자와 집행 결과를 보냅니다. 보내는 글의 `<`와 `>`는 비슷한 모양의 `‹`, `›`로 바꿔 조직 CSV의 단위 이름 등이 Slack·Google Chat 멘션이나 링크가 되지 않게 하고, 다른 문자는 그대로 보냅니다.
-- 예외 규칙과 정지 기록은 설정 버킷에 저장되어 재시작 후에도 남습니다. 설정 버킷 없이 Cloud Run에서 실행하면 메모리에만 저장되며 화면에 경고가 표시됩니다.
-
-### 8.8 자동 검증 (드릴)
-
-사람이 손으로 확인하지 않아도 되도록, **실제 집행 엔진을 그대로 돌리는 한 달 시뮬레이션**이 들어 있습니다. Google Cloud 접속 없이 몇 초 만에 끝납니다.
-
-```bash
-python3 scripts/caps_drill.py                                  # 월 한도 $100, Standard 크레딧 ($10)
-python3 scripts/caps_drill.py --budget 0                       # 크레딧만
-python3 scripts/caps_drill.py --org-budget 300 --crowd 30      # 조직 한도 + 30명이 한꺼번에 넘는 경우
-python3 scripts/caps_drill.py --weekday 2 --at 14:00 --tz America/Los_Angeles   # 프로젝트의 7일 주기
-python3 scripts/caps_drill.py --lang en                        # 영어 보고서
-python3 scripts/caps_drill.py --backend iam_deny               # 거부 정책 집행(8.9)
-python3 scripts/caps_drill.py --backend iam_deny --unit-budget 60   # 조직 단위 예산 $60(8.10)
-```
-
-- 가짜 시계로 5분마다 스케줄 실행을 흉내 내고, 프로젝트 IAM 정책과 공식 스키마의 추론 로그(BigQuery 싱크 테이블)를 시뮬레이션합니다. 대시보드 코드는 운영과 똑같이 돕니다. 시뮬레이션 사용자는 접근 권한이 있을 때만 호출에 성공합니다.
-- 사람별 주차별 Gemini·Claude·무료 적용·추가 결제 금액, 모든 정지·복원 시각과 사유, 그리고 실행마다 검사한 규칙 결과(PASS/FAIL)가 나옵니다.
-  - R1 한도나 무료 크레딧이 남은 사람은 정지되지 않는다
-  - R2 한도를 넘은 사람은 다음 실행(5분 이내)에 정지된다 (변경 예산을 넘는 대량 정지는 몇 번의 실행에 나눠서)
-  - R3 모든 정지는 주간 초기화나 월 초에 풀린다 (영구 정지 0건)
-  - R4 한도 초과분은 복원 1회당 실행 간격(5분) 사용량 이내 (개인·조직 한도 모두)
-  - R5 항상 허용·그룹 권한 사용자는 정지되지 않는다
-  - R6 월간 리포트 금액 = 호출 단위 독립 계산 (센트 단위)
-  - R7 소진된 조직 단위 예산은 같은 실행에서 그 단위의 사람을 정지한다 (`--unit-budget`)
-  - R8 거부 정책에는 기록된 정지 대상만 있고, Antigravity 권한만 거부한다 (정책 ID와 부착점 포함, `--backend iam_deny`)
-  - R9 복원 시각이 지나면 거부 정책에 남는 사람이 없다
-  - R10 비용 정산 배분의 합계가 맞고, 사람별 청구 금액이 독립 계산과 같다 (±1센트)
-- 같은 드릴이 단위 테스트(`tests/unit/test_caps_drill.py`)로 `scripts/test.sh`에서 매번 돕니다. 엔진을 일부러 망가뜨린 변형(무료 크레딧이 갱신되지 않음, 정지하지 않음, Claude를 크레딧으로 계산, 변경 예산을 넘으면 아무도 정지하지 않음, 조직 단위 예산 무시, 거부 권한 추가, 복원 후 거부 항목 남김)에서는 드릴이 반드시 FAIL해야 테스트가 통과합니다.
-
-### 8.9 거부 정책 집행과 집행 작업
-
-기본 집행 방식(`iam_allow_swap`)은 대표 프로젝트 허용 정책의 직접 `user:` 바인딩만 바꿀 수 있어서, 그룹·상위 폴더·Workforce로 접근하는 사람은 정지할 수 없습니다(8.6의 `NOT_ENFORCEABLE`). **거부 정책 집행(`iam_deny`)**은 정지할 사람을 IAM 거부 정책에 올립니다. IAM은 거부 정책을 허용 정책보다 **먼저** 확인하므로, 거부된 사람은 역할을 어떤 경로(그룹, 상속, Workforce)로 받았든 그 권한을 쓸 수 없습니다([공식 문서](https://cloud.google.com/iam/docs/deny-overview)).
-
-| 집행 방식 (`enforcement_backend`) | 동작 | 막는 범위 |
-|---|---|---|
-| `iam_allow_swap` (기본) | 대시보드가 접근 역할을 마커 역할로 바꿉니다(8.4). | 직접 `user:` 바인딩 |
-| `iam_deny` | 집행 작업이 부착점마다 고정 ID 거부 정책 `ai-control-plane-caps` 하나를 관리합니다. 규칙은 하나: 정지·차단된 사람 × 허용 목록 권한(`businessaicode.googleapis.com/locations.generateContent`). | 그룹·상속·Workforce 접근 포함 |
-| `notify_only` | 계획과 알림만 만들고 접근은 바꾸지 않습니다. 쓰기 역할이 필요 없습니다. | 없음 |
-
-- 부착점(`deny_attachment`): `projects`(기본, 작업 공간 프로젝트마다) 또는 `scope`(작업 공간 범위가 폴더·조직이면 그 폴더·조직, 아니면 프로젝트마다). 거부 정책은 부착점 아래의 모든 리소스에 상속됩니다.
-- 추가 거부 권한(선택, 기본 꺼짐): `deny_ge_app`은 Gemini Enterprise 어시스턴트(`discoveryengine.googleapis.com/assistants.assist`), `deny_agent_platform`은 Gemini Platform 모델 호출(`aiplatform.googleapis.com/endpoints.predict`)도 함께 거부합니다. ADC·종량제로 로그인한 Antigravity는 Gemini Platform을 직접 호출해 기본 권한으로는 막히지 않습니다(6.5). `deny_agent_platform`을 켜면 정지된 사람은 부착점 안의 모든 Gemini Platform 모델 호출(본인이 만든 앱·스크립트 포함)을 쓸 수 없습니다.
-- 정책에는 사람(`principal://goog/subject/EMAIL`, 로그에 남은 그대로의 Workforce 주체, 7.12)만 올라가고 서비스 계정과 그룹은 올라가지 않습니다. 관리자의 **항상 차단** 규칙도 같은 정책으로 적용됩니다.
-- IAM이 찾지 못하는 계정(삭제된 계정, 잘못 적은 주소)이 하나라도 있으면 IAM은 그 쓰기 전체를 400(`The principal ... was not found`)으로 거절합니다(테스트 프로젝트에서 확인). 그래서 그런 계정은 빼고 나머지 사람에게 적용하며, 빠진 사람은 실패와 이유로 표시합니다.
-- 적용 전에 불변 조건(정책 ID 접두사 `ai-control-plane-`, 권한 = 허용 목록, 주체 = 사람, 부착점 = 설정에서 계산한 목록, 신규 정지 수 ≤ 변경 예산, 최신 etag)을 확인하고, 하나라도 어기면 아무것도 바꾸지 않습니다.
-- 거부 정책 방식에 더해지는 게이트: G1(부착점 하나라도 거부 정책을 읽지 못하거나, 같은 ID의 정책이 대시보드 밖에서 다른 모양으로 바뀌었으면 중단), G6(부착점별 주체 2,000명부터 경고, 2,500명을 넘게 되면 신규 정지 보류), G7(한 번에 `surge_guard_min`명 이상이면서 대상 인원의 `surge_guard_ratio` 이상을 새로 정지하게 되면 모두 검토 대기열로 보냄).
-
-**역할 (조직에서만 부여 가능)**
-
-Deny Admin(`roles/iam.denyAdmin`)과 Deny Reviewer(`roles/iam.denyReviewer`)는 **조직 수준에서만** 부여할 수 있습니다. 그래서 조직이 없는 프로젝트에서는 `iam_deny`를 쓸 수 없고, 배포가 그렇게 안내합니다. Deny Admin은 집행 작업의 서비스 계정 하나만 받습니다.
-
-| 계정 | 역할 | 범위 |
-|---|---|---|
-| 집행 작업 (`ai-control-plane-enforcer@PROJECT_ID.iam.gserviceaccount.com`) | Deny Admin | 조직 |
-| | 사용량·로그·BigQuery·라이선스 읽기, 감사 로그 쓰기(`roles/logging.logWriter`). 프로젝트 IAM 쓰기 역할은 없습니다. | 대표·연동 프로젝트 |
-| | Storage Object Admin(설정·정지 기록) | 설정 버킷 |
-| 대시보드 (런타임 서비스 계정) | Deny Reviewer(집행 상태 표시) | 조직 |
-| | Cloud Run Jobs Executor(`roles/run.jobsExecutor`, 지금 집행 실행), Cloud Run Viewer(`roles/run.viewer`, 실행 상태) | 집행 작업 하나 |
-| 스케줄러 (`ai-control-plane-scheduler@PROJECT_ID.iam.gserviceaccount.com`) | Cloud Run Jobs Executor | 집행 작업 하나 |
-
-- `GRANT_ORG_ROLES="true"`(또는 `--grant-org-roles`)면 배포가 두 조직 역할을 부여합니다. 배포하는 계정에 조직의 IAM 정책을 바꿀 권한(조직 관리자, `resourcemanager.organizations.setIamPolicy`)이 필요합니다.
-- 기본값(`false`)이면 아무것도 부여하지 않고, 조직 관리자가 실행할 명령을 그대로 출력합니다.
-
-```bash
-gcloud organizations add-iam-policy-binding ORGANIZATION_ID \
-  --member=serviceAccount:ai-control-plane-enforcer@PROJECT_ID.iam.gserviceaccount.com \
-  --role=roles/iam.denyAdmin --condition=None
-gcloud organizations add-iam-policy-binding ORGANIZATION_ID \
-  --member=serviceAccount:ai-control-plane-sa@PROJECT_ID.iam.gserviceaccount.com \
-  --role=roles/iam.denyReviewer --condition=None
-```
-
-- 역할을 받기 전까지 집행 작업은 거부 정책을 읽지 못해 G1에서 멈추고 아무것도 바꾸지 않습니다.
-
-**한도**
-
-| 항목 | 한도 | 이 도구의 대응 |
-|---|---|---|
-| 리소스당 거부 주체 | 그 리소스에 붙은 모든 거부 정책을 합쳐 2,500명. 같은 사람도 나올 때마다 따로 셉니다([IAM 할당량과 한도](https://cloud.google.com/iam/quotas)). | G6. 다른 도구가 같은 리소스에 붙인 거부 정책도 같은 한도를 씁니다. |
-| 리소스당 거부 정책과 규칙 | 정책 500개, 규칙 합계 500개 | 부착점마다 정책 1개, 규칙 1개만 씁니다. |
-| IAM 정책 API 호출 | 기본 할당량: 호출하는 쪽 할당량 프로젝트당 분당 정책 읽기 10회, 쓰기 10회(Service Usage의 `iam.googleapis.com` "Policy Read/Write Requests"). 테스트 프로젝트에서 확인했고, 부착점 2곳으로도 429가 한 번 났습니다. | 실행마다 부착점 수만큼 읽습니다. 일시적인 429·5xx는 1초, 2초 뒤 다시 읽습니다. 집행 작업은 429를 받으면 그보다 먼저 20초, 40초 기다렸다 다시 읽어 다음 1분 할당량으로 넘어갑니다(대시보드 화면은 기다리지 않음). 배포된 테스트 환경에서 예약 실행과 대시보드 조회가 같은 1분에 겹쳐 G1에서 멈춘 것을 보고 넣은 동작입니다. 집행 상태 화면은 60초 캐시하며, 부착점이 5곳을 넘으면 경고합니다. **프로젝트가 많으면 `scope`(폴더·조직) 부착을 쓰세요.** 예를 들어 24개 프로젝트를 `projects`로 부착하면 기본 할당량으로는 한 번에 다 읽지 못해 G1에서 멈출 수 있습니다(할당량 상향 요청 가능). |
-| 반영 시간 | 최종 일관성(eventual consistency). 정지와 복원이 실제로 적용되기까지 몇 분 걸릴 수 있습니다([접근 변경 전파](https://cloud.google.com/iam/docs/access-change-propagation)). | 그동안의 사용량도 장부에 들어가 다음 실행의 판단에 반영됩니다. |
-
-**집행 작업과 스케줄러**
-
-```mermaid
-flowchart LR
-  sched["Cloud Scheduler (ENFORCEMENT_SCHEDULE, 기본 5분)"] -- "OAuth 토큰, jobs.run" --> job["Cloud Run 작업 ai-control-plane-enforcer"]
-  button["대시보드: 지금 집행 실행"] -- "jobs.run" --> job
-  job -- "정책·정지 기록" --> bucket["설정 버킷"]
-  job -- "사용량" --> logs["추론 로그, BigQuery"]
-  job -- "Deny Admin" --> deny["거부 정책 ai-control-plane-caps (부착점마다)"]
-```
-
-- `ENFORCEMENT_BACKEND="iam_deny"`로 배포하면 `scripts/deploy.sh`가 같은 이미지로 Cloud Run 작업 `ai-control-plane-enforcer`(`python -m controlplane.enforce_job`, 작업 시간 제한 600초, 재시도 없음)를 만들고 전용 서비스 계정으로 실행합니다. 서비스와 같은 설정과 설정 버킷을 쓰고, 요청을 받지 않으므로 보안 비밀은 받지 않습니다.
-- Cloud Scheduler 작업 `ai-control-plane-enforcer`가 `ENFORCEMENT_SCHEDULE`(기본 `*/5 * * * *`)마다 스케줄러 서비스 계정의 OAuth 토큰으로 `POST https://run.googleapis.com/v2/projects/PROJECT_ID/locations/REGION/jobs/ai-control-plane-enforcer:run`을 호출합니다. 대시보드를 거치지 않으므로 IAP 접근 모드와 `--read-only` 설치에서도 만듭니다.
-- 웹 집행 엔드포인트를 부르는 스케줄러(`ai-control-plane-enforce`)는 만들지 않고, 예전 배포에 있으면 지웁니다. 집행 주체는 항상 하나입니다.
-- 대시보드의 **지금 집행 실행**은 작업 실행을 요청하고, 집행 상태 카드에 최근 실행(시작·완료 시각, 성공·실패)을 보여 줍니다. 작업이 설정되지 않은 설치(로컬 실행 등)에서는 대시보드가 직접 적용하므로, 대시보드를 실행하는 계정에 Deny Admin이 있어야 합니다.
-- 실행마다 Cloud Logging에 JSON 한 줄(건수만, 이메일 없음)을 남깁니다. 종료 코드는 `0`(적용·변경 없음·시험 실행·안전 게이트 중단), `1`(변경 실패나 예기치 않은 오류, 다음 실행이 다시 시도), `2`(설정 오류: 작업 공간 미설정, Antigravity 모듈 꺼짐, 설정 버킷 없음, 집행 방식이 `iam_allow_swap` 등, `reason`에 이유)입니다.
-- 지금 한 번 실행: `gcloud run jobs execute ai-control-plane-enforcer --region REGION --project PROJECT_ID --wait`
-
-**설정과 전환**
-
-| deploy.env (설치 옵션) | 화면 설정 키 | 기본값 | 설명 |
-|---|---|---|---|
-| `ENFORCEMENT_BACKEND` (`--enforcement-backend`) | `governance.antigravity.enforcement_backend` | `iam_allow_swap` | `iam_allow_swap` / `iam_deny` / `notify_only` |
-| `DENY_ATTACHMENT` (`--deny-attachment`) | `governance.antigravity.deny_attachment` | `projects` | `projects` / `scope` |
-| `ENFORCEMENT_JOB_REGION` (`--enforcement-job-region`) | - | `REGION` | 작업과 스케줄러의 리전 |
-| `GRANT_ORG_ROLES` (`--grant-org-roles`) | - | `false` | 두 조직 역할을 배포가 부여할지 |
-| `ENFORCEMENT_SCHEDULE` | - | `*/5 * * * *` | 작업 실행 주기(`off`면 지금 집행 실행으로만) |
-| 배포가 설정(`ENFORCEMENT_JOB`) | `governance.antigravity.enforcement_job`(화면에서 바꿀 수 없음) | - | 대시보드가 실행을 요청할 작업 |
-
-- 정책 ID는 `governance.antigravity.deny_policy_id`(기본 `ai-control-plane-caps`)이며 `config.yaml`에서만 바꿀 수 있고 `ai-control-plane-`로 시작해야 합니다.
-- 화면(설정 > 거버넌스 정책)에서 저장한 값이 deploy.env보다 우선합니다(9.1). 한쪽을 바꾸면 다른 쪽도 같은 값으로 맞추세요(화면에서는 기본값으로 재설정해도 됩니다). 작업, 스케줄러, 조직 역할은 배포만 만들므로 `iam_deny`로 바꿀 때는 먼저 배포합니다.
-- `iam_allow_swap`에서 다른 방식으로 바꿀 때 이미 마커 역할로 정지·차단된 사람은 대시보드의 유지관리 실행(기본 15분마다)이 넘겨받습니다. 새 방식이 그 사람을 더 막을 필요가 없어지면 접근 역할을 돌려줍니다: `iam_deny`는 거부 정책에 올라갔거나, 항상 차단 규칙·진행 중인 정지가 없고 한도 안일 때, `notify_only`는 진행 중인 정지가 끝났고 항상 차단 규칙이 없을 때입니다. 이 작업은 대시보드 서비스 계정의 프로젝트 IAM 쓰기 역할(`ENABLE_GOVERNANCE_ACTIONS="true"`)로 하므로 모두 넘겨받을 때까지 그 역할을 유지하세요. 남은 인원과 오류는 집행 상태에 표시되고, 돌려준 사람은 감사 로그(`marker_release`)에 남습니다.
-
-```bash
-scripts/deploy.sh --project PROJECT_ID --enforcement-backend iam_deny                    # 조직 역할 명령을 출력
-scripts/deploy.sh --project PROJECT_ID --enforcement-backend iam_deny --grant-org-roles  # 조직 관리자가 배포할 때
-```
-
-- `scripts/install.sh`도 같은 옵션을 받고 `deploy.PROJECT_ID.env`에 저장해 다음 배포에 씁니다.
-- Terraform(10장): `enforcement_backend = "iam_deny"`, 조직 역할은 `grant_org_roles = true`와 `organization_id`로 부여하고, 아니면 출력 `organization_role_commands`의 명령을 조직 관리자가 실행합니다.
-
-**되돌리기**
-
-1. `iam_deny`를 유지한 채 정지를 풉니다. 한도 정지는 정산 기간이 끝날 때(기본 매월 1일, 크레딧 방식은 주간 초기화나 매월 1일) 자동으로 풀립니다. 바로 풀려면 **항상 허용** 규칙이나 더 높은 개별 한도를 주고 **항상 차단** 규칙을 지웁니다. 정책에 남은 사람이 없으면 다음 작업 실행이 관리 정책을 삭제합니다(빈 정책은 남기지 않습니다).
-2. 집행 방식을 되돌립니다. 화면에서 `iam_allow_swap`을 고르고 `ENFORCEMENT_BACKEND="iam_allow_swap"`(또는 `--enforcement-backend iam_allow_swap`)으로 다시 배포합니다. 다시 배포하면 작업의 스케줄이 지워지고 웹 집행 스케줄러가 돌아오며, 대시보드는 작업을 더 이상 부르지 않습니다. 작업과 그 서비스 계정은 쓰이지 않은 채 남고 `teardown.sh`가 지웁니다. 화면만 바꾸고 다시 배포하기 전에는 작업 실행이 종료 코드 2(`backend_not_supported`)로 끝나고 아무것도 바꾸지 않습니다.
-3. 바로 모두 풀어야 하면 관리 정책을 직접 삭제합니다(조직의 Deny Admin 필요). 정책을 지우면 그 정책에 있는 정지와 차단이 한 번에 모두 풀리고, `iam_allow_swap`에서는 다음 집행 실행이 아직 한도를 넘은 사람을 허용 정책 방식으로 다시 정지합니다. 부착점마다(대표 프로젝트, 연동 프로젝트, `scope`면 폴더나 조직) 실행합니다.
-
-```bash
-gcloud iam policies get ai-control-plane-caps \
-  --attachment-point=cloudresourcemanager.googleapis.com/projects/PROJECT_ID --kind=denypolicies --format=json
-gcloud iam policies delete ai-control-plane-caps \
-  --attachment-point=cloudresourcemanager.googleapis.com/projects/PROJECT_ID --kind=denypolicies
-# scope 부착: cloudresourcemanager.googleapis.com/folders/FOLDER_ID 또는 .../organizations/ORGANIZATION_ID
-```
-
-- `teardown.sh`는 작업의 스케줄과 작업을 먼저 지운 다음 대표·연동 프로젝트, 화면에서 추가한 프로젝트, 워크스페이스 범위의 폴더·조직에서 관리 정책을 삭제하고(관리자 차단도 함께 풀립니다), 조직 역할을 회수하거나 회수 명령을 출력합니다(15장). 지우지 못한 정책과 그 밖의 위치에 붙은 정책은 출력되는 명령으로 지웁니다.
-
-### 8.10 조직·프로젝트 예산, 관리자 결정, 알림만 방식
-
-**조직·프로젝트 월 예산** (비용 정산 > 월 예산)
-
-개인 한도와 조직 전체 한도(`org_paid_budget_month`)에 더해, 조직 단위(7.12의 조직 구조)와 프로젝트마다 월 유료 예산(USD)을 둘 수 있습니다. 본부별로 나뉜 여러 프로젝트를 화면 한 곳에서 같은 방식으로 관리하는 용도입니다.
-
-| 대상 | 동작 | 예산이 소진되면 |
-|---|---|---|
-| 조직 단위 | 사용자 정지(`suspend`) | 그 단위와 하위 단위에 귀속된 사람은 다음 달 1일까지 무료로 쓸 몫이 없는 동안 정지됩니다(조직 전체 한도와 같은 규칙). 주간 무료 크레딧 방식에서는 매주 돌아오는 무료 크레딧을 계속 쓸 수 있고, 기간 방식에서는 이번 달 유료 사용이 있는 사람이 다음 달 1일까지 정지됩니다. |
-| 조직 단위 | 검토 대기열로 보내기(`review`) | 자동 모드에서도 그 사람들을 검토 대기열에 올리고 관리자 결정을 기다립니다. |
-| 조직 단위, 프로젝트 | 알림만(`notify`) | 임계값 알림만 보냅니다. |
-| 프로젝트 | 하드 캡(`hard_cap`, 워크스페이스 프로젝트만) | 알림에 더해, Google 지출 상한을 켜 두면 그 프로젝트의 Gemini Platform 사용을 Google이 멈춥니다(아래). |
-
-- **사용액**: 그 달 비용 정산 행의 청구 금액(무료 크레딧을 넘은 금액)을 정수 센트로 더합니다. 조직 단위는 하위 단위를 포함하고, 프로젝트는 그 프로젝트에 기록된 사용만 셉니다. 사용액이 예산에 도달하면 소진이고, 0은 유료 사용을 전혀 허용하지 않습니다.
-- **계산 방식**: 주간 무료 크레딧 방식은 실행마다 집행 장부(8.3)로, 기간 방식은 그 달 비용 정산 리포트(5분 캐시)로 계산합니다. 예산은 USD라서 리포트 통화가 USD일 때만 적용하고, 아니면 경고만 표시합니다.
-- 정지 사유는 `unit_budget`으로 표시되고, 안전 게이트와 변경 예산(8.6, 8.9)을 그대로 거칩니다. 항상 허용 규칙이 있는 사람은 정지하지 않습니다.
-- 프로젝트 라벨(`chargeback.project_unit_label`)로만 조직에 귀속된 사용액은 상태, 리포트, 알림에는 들어가지만 정지나 검토는 일으키지 않습니다. 라벨은 프로젝트 소유자가 붙이므로 정지·검토는 조직 CSV의 사람·`project:` 매핑만 따릅니다.
-- **알림**: 임계값(기본 50, 80, 100%)마다 한 달에 한 번 웹훅(`AI Control Plane budgets: ...`, 이메일 없음)으로 알리고 감사 로그(`budget_alert`)에 남깁니다. 적용 실행(스케줄, 지금 집행 실행)이 보내므로 알림만 방식에서도 갑니다.
-- 예산은 최대 5,000개, 조직 단위·프로젝트마다 1개입니다. 저장하면 목록 전체를 바꾸고 감사 로그(`budgets_save`, 건수만)에 남깁니다.
-- API: `GET /api/v1/budgets`, `POST /api/v1/budgets`(관리자, `{"nodes": [...]}`).
-
-**Google 지출 상한 (프로젝트 하드 캡)**
-
-- Cloud Billing Budget API의 지출 상한(spend cap) 예산을 씁니다. 프로젝트의 Gemini Platform 서비스 비용이 금액에 도달하면 Google이 그 프로젝트의 새 Gemini Platform 사용을 그 달 말까지 멈추고, 다음 달 초에 Google이 풉니다. 관리자가 먼저 풀 수도 있습니다(**상한 해제**, Google 안내 기준 약 1시간 안에 재개).
-- Google 제약: 프로젝트 1개, 서비스 1개, 달력 월, 크레딧 제외, 임계값 50·80·100% 고정. 즉시 멈추지 않으므로 조금 넘을 수 있습니다.
-- **측정 차이**: Google은 그 프로젝트의 모든 Gemini Platform 사용을 정가(크레딧 적용 전)로 재고, 대시보드 예산은 그 프로젝트에 귀속된 유료 몫만 셉니다. 그래서 Gemini Platform으로 청구되는 사용은 대시보드 예산이 소진될 때보다 늦지 않게 멈춥니다. **다른 서비스로 청구되는 사용(예: Gemini API)과 구독 비용은 막지 못합니다. Antigravity 사용이 어느 서비스로 청구되는지 결제 내보내기에서 먼저 확인하세요.**
-- 준비: 설정 > 거버넌스 정책 > 집행 > **Google 지출 상한 관리**(`governance.antigravity.spend_caps`)를 켜고, 결제 계정 ID(`workspace.billing.account_id`)를 넣습니다. 대시보드 프로젝트에 Cloud Billing Budget API(`billingbudgets.googleapis.com`)가 사용 설정되어 있어야 하고(`scripts/deploy.sh`가 사용 설정을 시도), 런타임 서비스 계정에 결제 계정의 예산 권한과 `billing.budgets.configureSpendCap`이 필요합니다(예: 결제 계정 관리자 `roles/billing.admin`, 또는 이 권한을 넣은 커스텀 역할). 배포는 결제 계정 역할을 부여하지 않습니다. 리셀러 결제 계정은 지원하지 않습니다.
-- **범위**: 하드 캡은 워크스페이스 프로젝트(대표 프로젝트, 설정한 프로젝트, 자동 탐지나 범위에서 찾은 프로젝트)에만 둘 수 있습니다. 다른 프로젝트에 하드 캡을 저장하면 검증 오류가 나고, 이미 있는 워크스페이스 밖 상한은 **워크스페이스 밖 프로젝트**로 표시할 뿐 만들거나 바꾸지 않습니다(해제는 됨). 프로젝트 목록을 읽지 못하면 아무것도 만들거나 바꾸지 않고 하드 캡 저장도 거절합니다.
-- 적용: 비용 정산 > 월 예산 > **Google 지출 상한** 카드에서 **변경 미리 보기**로 확인한 뒤 **지출 상한 적용**을 누릅니다. 집행 실행은 지출 상한을 바꾸지 않습니다. 대시보드가 만든 예산(표시 이름 `AI Control Plane cap: PROJECT_ID`)만 바꾸고, 더 필요 없는 상한은 지우지 않고 표시만 합니다(Cloud 콘솔에서 삭제). 바꾸거나 해제하기 전에는 그 예산이 정확히 그 프로젝트(프로젝트 번호)와 Gemini Platform만 대상으로 하고 지출 상한이 있는지 확인하고, 아니면 **컨트롤 플레인 관리 대상 아님**(`not_owned`)으로 표시하고 그대로 둡니다. 이를 위해 Resource Manager(프로젝트 번호)와 Cloud Billing Catalog(서비스)를 읽어 24시간 캐시하므로, 해제에도 런타임 서비스 계정에 그 프로젝트의 `resourcemanager.projects.get` 권한이 필요합니다. 적용 실행은 감사 로그(`spend_caps_apply`)에 상태별 건수와 프로젝트별 변경(프로젝트, 작업, 상태, 금액, 최대 200건)을 남깁니다. 결제 계정 통화가 USD가 아니면 환율 때문에 멈추는 시점이 달라지지 않도록 만들지 않습니다.
-- API: `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply`(`{"dryRun": true}`가 기본), `POST /api/v1/budgets/spend-caps/lift`(`{"project": "PROJECT_ID"}`).
-- 테스트 환경 확인: 제품 코드로 테스트 프로젝트에 지출 상한 예산(높은 금액)을 만들었습니다. Google에 저장된 모양은 프로젝트 1개(프로젝트 번호), Gemini Platform 서비스(`services/C7E2-9256-1C43`), `EXCLUDE_ALL_CREDITS`, 달력 월, 임계값 0.5·0.8·1.0, `spendCap.outputState=CONFIGURED`였습니다. 같은 계획을 다시 돌리면 변경 없음(`none`)이었고, 확인 뒤 예산을 지웠습니다. 실제로 사용이 멈추는 순간(ENFORCED)은 확인하지 않았습니다.
-
-**거부 정책 방식의 관리자 결정**
-
-`iam_deny`에서는 관리자 결정(검토 대기열의 정지·허용, 항상 허용·차단 규칙, 사용자 화면의 허용·차단)을 먼저 설정 버킷에 기록하고, 거부 정책은 집행 실행이 씁니다. 집행 작업이 있으면 대시보드는 작업 실행만 요청하고 결과를 `queued`(적용 중)로 표시하며, 대시보드 서비스 계정은 거부 정책을 쓰지 않습니다. 작업이 없으면 대시보드가 바로 한 번 실행합니다. 어느 쪽이든 IAM에 반영되기까지 몇 분 걸릴 수 있습니다(8.9의 한도 표).
-
-- 검토 대기열에서 승인한 정지는 수동 모드에서도 적용되고 이번 정산 기간(주간 무료 크레딧 방식은 다음 주간 초기화)까지 유지됩니다. 승인했지만 아직 적용되지 않은 정지는 **허용**으로 취소됩니다.
-- 항상 차단 규칙을 지울 때 접근을 복원하면 다음 실행이 거부 항목을 지웁니다(그 사람이 그사이 다시 한도를 넘었으면 정지 유지). 복원하지 않으면 이번 정산 기간이 끝날 때까지 정지가 유지됩니다.
-- 한도로 정지된 사람을 허용하면 이번 정산 기간 동안 항상 허용 규칙이 생깁니다.
-
-**알림만 (`notify_only`)**
-
-- 수동 검토 모드처럼 계산해 검토 대기열을 보여 주고 예산 알림과 웹훅을 보내지만, 아무도 정지하거나 복원하지 않습니다(허용 정책을 읽거나 바꾸지 않고 거부 항목도 쓰지 않음). 쓰기 역할이 필요 없습니다. 예외는 예전 `iam_deny` 때 남은 거부 정책의 정리뿐입니다(아래).
-- 정지 결정과 사용자 화면의 허용·차단은 거절되고(설정 > 거버넌스 정책에서 집행 방식을 바꾸라는 안내), 예외 규칙은 기록만 됩니다.
-- `iam_deny`에서 다른 방식으로 바꾸면 예전에 쓴 거부 정책이 남아 있는 동안 집행 상태에 경고를 표시하고, 적용 실행이 지우기를 시도합니다(관리자 실행은 매번, 스케줄 실행은 1시간에 한 번). 대시보드를 실행하는 계정에 Deny Admin이 없으면 지우지 못하므로 8.9의 명령으로 직접 삭제합니다. 정책 ID를 바꾼 경우에도 직접 삭제합니다.
-
-**집행 상태 API**: `GET /api/v1/governance/antigravity/enforcement`는 집행 방식, 부착 위치, 정책 ID, 거부 권한, 서지 가드 기준, 집행 작업의 최근 실행, 부착점별 거부 주체 수(한도 2,500명 대비 비율, 읽기 오류, 외부 변경 여부), 남은 이전 정책, 허용 정책 방식에서 넘어온 마커 역할 보유자 수(8.9), 지출 상한 상태를 돌려줍니다. 읽기만 하며 60초 동안 캐시합니다. 관리자 결정이나 지금 집행 실행 때 캐시를 비우지만, 집행 작업이 나중에 적용한 결과는 최대 60초 늦게 보일 수 있습니다.
+- AI Control Plane 자체 집행 엔진: 허용 정책 마커 교체(`iam_allow_swap`), IAM 거부 정책 작성기, 집행 Cloud Run 작업, 집행용 Cloud Scheduler, 실시간 Pub/Sub 사용 이벤트, Cloud Billing 지출 상한 엔진, 한도 드릴(`scripts/caps_drill.py`).
+- 예전 진입점(스케줄러 OIDC 토큰으로 부르는 `POST /api/v1/governance/antigravity/enforce`, `POST /api/v1/governance/antigravity/usage-event`, 일괄 정지 `/cap`, 마커 역할 생성 `/setup`)은 `410 Gone`으로 답합니다. 이전 배포가 남긴 스케줄러와 구독은 [14.3](#143-업그레이드)의 `scripts/acp_freeze_enforcement.sh --delete`로 지웁니다.
 
 ---
 
@@ -1268,7 +1033,7 @@ gcloud iam policies delete ai-control-plane-caps \
 4. 환경 변수 (`scripts/deploy.sh`가 `deploy.env`로 설정)
 5. 화면에서 저장한 설정 (설정 버킷)
 
-화면에서 바꾼 항목에는 "변경됨" 표시가 붙고, 섹션별로 **기본값으로 재설정**할 수 있습니다. 배포가 정하는 항목(`security.auth_mode`, `iap_audience`, `google_client_id`, `public_base_url`, `sign_in_bridge_url`, `bridge_return_url`, `guest_access`, `guest_redact_terms`와 `governance.antigravity.scheduler_invokers`, `enforcement_job`, `deny_policy_id`, `usage_events_subscription`)은 화면에서 바꿀 수 없고 설정 파일이나 환경 변수로만 바꿉니다.
+화면에서 바꾼 항목에는 "변경됨" 표시가 붙고, 섹션별로 **기본값으로 재설정**할 수 있습니다. 배포가 정하는 항목(`security.auth_mode`, `iap_audience`, `google_client_id`, `public_base_url`, `sign_in_bridge_url`, `bridge_return_url`, `guest_access`, `guest_redact_terms`와 `governance.antigravity.scheduler_invokers`, `deny_policy_id`, 그리고 `caps_api.*`)은 화면에서 바꿀 수 없고 설정 파일이나 환경 변수로만 바꿉니다.
 
 ### 9.2 주요 설정
 
@@ -1290,9 +1055,10 @@ gcloud iam policies delete ai-control-plane-caps \
 | `agent_lifecycle` | `idle_days`, `deprecation_days` | 휴면과 폐기 권고 기준 |
 | `finops` | `spike_threshold_pct`, `spike_min_delta` | 비용 급증 기준 |
 | `pricing` | `currency`, `sync_time`(기본 `00:00`), `sync_timezone`, `model_aliases`, `model_overrides`, `alert_price_change_pct`, `alert_fx_change_pct`, `public_sources`, `fx_sources` | 공식 단가·환율 동기화와 토큰 기반 추정 비용 |
-| `governance.antigravity` | `cap_model`(`period` 기본 / `credit_budget`). 기간 방식: `period`(`daily` / `weekly` / `monthly` 기본 / `custom` / `all`=최근 90일), `window`(`calendar` 기본 / `rolling`), `reset_day`(기본 `1`), `reset_weekday`(기본 `0`=월요일), `reset_time`(기본 `00:00`), `reset_timezone`(비우면 작업 공간 시간대), `cycle_days`, `cycle_start`, `cost_cap`·`token_cap`·`request_cap`(`0`=끔), `currency`. 크레딧 방식: `credit_per_user_month`, `credit_source`(`license` 기본)·`credit_by_tier`, `paid_budget_month`(-1 제한 없음, 0 크레딧만), `org_paid_budget_month`, `credit_model_prefixes`. 공통: `enforcement_mode`(`manual` 기본 / `auto`), `pricing_source`, `model_prices`, 마커 역할, 변경 예산(`change_budget_min` 10, `change_budget_ratio` 0.2), `max_log_entries`, `webhook_url`, 집행 방식 `enforcement_backend`·`deny_attachment`·`deny_policy_id`·`deny_ge_app`·`deny_agent_platform`·`surge_guard_min`·`surge_guard_ratio`(8.9), `spend_caps`(8.10), 배포 설정 `scheduler_invokers`·`enforcement_job`·`usage_events_subscription` | Antigravity 한도 정책 |
+| `governance.antigravity` | `cap_model`(`period` 기본 / `credit_budget`). 기간 방식: `period`(`daily` / `weekly` / `monthly` 기본 / `custom` / `all`=최근 90일), `window`(`calendar` 기본 / `rolling`), `reset_day`(기본 `1`), `reset_weekday`(기본 `0`=월요일), `reset_time`(기본 `00:00`), `reset_timezone`(비우면 작업 공간 시간대), `cycle_days`, `cycle_start`, `cost_cap`·`token_cap`·`request_cap`(`0`=끔), `currency`. 크레딧 방식: `credit_per_user_month`, `credit_source`(`license` 기본)·`credit_by_tier`, `paid_budget_month`(-1 제한 없음, 0 크레딧만), `org_paid_budget_month`, `credit_model_prefixes`. 공통: `enforcement_mode`(`manual` 기본 / `auto`), `webhook_url`, 집행 방식 `enforcement_backend`(`iam_deny` 기본 / `notify_only`)·`deny_ge_app`·`deny_agent_platform`·`surge_guard_min`·`surge_guard_ratio`, `spend_caps`(프로젝트 하드 캡 허용, [8.3](#83-화면별-동작)), 배포 설정 `scheduler_invokers`. 한도와 정산 기간 값은 저장할 때 Caps API 정책과 동기화되고, 화면은 Caps API 정책을 보여 줍니다([8.2](#82-시작하기)) | Antigravity 한도 정책 |
 | `chargeback` | `allocation_mode`(`credit_share` 기본 / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | 비용 정산([7.12](#712-비용-정산-사람프로젝트조직)) |
 | `telemetry` | `discovery.*`, `ai.*`(`model` 기본 `gemini-4-argon`), `inference.*`, `routing.*`(데이터셋 `telemetry_routed`, 샘플링, 최소 심각도, 보존 기간, 일일 GiB 한도) | 텔레메트리 확장 |
+| `caps_api` | `base_url`(`CAPS_API_BASE_URL`), `read_timeout_seconds`(20), `write_timeout_seconds`(60), `max_retries`(2, 멱등 GET만), `cache_ttl_seconds`(60), `stale_ttl_seconds`(900) | Caps API 연결. 키는 설정에 두지 않고 환경 변수 `CAPS_API_KEY`(Secret Manager 마운트)로만 읽습니다. 화면에서 바꿀 수 없습니다. |
 | `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI 애널리스트 쿼리 상한(기본 10 GB, 500행), 뷰어 사용 허용 여부(기본 `false`) |
 
 ### 9.3 환경 변수
@@ -1321,10 +1087,11 @@ gcloud iam policies delete ai-control-plane-caps \
 | `IAP_ACCESS_RESOURCE`, `IAP_ORG_DOMAIN`, `IAP_OAUTH_CLIENT` | 화면에서 관리하는 IAP 리소스(로그인 브리지), 조직 기본 도메인, IAP OAuth 클라이언트 종류(배포가 설정) |
 | `GUEST_ACCESS`, `GUEST_REDACT_TERMS` | `security.guest_access`, `security.guest_redact_terms` |
 | `SETTINGS_BUCKET` | `storage.gcs_bucket` |
-| `SCHEDULER_INVOKERS` | `governance.antigravity.scheduler_invokers`: 스케줄러 경로(집행, 유지관리, 단가 동기화, 라우팅 점검, 사용 이벤트)를 OIDC 토큰으로 호출할 수 있는 서비스 계정(쉼표 구분) |
-| `RUNTIME_SERVICE_ACCOUNT` | 이 배포의 런타임 서비스 계정. 유지관리, 단가 동기화, 라우팅 점검, 사용 이벤트 경로에서 추가로 허용합니다(없으면 Cloud Run 메타데이터 서버 값). |
-| `ENFORCEMENT_BACKEND`, `DENY_ATTACHMENT` | `governance.antigravity.enforcement_backend`, `governance.antigravity.deny_attachment` |
-| `ENFORCEMENT_JOB`, `USAGE_EVENTS_SUBSCRIPTION` | `governance.antigravity.enforcement_job`(`projects/P/locations/R/jobs/J`), `governance.antigravity.usage_events_subscription`(`projects/P/subscriptions/S`) |
+| `SCHEDULER_INVOKERS` | `governance.antigravity.scheduler_invokers`: 스케줄러 경로(유지관리, 단가 동기화, 라우팅 점검)를 OIDC 토큰으로 호출할 수 있는 서비스 계정(쉼표 구분) |
+| `RUNTIME_SERVICE_ACCOUNT` | 이 배포의 런타임 서비스 계정. 유지관리, 단가 동기화, 라우팅 점검 경로에서 추가로 허용합니다(없으면 Cloud Run 메타데이터 서버 값). |
+| `CAPS_API_BASE_URL` | `caps_api.base_url`: Caps API 주소(https. 루프백 주소의 http는 로컬 테스트에서만) |
+| `CAPS_API_KEY` | Caps API 키. 설정 파일이 아니라 환경 변수로만 읽습니다(Cloud Run에서는 시크릿 `SERVICE_NAME-caps-api-key` 마운트). 로그와 화면에 남기지 않습니다. |
+| `MAINTENANCE_MONITOR` | `1`이면 로컬 실행(`AUTH_MODE=local`)에서도 인스턴스 안 유지관리 모니터를 시작합니다. 기본은 시작하지 않아, 로컬 실행이 운영 중인 설정 버킷을 건드리지 않습니다. |
 | `PRICING_CURRENCY`, `PRICING_SYNC_TIME` | `pricing.currency`, `pricing.sync_time` |
 | `TELEMETRY_AI_MODEL`, `TELEMETRY_DATASET`, `TELEMETRY_DATASET_LOCATION` | `telemetry.ai.model`, `telemetry.routing.dataset`, `telemetry.routing.dataset_location` |
 | `AI_DEFAULT_MODEL`, `AI_LOCATION` | `ai_engine.default_model`, `ai_engine.location` |
@@ -1344,7 +1111,7 @@ gcloud iam policies delete ai-control-plane-caps \
 | 모델 카탈로그 | 새 모델 자동 추적, 모델별 추적 끄기 |
 | AI 엔진 | 기본 모델, 대체 모델 순서, 허용 모델, 연결 테스트 |
 | 데이터 수집 및 비용 | 공식 단가·환율 동기화 시각 및 통화, 모델 단가·별칭 재정의, 텔레메트리 탐지 한도, Gemini 텔레메트리 분석 설정, 필드 힌트 및 서비스 표시 이름, BigQuery 라우팅 비용 제어 정책 |
-| 거버넌스 정책 | Antigravity 한도 정책(한도 방식, 정산 기간, 집행 모드), 집행 방식(허용 정책 교체, 거부 정책, 알림만)과 Google 지출 상한, 마커 역할, 변경 예산, 웹훅, AI 애널리스트 제한, 에이전트 수명 주기, 비용 급증 기준 |
+| 거버넌스 정책 | Antigravity 한도 정책(한도 방식, 정산 기간, 집행 모드, Caps API 정책과 동기화), 집행 방식(거부 정책, 알림만)과 프로젝트 하드 캡, 웹훅, AI 애널리스트 제한, 에이전트 수명 주기, 비용 급증 기준 |
 | 비용 정산 | 배부 방식, 조직 단위를 나타내는 프로젝트 라벨, 에디션별 좌석 단가, 월 마감 사본 BigQuery 데이터셋 |
 | 정보 | 버전, 워크스페이스 프로젝트, Cloud Run 서비스와 리비전, 설정 저장소 영속 여부와 마지막 변경, 데이터 처리 방식 |
 
@@ -1352,13 +1119,13 @@ gcloud iam policies delete ai-control-plane-caps \
 
 ## 10. Terraform으로 배포 (선택)
 
-인프라를 코드로 관리하는 조직을 위해 `terraform/`을 제공합니다. IAP 방식(`auth_mode = "iap"`)으로 서비스 계정, 최소 권한 IAM, 필요한 API, 비공개 설정 버킷, Cloud Run, Cloud Run 직접 IAP를 만들고, `enforcement_backend = "iam_deny"`이면 집행 작업과 그 Cloud Scheduler 작업도 만듭니다. Google provider 7.x가 필요합니다. Google 로그인 방식과 그 시크릿, `iam_allow_swap`·`notify_only`의 집행 스케줄러, 유지관리 스케줄러는 `scripts/deploy.sh`만 만들고, 감사 로그 싱크, Data Access 로그, Gemini Enterprise 로그는 `scripts/prepare.sh`로 켭니다. 커스텀 역할(마커 역할은 Antigravity 통제 화면의 **마커 역할 생성**으로 만듦, 라이선스 읽기, Agent Gateway 관리, Gemini Enterprise 기능 관리 `CustomAiControlPlaneGeFeatureManager`)과 연동 프로젝트·워크스페이스 범위의 권한도 만들지 않습니다. 기능 관리 역할이 없으면 기능 매트릭스는 읽기만 됩니다. 라이선스 읽기 역할이 없으면 Gemini Enterprise 좌석이 보이지 않습니다([14.5](#145-gemini-enterprise가-다른-프로젝트에-있을-때)).
+인프라를 코드로 관리하는 조직을 위해 `terraform/`을 제공합니다. IAP 방식(`auth_mode = "iap"`)으로 서비스 계정, 최소 권한 IAM, 필요한 API, 비공개 설정 버킷, Cloud Run, Cloud Run 직접 IAP를 만들고, 대시보드에 Caps API 주소(`caps_api_base_url`)와 키 시크릿(`caps_api_key_secret`, `CAPS_API_KEY`로 마운트)을 설정합니다. 집행 작업, 집행 스케줄러, Pub/Sub 사용 이벤트, 조직 Deny 역할은 만들지 않으며, 이전 버전 모듈이 만든 그 리소스는 `removed {}` 블록으로 Terraform 상태에서 정리합니다. Google provider 7.x가 필요합니다. Caps API 키 시크릿은 Terraform이 만들지 않으므로 먼저 만들어 둡니다(`scripts/deploy.sh`가 만든 시크릿을 써도 됩니다). Google 로그인 방식과 그 시크릿, 유지관리 스케줄러는 `scripts/deploy.sh`만 만들고, 감사 로그 싱크, Data Access 로그, Gemini Enterprise 로그는 `scripts/prepare.sh`로 켭니다. 커스텀 역할(라이선스 읽기, Agent Gateway 관리, Gemini Enterprise 기능 관리 `CustomAiControlPlaneGeFeatureManager`)과 연동 프로젝트·워크스페이스 범위의 권한도 만들지 않습니다. 기능 관리 역할이 없으면 기능 매트릭스는 읽기만 됩니다. 라이선스 읽기 역할이 없으면 Gemini Enterprise 좌석이 보이지 않습니다([14.5](#145-gemini-enterprise가-다른-프로젝트에-있을-때)).
 
 ```bash
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.2.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.3.0 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
@@ -1379,16 +1146,14 @@ terraform apply
 | `admin_emails` | `[]` | 관리자 |
 | `ai_default_model`, `ai_location` | `gemini-3.8-flash`, `global` | AI 엔진 |
 | `enable_governance_actions` | `false` | 통제 기능 쓰기 역할 |
-| `organization_id` | `""` | 상속 바인딩 확인과 조직 역할 부여에 쓰는 조직 ID |
-| `enforcement_backend`, `deny_attachment`, `enforcement_job_region`, `enforcement_schedule` | `iam_allow_swap`, `projects`, `""`(`region`), `*/5 * * * *` | 집행 방식과 `iam_deny` 집행 작업([8.9](#89-거부-정책-집행과-집행-작업)) |
-| `grant_org_roles` | `false` | `iam_deny` 조직 역할 부여(`false`면 출력 `organization_role_commands`의 명령을 조직 관리자가 실행) |
-| `realtime_enforcement` | `false` | 실시간 집행(Pub/Sub 푸시). `enable_iap = false`(IAP를 둔 외부 부하 분산기 뒤)이고 `enable_governance_actions = true` 또는 `iam_deny`일 때만 만듭니다. 연동 프로젝트의 로그 싱크는 만들지 않습니다. |
-| `public_base_url` | `""`(run.app 주소) | 부하 분산기 주소 등 대시보드 공개 주소. 지정했거나 실시간 집행을 켜면 `PUBLIC_BASE_URL`로 설정되어 Pub/Sub 푸시 토큰의 대상(audience)이 됩니다. |
+| `caps_api_base_url` | - | 먼저 설치한 Caps API 주소(`CAPS_API_BASE_URL`) |
+| `caps_api_key_secret` | - | Caps API 키를 담은 Secret Manager 시크릿 이름. 런타임 서비스 계정이 이 시크릿만 읽고 `CAPS_API_KEY`로 마운트됩니다. |
+| `public_base_url` | `""`(run.app 주소) | 부하 분산기 주소 등 대시보드 공개 주소. 지정하면 `PUBLIC_BASE_URL`로 설정됩니다. |
 | `enable_optional_apis` | `true` | Cloud Trace, Model Armor, Network Services, Network Security, Cloud Billing Budget API도 켜기. 조직 정책이 막으면 `false` |
 | `settings_bucket_name`, `settings_bucket_location` | `""`(`PROJECT_ID-control-plane-settings`), `""`(`region`) | 설정 버킷. 기본 이름이 `scripts/deploy.sh`(`PROJECT_ID-SERVICE_NAME-settings`)와 다릅니다. |
 | `cpu`, `memory`, `min_instances`, `max_instances`, `ingress` | `1`, `1Gi`, `0`, `3`, `INGRESS_TRAFFIC_ALL` | 런타임 리소스 |
 
-출력값: `service_url`, `service_account_email`, `settings_bucket`, `iap_audience`, `enforcement_job`, `enforcer_service_account_email`, `usage_events_subscription`, `organization_role_commands`. 조직이 없는 프로젝트는 OAuth 클라이언트를 코드로 만들 수 없으므로 처음 한 번 Cloud Run 콘솔의 보안 탭에서 IAP를 켠 뒤 적용합니다.
+출력값: `service_url`, `service_account_email`, `settings_bucket`, `iap_audience`. 제거된 변수(`enforcement_backend`, `deny_attachment`, `enforcement_job_region`, `enforcement_schedule`, `grant_org_roles`, `realtime_enforcement`)와 출력(`enforcement_job`, `enforcer_service_account_email`, `usage_events_subscription`, `organization_role_commands`)은 `terraform.tfvars`와 참조에서 지웁니다. 조직이 없는 프로젝트는 OAuth 클라이언트를 코드로 만들 수 없으므로 처음 한 번 Cloud Run 콘솔의 보안 탭에서 IAP를 켠 뒤 적용합니다.
 
 ---
 
@@ -1405,7 +1170,7 @@ gcloud auth application-default login            # 본인 계정으로 실제 �
 python3 src/backend_server.py
 ```
 
-`http://127.0.0.1:8088`에 접속합니다. 로컬 모드(`auth_mode: auto`, Cloud Run 밖)에서는 이 컴퓨터(루프백 주소)에서 접속한 경우만 관리자로 허용합니다. 로컬에서도 화면에는 연결한 프로젝트의 실제 데이터만 표시됩니다. 설정은 `data/settings.json`(Git 제외)에 저장됩니다.
+`http://127.0.0.1:8088`에 접속합니다. 로컬 모드(`auth_mode: auto`, Cloud Run 밖)에서는 이 컴퓨터(루프백 주소)에서 접속한 경우만 관리자로 허용합니다. 로컬에서도 화면에는 연결한 프로젝트의 실제 데이터만 표시됩니다. 설정은 `data/settings.json`(Git 제외)에 저장됩니다. 한도 화면을 쓰려면 `CAPS_API_BASE_URL`과 `CAPS_API_KEY`를 환경 변수로 줍니다. `AUTH_MODE=local`에서는 인스턴스 안 유지관리 모니터를 시작하지 않으므로(운영 중인 설정 버킷 보호), 필요하면 `MAINTENANCE_MONITOR=1`을 줍니다.
 
 컨테이너로 실행(이미지가 뜨는지 확인용):
 
@@ -1424,15 +1189,16 @@ docker run --rm -p 127.0.0.1:8080:8080 -e PROJECT_ID=my-project -e AUTH_MODE=loc
 ## 12. 보안 모델
 
 - **인증**: Google 로그인(브리지 또는 OAuth 클라이언트), IAP 서명 헤더(JWT) 검증, 로컬 개발용 루프백 관리자 중 하나를 씁니다. 루프백 관리자는 Cloud Run에서 거부되며, 익명 접속 모드는 없습니다. 세션은 목적별로 파생한 키로 HMAC-SHA256 서명한 토큰이며 `__Host-` 쿠키(HttpOnly, Secure, SameSite=Lax)에 담깁니다. 승인 목록에서 지운 계정의 세션은 즉시 무효가 됩니다.
-- **권한**: admin과 viewer 두 역할입니다(데모용 guest는 [5.3](#53-게스트-접속-데모-전용)). 모든 쓰기 API는 관리자 전용이며, 예외는 OIDC 토큰으로 인증하는 스케줄러와 Pub/Sub 경로뿐입니다([16.2](#162-api-계약)).
-- **CSRF**: 이중 제출 쿠키(`__Host-cp_csrf`, HttpOnly, SameSite=Strict)와 `X-CSRF-Token` 헤더를 상수 시간 비교로 검증합니다. `Sec-Fetch-Site: cross-site` 쓰기 요청은 거부합니다. 스케줄러·Pub/Sub 경로(집행, 유지관리, 단가 동기화, 라우팅 점검, 사용 이벤트)만 CSRF 대신 Google OIDC 토큰(발급자, 대상 주소, 이메일 확인, 허용된 서비스 계정)으로 인증하며, 사용 이벤트 경로는 세션으로 호출할 수 없습니다.
+- **권한**: admin과 viewer 두 역할입니다(데모용 guest는 [5.3](#53-게스트-접속-데모-전용)). 모든 쓰기 API는 관리자 전용이며, 예외는 OIDC 토큰으로 인증하는 스케줄러 경로뿐입니다([16.2](#162-api-계약)).
+- **CSRF**: 이중 제출 쿠키(`__Host-cp_csrf`, HttpOnly, SameSite=Strict)와 `X-CSRF-Token` 헤더를 상수 시간 비교로 검증합니다. `Sec-Fetch-Site: cross-site` 쓰기 요청은 거부합니다. 스케줄러 경로(유지관리, 단가 동기화, 라우팅 점검)만 CSRF 대신 Google OIDC 토큰(발급자, 대상 주소, 이메일 확인, 허용된 서비스 계정)으로 인증합니다.
 - **브라우저 보호**: nonce 기반 Content-Security-Policy(인라인 스크립트와 스타일 금지), `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, HTTPS에서 HSTS.
-- **개인정보 최소화**: viewer에게 이메일을 서버에서 마스킹하고, Model Armor 원문과 업로드 파일명을 주지 않습니다. 호출자 IP의 마지막 옥텟을 가립니다. 로그에는 토큰, 쿠키, CSRF 값, 프롬프트 원문을 남기지 않고, 상위 서비스 오류 메시지는 따옴표 안의 값과 이메일 주소를 지운 뒤에만 기록합니다. viewer는 설정을 읽기 전용으로 보며 배포 식별자는 보이지 않습니다. viewer와 게스트는 집행 상태에서 Google 지출 상한의 켜짐, 구성 여부, 오류만 보고, 프로젝트별 상한, 예산 이름(결제 계정 ID 포함), 계획은 관리자만 봅니다. 사용자 상세의 조치 정보(`iam.actions`)도 viewer에게 주지 않습니다.
+- **개인정보 최소화**: viewer에게 이메일을 서버에서 마스킹하고, Model Armor 원문과 업로드 파일명을 주지 않습니다. 호출자 IP의 마지막 옥텟을 가립니다. 로그에는 토큰, 쿠키, CSRF 값, 프롬프트 원문을 남기지 않고, 상위 서비스 오류 메시지는 따옴표 안의 값과 이메일 주소를 지운 뒤에만 기록합니다. viewer는 설정을 읽기 전용으로 보며 배포 식별자는 보이지 않습니다. viewer와 게스트는 집행 상태에서 프로젝트 하드 캡의 켜짐 여부만 보고, 프로젝트별 한도와 계획은 관리자만 봅니다. 사용자 상세의 조치 정보(`iam.actions`)도 viewer에게 주지 않습니다.
 - **쿼리 안전성**: BigQuery 값은 모두 매개변수로 전달하고, 테이블과 컬럼 식별자는 정규식 검증 후에만 씁니다. 쿼리마다 `maximum_bytes_billed`를 적용합니다.
-- **속도 제한**: 사용자별 일반 요청 분당 240회, AI 요청 분당 20회, 거버넌스 쓰기 분당 10회, 데이터 소스 강제 재점검 분당 6회, 로그인 시도 IP별 분당 120회, 게스트 전체 AI 요청 분당 30회, Pub/Sub 사용 이벤트 분당 6,000회.
+- **속도 제한**: 사용자별 일반 요청 분당 240회, AI 요청 분당 20회, 거버넌스 쓰기 분당 10회, 데이터 소스 강제 재점검 분당 6회, 로그인 시도 IP별 분당 120회, 게스트 전체 AI 요청 분당 30회. 모든 사용자가 Caps API 키 하나를 함께 쓰므로 Caps API 읽기는 캐시하고, 쓰기는 자동으로 재시도하지 않습니다.
 - **에이전트 상세**: 프로젝트, 리전, 엔진 ID는 형식을 검증한 뒤 워크스페이스가 나열한 엔진과 대조하므로, 대시보드의 서비스 계정으로 목록에 없는 프로젝트나 엔진을 조회할 수 없습니다. 트레이스는 허용 목록에 있는 속성만 반환하고(프롬프트, 응답, 도구 인자·결과 제외), 다른 워크로드의 트레이스 ID는 "찾을 수 없음"으로 답합니다. 플레이그라운드는 관리자 전용이며 호출마다 감사 로그를 남깁니다.
-- **IAM 변경 보호**: 안전 게이트(G1~G7), 변경 예산, etag 기반 원자적 갱신, 통제 불가 사용자 비변경, 감사 로그. 거부 정책은 집행 작업 서비스 계정만 쓰고, 적용 전에 불변 조건(정책 ID 접두사 `ai-control-plane-`, 허용 목록 권한, 사람만)을 확인합니다([8.9](#89-거부-정책-집행과-집행-작업)).
-- **비밀 정보**: 서비스 계정 키를 쓰지 않습니다. 세션 서명 키, 관리자 초기 비밀번호, OAuth 보안 비밀은 Secret Manager에 있고, 고객 값은 `deploy.env`, `config.local.yaml`(둘 다 Git 제외) 또는 환경 변수에 둡니다. 컨테이너는 비루트 사용자(UID 10001)로 실행됩니다.
+- **IAM Deny 권한 없음**: 런타임 서비스 계정은 IAM Deny 역할과 `roles/iam.roleAdmin`이 없습니다. 차단(IAM 거부 정책)과 안전 게이트는 Caps API 한 곳에 있고, 거부 정책 쓰기 권한은 Caps API 집행 작업만 갖습니다([8장](#8-antigravity-사용자별-한도와-정지)). `roles/resourcemanager.projectIamAdmin`은 이전 릴리스 정리용으로 이번 릴리스까지만 유지합니다([6.6](#66-런타임-서비스-계정-권한)).
+- **Caps API 키**: 범위를 제한한 키(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `admin` 없음)를 Secret Manager 시크릿 `SERVICE_NAME-caps-api-key`에 두고, 런타임 서비스 계정만 그 시크릿을 읽습니다. 키는 설정 파일, 설정 버킷, 화면 설정에 두지 않고 환경 변수 `CAPS_API_KEY`로만 읽으며, 배포가 발급할 때도 화면에 출력하지 않습니다. `Authorization` 헤더는 로그에 남기지 않고, Caps API 클라이언트는 TLS 1.2 이상과 https만 쓰며 리디렉션을 따르지 않습니다. 브라우저는 Caps API를 호출하지 않습니다.
+- **비밀 정보**: 서비스 계정 키를 쓰지 않습니다. 세션 서명 키, 관리자 초기 비밀번호, OAuth 보안 비밀, Caps API 키는 Secret Manager에 있고, 고객 값은 `deploy.env`, `config.local.yaml`(둘 다 Git 제외) 또는 환경 변수에 둡니다. 컨테이너는 비루트 사용자(UID 10001)로 실행됩니다.
 
 ---
 
@@ -1442,13 +1208,12 @@ docker run --rm -p 127.0.0.1:8080:8080 -e PROJECT_ID=my-project -e AUTH_MODE=loc
 
 | 항목 | 비용이 생기는 지점 | 줄이는 방법 |
 |---|---|---|
-| Cloud Run | 요청을 처리하는 동안. 집행 스케줄(기본 5분), 유지관리(기본 15분), 실시간 사용 이벤트도 인스턴스를 짧게 실행합니다. | `MIN_INSTANCES=0`(기본)이면 요청이 없을 때 인스턴스가 내려갑니다. `ENFORCEMENT_SCHEDULE`, `MAINTENANCE_SCHEDULE` 주기를 늘리면 호출이 줄어듭니다. |
-| Cloud Run 작업 (`iam_deny`) | 집행 작업 실행마다(기본 5분) | `ENFORCEMENT_SCHEDULE` 주기 조정 |
+| Cloud Run | 요청을 처리하는 동안. 유지관리(기본 15분)도 인스턴스를 짧게 실행합니다. | `MIN_INSTANCES=0`(기본)이면 요청이 없을 때 인스턴스가 내려갑니다. `MAINTENANCE_SCHEDULE` 주기를 늘리면 호출이 줄어듭니다. |
 | BigQuery | 화면 조회 쿼리 스캔량, 텔레메트리 라우팅 적재·보관 | 쿼리당 상한 `bigquery.max_bytes_billed`(기본 20 GB), 결과 캐시 120초, 감사 로그 테이블 파티션 만료, 라우팅 경로별 샘플링·보존 기간·일일 GiB 한도 |
 | Cloud Logging | Data Access 감사 로그 수집량 | 필요한 서비스만 켜기(`ENABLE_DATA_ACCESS_LOGS`) |
-| Pub/Sub | 실시간 집행: Antigravity 요청마다 메시지 하나 | `REALTIME_ENFORCEMENT=false`면 만들지 않음 |
 | Cloud Build, Artifact Registry | 배포할 때 빌드 시간, 이미지 저장 | 오래된 이미지 정리 |
-| Cloud Scheduler, Secret Manager, Cloud Storage | 작업(한도 집행, 유지관리), 시크릿, 설정 파일 | 매우 적음 |
+| Cloud Scheduler, Secret Manager, Cloud Storage | 유지관리 작업, 시크릿, 설정 파일 | 매우 적음 |
+| Caps API | 사용량 집계, 집행 작업, 스케줄러, Pub/Sub 사용 이벤트(Caps API 배포의 비용) | Caps API 문서 참고 |
 | Gemini on Gemini Platform | AI 애널리스트 질문, 급증 원인 분석, 텔레메트리 소스 분석, 에이전트 플레이그라운드(배포된 에이전트 실행) | 사용하지 않으면 비용 없음, 모듈이나 `telemetry.ai.enabled` 끄기 가능 |
 
 감사 로그 테이블 보존 기간 제한 예(120일):
@@ -1465,7 +1230,7 @@ bq update --time_partitioning_expiration 10368000 PROJECT_ID:ge_analytics.modela
 
 ### 14.1 데이터 소스 상태
 
-상단 바의 **데이터 소스** 아이콘은 BigQuery 감사 로그, 결제 내보내기, Discovery Engine, Agent Engine, Cloud Monitoring, Cloud Logging, IAM 정책, AI 엔진, 설정 저장소의 연결 상태와 지연 시간을 보여 줍니다. 각 화면 상단 알림은 어떤 소스 때문에 어떤 값이 비었는지 알려 줍니다.
+상단 바의 **데이터 소스** 아이콘은 BigQuery 감사 로그, 결제 내보내기, Discovery Engine, Agent Engine, Cloud Monitoring, Cloud Logging, IAM 정책, AI 엔진, 설정 저장소, Caps API(연결, 버전, 시간대 불일치)의 연결 상태와 지연 시간을 보여 줍니다. 각 화면 상단 알림은 어떤 소스 때문에 어떤 값이 비었는지 알려 줍니다.
 
 ### 14.2 자주 발생하는 상황
 
@@ -1491,33 +1256,74 @@ bq update --time_partitioning_expiration 10368000 PROJECT_ID:ge_analytics.modela
 | 기능 적용 결과가 `실패`(권한) | 런타임 서비스 계정에 그 프로젝트의 `discoveryengine.engines.update`가 없습니다. `ENABLE_GOVERNANCE_ACTIONS=true`로 `scripts/deploy.sh`를 다시 실행해 `CustomAiControlPlaneGeFeatureManager`를 부여하거나 Discovery Engine 편집자 역할을 줍니다 |
 | 라이선스 좌석이 비어 있거나 적게 나옴 | `roles/discoveryengine.viewer`와 라이선스 읽기 커스텀 역할 `CustomAiControlPlaneLicenseReader`(대표·연동 프로젝트 모두), 구독을 배분한 위치가 모두 `DISCOVERY_ENGINE_LOCATIONS`에 있는지(`deploy.env`에서 비워 두고 `scripts/deploy.sh`를 다시 실행하면 다시 감지합니다) |
 | `discoveryengine.*`(licenseConfigs, userLicenses, engines) 또는 `user_activity` 테이블 접근 거부 | 런타임 서비스 계정에 Gemini Enterprise가 있는 프로젝트의 권한이 없습니다. 대개 대시보드를 다른 프로젝트에 설치한 경우입니다. Gemini Enterprise 프로젝트에 설치하거나 `--link-projects`로 연동하고, 이미 설치했다면 [14.5](#145-gemini-enterprise가-다른-프로젝트에-있을-때)의 권한 부여 명령을 실행합니다. |
-| Antigravity 사용자가 0명 | `inference_response` 로그가 프로젝트에 있는지(Antigravity for organizations). 개인 환경의 에이전트는 이 로그를 남기지 않습니다. |
-| Antigravity 상태가 모두 `UNKNOWN` | `resourcemanager.projects.getIamPolicy` 권한(`roles/iam.securityReviewer`) |
-| 정지/복원 버튼이 거부됨 | `ENABLE_GOVERNANCE_ACTIONS=true`로 다시 배포했는지, 마커 역할이 있는지, 게이트 결과 |
-| 비용 한도가 적용되지 않음 | 한도 정책 카드의 토큰 단가에 "단가를 찾지 못함" 또는 모델별 "단가 없음"이 있는지. `cloudbilling.googleapis.com` 사용 설정과 단가 동기화 상태를 확인합니다. |
-| 정산 기간이 끝났는데 정지된 사용자가 복원되지 않음 | 집행 스케줄(`ENFORCEMENT_SCHEDULE`)이 꺼져 있거나 IAP 방식이면 기간이 끝난 뒤 **지금 집행 실행**을 눌러야 합니다. 2시간 넘게 스케줄 실행이 없으면 화면에 **자동 집행이 멈췄습니다** 경고가 뜹니다. |
-| 한도를 넘어도 바로 정지되지 않고 스케줄 때만 정지됨 | 집행 모드가 **자동 정지**인지 확인합니다(수동 검토와 `notify_only`는 실시간 집행 없음). Pub/Sub 구독 `SERVICE_NAME-agy-usage-push`와 로그 싱크 `SERVICE_NAME-agy-usage`가 있는지, IAP 방식이 아닌지 확인합니다. Antigravity 통제 화면에 마지막 사용 이벤트 시각과 실시간 집행 횟수가 나옵니다. 스케줄이나 실시간 집행 구성이 실패하거나 IAP로 전환되면 배포가 서비스에서 `USAGE_EVENTS_SUBSCRIPTION`·`SCHEDULER_INVOKERS`를 빼고 그 내용을 출력하므로, 화면에는 구성되지 않음으로 표시됩니다. |
-| 거부 정책 집행이 `G1_POLICY_READABLE`에서 멈춤(권한 거부) | 조직 역할(집행 작업 서비스 계정의 Deny Admin, 런타임 서비스 계정의 Deny Reviewer)이 있는지 확인합니다. 배포 마지막에 출력된 `gcloud organizations add-iam-policy-binding` 명령을 조직 관리자가 실행합니다([8.9](#89-거부-정책-집행과-집행-작업)). |
-| 거부 정책 집행이 `G1_POLICY_READABLE`에서 멈춤(429, `RESOURCE_EXHAUSTED`) | IAM 정책 API 기본 할당량(호출하는 쪽 할당량 프로젝트당 분당 정책 읽기 10회)을 넘었습니다. 부착점이 많으면 `DENY_ATTACHMENT=scope`로 폴더·조직에 붙이거나, Service Usage에서 `iam.googleapis.com`의 Policy Read Requests 할당량 상향을 요청합니다([8.9](#89-거부-정책-집행과-집행-작업)의 한도 표). |
-| 일부 정지가 `The principal ... was not found`로 실패 | 삭제된 계정이나 잘못 적은 주소입니다. 대시보드는 그 계정만 빼고 나머지 사람에게 적용하고 실패와 이유를 표시합니다. 잘못 적은 항상 차단 규칙이면 지우고 바른 주소로 다시 만듭니다. |
-| 집행 작업이 종료 코드 2로 끝남 | 설정 오류입니다(`reason`: 워크스페이스 미설정, Antigravity 모듈 꺼짐, 설정 버킷 없음, 집행 방식이 `iam_allow_swap` 등). 화면의 집행 방식과 `ENFORCEMENT_BACKEND`를 맞추고 다시 배포합니다. |
-| Google 지출 상한 카드에 Cloud Billing Budget API 오류 | 대시보드 프로젝트(할당량 프로젝트)에서 `billingbudgets.googleapis.com`을 켭니다: `gcloud services enable billingbudgets.googleapis.com --project PROJECT_ID`. 권한 오류면 런타임 서비스 계정에 결제 계정의 예산 권한과 `billing.budgets.configureSpendCap`이 있는지 확인합니다([8.10](#810-조직프로젝트-예산-관리자-결정-알림만-방식)). |
-| "예외 규칙이 영구 저장되지 않습니다" 경고 | `SETTINGS_BUCKET`이 없습니다. `deploy.sh`로 배포하면 자동으로 만듭니다. |
+| Antigravity 사용자가 0명 | `inference_response` 로그가 프로젝트에 있는지(Antigravity for organizations), Caps API가 그 프로젝트의 사용량을 수집하는지(Caps API 문서). 개인 환경의 에이전트는 이 로그를 남기지 않습니다. |
+| 한도 화면이 `503 caps_api_not_configured` | `CAPS_API_BASE_URL`과 키 시크릿(`CAPS_API_KEY`)이 없습니다. Caps API를 설치하고 `--caps-api-url`(필요하면 `--caps-api-project`)로 다시 배포합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
+| Antigravity 상태가 모두 `UNKNOWN`(`CAPS_API_UNAVAILABLE`) | 상태 페이지의 Caps API 항목(연결, 버전)을 확인합니다. 키가 폐기되었거나 범위가 부족하면 401·403이 납니다. `ROTATE_CAPS_API_KEY=1`로 다시 배포하면 새 키를 발급합니다. |
+| 상태 페이지에 Caps API 시간대 불일치 | Caps API는 자체 워크스페이스 시간대로 날짜를 셉니다. 두 시간대를 맞추거나, 날짜 경계가 다를 수 있음을 감안합니다. |
+| 정지·복원 시점이 예상과 다름 | 집행, 정산 기간, 복원은 Caps API가 합니다. Caps API의 집행 작업·스케줄러 상태와 감사 로그를 확인합니다(Caps API 문서). |
+| 배포가 이전 집행 리소스 안내를 출력함 | 이전 릴리스의 집행 스케줄러·작업, `SERVICE_NAME-agy-usage` 토픽·구독·싱크가 남아 있습니다. [14.3](#143-업그레이드)의 순서대로 `scripts/acp_freeze_enforcement.sh --delete`로 지웁니다. |
+| 예전 스케줄러·구독의 호출이 `410 Gone` | 이전 배포가 남긴 집행 스케줄러나 푸시 구독입니다. `scripts/acp_freeze_enforcement.sh --delete`로 지웁니다. |
+| 프로젝트 하드 캡을 적용할 수 없음 | **하드 캡 관리**(`governance.antigravity.spend_caps`)가 켜져 있는지, Caps API 프로젝트 한도 오류 메시지를 확인합니다. 하드 캡은 Caps API가 적용합니다(Caps API 문서). |
+| "설정이 영구 저장되지 않습니다" 경고 | `SETTINGS_BUCKET`이 없습니다. `deploy.sh`로 배포하면 자동으로 만듭니다. |
 
 ### 14.3 업그레이드
 
-Cloud Shell에서 설치 명령 한 줄(`bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project PROJECT_ID`)을 다시 실행하거나, 저장소를 최신으로 받은 뒤 `scripts/deploy.sh --project PROJECT_ID`를 실행합니다. 둘 다 저장된 `deploy.<PROJECT_ID>.env`(연동 프로젝트, 리전, 관리자, 집행 옵션 등)를 그대로 쓰므로 바꿀 옵션만 붙입니다. `install.sh`에 준 옵션은 이 파일에 저장되어 다음 실행에도 쓰이고, `scripts/deploy.sh`에 준 옵션은 그 실행에만 적용됩니다. 저장된 연동 프로젝트나 viewer를 모두 빼려면 `--link-projects none`, `--viewers none`(대소문자 무관)을 붙입니다. 빈 값은 거절합니다. 화면 설정, 예외 규칙, 정지 기록, 위젯 배치는 설정 버킷에 있어 그대로 유지됩니다.
+Cloud Shell에서 설치 명령 한 줄(`bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project PROJECT_ID`)을 다시 실행하거나, 저장소를 최신으로 받은 뒤 `scripts/deploy.sh --project PROJECT_ID`를 실행합니다. 둘 다 저장된 `deploy.<PROJECT_ID>.env`(연동 프로젝트, 리전, 관리자 등)를 그대로 쓰므로 바꿀 옵션만 붙입니다. `install.sh`에 준 옵션은 이 파일에 저장되어 다음 실행에도 쓰이고, `scripts/deploy.sh`에 준 옵션은 그 실행에만 적용됩니다. 저장된 연동 프로젝트나 viewer를 모두 빼려면 `--link-projects none`, `--viewers none`(대소문자 무관)을 붙입니다. 빈 값은 거절합니다. 화면 설정, 예산, 위젯 배치는 설정 버킷에 있어 그대로 유지됩니다.
 
-연동을 끊은 프로젝트(`none` 또는 더 짧은 목록)에는 런타임 서비스 계정의 읽기 역할과 로그 싱크 두 개가 남습니다. `SERVICE_NAME-ai-logs`는 그 프로젝트의 `ge_analytics` 데이터셋으로, `SERVICE_NAME-agy-usage`는 대표 프로젝트의 토픽으로 계속 로그를 보냅니다. `teardown.sh`는 알려 준 프로젝트만 정리하고 배포 전체를 지우므로, 그 프로젝트에 대시보드를 따로 배포하지 않았다면 아래처럼 직접 정리합니다(기본 서비스 이름 기준).
+**2.2.x 이하에서 2.3.0으로 (Caps API 전환)**
+
+2.3.0부터 집행은 Caps API만 합니다. 기존 배포는 자동으로 바뀌지 않으므로 아래 순서를 지킵니다. 순서를 바꾸면 같은 사람이 두 번 정지되거나, 정지되어 있던 사람이 풀릴 수 있습니다. 두 스크립트 모두 기본값은 시험 실행(명령만 출력)이고 `--apply`를 붙여야 바뀝니다.
+
+1. **Caps API를 설치**하고, Caps API 정책을 기존 AI Control Plane과 같은 대상(Antigravity)으로 맞춥니다([설치](#설치)).
+2. **AI Control Plane 집행을 동결**합니다. 집행 모드를 수동으로 바꾸고, 집행 스케줄러를 일시 중지하고, 실시간 푸시 구독을 pull로 바꿉니다(되돌릴 수 있음).
+
+   ```bash
+   scripts/acp_freeze_enforcement.sh --project HUB_PROJECT_ID --region REGION \
+     --settings gs://SETTINGS_BUCKET/control-plane/settings.json --apply
+   ```
+
+3. **Caps API로 이관**합니다. 예외 규칙은 Caps 사용자 규칙으로, 진행 중인 정지(승인·보류 포함)는 Caps 차단(`until` = 정지 종료 시각)으로, 프로젝트 예산은 Caps 프로젝트 한도(`apply: false`)로 옮깁니다. 정지는 반드시 Caps 차단으로 옮겨야 합니다. 그렇지 않으면 Caps API의 첫 실행이 그 사람을 복원합니다. 정책까지 옮기려면 `--apply-policy`를 붙입니다(없으면 기존 Caps 정책을 덮어쓰지 않음). 키는 환경 변수 `CAPS_API_KEY`로만 읽습니다.
+
+   ```bash
+   CAPS_API_BASE_URL=https://CAPS_API_URL CAPS_API_KEY=... \
+     python3 scripts/migrate_acp_to_caps.py --settings gs://SETTINGS_BUCKET/control-plane/settings.json   # 계획만
+   CAPS_API_BASE_URL=https://CAPS_API_URL CAPS_API_KEY=... \
+     python3 scripts/migrate_acp_to_caps.py --settings gs://SETTINGS_BUCKET/control-plane/settings.json --apply
+   ```
+
+4. **이번 릴리스를 배포**합니다: `scripts/deploy.sh --project HUB_PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID`. 배포는 이전 집행 리소스를 지우지 않고, 남아 있으면 안내를 출력합니다.
+5. **이전 집행 리소스를 삭제**합니다. 스케줄러, 푸시 구독, 대표·연동 프로젝트의 `SERVICE_NAME-agy-usage` 로그 싱크, 그리고 설정에 기록된 부착점의 거부 정책 `ai-control-plane-caps`를 지웁니다. 되돌릴 수 없습니다(그 정책에 있던 사람은 Caps API가 차단하지 않으면 접근이 돌아옵니다).
+
+   ```bash
+   scripts/acp_freeze_enforcement.sh --project HUB_PROJECT_ID --region REGION \
+     --settings gs://SETTINGS_BUCKET/control-plane/settings.json --sink-projects LINKED_A,LINKED_B --apply --delete
+   ```
+
+6. **남은 리소스와 IAM 바인딩을 지웁니다**(배포가 더 이상 만들거나 쓰지 않음, 기본 서비스 이름 기준):
+   - Cloud Run 작업 `ai-control-plane-enforcer`와 그 작업 IAM(런타임 서비스 계정의 `roles/run.jobsExecutor`·`roles/run.viewer`, 스케줄러 서비스 계정의 `roles/run.jobsExecutor`), Cloud Scheduler 작업 `ai-control-plane-enforcer`와 예전 `ai-control-plane-enforce`
+   - 서비스 계정 `ai-control-plane-enforcer@`(대표·연동 프로젝트의 읽기 역할, 결제 데이터셋 읽기, 설정 버킷 권한 포함)와, 집행에만 쓰던 `ai-control-plane-scheduler@`
+   - Pub/Sub 토픽 `ai-control-plane-agy-usage`, 구독 `ai-control-plane-agy-usage-push`, 싱크 작성자의 `roles/pubsub.publisher`, Pub/Sub 서비스 에이전트가 런타임 서비스 계정에 받은 `roles/iam.serviceAccountTokenCreator`
+   - 조직 역할: 집행 작업 서비스 계정의 `roles/iam.denyAdmin`, 런타임 서비스 계정의 `roles/iam.denyReviewer`
+   - 런타임 서비스 계정의 `roles/iam.roleAdmin`. `roles/resourcemanager.projectIamAdmin`은 이번 릴리스의 유지관리가 남은 마커 역할을 정리하도록 다음 릴리스까지 둡니다.
+   - 마커 역할 `CustomAntigravityCapBlocked`, `CustomAntigravityAdminBlocked`(아무 바인딩도 없을 때)
+
+   ```bash
+   HUB=HUB_PROJECT_ID; ORG=ORGANIZATION_ID; REGION=REGION
+   gcloud run jobs delete ai-control-plane-enforcer --region "$REGION" --project "$HUB" --quiet
+   gcloud organizations remove-iam-policy-binding "$ORG" \
+     --member "serviceAccount:ai-control-plane-enforcer@${HUB}.iam.gserviceaccount.com" --role roles/iam.denyAdmin
+   gcloud organizations remove-iam-policy-binding "$ORG" \
+     --member "serviceAccount:ai-control-plane-sa@${HUB}.iam.gserviceaccount.com" --role roles/iam.denyReviewer
+   gcloud projects remove-iam-policy-binding "$HUB" \
+     --member "serviceAccount:ai-control-plane-sa@${HUB}.iam.gserviceaccount.com" --role roles/iam.roleAdmin --condition=None
+   gcloud iam service-accounts delete "ai-control-plane-enforcer@${HUB}.iam.gserviceaccount.com" --project "$HUB" --quiet
+   ```
+
+연동을 끊은 프로젝트(`none` 또는 더 짧은 목록)에는 런타임 서비스 계정의 읽기 역할과 로그 싱크 `SERVICE_NAME-ai-logs`(그 프로젝트의 `ge_analytics` 데이터셋으로 계속 보냄)가 남습니다. 이전 릴리스의 `SERVICE_NAME-agy-usage` 싱크가 남았으면 위 5단계로 지웁니다. `teardown.sh`는 알려 준 프로젝트만 정리하고 배포 전체를 지우므로, 그 프로젝트에 대시보드를 따로 배포하지 않았다면 아래처럼 직접 정리합니다(기본 서비스 이름 기준).
 
 ```bash
 DROPPED=DROPPED_PROJECT_ID; HUB=HUB_PROJECT_ID
 SA="serviceAccount:ai-control-plane-sa@${HUB}.iam.gserviceaccount.com"
-# 실시간 집행 싱크의 작성자 ID가 받은 대표 프로젝트 토픽의 게시 권한을 먼저 회수합니다.
-WRITER="$(gcloud logging sinks describe ai-control-plane-agy-usage --project "$DROPPED" --format='value(writerIdentity)')"
-gcloud pubsub topics remove-iam-policy-binding ai-control-plane-agy-usage --project "$HUB" \
-  --member "$WRITER" --role roles/pubsub.publisher
-gcloud logging sinks delete ai-control-plane-agy-usage --project "$DROPPED" --quiet
 gcloud logging sinks delete ai-control-plane-ai-logs --project "$DROPPED" --quiet   # 데이터셋과 쌓인 로그는 남음
 for role in roles/bigquery.dataViewer roles/logging.viewer roles/logging.privateLogViewer roles/monitoring.viewer \
     roles/aiplatform.viewer roles/discoveryengine.viewer roles/iam.securityReviewer roles/modelarmor.viewer \
@@ -1528,7 +1334,7 @@ for role in roles/bigquery.dataViewer roles/logging.viewer roles/logging.private
 done
 ```
 
-`iam_deny`이면 집행 작업 서비스 계정(`ai-control-plane-enforcer@HUB_PROJECT_ID.iam.gserviceaccount.com`)의 `roles/bigquery.dataViewer`, `roles/logging.viewer`, `roles/logging.privateLogViewer`, `roles/discoveryengine.viewer`와 라이선스 읽기 역할도 같은 방법으로 회수합니다. 화면에서 그 프로젝트의 텔레메트리 라우팅을 만들었다면 설명이 `AI Control Plane telemetry route`인 싱크도 Logging > 로그 라우터에서 지웁니다.
+화면에서 그 프로젝트의 텔레메트리 라우팅을 만들었다면 설명이 `AI Control Plane telemetry route`인 싱크도 Logging > 로그 라우터에서 지웁니다.
 
 ### 14.4 고객 프로젝트 사전 점검 (조직 정책·VPC Service Controls)
 
@@ -1563,13 +1369,13 @@ done
 
 대시보드를 새 프로젝트에 설치했는데 Gemini Enterprise는 기존 프로젝트에서 운영 중이면, 런타임 서비스 계정에 그 프로젝트 권한이 없어 Gemini Enterprise 화면이 비고 `discoveryengine.*`·`user_activity` 접근 거부 알림이 표시됩니다. 이 경우 배포 마지막 요약에 `No Gemini Enterprise app or seats found` 경고가 나옵니다.
 
-- **권장: Gemini Enterprise 프로젝트에 직접 설치합니다.** Antigravity 거버넌스(한도 초과 정지·복원, 개별 허용·차단), 마커 역할, IAM 조치는 모두 대표 프로젝트의 IAM 정책에 적용되고, Antigravity 사용자의 액세스 역할(`roles/discoveryengine.agentspaceUser`)도 Gemini Enterprise 프로젝트에 있습니다.
+- **권장: Gemini Enterprise 프로젝트에 직접 설치합니다.** Gemini Enterprise 기능 관리와 라이선스 좌석은 대표 프로젝트 기준으로 동작합니다. Antigravity 한도와 차단은 Caps API가 관할 프로젝트에 적용합니다(Caps API 문서).
 
   ```bash
   scripts/deploy.sh --project GE_PROJECT_ID
   ```
 
-- **대안: 읽기 전용으로 연동합니다.** 지금 프로젝트를 대표 프로젝트로 두고 `--link-projects`로 Gemini Enterprise 프로젝트를 연결하면 사용 현황, 라이선스 좌석, 로그를 함께 봅니다. 통제 기능은 대표 프로젝트에만 적용됩니다. 배포하는 계정에 Gemini Enterprise 프로젝트의 Owner 권한이 필요합니다.
+- **대안: 읽기 전용으로 연동합니다.** 지금 프로젝트를 대표 프로젝트로 두고 `--link-projects`로 Gemini Enterprise 프로젝트를 연결하면 사용 현황, 라이선스 좌석, 로그를 함께 봅니다. Gemini Enterprise 기능 관리는 대표 프로젝트에만 적용됩니다. 배포하는 계정에 Gemini Enterprise 프로젝트의 Owner 권한이 필요합니다.
 
   ```bash
   scripts/deploy.sh --project HUB_PROJECT_ID --link-projects GE_PROJECT_ID
@@ -1609,24 +1415,16 @@ done
 ## 15. 삭제
 
 ```bash
-scripts/teardown.sh --project PROJECT_ID                # 스케줄러 작업, 실시간 집행 Pub/Sub, 집행 작업, 서비스, 텔레메트리 라우팅 싱크, IAM 바인딩, 서비스 계정, 시크릿 삭제
-scripts/teardown.sh --project PROJECT_ID --delete-data  # 설정 버킷(화면 설정, 예외 규칙, 정지 기록, 위젯 배치), 감사 로그 싱크, 대시보드가 만든 텔레메트리 데이터셋까지 삭제
+scripts/teardown.sh --project PROJECT_ID                # 스케줄러 작업, 서비스, 텔레메트리 라우팅 싱크, IAM 바인딩, 서비스 계정, 시크릿 삭제 (이전 릴리스의 집행 리소스가 있으면 함께)
+scripts/teardown.sh --project PROJECT_ID --delete-data  # 설정 버킷(화면 설정, 예산, 위젯 배치), 감사 로그 싱크, 대시보드가 만든 텔레메트리 데이터셋까지 삭제
 scripts/teardown.sh --project PROJECT_ID --delete-roles # 아무 바인딩도 쓰지 않는 커스텀 역할까지 삭제
 scripts/teardown.sh --project PROJECT_ID --dry-run      # 지울 대상만 출력
 ```
 
-`teardown.sh`는 `deploy.<PROJECT_ID>.env`(없으면 같은 프로젝트의 `deploy.env`, 또는 `--config`), 연동 프로젝트(`SCAN_PROJECTS` 또는 `--link-projects`, `none`이면 연동 프로젝트는 정리하지 않음), 설정 버킷에 저장된 화면 설정(화면에서 추가한 프로젝트, 워크스페이스 범위, 거부 정책 ID, 마커 역할)을 읽어 아래 순서로 지웁니다. 시작 전에 프로젝트 ID를 한 번 더 입력받습니다(`--yes`로 생략). 서비스와 집행 작업의 리전은 `--region`, `--enforcement-job-region`으로 바꿀 수 있습니다.
-
-1. **집행 중지**: 다시 누군가를 정지시킬 수 있는 것부터 지웁니다. Cloud Scheduler 작업(`SERVICE_NAME-enforcer`, `SERVICE_NAME-enforce`, `SERVICE_NAME-maintenance`, 예전 `SERVICE_NAME-pricing-sync`), 실시간 집행(Pub/Sub 구독, 대표·연동 프로젝트의 로그 싱크 `SERVICE_NAME-agy-usage`, 토픽), 집행 작업(Cloud Run 작업 `SERVICE_NAME-enforcer`), Cloud Run 서비스(대시보드, 로그인 브리지).
-2. **한도로 정지된 사용자 복원**: 접근 역할을 먼저 다시 주고 마커 역할을 뺍니다. 관리자가 건 항상 차단은 유지하고 목록을 보여 주며, 함께 풀려면 `--restore-blocked-users`를 붙입니다.
-3. **거부 정책**(`iam_deny`로 배포했거나 집행 작업 서비스 계정이 있을 때): 대표·연동 프로젝트, 화면에서 추가한 프로젝트, 워크스페이스 범위의 폴더·조직에서 관리 거부 정책(`ai-control-plane-caps`)을 삭제합니다(관리자 차단도 함께 풀립니다). 지우지 못한 정책과 그 밖의 위치에 붙은 정책은 출력되는 명령으로 지웁니다.
-4. **텔레메트리 라우팅 싱크**(설명이 `AI Control Plane telemetry route`인 싱크, 대표·연동 프로젝트).
-5. 대표·연동·결제 프로젝트의 **IAM 바인딩**, 결제 데이터셋과 감사 로그 데이터셋의 공유 항목, 거부 정책 방식의 **조직 역할**(Deny Admin, Deny Reviewer. 권한이 없으면 회수 명령 출력).
-6. **서비스 계정**(런타임, 빌더, 스케줄러, 로그인 브리지, 집행 작업)과 **시크릿**(세션 서명 키, OAuth 클라이언트 보안 비밀, 연결형 OAuth 보안 비밀, 관리자 비밀번호).
-7. `--delete-roles`이면 아무 바인딩도 쓰지 않는 **커스텀 역할**(마커 역할, `CustomAiControlPlaneGatewayManager`, 대표·연동 프로젝트의 `CustomAiControlPlaneLicenseReader`와 `CustomAiControlPlaneGeFeatureManager`). 같은 프로젝트의 다른 대시보드가 라이선스 읽기 역할을 쓰고 있으면 마커 역할은 남깁니다.
-8. `--delete-data`이면 설정 버킷, 감사 로그 싱크(`SERVICE_NAME-ai-logs`), 대시보드가 만든 텔레메트리 데이터셋(`managed-by=ai-control-plane` 라벨이 있을 때만).
-
-BigQuery 감사 로그 데이터셋, Artifact Registry 저장소, Data Access 감사 로그 설정, 화면에서 만든 Agent Gateway 리소스는 지우지 않고 삭제 명령이나 위치를 안내합니다. Gemini Enterprise 앱의 관측 가능성(사용 로그) 설정도 그대로 두며, 필요하면 콘솔의 앱 > 구성 > 관측 가능성에서 끕니다. 사전 점검(0단계)이 배포 계정에 스스로 부여한 역할도 회수하지 않으므로 필요하면 IAM에서 직접 뺍니다. `--delete-roles`가 없으면 커스텀 역할은 남기고 삭제 명령을 안내합니다. 지운 역할 ID는 최대 37일 동안 다시 만들 수 없어, 그 사이에 다시 설치하면 마커 역할을 만들지 못하기 때문입니다.
+- `teardown.sh`는 `deploy.<PROJECT_ID>.env`(없으면 같은 프로젝트의 `deploy.env`, 또는 `--config`), 연동 프로젝트(`SCAN_PROJECTS` 또는 `--link-projects`, `none`이면 연동 프로젝트는 정리하지 않음), 설정 버킷에 저장된 화면 설정을 읽어 대시보드가 만든 리소스를 지웁니다. 시작 전에 프로젝트 ID를 한 번 더 입력받습니다(`--yes`로 생략). `--dry-run`으로 순서와 대상을 먼저 확인합니다.
+- 이전 릴리스가 만든 집행 리소스(집행 스케줄러·작업, `SERVICE_NAME-agy-usage` Pub/Sub와 싱크, 거부 정책 `ai-control-plane-caps`, 집행 작업 서비스 계정, 조직 Deny 역할, 마커 역할)가 남아 있으면 그것도 정리 대상입니다. 업그레이드 중이라면 [14.3](#143-업그레이드)의 `scripts/acp_freeze_enforcement.sh --delete`를 먼저 씁니다.
+- **Caps API는 지우지 않습니다.** 한도, 차단, 예외 규칙은 Caps API에 남고 Caps API 집행도 계속됩니다. AI Control Plane이 쓰던 Caps API 키는 Caps API에서 폐기하고(Caps API 문서의 키 관리), Caps API까지 지우려면 Caps API의 삭제 안내를 따릅니다.
+- BigQuery 감사 로그 데이터셋, Artifact Registry 저장소, Data Access 감사 로그 설정, 화면에서 만든 Agent Gateway 리소스는 지우지 않고 삭제 명령이나 위치를 안내합니다. Gemini Enterprise 앱의 관측 가능성(사용 로그) 설정도 그대로 두며, 필요하면 콘솔의 앱 > 구성 > 관측 가능성에서 끕니다. 사전 점검(0단계)이 배포 계정에 스스로 부여한 역할도 회수하지 않으므로 필요하면 IAM에서 직접 뺍니다. `--delete-roles`가 없으면 커스텀 역할은 남기고 삭제 명령을 안내합니다. 지운 역할 ID는 최대 37일 동안 다시 만들 수 없습니다.
 
 ---
 
@@ -1635,13 +1433,13 @@ BigQuery 감사 로그 데이터셋, Artifact Registry 저장소, Data Access �
 ### 16.1 테스트
 
 ```bash
-./scripts/test.sh                                          # 전체 오프라인 검증 (단위 테스트 + 셸 문법 + 배포 전 검사 + AI 애널리스트 검증 + Antigravity 한도 드릴)
+./scripts/test.sh                                          # 전체 오프라인 검증 (단위 테스트 + 셸 문법 + 배포 전 검사 + AI 애널리스트 검증)
 ./scripts/test.sh --live --project PROJECT_ID --mutate     # 배포된 Cloud Run 서비스 라이브 엔드투엔드 검증 (커넥터·라우팅 생성/삭제 포함)
 python3 -m unittest discover -s tests/unit -v              # 단위 테스트만 단독 실행
-python3 scripts/caps_drill.py                              # Antigravity 크레딧 한도 한 달 드릴 (8.8)
+PYTHONPATH=tests/freshclock:src:. python3 -m unittest discover -s tests/unit   # 새 단조 시계로 다시 실행 (CI와 같음)
 ```
 
-단위 테스트는 코드 동작을 검증하기 위한 것이며 Google Cloud에 접속하지 않습니다. 테스트 입력값은 예약 도메인(`example.com` 등)만 쓰고, 컨테이너 이미지에는 포함되지 않습니다. GitHub Actions(`.github/workflows/tests.yml`)가 푸시와 풀 리퀘스트마다 단위 테스트, 스크립트 `bash -n`, 배포 전 검사, AI 애널리스트 골든 데이터셋의 오프라인 검증을 실행합니다.
+단위 테스트는 코드 동작을 검증하기 위한 것이며 Google Cloud에 접속하지 않습니다. 테스트 입력값은 예약 도메인(`example.com` 등)만 쓰고, 컨테이너 이미지에는 포함되지 않습니다. Caps API는 테스트 안의 가짜 Caps API 서버(장애 주입 포함)로 대신하고, 응답 모양은 Caps API `openapi.yaml` 계약으로 확인합니다. 한도 드릴(`scripts/caps_drill.py`)은 AI Control Plane 집행 엔진과 함께 삭제되었습니다. GitHub Actions(`.github/workflows/tests.yml`)가 푸시와 풀 리퀘스트마다 단위 테스트, 새 단조 시계(`time.monotonic()`이 0 근처인 새 Cloud Run 샌드박스와 같은 조건, `tests/freshclock`)로 한 번 더 돌리는 단위 테스트, 스크립트 `bash -n`, 배포 전 검사, AI 애널리스트 골든 데이터셋의 오프라인 검증을 실행합니다.
 
 **배포 전 검사 (릴리스 관문).** 푸시하기 전에 실행합니다.
 
@@ -1659,15 +1457,16 @@ Git이 공개할 파일을 검사해 비밀 정보(개인 키, API 키, OAuth �
 
 - 모든 응답은 `{"data": ..., "meta": {"generatedAt", "cached", "range", "sources", "warnings"}}` 형식입니다. 오류는 `{"error": {"code", "message"}}`이며 스택 트레이스나 SQL 오류 원문을 담지 않습니다.
 - 데이터를 읽지 못한 필드는 `null`이고, 원인은 `meta.warnings`에 들어갑니다. 0과 "모름"을 구분합니다.
-- 권한 열: **공개**는 로그인 없이, **로그인**은 승인된 모든 계정(게스트 접속을 켜면 게스트도 GET), **관리자**는 admin만, **OIDC**는 허용된 서비스 계정의 Google OIDC 토큰(집행 경로는 `SCHEDULER_INVOKERS`, 나머지 OIDC 경로는 런타임 서비스 계정도)입니다. 모듈이 꺼져 있으면 그 모듈의 경로는 `module_disabled`를 돌려줍니다.
+- Caps API가 필요한 경로는 Caps API가 설정되지 않았으면 `503`과 `{"error": {"code": "caps_api_not_configured", "message": 조치 안내}}`로 답합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). 여러 소스를 합치는 개요, 사용자, 모델 경로는 `200`으로 답하고 `meta.warnings`에 `caps_api_not_configured`를 넣습니다. Caps API에 연결하지 못한 쓰기는 `503`입니다.
+- 권한 열: **공개**는 로그인 없이, **로그인**은 승인된 모든 계정(게스트 접속을 켜면 게스트도 GET), **관리자**는 admin만, **OIDC**는 허용된 서비스 계정의 Google OIDC 토큰(`SCHEDULER_INVOKERS`와 런타임 서비스 계정)입니다. 모듈이 꺼져 있으면 그 모듈의 경로는 `module_disabled`를 돌려줍니다.
 - `src/controlplane/app.py`에 등록된 경로 전체:
 
 | 경로 | 권한 | 설명 |
 |---|---|---|
 | `GET /api/v1/auth/state`, `POST /api/v1/auth/login` | 공개 | 로그인 상태(배포 후 응답 확인에도 사용), ID/비밀번호 로그인 |
 | `POST /api/v1/auth/logout` | 로그인 | 로그아웃 |
-| `GET /api/v1/bootstrap`, `GET /api/v1/session` | 로그인 | 화면 초기화 정보(프로젝트 목록·통화 포함), 세션과 CSRF 토큰 |
-| `GET /api/v1/health` | 로그인 | 데이터 소스 상태 |
+| `GET /api/v1/bootstrap`, `GET /api/v1/session` | 로그인 | 화면 초기화 정보(프로젝트 목록·통화, 마지막 점검의 `capsApi` 포함), 세션과 CSRF 토큰 |
+| `GET /api/v1/health` | 로그인 | 데이터 소스 상태. Caps API 점검과 `capsApi` 객체(`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`) 포함 |
 | `GET /api/v1/settings` | 로그인 | 설정 조회(viewer는 배포 식별자를 가린 읽기 전용 보기) |
 | `POST /api/v1/settings`, `POST /api/v1/settings/reset` | 관리자 | 설정 저장, 섹션별 재설정 |
 | `GET /api/v1/ai/models` | 로그인 | AI 엔진에서 쓸 수 있는 모델 |
@@ -1689,19 +1488,19 @@ Git이 공개할 파일을 검사해 비밀 정보(개인 키, API 키, OAuth �
 | `POST /api/v1/agent-platform/agent/playground` | 관리자 | 에이전트 플레이그라운드 |
 | `GET /api/v1/model-armor/summary`, `/events` | 로그인 | Model Armor |
 | `GET /api/v1/users`, `/users/detail` | 로그인 | 사용자 목록과 상세(활동 기록이 없는 주소는 `part`를 지정해도 404, viewer에게는 조치 정보 없음) |
-| `POST /api/v1/users/access-action` | 관리자 | 전체 AI 접근 차단과 복원 |
-| `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | 로그인 | Antigravity 한도 상태(단가, 검토 대기열, 정지, 예외 규칙), 월간 사용 리포트, 집행 상태, 정산 기간 미리 보기 |
+| `POST /api/v1/users/access-action` | 관리자 | 전체 AI 접근 차단과 복원(Caps API 차단·해제) |
+| `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | 로그인 | Antigravity 한도 상태(검토 대기열, 정지, 예외 규칙), 월간 사용 리포트(Caps API 정산 장부), 집행 카드(Caps API 정책, 프로젝트 한도), 정산 기간 미리 보기 |
 | `GET /api/v1/governance/audit-log`, `GET /api/v1/governance/antigravity/agent-activity` | 로그인 | 감사 로그, 클라우드에서 에이전트가 실행한 작업 |
-| `POST /api/v1/governance/antigravity/cap`, `/user-action`, `/setup`, `/review`, `/exceptions`, `/exceptions/delete` | 관리자 | 일괄 정지, 개별 허용·차단, 마커 역할 생성, 검토 결정, 예외 규칙 |
-| `POST /api/v1/governance/antigravity/enforce` | 관리자 또는 OIDC | 집행 실행(지금 집행 실행, 집행 스케줄러) |
-| `POST /api/v1/governance/antigravity/usage-event` | OIDC | Pub/Sub 푸시 실시간 사용 이벤트(세션으로는 호출할 수 없음) |
+| `POST /api/v1/governance/antigravity/user-action`, `/review`, `/exceptions`, `/exceptions/delete` | 관리자 | 개별 허용·차단, 검토 결정, 예외 규칙(모두 Caps API로) |
+| `POST /api/v1/governance/antigravity/enforce` | 관리자 | 지금 집행 실행(Caps API `POST /v1/caps/enforce`, `dryRun: false`). 스케줄러 OIDC 호출은 `410 Gone` |
+| `POST /api/v1/governance/antigravity/cap`, `/setup`, `/usage-event` | - | 삭제된 기능(일괄 정지, 마커 역할 생성, Pub/Sub 사용 이벤트). `410 Gone` |
 | `GET /api/v1/finops/summary`, `GET /api/v1/finops/pricing` | 로그인 | 비용 및 FinOps, 공식 단가·환율 상태 |
 | `POST /api/v1/finops/pricing/sync` | 관리자 또는 OIDC | 공식 단가·환율 동기화 |
 | `POST /api/v1/finops/pricing/ack` | 관리자 | 단가·환율 변동 알림 확인 |
 | `POST /api/v1/finops/spikes/analyze` | 로그인(게스트 포함) | 비용 급증 AI 분석 |
 | `GET /api/v1/chargeback/summary`, `GET /api/v1/chargeback/report`, `GET /api/v1/org/tree`, `GET /api/v1/budgets` | 로그인 | 비용 정산, 조직 트리, 월 예산 상태 |
 | `POST /api/v1/chargeback/close`, `POST /api/v1/org/import`, `POST /api/v1/budgets` | 관리자 | 월 마감, 조직 CSV 가져오기(본문 최대 8 MB), 예산 저장 |
-| `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply`, `POST /api/v1/budgets/spend-caps/lift` | 관리자 | Google 지출 상한 조회, 적용, 해제 |
+| `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply`, `POST /api/v1/budgets/spend-caps/lift` | 관리자 | 프로젝트 하드 캡 조회, 적용, 해제(Caps API `/v1/caps/projects`) |
 | `GET /api/v1/scope/projects` | 로그인 | 워크스페이스 범위의 프로젝트 |
 | `GET /api/v1/scope/candidates` | 관리자 | 범위 선택용 프로젝트·폴더·조직 검색 |
 | `GET /api/v1/telemetry/discover`, `/connectors`, `/connectors/data`, `/routing` | 로그인 | 텔레메트리 확장 소스 탐지, 대시보드, 데이터, 라우팅 상태 |

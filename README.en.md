@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.2.1-18181B?style=flat-square)](https://github.com/ldu1225/ai-control-plane/releases/tag/v2.2.1)
+[![Release](https://img.shields.io/badge/release-v2.3.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -34,7 +34,7 @@ AI Control Plane runs as a Cloud Run service inside your own Google Cloud projec
 |---|---|
 | Visibility | Gemini Enterprise, Gemini Notebook, Gemini Platform and Antigravity usage, per-model tokens and calls, multi-project status |
 | Security | Model Armor prompt-injection and sensitive-data blocks (human input separated from automated runs), Agent Gateway authorization, idle-agent deprecation candidates |
-| Governance | Bulk feature and model control for Gemini Enterprise apps, Antigravity per-user cost and token caps with real-time suspension, five safety gates |
+| Governance | Bulk feature and model control for Gemini Enterprise apps, a console for Antigravity per-user cost and token caps and blocks enforced by the Caps API |
 | Cost | Invoiced cost from the billing export, token-based estimates from official prices when no export is connected, chargeback by person, project and organization, spike root-cause analysis |
 | Analysis | AI Analyst turns natural-language questions into verified read-only BigQuery SQL and answers with tables, charts and summaries |
 
@@ -48,20 +48,24 @@ AI Control Plane runs as a Cloud Run service inside your own Google Cloud projec
 
 ## Install
 
-Run in Cloud Shell or a macOS/Linux terminal, on a new or an existing project. The installer enables APIs, checks billing, creates a dedicated service account with least-privilege IAM, the settings bucket, the BigQuery audit log sink, Data Access logs and Gemini Enterprise prompt logging, builds the container, deploys Cloud Run, and sets up Cloud Scheduler and Pub/Sub real-time enforcement.
+AI Control Plane leaves per-user usage, caps, blocks and enforcement to the **Caps API** ([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api)). **Install the Caps API first, separately**, then install AI Control Plane and pass it the Caps API URL. Run in Cloud Shell or a macOS/Linux terminal.
 
 ```bash
-# Interactive install (press Enter to accept defaults)
-bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh)
+# 1. Install the Caps API (primary project). Granting the organization roles for IAM Deny blocks needs an organization administrator.
+bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
+  --project YOUR_PROJECT_ID --grant-org-roles
 
-# Deploy one project directly (add --link-projects to combine several projects)
+# 2. Install AI Control Plane (add --link-projects to combine several projects)
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-  --project YOUR_PROJECT_ID
+  --project YOUR_PROJECT_ID \
+  --caps-api-url https://CAPS_API_URL --caps-api-project YOUR_PROJECT_ID
 ```
+
+The AI Control Plane installer enables APIs, checks billing, creates a dedicated service account with least-privilege IAM, the settings bucket, the BigQuery audit log sink, Data Access logs and Gemini Enterprise prompt logging, issues the Caps API key into Secret Manager, builds the container, deploys Cloud Run, and sets up the maintenance Cloud Scheduler job. Before it deploys, it checks that the Caps API answers (`GET /v1/health`) and that the key can read the policy (`GET /v1/caps/policy`).
 
 [![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://ssh.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/ldu1225/ai-control-plane.git&cloudshell_tutorial=TUTORIAL.md)
 
-For the multi-project hub, read-only mode (`--read-only`), deny-policy enforcement (`--enforcement-backend iam_deny`) and organization-policy handling, see [3. Quick start](#3-quick-start-deploy-with-one-command).
+For the multi-project hub, read-only mode (`--read-only`), the Caps API connection (`--caps-api-url`, `--caps-api-project`) and organization-policy handling, see [3. Quick start](#3-quick-start-deploy-with-one-command).
 
 ---
 
@@ -76,7 +80,7 @@ For the multi-project hub, read-only mode (`--read-only`), deny-policy enforceme
 | Model Armor | Verdict trends, blocks by filter, events by application and user |
 | Models & Tokens | Models discovered from billing SKUs, Cloud Monitoring and Antigravity logs, with input, output and cached tokens and cost |
 | Cost & FinOps · Chargeback | Cost by service and SKU, credits, official price and exchange-rate sync, spike analysis, allocation by person, project and organization with monthly close |
-| Users & Access · Antigravity Controls | User 360 view, per-user period caps with automatic suspension, allow and deny policy enforcement, exception rules, monthly reports |
+| Users & Access · Antigravity Controls | User 360 view, per-user period caps, blocks and exception rules enforced by the Caps API, review queue, monthly reports |
 | Telemetry Extensions · AI Analyst | Automatic profiling of existing logs with cost-controlled routing, natural-language BigQuery analysis |
 
 Shared: project switcher (all or one), light and dark themes, Korean and English, command palette (Ctrl/Cmd+K), date range, table search, sort and CSV export, data source status.
@@ -211,8 +215,8 @@ Public showcase (demo environment, ask your contact for the link): (home, AI Con
 | No hardcoding | Model lists and versions are not kept in code. Models are discovered automatically from billing SKUs, Cloud Monitoring and Antigravity logs, so new models such as Gemini 4 Carbon and Gemini 4 Argon are tracked without a new deployment. |
 | Schema-adaptive | BigQuery tables and columns are checked with `INFORMATION_SCHEMA`, and only the ones that exist are queried. Both date-sharded tables and partitioned tables are supported. |
 | Everything can be turned on or off | Modules, models and connectors are turned on or off individually. Disabled modules do not query their data sources. |
-| Safety first for controls | IAM changes go through dry runs, safety gates, a change budget, atomic etag-based updates and audit logs. |
-| Least privilege | Read features use only read roles. IAM write roles are granted only when control features are turned on. Service account keys are not used. |
+| Safety first for controls | Antigravity cap enforcement happens in one place only, the Caps API (dry runs, safety gates, audit log), and every change the dashboard sends to it is audited with the administrator and the Caps API request id. |
+| Least privilege | Read features use only read roles. IAM write roles are granted only when control features are turned on, and no IAM Deny role is granted. Service account keys are not used; the Caps API is called with a scoped API key. |
 
 ### 1.2 Modules
 
@@ -227,9 +231,9 @@ Public showcase (demo environment, ask your contact for the link): (home, AI Con
 | Model Armor | `model_armor` | Verdicts over time, matched filters, blocks by application and user, event details | BigQuery `modelarmor_googleapis_com_sanitize_operations` |
 | Models & Tokens | `model_usage` | Automatic model discovery, input/output/cached tokens per model, invocations, error rate, cost, catalog management | Cloud Monitoring, billing export, Antigravity logs, public price list |
 | Cost & FinOps | `finops` | Gross cost, credits, net cost, cost by service/SKU or per-model token cost estimate, daily `00:00` (configurable) official pricing & multi-currency FX sync with change alerts, spike detection and AI root-cause analysis | Billing export or Token-Based Reverse Cost Estimation (Cloud Billing Catalog API + official pricing docs + live FX) |
-| Chargeback | `chargeback` | Antigravity usage cost and seat cost allocated by person, project and organization unit (HR CSV tree), unassigned list, month close (immutable snapshot, optional BigQuery copy), monthly unit and project budgets, Google spend caps | Antigravity logs (same ledger as the monthly usage report), Discovery Engine license API, Resource Manager project labels, Cloud Billing Budget API |
-| Users & Access | `users` | 360-degree user view (usage across all services), Antigravity IAM state, Antigravity allow and disallow, blocking and restoring all AI access | All sources, Resource Manager IAM |
-| Antigravity Controls | `antigravity` | Per-user period caps (cost/token/request) or credit caps, automatic (real-time) or manual suspension, enforcement method (allow-policy swap, deny policy, notify only), exception rules, settlement periods, safety gates, monthly usage report, Agent activity in your cloud, audit log | Cloud Logging or BigQuery, Pub/Sub (real-time enforcement), IAM allow and deny policies, billing export, Cloud Billing Catalog API |
+| Chargeback | `chargeback` | Antigravity usage cost and seat cost allocated by person, project and organization unit (HR CSV tree), unassigned list, month close (immutable snapshot, optional BigQuery copy), monthly unit and project budgets, project hard caps | Caps API billing ledger (`/v1/billing/users`, same ledger as the monthly usage report) and project caps (`/v1/caps/projects`), Discovery Engine license API, Resource Manager project labels |
+| Users & Access | `users` | 360-degree user view (usage across all services), Antigravity access state, Antigravity allow and disallow, blocking and restoring all AI access (all through the Caps API) | All sources, Caps API |
+| Antigravity Controls | `antigravity` | Caps API console: per-user period caps (cost/token/request) or credit caps, automatic suspension or manual review, exception rules, review queue, settlement periods, Run enforcement now, monthly usage report, audit log. Agent activity in your cloud | Caps API, Cloud Logging or BigQuery (agent activity audit logs) |
 | Telemetry Extensions | `telemetry` | Dynamic schema/field-stats + Gemini profiling of logs and tables, multi-log group bundling dashboards, and cost-controlled Log Router -> BigQuery routing (sampling, min severity, exclusions, retention, daily GiB caps with auto-pause/resume) | BigQuery, Cloud Logging, Cloud Monitoring, Gemini on Gemini Platform |
 | AI Analyst | `analyst` | Natural language questions, validated read-only SQL, result tables and charts, summaries | BigQuery, Gemini on Gemini Platform |
 
@@ -257,22 +261,21 @@ flowchart LR
   run --> rm["Resource Manager / IAM API"]
   run --> catalog["Cloud Billing Catalog API (public price list)"]
   run --> gcs["Cloud Storage: settings store"]
-  run --> sm["Secret Manager: session signing key, initial admin password"]
+  run --> sm["Secret Manager: session signing key, initial admin password, Caps API key"]
   sink["Log Router sink: AI logs"] --> bq
-  sched["Cloud Scheduler: cap enforcement (every 5 min), maintenance (every 15 min)"] -- "OIDC token" --> run
-  usage["Log Router sink: Antigravity inference logs"] --> pubsub["Pub/Sub push subscription (real-time enforcement)"]
-  pubsub -- "OIDC token" --> run
-  run -. "iam_deny: run request" .-> job["Cloud Run job: enforcement job (iam_deny)"]
-  sched -. "iam_deny: OAuth token" .-> job
-  job --> deny["IAM deny policy"]
+  sched["Cloud Scheduler: maintenance (every 15 min)"] -- "OIDC token" --> run
+  run -- "REST, scoped API key" --> caps["Caps API (gcp-ai-usage-caps-api)"]
+  caps --> capsenf["Caps API: enforcer job, scheduler, Pub/Sub usage events"]
+  capsenf -- "Deny Admin (Caps API enforcer job only)" --> deny["IAM deny policy"]
 ```
 
 - **Single container**: A Python standard library HTTP server serves both the static SPA (`src/web`) and the REST API (`/api/v1`). There is no web framework and no frontend build step, so the code is easy to audit and change. There are 6 runtime dependencies (`requirements.txt`).
 - **Frontend**: A dependency-free ES module SPA. It does not use `innerHTML` and renders only with text nodes.
 - **Data access**: BigQuery is used only with parameterized queries, and every query has a cost cap set with `maximum_bytes_billed`. REST APIs are called with Application Default Credentials (the runtime service account) and a quota project header.
-- **Settings store**: Settings changed in the UI, exception rules and suspension records are saved to a Cloud Storage bucket. Only the changes are saved. Multiple instances re-read them every 30 seconds to stay consistent. Personal widget layouts are saved in the same bucket under `users/`, one document per person, named by a hash rather than the email address.
-- **Cache**: A TTL cache per endpoint and query parameters is used (120 seconds by default). It is invalidated immediately when settings change.
-- **Scheduled work and real-time enforcement**: Cloud Scheduler calls Antigravity cap enforcement (`SERVICE_NAME-enforce`, every 5 minutes by default) and maintenance (`SERVICE_NAME-maintenance`, every 15 minutes by default: daily official pricing and FX sync, telemetry routing budget guard) with OIDC tokens. Antigravity inference logs arrive through Pub/Sub push, so automatic mode enforces caps as soon as they are reached ([8.2](#82-getting-started)). With deny-policy enforcement (`iam_deny`), the Cloud Run job `SERVICE_NAME-enforcer`, built from the same image, enforces instead ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job)).
+- **Caps API (BFF)**: Per-user usage, caps, blocks, review and exception rules, enforcement, model usage and the price list are always read from and written to the Caps API. AI Control Plane is a backend-for-frontend (BFF) over the public Caps API and calls it with a scoped API key (`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`; never `admin`). The browser never talks to the Caps API. There is one enforcement engine, the Caps API: only its enforcer job holds IAM Deny Admin, and its scheduler and Pub/Sub usage-event pipeline enforce ([Section 8](#8-antigravity-per-user-caps-and-suspension)).
+- **Settings store**: Settings changed in the UI, budgets and the organization tree are saved to a Cloud Storage bucket. Only the changes are saved. Multiple instances re-read them every 30 seconds to stay consistent. Personal widget layouts are saved in the same bucket under `users/`, one document per person, named by a hash rather than the email address.
+- **Cache**: A TTL cache per endpoint and query parameters is used (120 seconds by default). It is invalidated immediately when settings change. Caps API reads are cached for 60 seconds and dropped after every write sent to the Caps API.
+- **Scheduled work**: Cloud Scheduler calls maintenance (`SERVICE_NAME-maintenance`, every 15 minutes by default: daily official pricing and FX sync, telemetry routing budget guard) with OIDC tokens. AI Control Plane no longer has a cap enforcement schedule, an enforcement job or a real-time Pub/Sub path.
 
 ### 2.2 Repository structure
 
@@ -280,6 +283,7 @@ flowchart LR
 .
 |-- deploy.env.example          # deployment settings template (optional — CLI flags work directly)
 |-- TUTORIAL.md                 # Open in Cloud Shell interactive walkthrough
+|-- CHANGELOG.md                # changes per release
 |-- config.yaml                 # default settings (placeholders only)
 |-- config.local.yaml.example   # local development settings template (copy to config.local.yaml, excluded from Git)
 |-- requirements.txt            # pinned dependencies
@@ -291,7 +295,8 @@ flowchart LR
 |   |-- deploy.sh               # one-command resilient deployment (from empty project to live readiness probe)
 |   |-- teardown.sh             # deletes the deployed resources
 |   |-- test.sh                 # all offline checks, optional live checks (16.1)
-|   |-- caps_drill.py           # Antigravity caps drill over one month (8.8)
+|   |-- acp_freeze_enforcement.sh # upgrade: freeze and delete the enforcement of earlier releases (14.3)
+|   |-- migrate_acp_to_caps.py  # upgrade: move exceptions, suspensions and budgets to the Caps API (14.3)
 |   |-- lib/common.sh           # shared automation helpers for install.sh, prepare.sh and deploy.sh
 |   |-- prepublish_scan.py      # release gate: secrets and deployment identifiers (also runs in CI)
 |   `-- git-hooks/pre-push      # opt-in hook that runs the scan before every push
@@ -307,15 +312,13 @@ flowchart LR
 |   |   |-- httpkit.py          # response envelope, security headers, CSRF, static files
 |   |   |-- schema.py           # schema-adaptive BigQuery access
 |   |   |-- settings_store.py   # settings store (gcs, file, memory)
-|   |   |-- enforce_job.py      # entry point of the deny-policy enforcement job (Cloud Run job, 8.9)
-|   |   |-- caps_drill.py       # enforcement engine drill (8.8)
+|   |   |-- caps_client.py      # Caps API client (standard library, TLS 1.2+, no redirects, cache)
 |   |   |-- gcp.py, ai.py, cache.py, timeutil.py
 |   |   `-- services/           # per-module services
-|   |       |-- governance.py   # Antigravity caps, settlement periods, safety gates, enforcement runs
-|   |       |-- enforcers.py    # enforcement methods (allow-policy swap, deny policy, notify only)
-|   |       |-- jobs.py         # enforcement job run requests and latest execution
-|   |       |-- usage_events.py # real-time enforcement from Pub/Sub push
-|   |       |-- budgets.py, spend_caps.py     # unit and project budgets, Google spend caps
+|   |       |-- caps_governance.py # Antigravity Controls and every write through the Caps API (D1, D3, D4 included)
+|   |       |-- caps_usage.py, caps_chargeback.py, caps_budgets.py   # Caps API usage, billing ledger, project caps
+|   |       |-- governance.py   # Antigravity cap policy helpers (settlement periods, rule validation, credit ledger)
+|   |       |-- budgets.py      # unit and project budgets
 |   |       |-- chargeback.py, org_model.py   # chargeback, organization CSV tree
 |   |       |-- scope.py        # workspace scope (projects, folders, organization)
 |   |       |-- agent_detail.py, agent_gateway.py, users.py, maintenance.py, pricing_sync.py
@@ -324,6 +327,7 @@ flowchart LR
 |       `-- assets/fonts/       # Google Sans Flex web font and OFL.txt (section 17)
 |-- eval/analyst/               # AI Analyst golden dataset and evaluation harness (16.1)
 |-- tests/unit/                 # unit tests (1,000+)
+|-- tests/freshclock/           # CI helper that reruns the unit tests with a fresh monotonic clock (time.monotonic() near 0)
 `-- .github/workflows/tests.yml # unit tests, prepublish scan and dataset validation on every push
 ```
 
@@ -336,7 +340,8 @@ flowchart LR
 | Item | Details |
 |---|---|
 | Google Cloud project | Any Google Cloud project **ID** (lowercase letters, digits and hyphens — not the display Name), including a brand-new empty project. If billing is not linked yet, the installer automatically links a single open billing account or sibling folder billing account (or pass `--billing-account ID`). |
-| Permissions | Project `Owner` on the deploying account (or `Project IAM Admin` — missing operational deployment roles are self-bootstrapped automatically). When linking secondary projects (`--link-projects`), having IAM/admin access on those projects lets the installer grant cross-project read roles and enable log routing automatically. Granting the organization roles of deny-policy enforcement (`iam_deny`) also needs an Organization Administrator ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job)). |
+| Permissions | Project `Owner` on the deploying account (or `Project IAM Admin` — missing operational deployment roles are self-bootstrapped automatically). When linking secondary projects (`--link-projects`), having IAM/admin access on those projects lets the installer grant cross-project read roles and enable log routing automatically. AI Control Plane needs no organization role. |
+| Caps API | The URL of the Caps API (`gcp-ai-usage-caps-api`) **installed first** (`--caps-api-url`, `CAPS_API_BASE_URL`, https). With `--caps-api-project` (`CAPS_API_PROJECT`) the deployment issues the API key with the Caps API bootstrap key and stores it in the Secret Manager secret `SERVICE_NAME-caps-api-key`; the deploying account must then be able to read the bootstrap key secret (`gcp-ai-usage-caps-api-bootstrap-key`) in the Caps API project. The organization roles for IAM Deny blocks (an organization is required) belong to the Caps API installation ([Section 8](#8-antigravity-per-user-caps-and-suspension)). |
 | Environment | **Google Cloud Shell recommended** (`gcloud`, `bq`, `python3`, `git` and `docker` are pre-installed). Works identically on macOS and Linux. |
 
 ### 3.2 Deploy (One-click / One-liner)
@@ -349,7 +354,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 **Option B — Single-project unattended deployment**
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-  --project my-project-1 --admins admin@example.org --viewers viewer@example.org
+  --project my-project-1 --admins admin@example.org --viewers viewer@example.org \
+  --caps-api-url https://CAPS_API_URL --caps-api-project my-project-1
 ```
 *(When `--admins` is omitted, the active `gcloud` account becomes the initial administrator.)*
 
@@ -358,7 +364,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
   --project my-hub-project \
   --link-projects my-project-2,my-project-3 \
-  --admins admin@example.org --viewers viewer@example.org
+  --admins admin@example.org --viewers viewer@example.org \
+  --caps-api-url https://CAPS_API_URL --caps-api-project my-hub-project
 ```
 - Deploys **one** Cloud Run dashboard in `my-hub-project`, grants its runtime service account least-privilege read roles on `my-project-2` and `my-project-3`, configures same-region BigQuery audit log sinks on the linked projects so `UNION ALL` queries work seamlessly, and aggregates all projects in the header project selector (`All Projects` or individual project filter).
 - Even without `--link-projects`, other projects that the runtime service account can read are discovered automatically (at most 25 projects in total; `SCAN_ALL_PROJECTS=true` by default; pass `--no-auto-discover-projects` to restrict strictly to `--link-projects`).
@@ -378,15 +385,15 @@ What the script automates end-to-end on a brand-new project:
 
 | Step | Details |
 |---|---|
-| 0. Preflight & billing | Bootstraps foundational control-plane APIs, verifies or self-grants missing caller IAM roles, verifies or auto-links Cloud Billing, and checks organization policies and VPC Service Controls ([14.4](#144-customer-project-preflight-organization-policies-vpc-service-controls)). |
-| 1. APIs & service agents | Enables Cloud Run, Cloud Build, Artifact Registry, BigQuery, Logging, Monitoring, Cloud Trace, Discovery Engine, Gemini Platform, Model Armor, Storage, Secret Manager, IAP, Cloud Scheduler, Cloud Billing Budget, Pub/Sub for real-time enforcement and more, and provisions the Google-managed service agents (`service-PROJECT_NUMBER@...`) immediately. |
+| 0. Preflight & billing | Bootstraps foundational control-plane APIs, verifies or self-grants missing caller IAM roles, verifies or auto-links Cloud Billing, checks organization policies and VPC Service Controls ([14.4](#144-customer-project-preflight-organization-policies-vpc-service-controls)), and checks the Caps API (`GET /v1/health`, and `GET /v1/caps/policy` with the key). |
+| 1. APIs & service agents | Enables Cloud Run, Cloud Build, Artifact Registry, BigQuery, Logging, Monitoring, Cloud Trace, Discovery Engine, Gemini Platform, Model Armor, Storage, Secret Manager, IAP, Cloud Scheduler and more, and provisions the Google-managed service agents (`service-PROJECT_NUMBER@...`) immediately. |
 | 2. Settings bucket | Creates a private (public access prevention), versioned Cloud Storage bucket. |
-| 3. Dedicated service accounts & IAM | Creates the runtime SA, the sign-in bridge SA, a **dedicated Cloud Build SA** (never the Compute Engine default SA) and, with `iam_deny`, the enforcement job SA, each with least-privilege roles including `CustomAiControlPlaneLicenseReader` ([6.6](#66-runtime-service-account-permissions)). With the control features (`ENABLE_GOVERNANCE_ACTIONS=true`, the default) it grants the IAM write roles and creates the Antigravity marker roles (`CustomAntigravityCapBlocked`, `CustomAntigravityAdminBlocked`), the Gemini Enterprise feature manager role (`CustomAiControlPlaneGeFeatureManager`) and the Agent Gateway manager custom role (`CustomAiControlPlaneGatewayManager`). It grants read roles (and `CustomAiControlPlaneGeFeatureManager` when control features are enabled) on `--link-projects` projects and auto-detects a BigQuery billing export table. |
+| 3. Dedicated service accounts & IAM | Creates the runtime SA, the sign-in bridge SA, and a **dedicated Cloud Build SA** (never the Compute Engine default SA), each with least-privilege roles including `CustomAiControlPlaneLicenseReader` ([6.6](#66-runtime-service-account-permissions)). With the control features (`ENABLE_GOVERNANCE_ACTIONS=true`, the default) it creates the Gemini Enterprise feature manager role (`CustomAiControlPlaneGeFeatureManager`) and the Agent Gateway manager custom role (`CustomAiControlPlaneGatewayManager`), and keeps `roles/resourcemanager.projectIamAdmin` for this release only (to clean up the marker roles of earlier releases). It neither creates nor grants IAM Deny roles, `roles/iam.roleAdmin` or marker roles. It grants read roles (and `CustomAiControlPlaneGeFeatureManager` when control features are enabled) on `--link-projects` projects and auto-detects a BigQuery billing export table. |
 | 4. Container image | Creates the Artifact Registry repository and builds with Cloud Build as the dedicated builder SA (falls back from regional to global Cloud Build, then to Cloud Shell or local Docker). |
-| 5. Secrets | Creates the session signing key, a random initial password for the built-in `admin` account and the slot for an OAuth client secret connected later in the UI (`google` and `password` modes), in Secret Manager and compliant with `constraints/gcp.resourceLocations`. |
+| 5. Secrets | Creates the session signing key, a random initial password for the built-in `admin` account, the slot for an OAuth client secret connected later in the UI (`google` and `password` modes) and the Caps API key (`SERVICE_NAME-caps-api-key`: issued with the bootstrap key when `CAPS_API_PROJECT` is set, reused on re-runs, issued again with `ROTATE_CAPS_API_KEY=1`), in Secret Manager and compliant with `constraints/gcp.resourceLocations`. |
 | 6. Data sources | Creates the BigQuery dataset (`ge_analytics`) and the partitioned Log Router sink, **enables Data Access audit logs of the AI services**, turns on **Gemini Enterprise usage + prompt/user logging** for every app, onboards `--link-projects` projects (when permitted), and auto-detects the organization name and Gemini Platform endpoints. |
-| 7. Cloud Run & sign-in fallbacks | Deploys the IAP sign-in bridge and the dashboard and, with `ENFORCEMENT_BACKEND=iam_deny`, the enforcement job (Cloud Run job `SERVICE_NAME-enforcer`) from the same image. Under domain restricted sharing or policies that block unauthenticated entry it falls back automatically: `--no-invoker-iam-check` -> `--allow-unauthenticated` -> **Direct Cloud Run IAP** or built-in ID/password sign-in. |
-| 8. Schedules, real-time enforcement & readiness | Creates the Cloud Scheduler jobs for cap enforcement (`SERVICE_NAME-enforce`, every 5 minutes; with `iam_deny`, `SERVICE_NAME-enforcer`, which runs the enforcement job) and maintenance (`SERVICE_NAME-maintenance`, every 15 minutes: daily official pricing and FX sync at `00:00` (configurable), telemetry BigQuery route budget guard with next-day auto-resume). Creates the Pub/Sub topic and log sink (`SERVICE_NAME-agy-usage`) and the push subscription (`SERVICE_NAME-agy-usage-push`) for real-time enforcement, checks the live response (`HTTP 200/302/401`) and prints the sign-in URL, the command that reads the admin password and the Antigravity readiness. In IAP mode the scheduler jobs and the push that call the dashboard are not created. |
+| 7. Cloud Run & sign-in fallbacks | Deploys the IAP sign-in bridge and the dashboard, and sets the Caps API URL (`CAPS_API_BASE_URL`) and key (`CAPS_API_KEY`, mounted from the secret) on the dashboard. Under domain restricted sharing or policies that block unauthenticated entry it falls back automatically: `--no-invoker-iam-check` -> `--allow-unauthenticated` -> **Direct Cloud Run IAP** or built-in ID/password sign-in. |
+| 8. Schedule & readiness | Creates the Cloud Scheduler maintenance job (`SERVICE_NAME-maintenance`, every 15 minutes: daily official pricing and FX sync at `00:00` (configurable), telemetry BigQuery route budget guard with next-day auto-resume), checks the live response (`HTTP 200/302/401`) and prints the sign-in URL, the command that reads the admin password and the Antigravity readiness. In IAP mode the scheduler job that calls the dashboard is not created. Enforcement resources of earlier releases (enforcement scheduler and job, `SERVICE_NAME-agy-usage` topic, subscription and sinks) are not deleted; the deployment prints a notice that points to `scripts/acp_freeze_enforcement.sh --delete` ([14.3](#143-upgrading)). |
 
 - **Safe to re-run (idempotent).** Creates what is missing and updates what exists.
 - On each deployment `install.sh` saves the settings in a git-ignored per-project snapshot, `deploy.<PROJECT_ID>.env` (region, administrators and viewers, linked projects in `SCAN_PROJECTS`, and the flags you gave). A later run of `install.sh` or `scripts/deploy.sh --project PROJECT_ID` uses the saved values unless a flag gives a new one. Only `install.sh` saves new values, and lines you added to the file by hand are kept ([14.3](#143-upgrading)).
@@ -404,7 +411,8 @@ What the script automates end-to-end on a brand-new project:
 2. Select the **Data sources** icon on the right of the top bar (its dot shows the status) to check connection status. Red items show the cause (permission, missing table and so on).
 3. Even before a BigQuery Billing Export table is connected, **Overview**, **Models & Tokens** and **Cost & FinOps** show estimated costs from measured token usage, official Google Cloud pricing and synced exchange rates. When you later connect the billing export in **Settings > Workspace and data sources**, they switch automatically to invoiced SKU costs and credits.
 4. If you created a new audit log sink, each BigQuery table is created when its first log entry arrives, so some metrics can stay empty for the first minutes to hours.
-5. To use Antigravity per-user caps, follow [Section 8](#8-antigravity-per-user-caps-and-suspension).
+5. Check that the **Caps API** item of the data sources panel (health page) is connected, and its version and time zone ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)).
+6. To use Antigravity per-user caps, follow [Section 8](#8-antigravity-per-user-caps-and-suspension).
 
 ### 3.5 Start collecting logs before deployment (optional)
 
@@ -442,7 +450,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `PROJECT_ID` | Active `gcloud` project (for example `my-project-id`) | Primary Google Cloud project that the dashboard is deployed to (`--project`) |
 | `SCAN_PROJECTS` | Empty (for example `project-b,project-c`) | Additional project IDs aggregated into this one dashboard (`--link-projects`). `none` (any case) is an empty list and clears the list in `deploy.env` or the settings snapshot (an empty value is refused) |
 | `SCAN_ALL_PROJECTS` | `true` | Discovers other projects the runtime service account can see and lists them in the project selector (at most 25 projects including the primary and linked ones; `--no-auto-discover-projects` sets `false`). Folder and organization scopes: [7.12](#712-chargeback-people-projects-organization) |
-| `PREPARE_LINKED_PROJECTS` | `true` | During deployment, also sets up the audit log sink, Data Access logs, Gemini Enterprise logs and the real-time enforcement log sink on `SCAN_PROJECTS` where permitted (`--no-prepare-linked-projects` sets `false`) |
+| `PREPARE_LINKED_PROJECTS` | `true` | During deployment, also sets up the audit log sink, Data Access logs, Gemini Enterprise logs on `SCAN_PROJECTS` where permitted (`--no-prepare-linked-projects` sets `false`) |
 | `REGION` | `asia-northeast3` | Region for Cloud Run, Artifact Registry, the settings bucket, Secret Manager and Cloud Scheduler (`--region`) |
 | `ADMIN_EMAILS` | Active `gcloud` account | Administrators (comma separated, `*@domain` supported, `--admins`) |
 
@@ -450,10 +458,10 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 | Variable | Default | Description |
 |---|---|---|
-| `SERVICE_NAME` | `ai-control-plane` | Cloud Run service name (`--service-name`). Also used in the names of the service accounts, bucket, secrets, sinks, Pub/Sub resources, scheduler jobs and the enforcement job. |
+| `SERVICE_NAME` | `ai-control-plane` | Cloud Run service name (`--service-name`). Also used in the names of the service accounts, bucket, secrets, sinks and scheduler jobs. |
 | `ORGANIZATION_NAME` | `Your Organization` (auto-detected from the Google Cloud organization or project name) | Organization name shown in the header and on the sign-in page (`--org-name`) |
 | `DEFAULT_LOCALE` | `ko` | Default language, `ko` or `en`. Users can change it in the UI. |
-| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | Time zone for date display, daily totals, Antigravity settlement periods and the enforcement schedule |
+| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | Time zone for date display and daily totals. Antigravity settlement periods and the reset time zone follow the Caps API policy; when the Caps API time zone differs, the health page says so once ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
 | `PRODUCT_NAME` | Empty | Changes the product name (white label). If empty, `AI Control Plane` |
 | `DISABLED_MODULES` | Empty | Modules hidden at deploy time (comma separated). Settings > Modules can switch them back on. Module IDs: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst` |
 
@@ -466,7 +474,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `IAP_MEMBERS` | Empty (the deploying account in `iap` mode) | Principals allowed to access the dashboard in `iap` mode. Example: `group:ai-governance@example.com,user:a@example.com` |
 | `OAUTH_CLIENT_JSON` | Empty | Path to the OAuth client JSON downloaded for `google_oauth` mode (do not commit it) |
 | `BRIDGE_MEMBERS` | `allAuthenticatedUsers` | Principals that can pass the sign-in bridge in `google` mode. Under the domain restricted sharing organization policy the deployment drops `allUsers` and `allAuthenticatedUsers` and allows the organization and administrator domains instead ([5.4](#54-when-google-sign-in-stops-at-the-iap-page)). Example: `domain:example.com` |
-| `PUBLIC_BASE_URL` | Empty | Custom domain. Example: `https://ai-governance.example.com`. It is also the audience of the scheduler and Pub/Sub push tokens. |
+| `PUBLIC_BASE_URL` | Empty | Custom domain. Example: `https://ai-governance.example.com`. It is also the audience of the maintenance scheduler token. |
 | `GUEST_ACCESS` | `false` | Demo only. `true` lets anyone with the link browse read-only as a guest without signing in ([5.3](#53-guest-access-demo-only)). `google`, `google_oauth` and `password` only |
 | `GUEST_REDACT_TERMS` | Terms in `.prepublish-terms` | Demo only. Comma-separated terms hidden from guests (project, organization or customer names) |
 
@@ -493,16 +501,15 @@ You can also enter or update the billing values after deployment in **Settings >
 
 | Variable | Default | Description |
 |---|---|---|
-| `ENABLE_GOVERNANCE_ACTIONS` | `true` | Grants IAM write roles (`--read-only` sets `false`, `--no-read-only` sets `true`). Required to suspend users over their cap, restore them, allow or disallow individual users, create marker roles, manage Gemini Enterprise features and manage Agent Gateways |
-| `ENFORCEMENT_BACKEND` | `iam_allow_swap` | How suspensions take effect: `iam_allow_swap`, `iam_deny` or `notify_only` ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job), `--enforcement-backend`) |
-| `DENY_ATTACHMENT` | `projects` | Where the `iam_deny` deny policy is attached: `projects` or `scope` (`--deny-attachment`) |
-| `ENFORCEMENT_JOB_REGION` | Empty (`REGION`) | Region of the `iam_deny` enforcement job and its schedule (`--enforcement-job-region`) |
-| `GRANT_ORG_ROLES` | `false` | Whether the deployment grants the organization roles that `iam_deny` needs (Deny Admin, Deny Reviewer) (`--grant-org-roles`, `--no-grant-org-roles`). `false` prints the commands for an organization administrator |
-| `ENFORCEMENT_SCHEDULE` | `*/5 * * * *` | Antigravity cap enforcement schedule (cron, in `WORKSPACE_TIMEZONE`, `--enforcement-schedule`). It restores suspended users when a settlement period ends and is the safety net for anything real-time events missed, so it is on by default. `off` (or `--no-enforcement-schedule`) turns it off and removes the scheduler job of an earlier deployment; then users get access back only when an administrator selects **Run enforcement now** after the period ends. `iam_allow_swap` and `notify_only` call the dashboard's enforcement endpoint, so the schedule is not created in IAP mode, and `iam_allow_swap` does not get it with `--read-only` either (in both cases an explicit value stops the deployment). `iam_deny` runs the enforcement job through the Cloud Run Admin API and gets it in IAP mode and with `--read-only` too. |
-| `REALTIME_ENFORCEMENT` | `true` | Real-time enforcement. Routes Antigravity inference logs (`businessaicode.googleapis.com/inference_response`) through a Log Router sink, Pub/Sub and a push subscription to `POST /api/v1/governance/antigravity/usage-event`, so automatic mode enforces right away instead of waiting for the next scheduled run ([8.2](#82-getting-started)). `--no-realtime-enforcement` turns it off and removes the subscription, log sinks and topic of an earlier deployment. It is turned off automatically in IAP mode, with `notify_only`, and on `iam_allow_swap` installs with `--read-only`. |
-| `MAINTENANCE_SCHEDULE` | `*/15 * * * *` | Schedule of the maintenance job `SERVICE_NAME-maintenance` (cron, UTC). Every run checks and resumes the daily GiB caps of telemetry BigQuery routes; once a day, at `PRICING_SYNC_TIME`, it syncs official prices and multi-currency exchange rates; it also hands over marker roles after an enforcement method change ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job)). `--maintenance-schedule CRON` changes it; `off` (or `--no-maintenance-schedule`) skips the job and removes the one of an earlier deployment (so does the older `PRICING_SYNC_SCHEDULE="off"`). In IAP mode the job is not created and the work runs inside the instance while one is up. |
+| `CAPS_API_BASE_URL` | None (required) | URL of the Caps API installed first (`--caps-api-url`, https). Set on Cloud Run as `CAPS_API_BASE_URL`. Without it the caps pages answer `503 caps_api_not_configured` ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
+| `CAPS_API_PROJECT` | Empty | Project where the Caps API is installed (`--caps-api-project`). When set, the deployment calls `POST /v1/admin/api-keys` with that project's bootstrap key, issues a scoped key (`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`) and pipes it straight into the secret `SERVICE_NAME-caps-api-key` without printing it. An existing secret is reused, not issued again. |
+| `ROTATE_CAPS_API_KEY` | Empty | `1` issues a new key and stores it as a new version of the secret. Revoke the old key in the Caps API. |
+| `ENABLE_GOVERNANCE_ACTIONS` | `true` | Grants IAM write roles (`--read-only` sets `false`, `--no-read-only` sets `true`). Required to manage Gemini Enterprise features and Agent Gateways. `roles/resourcemanager.projectIamAdmin` is kept for this release only, to release the marker roles left by the retired allow-policy swap and to give back roles removed by the old 'block all AI access'; it will be removed in a later release. |
+| `MAINTENANCE_SCHEDULE` | `*/15 * * * *` | Schedule of the maintenance job `SERVICE_NAME-maintenance` (cron, UTC). Every run checks and resumes the daily GiB caps of telemetry BigQuery routes; once a day, at `PRICING_SYNC_TIME`, it syncs official prices and multi-currency exchange rates; it also cleans up the marker roles of earlier releases. `--maintenance-schedule CRON` changes it; `off` (or `--no-maintenance-schedule`) skips the job and removes the one of an earlier deployment (so does the older `PRICING_SYNC_SCHEDULE="off"`). In IAP mode the job is not created and the work runs inside the instance while one is up. |
 | `PRICING_SYNC_TIME` | Empty (`00:00`) | Time of the daily official price and exchange rate sync (`HH:MM`, in `WORKSPACE_TIMEZONE`). Also editable in Settings > Data collection and cost. |
 | `PRICING_CURRENCY` | Empty (the Antigravity cost cap currency, else `USD`) | Display currency of token-based cost estimates (ISO 4217 code, for example `KRW`) |
+
+Removed settings: `ENFORCEMENT_BACKEND`, `DENY_ATTACHMENT`, `ENFORCEMENT_JOB_REGION`, `GRANT_ORG_ROLES`, `ENFORCEMENT_SCHEDULE`, `REALTIME_ENFORCEMENT`. Their flags (`--enforcement-backend`, `--deny-attachment`, `--enforcement-schedule`, `--no-enforcement-schedule`, `--realtime-enforcement`, `--no-realtime-enforcement`, `--enforcement-job-region`, `--grant-org-roles`) are accepted with a warning and ignored. The Caps API enforces.
 
 ### 4.6 Other
 
@@ -515,7 +522,7 @@ You can also enter or update the billing values after deployment in **Settings >
 | `IMAGE` | Empty | Prebuilt image (`--image`, for one run only). If empty, the image is built with Cloud Build (local Docker fallback) |
 | `BUILD_SOURCE` | `auto` | Where Cloud Build reads the source: `git` (Cloud Build fetches this checkout's commit from its public Git repository without uploading to Cloud Storage — passes VPC-SC perimeters that restrict Storage), `upload` (stages this folder in the settings bucket), `auto` (`git` for a clean clone of a public repository, `upload` for local changes or private pools) |
 | `CLOUD_BUILD_WORKER_POOL` | Empty (default pool) | Cloud Build private pool for the image build (`--worker-pool`, `projects/P/locations/R/workerPools/NAME` or a pool name in `REGION`) |
-| `MEMORY`, `CPU` | `1Gi`, `1` | Cloud Run resources (the enforcement job uses the same values) |
+| `MEMORY`, `CPU` | `1Gi`, `1` | Cloud Run resources |
 | `MIN_INSTANCES`, `MAX_INSTANCES` | `0`, `3` | Number of instances. With 0, instances stop when there are no requests and run briefly only for scheduled calls ([Section 13](#13-costs)). |
 | `AR_REPOSITORY` | `ai-control-plane` | Artifact Registry repository name |
 | `SERVICE_ACCOUNT_ID` | `SERVICE_NAME-sa` (first 27 characters of the service name) | Runtime service account ID |
@@ -541,7 +548,7 @@ Aliases are accepted too: `ADMIN_EMAILS` = `INITIAL_ADMINS`, `ADMINS`, `ADMIN_EM
 |---|---|---|
 | `google` (recommended) | Users sign in with a Google account on the dashboard's own sign-in page (`/login`). You do not need to create an OAuth client. A small sign-in bridge service behind IAP verifies the Google account, and the dashboard lets in only approved accounts. To let accounts outside the organization (partners, affiliates in other organizations, Gmail) sign in with Google too, connect an OAuth client later in Settings > Access control (no redeployment, [5.4](#54-when-google-sign-in-stops-at-the-iap-page)). | Most cases |
 | `google_oauth` | The same sign-in page runs with an OAuth client that you create. | When you do not want a bridge service, or you want to manage the OAuth consent screen yourself |
-| `iap` | Identity-Aware Proxy handles sign-in in front of the dashboard. The app verifies the IAP signed header. IAP blocks the OIDC calls of Cloud Scheduler and Pub/Sub, so the enforcement schedule that calls the dashboard and real-time enforcement are not created (maintenance runs inside the instance). | Organizations that already use IAP and group-based access management |
+| `iap` | Identity-Aware Proxy handles sign-in in front of the dashboard. The app verifies the IAP signed header. IAP blocks the OIDC calls of Cloud Scheduler, so the maintenance scheduler job that calls the dashboard is not created and maintenance runs inside the instance. | Organizations that already use IAP and group-based access management |
 | `password` | The dashboard's sign-in page with ID and password only. The built-in `admin` account gets a random initial password in Secret Manager at the first deployment ([3.3](#33-first-sign-in)). Connecting an OAuth client in the UI later turns on Google sign-in too. | Environments where Google sign-in or IAP cannot be used |
 
 Other `security.auth_mode` values (set only in `config.yaml` or the `AUTH_MODE` environment variable, never in the UI):
@@ -576,7 +583,7 @@ Preparing `google_oauth` mode (one time only):
 | Role | What it can do |
 |---|---|
 | admin | All pages, changing settings, approving users, cap policy, suspend/restore, exception rules, connector management |
-| viewer | Views all pages. Emails are masked on the server (`ad***@example.com`), and Model Armor raw text and uploaded file names are not provided. AI Analyst is available only when an administrator allows it (`analyst.allow_viewers`). Settings are read-only, and deployment identifiers (settings bucket, OAuth client ID, IAP audience, billing account ID) are shown as `***`. Per-project Google spend caps (budget names, plan) and the user action buttons are not shown. |
+| viewer | Views all pages. Emails are masked on the server (`ad***@example.com`), and Model Armor raw text and uploaded file names are not provided. AI Analyst is available only when an administrator allows it (`analyst.allow_viewers`). Settings are read-only, and deployment identifiers (settings bucket, OAuth client ID, IAP audience, billing account ID) are shown as `***`. Per-project hard caps (amounts, plan) and the user action buttons are not shown. |
 | guest (demo only) | A visitor without a session when `GUEST_ACCESS=true`. Sees the same pages as a viewer with more hidden, and cannot change anything ([5.3](#53-guest-access-demo-only)). |
 
 - Administrators = `ADMIN_EMAILS` + `security.admins` in `config.yaml` + administrators added in the UI.
@@ -715,13 +722,15 @@ Counting rules (verified against real logs):
 
 In **Billing > Billing export**, turn on the **Detailed usage cost** export to BigQuery. Put the name of the `gcp_billing_export_resource_v1_...` table it creates and the billing account ID in `deploy.env` (or the UI settings). The export collects data from the time you turn it on, and the first data can take a few hours to arrive.
 
-Features that use the billing export: Cost & FinOps, cost per model, agent runtime cost (requires the resource-level export), and the actual unit prices for Antigravity per-person cost caps.
+Features that use the billing export: Cost & FinOps, cost per model, agent runtime cost (requires the resource-level export). Antigravity per-person cost is a list-price estimate from the Caps API (or a contract price set in the Caps API) and does not use the billing export ([8.5](#85-cost-basis)).
 
-When a billing export is configured, Cost & FinOps, cost per model, agent runtime cost, and Antigravity per-person cost caps reflect actual billed unit prices and negotiated credits. When no billing export is configured, the control plane automatically estimates spend from observed token usage (Cloud Monitoring and inference logs) multiplied by official Google Cloud public token prices (Cloud Billing Catalog API + official pricing pages + model aliases/overrides) and synced multi-currency exchange rates, with a daily midnight (`00:00`, configurable) pricing & FX sync, manual sync, and change alerts.
+When a billing export is configured, Cost & FinOps, cost per model and agent runtime cost reflect actual billed unit prices and negotiated credits. When no billing export is configured, the control plane automatically estimates spend from observed token usage (Cloud Monitoring and inference logs) multiplied by official Google Cloud public token prices (Cloud Billing Catalog API + official pricing pages + model aliases/overrides) and synced multi-currency exchange rates, with a daily midnight (`00:00`, configurable) pricing & FX sync, manual sync, and change alerts.
 
 ### 6.5 Antigravity inference logs
 
-Antigravity token usage per user is read from the `businessaicode.googleapis.com/inference_response` log that Antigravity for organizations writes to the project. **This log is written only when Metadata logging is on in Gemini Enterprise > Settings > AI developer tools > Compliance, which is off by default** ([official docs](https://cloud.google.com/gemini/enterprise/docs/ai-developer-tools-track-token-usage)). Prompts and responses logging is not needed. The deployment summary checks whether the log exists. Entries written after the log sink exists are kept in BigQuery (no expiry); earlier entries stay in Cloud Logging for 30 days by default. Usage is read from the BigQuery sink table. The time before the table existed (for example when Metadata logging was turned on before installation) and projects without a sink table are read from Cloud Logging and added (`usage_source: auto`; no entry is counted twice), so the first week's caps and the first month's report miss no calls. Entries from before installation that are older than the Cloud Logging retention (30 days by default) cannot be read. Without a sink table, only the Cloud Logging API is used. Users are counted by the email in the log's `labels.user_id` (an IAM principal such as `user:alice@example.com`, with `user:` removed), so they match the project's `user:` IAM bindings; service accounts and other non-user principals are left out of the user list and the caps. Google Cloud API calls that coding agents make with user credentials are shown under **Agent activity in your cloud** on the Antigravity Controls page, based on audit logs.
+Antigravity token usage per user comes from the `businessaicode.googleapis.com/inference_response` log that Antigravity for organizations writes to the project. **The Caps API collects and aggregates this log** (its own log sinks and Pub/Sub usage-event pipeline). AI Control Plane reads usage per person and per model from the Caps API (`/v1/usage/*`) and no longer aggregates the log itself. Collection scope and counting rules are described in the Caps API documentation.
+
+**This log is written only when Metadata logging is on in Gemini Enterprise > Settings > AI developer tools > Compliance, which is off by default** ([official docs](https://cloud.google.com/gemini/enterprise/docs/ai-developer-tools-track-token-usage)). Prompts and responses logging is not needed. The deployment summary checks whether the log exists. Google Cloud API calls that coding agents make with user credentials are shown under **Agent activity in your cloud** on the Antigravity Controls page, based on audit logs (AI Control Plane reads these itself).
 
 **What a developer's sign-in leaves behind depends on the sign-in method** (the ADC row was checked on a test project with Antigravity CLI 1.5.12):
 
@@ -732,7 +741,7 @@ Antigravity token usage per user is read from the `businessaicode.googleapis.com
 
 - **Metadata logging is configured per location (`global`, `us`, `eu`).** Turning it on in `us` or `eu` alone does not log calls routed to `locations/global` (for example Gemini 4, preview models, and default Antigravity CLI routing). The Antigravity Prerequisites section checks `devToolsConfig` across `global`, `us`, and `eu` for each scanned project and warns when any location with AI developer tools enabled still has Metadata logging turned off.
 - ADC and pay-as-you-go calls leave only the person and the model in the Gemini Platform Data Access audit log, without token counts. The user agent (`protoPayload.requestMetadata.callerSuppliedUserAgent`) contains `antigravity/cli/...; auth_method=adc`, so Logs Explorer finds them with `protoPayload.serviceName="aiplatform.googleapis.com" AND protoPayload.requestMetadata.callerSuppliedUserAgent:"antigravity/"`.
-- The Gemini Enterprise User role (`roles/discoveryengine.agentspaceUser`) has no `aiplatform.*` permission, so only people who were also granted Gemini Platform calls (for example `roles/aiplatform.user`) can use the ADC path. To stop it, do not grant that permission to developers, or turn on `deny_agent_platform` (8.9) for suspended people.
+- The Gemini Enterprise User role (`roles/discoveryengine.agentspaceUser`) has no `aiplatform.*` permission, so only people who were also granted Gemini Platform calls (for example `roles/aiplatform.user`) can use the ADC path. To stop it, do not grant that permission to developers, or add Gemini Platform to the Caps API's blocked services (see the Caps API documentation).
 
 ### 6.6 Runtime service account permissions
 
@@ -744,17 +753,17 @@ Antigravity token usage per user is read from the `businessaicode.googleapis.com
 |---|---|
 | `roles/bigquery.jobUser`, `roles/bigquery.user` | Run parameterized queries, create the telemetry routing dataset |
 | `roles/bigquery.dataViewer` | Read audit logs and the billing export. If the billing dataset is in a different project, read access is granted on that dataset only. |
-| `roles/logging.viewer`, `roles/logging.privateLogViewer` | Antigravity inference logs, Data Access audit logs, governance audit log, log source discovery |
+| `roles/logging.viewer`, `roles/logging.privateLogViewer` | Data Access audit logs, governance audit log, agent activity audit logs, log source discovery |
 | `roles/logging.configWriter` | Create, pause and resume the Log Router → BigQuery routing sinks of Telemetry Extensions |
 | `roles/monitoring.viewer` | Token and invocation metrics per model, log activity in Telemetry Extensions |
 | `roles/discoveryengine.viewer` + `CustomAiControlPlaneLicenseReader` | Engines, assistants, agents and license assignments (the read-only custom role for `listUserLicenses` is created automatically) |
 | `roles/aiplatform.user` | Read Agent Engine, call AI Analyst (Gemini), agent playground |
-| `roles/iam.securityReviewer` | Read the project IAM policy (Antigravity state classification) |
+| `roles/iam.securityReviewer` | Read the project IAM policy (Users & Access page) |
 | `roles/serviceusage.serviceUsageConsumer` | Use the quota project header on all calls |
-| `roles/logging.logWriter` | Write the governance audit log (enforcement runs, dry runs, review decisions, exception changes), with or without the control features |
-| `roles/storage.objectAdmin` (settings bucket only) | Store UI settings, exception rules, suspension records and personal widget layouts |
-| `roles/secretmanager.secretAccessor` (secrets only) | Session signing key, initial admin password, OAuth client secret. The secret of an OAuth client connected in the UI also gets `roles/secretmanager.secretVersionManager`. |
-| `roles/run.invoker` (the dashboard service only) | The maintenance schedule and the Pub/Sub push call the dashboard with OIDC tokens of the runtime service account |
+| `roles/logging.logWriter` | Write the governance audit log (administrator and Caps API request id of every change sent to the Caps API, review decisions, exception changes), with or without the control features |
+| `roles/storage.objectAdmin` (settings bucket only) | Store UI settings, budgets, the organization tree and personal widget layouts |
+| `roles/secretmanager.secretAccessor` (secrets only) | Session signing key, initial admin password, OAuth client secret, Caps API key (`SERVICE_NAME-caps-api-key`, on that secret only). The secret of an OAuth client connected in the UI also gets `roles/secretmanager.secretVersionManager`. |
+| `roles/run.invoker` (the dashboard service only) | The maintenance schedule calls the dashboard with OIDC tokens of the runtime service account |
 | `roles/iap.admin` | Adds accounts approved in the UI to the IAP allowlist (`google` and `iap` modes) |
 | Optional: `roles/modelarmor.viewer`, `roles/cloudtrace.user`, `roles/networkservices.viewer`, `roles/networksecurity.viewer` | Model Armor, agent traces and topology, Agent Gateway reads. The deployment continues if they cannot be granted. |
 
@@ -762,18 +771,17 @@ Antigravity token usage per user is read from the `businessaicode.googleapis.com
 
 | Role | Purpose |
 |---|---|
-| `roles/resourcemanager.projectIamAdmin` | Suspending and restoring users over their cap, allowing and disallowing individual users, blocking all AI access (etag-based `setIamPolicy`) |
-| `roles/iam.roleAdmin` | Create and refresh the marker roles |
+| `roles/resourcemanager.projectIamAdmin` | **This release only**: releasing the marker roles left by the retired allow-policy swap (`iam_allow_swap`) and giving back roles removed by the old 'block all AI access' (etag-based `setIamPolicy`). It will be removed in a later release. |
 | `CustomAiControlPlaneGatewayManager` | Create, update and delete Agent Gateways and switch access authorization ([7.4](#74-agent-gateway)) |
 | `CustomAiControlPlaneGeFeatureManager` | Change Gemini Enterprise app feature switches and model selection and read AI developer tools settings (`discoveryengine.engines.get/list/update`, `widgetConfigs.get`, `devToolsConfigs.get`, [7.2](#72-gemini-enterprise)); also granted in linked projects |
 
-**Deny-policy enforcement (only when `ENFORCEMENT_BACKEND=iam_deny`)**: the runtime service account gets Deny Reviewer on the organization and `roles/run.jobsExecutor` and `roles/run.viewer` on the enforcement job; only the enforcement job's service account gets Deny Admin, which writes deny policies ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job)).
+**No IAM Deny rights**: the runtime service account holds no IAM Deny role (neither `roles/iam.denyAdmin` nor `roles/iam.denyReviewer` on the organization) and no `roles/iam.roleAdmin`. Only the Caps API's enforcer job service account writes IAM deny policies. Grants for an enforcement job, scheduler or Pub/Sub (`roles/run.jobsExecutor`, `roles/iam.serviceAccountTokenCreator` for the Pub/Sub service agent, `roles/pubsub.publisher` for sink writers) are no longer made.
 
-**Linked projects (`SCAN_PROJECTS`, `scripts/deploy.sh`)**: `roles/bigquery.dataViewer`, `roles/logging.viewer`, `roles/logging.privateLogViewer`, `roles/monitoring.viewer`, `roles/aiplatform.viewer`, `roles/discoveryengine.viewer` with `CustomAiControlPlaneLicenseReader`, `roles/iam.securityReviewer`, `roles/modelarmor.viewer`, `roles/networkservices.viewer`, `roles/networksecurity.viewer` and `roles/cloudtrace.user`, plus `roles/logging.configWriter` with `ENABLE_LINKED_TELEMETRY_ROUTING=true` (the default) and `CustomAiControlPlaneGeFeatureManager` with `ENABLE_GOVERNANCE_ACTIONS=true` (the default). With `iam_deny` the enforcement job's service account gets read roles there too.
+**Linked projects (`SCAN_PROJECTS`, `scripts/deploy.sh`)**: `roles/bigquery.dataViewer`, `roles/logging.viewer`, `roles/logging.privateLogViewer`, `roles/monitoring.viewer`, `roles/aiplatform.viewer`, `roles/discoveryengine.viewer` with `CustomAiControlPlaneLicenseReader`, `roles/iam.securityReviewer`, `roles/modelarmor.viewer`, `roles/networkservices.viewer`, `roles/networksecurity.viewer` and `roles/cloudtrace.user`, plus `roles/logging.configWriter` with `ENABLE_LINKED_TELEMETRY_ROUTING=true` (the default) and `CustomAiControlPlaneGeFeatureManager` with `ENABLE_GOVERNANCE_ACTIONS=true` (the default).
 
 **Sign-in bridge (`google` mode)**: The bridge runs as its own service account (`SERVICE_NAME-signin`, at most 23 characters of the service name). It has no project roles and can read only the session signing key.
 
-**Inherited binding check (optional)**: If you grant `roles/iam.securityReviewer` at the organization level, Antigravity access inherited from folders and the organization is also detected (Terraform `organization_id`). Without it, the users concerned are classified as `UNKNOWN / ANCESTOR_UNCHECKED` and are excluded from changes.
+**Antigravity access state**: the access state on the Users pages comes from the Caps API, not from the project allow policy ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). The Caps API's IAM deny policy also covers group, inherited and workforce access.
 
 ---
 
@@ -879,8 +887,8 @@ Shows verdicts over time, matched filters (prompt injection, sensitive data and 
 Brings each user's usage of all services, such as Gemini Enterprise, Gemini Notebook, Agent Gateway and Antigravity, into one row (by user, or by user and model). Select a user to open the details view. The action buttons below are shown to administrators only.
 
 - **Usage**: activity over time per service, tokens and cost per model for Antigravity and Gemini Platform, agents and uploaded files. Viewers get no raw text and no file names.
-- **Antigravity access (IAM)**: IAM state and reason, exception rule, cap period, cap usage or the credit ledger, when access returns, **Allow Antigravity** (**Restore now** for a suspended user) and **Disallow Antigravity**. The Gemini Enterprise web chat stays available.
-- **AI service and workspace access**: **Block all AI access** removes every direct AI IAM role of the user in this project (Gemini Enterprise, Gemini Notebook, Antigravity, Gemini Platform and marker roles), ends their dashboard sessions and blocks future dashboard sign-ins. **Restore AI access** gives back the dashboard sign-in and the removed roles (or the default Gemini Enterprise access role). Dashboard administrators, your own account and users with `roles/owner`, `roles/editor` or `roles/resourcemanager.projectIamAdmin` are never blocked. Needs the control features (`ENABLE_GOVERNANCE_ACTIONS=true`).
+- **Antigravity access**: the Caps API access state (allowed, capped, blocked, unknown, [8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)), exception rule, cap period, cap usage or the credit ledger, when access returns, **Allow Antigravity** and **Disallow Antigravity** (through the Caps API). The period preview follows the Caps policy period and reset time zone. Service accounts capped by the Caps API are shown read-only, with a note to change them in the Caps API.
+- **AI service and workspace access**: **Block all AI access** blocks every AI service of the user through the Caps API (an IAM deny policy, so group and inherited access are stopped too; project roles are not removed), ends their dashboard sessions and blocks future dashboard sign-ins. **Restore AI access** lifts the Caps API block and gives back the dashboard sign-in, together with any roles an earlier release removed with this action. Needs the Caps API.
 
 ### 7.10 Telemetry Extensions
 
@@ -899,11 +907,11 @@ Query results can contain raw text columns such as prompts. Therefore, when view
 
 ### 7.12 Chargeback (people, projects, organization)
 
-Splits Antigravity usage cost by person, project and organization unit, and closes each month. The amounts are **computed** (tokens × unit price, the same ledger as 8.3), not invoice lines: Google bills per project and the bill has no user dimension. Because Google applies the included credit as a shared pool, the sum over people can be higher than or equal to the actual bill. The allocation, the project label that names a unit, seat prices and the month close dataset are set in **Settings > Chargeback**.
+Splits Antigravity usage cost by person, project and organization unit, and closes each month. The amounts of an open month come from the Caps API billing ledger (`GET /v1/billing/users`, the same ledger as the monthly usage report) and are **list-price estimates** ([8.5](#85-cost-basis)), not invoice lines; organization units, seat costs and the month close are computed by AI Control Plane, and closed months show their stored snapshot: Google bills per project and the bill has no user dimension. Because Google applies the included credit as a shared pool, the sum over people can be higher than or equal to the actual bill. The allocation, the project label that names a unit, seat prices and the month close dataset are set in **Settings > Chargeback**.
 
 - **Allocation** (`chargeback.allocation_mode`): `credit_share` (default) charges each person what they used beyond their own included credit (the charged amount of the monthly usage report); `list` charges the list cost without credit.
 - **Projects**: each person's amount is split over the projects they used (`logName` of the inference log); the credit is split in proportion to each project's Gemini cost.
-- **Organization attribution**, in order: ① the person mapping of the organization CSV → ② a `project:` mapping in the CSV → ③ a project label (`chargeback.project_unit_label`) whose value equals a unit's cost center or unit id (spend attributed only this way never triggers a suspension or review, 8.10) → ④ unassigned. A person attributed to several units shows as `mixed`.
+- **Organization attribution**, in order: ① the person mapping of the organization CSV → ② a `project:` mapping in the CSV → ③ a project label (`chargeback.project_unit_label`) whose value equals a unit's cost center or unit id (spend attributed only this way never triggers a suspension or review, 8.4) → ④ unassigned. A person attributed to several units shows as `mixed`.
 - **Organization CSV**: header `principal,unit_path,cost_center`; principal is an e-mail, `user:EMAIL`, a workforce principal URI, `project:PROJECT_ID`, or empty (defines a unit). Parent units are created automatically. Limits: 5 MB, 200,000 rows, depth 10, 20,000 units. A dry run lists errors with row numbers and the changes before you apply; the file itself is not stored, only its SHA-256.
 
   ```csv
@@ -915,14 +923,14 @@ Splits Antigravity usage cost by person, project and organization unit, and clos
 - **Seat cost** (optional): with monthly prices per subscription tier in `chargeback.seat_prices` (USD, for example `SUBSCRIPTION_TIER_ENTERPRISE=21`), each person's current license assignments add a seat cost. Take the prices from your contract or billing export. The API has no assignment history, so past months use the current assignments (at close time).
 - **Totals agree**: people = units = projects = total, to the cent; all are sums of the same integer-cent rows. A person who used a model without a price shows usage only, with `—` for amounts.
 - **Month close**: only past months can be closed. A closed month shows its snapshot; closing again stores a new close id (earlier closes are kept and every close is audited). With `chargeback.close_dataset`, rows are also appended to `<dataset>.chargeback_close` (the runtime service account needs `roles/bigquery.dataEditor` on that dataset).
-- **Unit and project budgets**: in **Chargeback > Monthly budgets**, give organization units and projects a monthly paid budget and choose what happens when it is used up (units: suspend, review or notify; projects: notify or hard cap, hard caps for workspace projects only) (8.10).
+- **Unit and project budgets**: in **Chargeback > Monthly budgets**, give organization units and projects a monthly paid budget and choose what happens when it is used up (units: suspend, review or notify; projects: notify or hard cap, hard caps for workspace projects only) (8.3, 8.4).
 - **API**: `GET /api/v1/chargeback/summary?month=YYYY-MM`, `GET /api/v1/chargeback/report?month=YYYY-MM&level=user|unit|project`, `POST /api/v1/chargeback/close`, `GET /api/v1/org/tree`, `POST /api/v1/org/import`, `GET /api/v1/scope/projects`, `GET /api/v1/scope/candidates?kind=project|folder|organization&query=`, `GET` and `POST /api/v1/budgets`.
 
 Foundations for many projects, external identity providers and editions:
 
 - **Scope**: set `workspace.scope_type` to `folder` or `organization` and `workspace.scope_ids` to numeric ids to find every project below (nested folders included), up to `workspace.scope_max_projects` (default 300). `workspace.scope_filter: gemini_enterprise` (default) keeps projects with a Gemini Enterprise license configuration and never drops projects it cannot check. The runtime service account needs `roles/browser` on the folder or organization. Customers choose the scope themselves: in **Settings > Workspace and data sources > Workspace scope**, search the projects, folders and organizations the service account can see by name or ID and add them (up to 500 results at a time; narrow the search when there are more), or enter IDs directly.
 - **Central audit dataset**: when an organization or folder aggregated sink writes every project's logs into one dataset, set `workspace.audit_project` (`AUDIT_PROJECT`) to that project. Only that dataset is read, filtered by `logName` when a project is selected. Inside a VPC Service Controls perimeter the sink's writer identity needs an ingress rule.
-- **Workforce identity (external IdP) users**: usage and cost are counted. The default backend (`iam_allow_swap`) swaps direct `user:` bindings and cannot act on workforce principals, so they show as `NOT_ENFORCEABLE` (`WORKFORCE_IDENTITY`). With deny-policy enforcement (`iam_deny`, 8.9) they can be suspended. The deny policy then lists the principal exactly as logged (Google treats the subject as case-sensitive), and entries that older versions wrote in lower case are rewritten on the next run. Limits: a workforce identity with no usage in the window (for example an always-block rule for someone who has not used Antigravity yet) gets the lower-cased form until their first logged request, and subjects that differ only by case count as one person.
+- **Workforce identity (external IdP) users**: usage and cost are counted. Suspensions and blocks are applied by the Caps API's IAM deny policy; how it handles workforce principals is described in the Caps API documentation.
 - **Monthly credit by edition**: with `governance.antigravity.credit_source: license` (default) each person's monthly credit follows the subscription tier of their assigned license (`credit_by_tier`, default Standard 10 / Plus 15 / Standard emerging markets and pay-as-you-go 0). Unknown tiers or unreadable licenses fall back to `credit_per_user_month`; an individual limit rule with a monthly credit wins. Caps and reports use the same value.
 - **License read cap**: `workspace.license_max_pages` (default 200 pages × 500 = 100,000 per project and location).
 
@@ -945,321 +953,77 @@ Grant the printed writer identity BigQuery Data Editor on that dataset and put `
 
 ## 8. Antigravity per-user caps and suspension
 
-The default cap model is **fixed caps per period**. Each person has a cost, token and/or request cap for a settlement period (default: **monthly, from the 1st at 00:00 to the last day of the month**, in the workspace time zone). A person who uses up a cap before the period ends **stays suspended until the period ends** and is restored automatically when the next period starts. There is no weekly (for example Monday) reset, unless an administrator chooses the **Weekly** period.
+Antigravity per-user usage, caps, blocks, review and exception rules and enforcement are managed by the **Caps API** ([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api)). AI Control Plane is its console: the values on screen are read from the Caps API, and administrator changes are sent to it. Cap models (fixed period caps, credits), settlement period rules, safety gates, the IAM deny policy, quotas and limits are documented in the Caps API documentation (README, `openapi.yaml`).
 
-Gemini Enterprise licenses include Antigravity credit (Standard USD 10, Plus USD 15 per user and month), and Google applies it **every 7 days as a quarter of the monthly credit**, as a shared pool. The credit is used **only by Gemini models**; **third-party models such as Claude are always pay-as-you-go** ([official documentation](https://cloud.google.com/gemini/enterprise/docs/quotas-and-pay-as-you-go-usage)). To follow that cycle instead, choose **Weekly free credit + monthly paid budget** (credit caps): the dashboard keeps a ledger in USD for every person, **the free credit stays usable every week, and only paid usage has a monthly budget**. Credit cap amounts are all **USD**.
+### 8.1 Components and responsibilities
 
-### 8.1 How it works
+| Area | Caps API | AI Control Plane |
+|---|---|---|
+| Usage aggregation | Collects the `inference_response` log and aggregates it per person and model (`/v1/usage/*`) | Reads it from the Caps API and shows it |
+| Caps, blocks, exception rules | Stores and evaluates them (`/v1/caps/*`, `/v1/users/{email}/block`) | Edits them on screen and sends them to the Caps API |
+| Enforcement | Enforcer job (IAM Deny Admin), scheduler, Pub/Sub usage-event pipeline | Does not enforce. **Run enforcement now** asks the Caps API to enforce |
+| Model usage, price list | `/v1/models`, `/v1/pricing` | Shows them |
+| Credit budgets (D1), review queue (D3), organization unit budgets (D4) | Applies the block or unblock | Computes and decides (BFF logic, [8.4](#84-logic-that-stays-in-ai-control-plane-d1-d3-d4)) |
+| Invoiced cost (credits and discounts applied) | None | Cost & FinOps page (billing export) |
 
-#### Fixed caps per period (default)
-
-| Item | Meaning |
-|---|---|
-| Settlement period | **Monthly** by default (the 1st at 00:00 to the last day). **Daily**, **Weekly** (choose the weekday), **Monthly** (start day `1–31`), **Custom cycle** (`1–92` days) and, under advanced options, a **Rolling window** are also available. |
-| Caps | Estimated cost per person (`cost_cap`, for example `1,000,000 KRW`), tokens (`token_cap`), requests (`request_cap`). `0` turns a cap off (all are `0` after installation). |
-
-- **Suspension**: when the usage in the period reaches a cap (automatic mode: the next enforcement run; manual review mode: the review queue).
-- **Restore**: automatically **when the period ends** (the next period starts). It is not lifted on a Monday in between.
-- Example (monthly from the 1st, cap KRW 1,000,000): KRW 1,000,000 used up on the 11th → suspended → stays suspended until the last day of the month → restored automatically on the 1st of the next month at 00:00 with a new KRW 1,000,000 cap.
-- A higher cap or an **Allow for this period** exception rule restores the person in the next enforcement run, before the period ends.
-- A **rolling window** (advanced option) has no fixed reset time. Usage over the last 24 hours, 7 days, 30 days or the cycle length (90 days for **Last 90 days**) is checked, and a person is restored in the next enforcement run once that usage is below the cap again.
-
-#### Credit caps (optional)
-
-Every person has two amounts.
-
-| Item | Meaning |
-|---|---|
-| This week's free share | Monthly credit / 4 (Standard USD 2.50, Plus USD 3.75). Only Gemini usage draws on it, and what is left does not carry over. |
-| Monthly paid budget | All Claude usage + Gemini usage beyond the free share. For example `USD 100`. `Credits only` (USD 0) and `No limit` (the default after installation) are also available. |
-
-- **Suspension**: only when the monthly paid budget is spent **and nothing is free right now**: this week's free share is used up too, or the person pays again this week after the budget is spent (for example with Claude). The next enforcement run (within 5 minutes by default) suspends the person.
-- **Restore**: automatically at the **weekly reset** (a new free share) or on the **1st of the month** (a new budget), whichever comes first and actually lifts the suspension. **Nobody is suspended permanently.**
-- Example (USD 100 budget, Standard): free USD 2.50 + paid USD 100 in week 1 → suspended → restored automatically at the week 2 reset → suspended by the next run once the free USD 2.50 is used up or Claude is used → the same in weeks 3 and 4 → the USD 100 budget is back on the 1st of the next month.
-- IAM cannot tell models apart (one permission, `businessaicode.locations.generateContent`). A suspension therefore stops all of Antigravity, and a person who uses Claude after spending the budget also loses the rest of that week's free credit. Ask people who have spent their budget to use Gemini only.
-- **Organization paid budget per month** (optional): when everyone's paid usage together reaches it, everyone is credits only until the 1st.
-- Google bills the project and applies the credit as a shared pool (unused credit of light users covers heavy users), so the invoice can be lower than the sum of per-person paid amounts. Per-person amounts are the basis for internal chargeback.
-
-```mermaid
-flowchart TD
-  usage["Per-person token usage (inference_response log)"] --> ledger["Ledger: this week's free share (Gemini only) + paid this month"]
-  prices["Prices: billed price per token, else the public Google price list"] --> ledger
-  ledger --> check{"Budget spent and nothing free right now?"}
-  rules["Exception rules: always allow / always block / individual budget and credit"] --> check
-  check -- "No" --> keep["Access stays"]
-  check -- "Yes, automatic mode" --> suspend["Suspend: access role replaced by the cap marker role (within 5 minutes)"]
-  check -- "Yes, manual mode" --> queue["Review queue: an administrator suspends or allows for this period"]
-  queue --> suspend
-  suspend --> reset["Restored automatically at the weekly reset or on the 1st"]
-```
+- AI Control Plane is a backend-for-frontend (BFF) over the public Caps API. It calls it with one scoped API key (`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`; never `admin`), and the browser never talks to the Caps API. Administrator sign-in, the CSRF check and viewer and guest masking stay in AI Control Plane.
+- Reads are cached for 60 seconds. When the Caps API cannot be reached, the last answer is shown with a warning for up to 15 minutes, and writes are refused with `503` (fail closed). Enforcement does not stop when AI Control Plane cannot reach the Caps API, because the Caps API's enforcer job and scheduler run on their own.
+- Every change an administrator sends is recorded in the AI Control Plane audit log with the signed-in administrator and the Caps API request id.
 
 ### 8.2 Getting started
 
-1. The default installation (`ENABLE_GOVERNANCE_ACTIONS="true"`) prepares everything:
-   - **Marker roles**: `CustomAntigravityCapBlocked` and `CustomAntigravityAdminBlocked`, the Gemini Enterprise User role without `businessaicode.*` (the same approach as the [official custom roles that restrict AI developer tools](https://cloud.google.com/gemini/enterprise/docs/ai-developer-tools-creating-custom-roles)). Suspended users keep the Gemini Enterprise app; only Antigravity is blocked.
-   - **Real-time automatic enforcement (Pub/Sub push)**: enabled by default (`REALTIME_ENFORCEMENT="true"`). Routes Antigravity inference logs (`businessaicode.googleapis.com/inference_response`) through a Log Router sink (in the primary project, and in linked projects with `PREPARE_LINKED_PROJECTS`) → Pub/Sub topic → push subscription (`POST /api/v1/governance/antigravity/usage-event`, authenticated with the runtime service account's OIDC token) so **automatic mode starts enforcement as soon as someone exceeds their cap**. Manual review mode and `notify_only` receive the events but do not enforce. With `iam_deny` the dashboard asks for an enforcement job run; otherwise it runs enforcement once itself (at most once per 30 seconds per instance). In automatic mode, saving a policy or exception rule change also triggers immediate enforcement. The request that reaches the cap and requests in flight finish, and an IAM change usually takes 1–2 minutes, occasionally 7 or more, to take effect.
-   - **Enforcement schedule**: an enforcement run every 5 minutes (`ENFORCEMENT_SCHEDULE` defaults to `*/5 * * * *`), which **restores suspended users automatically** after each reset (in manual review mode too) and acts as the safety net for anything missed by real-time events. Use `--no-enforcement-schedule` to turn it off or `--enforcement-schedule "CRON"` to change it. It is not created in IAP access mode, nor on `iam_allow_swap` installs with `--read-only` (`iam_deny` runs the enforcement job and always gets it, [8.9](#89-deny-policy-enforcement-and-the-enforcement-job)).
-   - When no scheduled run has happened for two hours, the page shows **Automatic enforcement has stopped**.
-2. A Gemini Enterprise administrator turns on **Metadata logging** (6.5). Usage is counted from then on.
-3. Set the policy in **Cap policy > Edit policy**. Right after installation every cap is off (`0`), so nobody is suspended.
-   - Caps: **Fixed caps per period** (default: monthly from the 1st to the last day; fixed cost, token, and/or request caps per period) or **Weekly free credit + monthly paid budget** (credit caps). An installation of an earlier version that never chose and set only a paid budget keeps credit caps until an administrator changes it. Switching from credit caps to fixed caps starts from the saved period (monthly by default); the weekly reset of the credit caps is not carried over.
-   - **Customizable fixed-cap periods**: choose **Daily**, **Weekly** (selectable weekday), **Monthly** (the default; selectable reset day `1–31`, e.g., day 1 through month-end so hitting a $100 cap on the 11th blocks until month-end and restores on the 1st; shorter months automatically clamp to their last day), **Custom cycle** (`1–92` days anchored to a start date `YYYY-MM-DD`), or **Rolling window** under advanced options. The policy dialog displays a live server-computed preview (`GET /api/v1/governance/antigravity/period-preview`, computed from the unsaved values by the same rules as enforcement) of the current window, suspension end time, and next period.
-   - Credit model settings: credit per person per month (`Standard $10` / `Plus $15`), paid budget per person per month (`No limit` / `Credits only` / `Monthly limit`), optional organization-wide monthly paid budget, weekly reset day/time/timezone, and optional weekly token/request caps.
-4. To give someone a different limit, select the pencil button in the **People and limits** table: the **Cost cap** column with fixed caps, the **Paid budget** column with credit caps (`Default`, `Credits only`, `Individual limit`). With credit caps, for a person with a different credit, such as a Plus license, set the monthly credit to 15 in an **Individual limit** exception rule.
-5. In the **Enforcement** card, choose **Automatic** or **Manual review** (default).
-6. Preview with **Simulate** (no IAM change), then select **Run enforcement now**.
+1. Install the Caps API (installation guide in the Caps API repository, [Install](#install)). The Caps API installation sets up the organization roles for IAM Deny blocks and usage collection (log sinks, Pub/Sub).
+2. A Gemini Enterprise administrator turns on **Metadata logging** ([6.5](#65-antigravity-inference-logs)).
+3. Deploy AI Control Plane with `--caps-api-url` (and `--caps-api-project` to issue the key) ([4.5](#45-governance-and-schedules)). The deployment first checks `GET /v1/health` and that the key can `GET /v1/caps/policy`.
+4. On the health page (data sources in the top bar), check that the Caps API is connected, and its version and time zone ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)).
+5. Set the caps in **Antigravity Controls > Cap policy > Edit policy**. Saving sends only the changed fields to the Caps API policy (`PUT /v1/caps/policy`), and the page shows the Caps API policy as it is.
+6. In the **Enforcement** card at the top, choose **Automatic** or **Manual review**. In automatic mode the Caps API suspends people over their cap; in manual review they go to the review queue.
 
-### 8.3 Amounts and prices
+### 8.3 What each screen does
 
-- Per-person amount = per model, (input tokens − cached tokens) x input price + cached tokens (`cachedContentTokenCount`) x cached price + other tokens (response, thinking) x output price. Most input in Antigravity sessions comes from the prompt cache (official example: 69,079 of 70,825 input tokens), so the amount would be inflated without the cached price. Models without a cached price use the input price so that amounts are never too low. Cache-write tokens are not logged separately and count as input.
-- The free share covers Gemini amounts first, in the order they were used (models whose id starts with `gemini`, `credit_model_prefixes`). When a week spans two months (for example a Monday reset and the 1st on a Wednesday), both months share that week's free share, and paid amounts count in the month they happened in.
-- Prices are found per model and direction (input/output), in this order:
-  1. **Billed price**: `SUM(cost) / SUM(usage.amount)` of the model's standard text-token SKUs in the last 30 days of the billing export. Negotiated prices are included and credits are not subtracted. Variant SKUs (batch, flex, priority, cache, long context, tuning, audio/image/video) are excluded.
-  2. **Public Google price list**: models without billed usage use the public prices of the Cloud Billing Catalog API (Gemini Platform, Gemini API).
-- Credit caps are calculated in USD. Other billing currencies are converted with the exchange rate Google publishes in the price list, shown as `1 USD = ₩1,359 (Google rate, date)`.
-- Prices are cached for six hours. The **Prices of models used in this period** table of the policy card shows each model's price and source (billed price, Google price list, no price).
-- A model without any price is shown as "no price"; when a person's amount cannot be calculated, the cap usage is shown as `—` and the person is not suspended.
-- Billing exports carry no user information, so per-person amounts are calculated from tokens. The token counts themselves are what Google logged for every call.
-- **Monthly usage report** (Antigravity Controls page): pick a month to see per person the requests, tokens, the Gemini amount, the amount for Claude and other third-party models, the free credit applied, the **amount to charge** (= Claude + Gemini beyond the weekly free share) and the paid budget, with CSV download (`GET /api/v1/governance/antigravity/billing-report?month=YYYY-MM`). It uses the same ledger as the suspension decisions, so the page and the report agree.
-- Organizations that want to enter contract prices switch token prices to `Entered` in Settings > Governance policy or use `model_prices` in `config.yaml` (optional).
+| Screen, button | What happens (Caps API calls) |
+|---|---|
+| Antigravity Controls: status, usage and caps per user | Combines the Caps API policy (`GET /v1/caps/policy`), per-person rows (`GET /v1/caps/users`) and usage (`/v1/usage/*`) into the state, cap usage and restore time |
+| Exception rules (always allow, individual limit, always block) | Allow and limit: `PUT /v1/caps/users/{email}` (allow also unblocks). Always block: a block rule and `POST /v1/users/{email}/block`. Delete: `DELETE /v1/caps/users/{email}` or `POST /v1/users/{email}/unblock` |
+| Allow and disallow Antigravity on the Users pages | Allow: an allow rule until the period ends, and an unblock. Disallow: a block rule and a block |
+| Review queue (D3) | Approve a suspension: `POST /v1/users/{email}/block` (until the next reset). Allow for this period: an allow rule until the period ends |
+| Run enforcement now | `POST /v1/caps/enforce`, always with an explicit `dryRun: false` (the Caps API defaults to a dry run) |
+| Enforcement card | The Caps API policy (enforcement method, blocked services, surge guard), project caps, and whether anything is left over from the engine of earlier releases (for example the deny policy `ai-control-plane-caps`) |
+| Admin audit log | The Caps API audit log (`GET /v1/audit-logs`) |
+| Monthly usage report | The Caps API billing ledger (`GET /v1/billing/users`). Month boundaries follow the Caps policy period and reset time zone |
+| Settlement period preview | Computes the values being edited with the Caps policy period rules and reset time zone (no data read) |
+| Chargeback > Monthly budgets | Organization unit budgets (D4) are stored in AI Control Plane. Project budgets are synced to Caps project caps (`PUT /v1/caps/projects/{id}`): notify budgets as `notify`, hard caps as `hard_cap` only when **Manage hard caps** (`governance.antigravity.spend_caps`) is on |
+| Chargeback > Project hard caps | Read `GET /v1/caps/projects`, apply `PUT /v1/caps/projects/{id}` (`apply: true`), lift `POST /v1/caps/projects/{id}/lift` |
+| Chargeback (open month) | Caps API `GET /v1/billing/users`, plus organization units, seat cost and month close. Closed months show the stored snapshot |
+| Users & Access: block and restore all AI access | Block: a Caps API block on every AI service and a dashboard sign-in block. Restore: unblock and sign-in allowed again (roles an earlier release removed are given back too) |
 
-### 8.4 Enforcement modes
+A Caps API project hard cap stops every principal in the project (service accounts included), so saving budgets never creates one unless an administrator turned on hard cap management.
 
-| Mode | When the suspension condition holds | Restore |
-|---|---|---|
-| Manual review (default) | The user enters the review queue. An administrator **suspends** or **allows for this period**, per user or in bulk. New queue entries are sent to the webhook. | Automatic at the configured reset (daily, weekly, monthly, or custom cycle) |
-| Automatic | Starts enforcement immediately on real-time usage events (`REALTIME_ENFORCEMENT`) or policy changes, with Cloud Scheduler as the safety net. | Automatic at the configured reset (daily, weekly, monthly, or custom cycle) |
+### 8.4 Logic that stays in AI Control Plane (D1, D3, D4)
 
-- An **enforcement run** is started by **real-time usage events (Pub/Sub push)**, **admin policy changes (in automatic mode)**, the **Run enforcement now** button, or the **Cloud Scheduler job (`ENFORCEMENT_SCHEDULE`)**. Scheduler and Pub/Sub push calls authenticate with Google OIDC tokens from their dedicated service accounts; the app verifies the issuer, audience (`PUBLIC_BASE_URL` + path), email verification, and allowlist (`SCHEDULER_INVOKERS` / `RUNTIME_SERVICE_ACCOUNT`). Unauthenticated calls or other tokens get 401/403. Enforcement always reads fresh logs (including the live Cloud Logging tail for the current minute), never cached ones.
-- Suspension = one etag-based `setIamPolicy` call that replaces the access role (`roles/discoveryengine.agentspaceUser`) with the cap marker role (`CustomAntigravityCapBlocked`), or an IAM deny policy with the `iam_deny` backend. A suspension record (start, restore time, reason, actor) is kept in the settings bucket, and the first enforcement run after the restore time restores the user, even without telemetry. With the default schedule (5 minutes) this happens within 5 minutes of the reset; only when the schedule is turned off do you need to run enforcement after each reset.
-- **Nobody is suspended permanently.** A cap suspension always ends at the next configured reset; only an **always block** rule set by an administrator keeps someone blocked. `teardown.sh` also stops enforcement first and then restores cap-suspended users when it removes the dashboard (section 15).
+These three behaviors do not exist in the Caps API. AI Control Plane computes them as BFF logic and acts through Caps API blocks and unblocks.
 
-### 8.5 Exception rules
+- **Credit budgets (D1)**: weekly free credit (monthly credit ÷ 4), the personal monthly paid budget and monthly credit by license tier (`credit_by_tier`) are computed from Caps API usage. When a budget is used up, AI Control Plane sends `POST /v1/users/{email}/block` until the next restore time (`until`), and an `unblock` when access must come back.
+- **Review queue (D3)**: in manual review mode, people over their cap go to the queue; when an administrator approves a suspension, the Caps API blocks them.
+- **Organization unit budgets (D4)**: Caps API billing amounts are rolled up over the organization CSV tree ([7.12](#712-chargeback-people-projects-organization)); when a budget is used up, its suspend, review or notify action runs through the same block and review path. Spend attributed only by a project label never triggers a suspension or review.
 
-| Rule | Effect | Duration |
-|---|---|---|
-| Always allow | Never suspended for exceeding a cap. A suspended user is restored immediately. | This settlement period / no expiry |
-| Individual limit | A different monthly paid budget (0 = credits only), monthly credit (for example Plus 15) or weekly token / request caps for this user. Empty fields keep the default. A higher budget restores the person in the next enforcement run. | This settlement period / no expiry |
-| Always block | Blocked immediately with the admin block marker role (`CustomAntigravityAdminBlocked`) until the rule is deleted. | No expiry |
+### 8.5 Cost basis
 
-Rules apply in both enforcement modes. Every add, change and delete is written to the audit log.
+- Per-person cost from the Caps API is a **list-price estimate** (or the contract price, when one is set in the Caps API). The page labels these amounts "list-price estimate".
+- **Invoiced cost** with credits and discounts stays on the Cost & FinOps page ([7.8](#78-cost--finops)), which reads the billing export. The two figures can differ.
 
-### 8.6 IAM states and safety gates
+### 8.6 When the Caps API is not configured or unreachable
 
-| State | Meaning | Auto suspend | Auto restore |
-|---|---|:---:|:---:|
-| `ENFORCEABLE_ALLOWED` | Access only through a direct `user:` binding | Yes | - |
-| `CAPPED_BY_TOOL` | Suspended for exceeding a cap | - | Yes |
-| `BLOCKED_BY_ADMIN` | Blocked by an administrator | - | No |
-| `NOT_ENFORCEABLE` | Access through a group, domain, inherited binding or broader role; cannot be controlled per user | No | No |
-| `NO_ACCESS` | No access path | No | No |
-| `UNKNOWN` | Undeterminable because the policy could not be read | No | No |
+- Without `CAPS_API_BASE_URL` and the API key, these screens answer `HTTP 503` with the code `caps_api_not_configured` and a remediation message: Antigravity Controls (status, rules, review, Run enforcement now, enforcement card, audit log), monthly budgets, project hard caps, the open month of Chargeback, and the access actions on the Users pages.
+- Pages that combine several sources, such as Overview, Users and Models, keep working and show a `caps_api_not_configured` warning for the Antigravity part only.
+- The access state on the Users pages comes from the Caps API rows for everyone: `active` and `over_cap` → allowed, `suspended` or a time-limited manual block → capped, `block` → blocked, no row → allowed. When the Caps API cannot be read, the state is `UNKNOWN` with reason `CAPS_API_UNAVAILABLE`.
+- `GET /api/v1/health` has a Caps API check and a `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`). `GET /api/v1/bootstrap` returns the same object from the last check.
+- The Caps API counts days (dates only) in its own workspace time zone. When it differs from the AI Control Plane `WORKSPACE_TIMEZONE`, the health page reports it once instead of every page warning about it.
 
-`NOT_ENFORCEABLE` and `UNKNOWN` users are never changed; they are listed under "Manual action required" with the remedy for each reason.
+### 8.7 Removed since the previous release
 
-| Gate | Condition | Behavior |
-|---|---|---|
-| `G1_POLICY_READABLE` | The project IAM policy cannot be read | Abort |
-| `G2_ANY_DETERMINATE` | No user has a determinate state | Abort |
-| `G3_TELEMETRY_HEALTHY` | The usage query failed, returned nothing, or Cloud Logging reads were truncated at `max_log_entries` (default 20,000) | Suspensions only; usage-based restores are withheld (suspensions past their restore time are still restored). Truncated counts are lower bounds, so over-cap results stay valid. Route the inference log to BigQuery for many users. Nobody is suspended from a month whose usage could not be read. |
-| `G4_CHANGE_BUDGET` | More people to suspend in one run than `max(change_budget_min, ceil(change_budget_ratio x population))` (default at least 10, 20%) | The people furthest over are suspended up to that number and the rest by the next runs (restores are never limited). Even when many people go over at once, such as when the organization budget runs out, all of them are suspended within a few runs (5 minutes apart), while one run with bad data cannot block many people at once. |
-| `G5_NON_USER_GRANT_ABSENT` | Group or domain bindings on the access role | Warning |
-| `G6_DENY_CAPACITY` (`iam_deny`) | 2,000 or more denied principals at an attachment point, or the run would go over 2,500 | Warning from 2,000; new suspensions that would go over 2,500 are held (restores go through). |
-| `G7_SURGE_GUARD` (`iam_deny`) | One run would newly suspend at least `surge_guard_min` (default 10) people and at least `surge_guard_ratio` (default 50%) of the population | Every automatic suspension goes to the review queue instead (suspensions an administrator approved and always-block rules still apply). |
-
-On an etag conflict from a concurrent change, the plan is recomputed and retried once.
-
-### 8.7 Audit, notifications and persistence
-
-- Every enforcement run, review decision, exception rule and allow/block is written to the Cloud Logging audit log (`projects/PROJECT_ID/logs/agy-admin%2Fadmin_actions`) and shown in the **Administrative audit log** card. The service account therefore always gets `roles/logging.logWriter`. If writing still fails, the change stands and the API response says `auditLogged: false`. The marker roles and the audit log are the same as [agy-admin-cli](https://github.com/terrychahn/agy-admin-cli), so the two tools can be used together; make sure their runs do not overlap.
-- With `governance.antigravity.webhook_url` (Slack `hooks.slack.com` or Google Chat `chat.googleapis.com`, HTTPS only), new review queue entries and enforcement results are sent. In the text, `<` and `>` become the look-alikes `‹` and `›`, so names such as unit names from the organization CSV cannot form Slack or Google Chat mentions or links; other characters are sent as written.
-- Exception rules and suspension records are stored in the settings bucket and survive restarts. On Cloud Run without a settings bucket they are kept in memory only, and the page shows a warning.
-
-### 8.8 Automatic verification (drill)
-
-So that nobody has to check by hand, the repository includes **a simulated month that runs the real enforcement engine**. It needs no Google Cloud access and finishes in seconds.
-
-```bash
-python3 scripts/caps_drill.py                                  # USD 100 paid budget, Standard credit (USD 10)
-python3 scripts/caps_drill.py --budget 0                       # credits only
-python3 scripts/caps_drill.py --org-budget 300 --crowd 30      # organization budget + 30 people going over at once
-python3 scripts/caps_drill.py --weekday 2 --at 14:00 --tz America/Los_Angeles   # the project's 7-day cycle
-python3 scripts/caps_drill.py --lang en                        # English report
-python3 scripts/caps_drill.py --backend iam_deny               # deny-policy enforcement (8.9)
-python3 scripts/caps_drill.py --backend iam_deny --unit-budget 60   # organization unit budget of USD 60 (8.10)
-```
-
-- A simulated clock calls enforcement every 5 minutes, as Cloud Scheduler does, against a simulated project IAM policy and an inference log with the official schema (BigQuery sink table). The dashboard code runs exactly as in production. Simulated people's calls succeed only while they hold the access role.
-- The report shows each person's Gemini, Claude, free and paid amounts per week, every suspension and restore with its reason, and the rules checked after every run (PASS/FAIL):
-  - R1 nobody is suspended while budget or free credit is left
-  - R2 everybody who is over is suspended by the next run (a wave above the change budget within a few runs)
-  - R3 every suspension ends at the weekly reset or the month start (no permanent suspension)
-  - R4 spending beyond a budget stays within one interval (5 minutes) per restore, for people and the organization
-  - R5 people with an allow rule or group access are never suspended
-  - R6 the monthly report equals an independent call-by-call calculation (to the cent)
-  - R7 a used-up organization unit budget stops its people in the same run (`--unit-budget`)
-  - R8 the deny policy lists exactly the recorded suspensions and denies only Antigravity, with the right policy ID and attachment points (`--backend iam_deny`)
-  - R9 nobody is left in the deny policy after their restore time
-  - R10 the chargeback allocation adds up, and each person's chargeable amount equals the independent calculation (±1 cent)
-- The same drill runs as unit tests (`tests/unit/test_caps_drill.py`) in `scripts/test.sh`. Engines broken on purpose (free credit never renewed, never suspending, Claude counted against the credit, nobody suspended above the change budget, unit budgets ignored, an extra denied permission, deny entries left after a restore) must make the drill fail, or the tests fail.
-
-### 8.9 Deny-policy enforcement and the enforcement job
-
-The default backend (`iam_allow_swap`) can only change direct `user:` bindings in the primary project's allow policy, so people who get access through a group, a parent folder or Workforce Identity Federation cannot be suspended (`NOT_ENFORCEABLE` in 8.6). **Deny-policy enforcement (`iam_deny`)** lists the people to suspend in an IAM deny policy instead. IAM checks deny policies **before** allow policies, so a denied person cannot use the permission however the role was granted (group, inheritance, Workforce) ([official documentation](https://cloud.google.com/iam/docs/deny-overview)).
-
-| Backend (`enforcement_backend`) | Behavior | What it stops |
-|---|---|---|
-| `iam_allow_swap` (default) | The dashboard swaps the access role for the marker role (8.4). | Direct `user:` bindings |
-| `iam_deny` | The enforcement job manages one deny policy with the fixed ID `ai-control-plane-caps` per attachment point, with one rule: suspended and blocked people × the allow-listed permission (`businessaicode.googleapis.com/locations.generateContent`). | Group, inherited and Workforce access too |
-| `notify_only` | Plans and notifications only; access never changes. No write role is needed. | Nothing |
-
-- Attachment point (`deny_attachment`): `projects` (default, every workspace project) or `scope` (the folder or organization when the workspace scope is one, otherwise every project). A deny policy is inherited by every resource below its attachment point.
-- Extra denied permissions (optional, off by default): `deny_ge_app` also denies the Gemini Enterprise assistant (`discoveryengine.googleapis.com/assistants.assist`), and `deny_agent_platform` also denies Gemini Platform model calls (`aiplatform.googleapis.com/endpoints.predict`). Antigravity signed in with ADC or pay-as-you-go calls Gemini Platform directly, so the default permission does not stop it (6.5). With `deny_agent_platform` on, suspended people lose every Gemini Platform model call at the attachment points, including their own apps and scripts.
-- Only people (`principal://goog/subject/EMAIL`, and Workforce principals exactly as logged, 7.12) are listed, never service accounts or groups. An administrator's **Always block** rule is applied through the same policy.
-- When one listed account cannot be found by IAM (a deleted account or a mistyped address), IAM rejects the whole write with 400 (`The principal ... was not found`), as checked on a test project. Such accounts are left out, the rest of the people are applied, and the left-out people are shown as failed with the reason.
-- Before applying, the invariants are checked (policy ID prefix `ai-control-plane-`, permissions = allow list, principals = people, attachment points = the list computed from the settings, new suspensions ≤ change budget, current etag); if any fails, nothing changes.
-- Additional gates of the deny backend: G1 (abort when the deny policy of any attachment point cannot be read, or a policy with our ID was changed outside the dashboard into a shape it never writes), G6 (warning from 2,000 principals per attachment point; new suspensions are held when 2,500 would be exceeded), G7 (when one run would newly suspend at least `surge_guard_min` people and at least `surge_guard_ratio` of the population, everyone goes to the review queue instead).
-
-**Roles (organization only)**
-
-Deny Admin (`roles/iam.denyAdmin`) and Deny Reviewer (`roles/iam.denyReviewer`) can be granted **on an organization only**. Projects without an organization therefore cannot use `iam_deny`, and the deployment says so. Only the enforcement job's service account gets Deny Admin.
-
-| Account | Roles | Scope |
-|---|---|---|
-| Enforcement job (`ai-control-plane-enforcer@PROJECT_ID.iam.gserviceaccount.com`) | Deny Admin | Organization |
-| | Reads usage, logs, BigQuery and licenses; writes audit entries (`roles/logging.logWriter`). No project IAM write role. | Primary and linked projects |
-| | Storage Object Admin (settings and suspension records) | Settings bucket |
-| Dashboard (runtime service account) | Deny Reviewer (enforcement status) | Organization |
-| | Cloud Run Jobs Executor (`roles/run.jobsExecutor`, Run enforcement now), Cloud Run Viewer (`roles/run.viewer`, execution status) | The enforcement job only |
-| Scheduler (`ai-control-plane-scheduler@PROJECT_ID.iam.gserviceaccount.com`) | Cloud Run Jobs Executor | The enforcement job only |
-
-- With `GRANT_ORG_ROLES="true"` (or `--grant-org-roles`) the deployment grants both organization roles. The deploying account needs permission to change the organization's IAM policy (Organization Administrator, `resourcemanager.organizations.setIamPolicy`).
-- With the default (`false`) nothing is granted and the deployment prints the commands for an organization administrator:
-
-```bash
-gcloud organizations add-iam-policy-binding ORGANIZATION_ID \
-  --member=serviceAccount:ai-control-plane-enforcer@PROJECT_ID.iam.gserviceaccount.com \
-  --role=roles/iam.denyAdmin --condition=None
-gcloud organizations add-iam-policy-binding ORGANIZATION_ID \
-  --member=serviceAccount:ai-control-plane-sa@PROJECT_ID.iam.gserviceaccount.com \
-  --role=roles/iam.denyReviewer --condition=None
-```
-
-- Until the roles are granted, the enforcement job cannot read the deny policies, stops at G1 and changes nothing.
-
-**Limits**
-
-| Item | Limit | How this tool handles it |
-|---|---|---|
-| Denied principals per resource | 2,500 across all deny policies attached to the resource; every appearance of a principal counts ([IAM quotas and limits](https://cloud.google.com/iam/quotas)) | G6. Deny policies of other tools on the same resource use the same limit. |
-| Deny policies and rules per resource | 500 policies, 500 rules in total | One policy with one rule per attachment point. |
-| IAM policy API calls | Default quota: 10 policy reads and 10 policy writes per minute per quota project of the caller (Service Usage, `iam.googleapis.com` "Policy Read/Write Requests"). Checked on a test project, where two attachment points already met one 429. | Every run reads each attachment point. Transient 429 and 5xx answers are read again after 1 and 2 seconds. Before that, the enforcement job waits 20 and then 40 seconds after a 429, which carries the read into the next quota minute (dashboard pages never wait); this was added after a scheduled run on the deployed test environment read in the same minute as the dashboard and stopped at G1. The enforcement status page is cached for 60 seconds, and more than 5 attachment points raise a warning. **With many projects, use the `scope` (folder or organization) attachment.** For example, 24 projects attached with `projects` cannot all be read at once within the default quota, so runs can stop at G1 (a higher quota can be requested). |
-| Time to take effect | Eventually consistent: a suspension or restore can take several minutes to apply ([access change propagation](https://cloud.google.com/iam/docs/access-change-propagation)). | Usage in the meantime is still logged and counts in the next run. |
-
-**The enforcement job and its schedule**
-
-```mermaid
-flowchart LR
-  sched["Cloud Scheduler (ENFORCEMENT_SCHEDULE, every 5 minutes by default)"] -- "OAuth token, jobs.run" --> job["Cloud Run job ai-control-plane-enforcer"]
-  button["Dashboard: Run enforcement now"] -- "jobs.run" --> job
-  job -- "policy and suspension records" --> bucket["Settings bucket"]
-  job -- "usage" --> logs["Inference logs, BigQuery"]
-  job -- "Deny Admin" --> deny["Deny policy ai-control-plane-caps (per attachment point)"]
-```
-
-- With `ENFORCEMENT_BACKEND="iam_deny"`, `scripts/deploy.sh` creates the Cloud Run job `ai-control-plane-enforcer` from the same image (`python -m controlplane.enforce_job`, task timeout 600 seconds, no retries) and runs it as its own service account. It uses the service's configuration and settings bucket; it serves no requests, so it gets no secrets.
-- The Cloud Scheduler job `ai-control-plane-enforcer` calls `POST https://run.googleapis.com/v2/projects/PROJECT_ID/locations/REGION/jobs/ai-control-plane-enforcer:run` with an OAuth token of the scheduler service account on `ENFORCEMENT_SCHEDULE` (default `*/5 * * * *`). It never calls the dashboard, so it is created in IAP access mode and with `--read-only` too.
-- The scheduler that calls the web enforcement endpoint (`ai-control-plane-enforce`) is not created, and is removed if an earlier deployment made it. There is always exactly one enforcer.
-- **Run enforcement now** in the dashboard asks Cloud Run to run the job, and the enforcement status card shows the latest execution (start and completion time, success or failure). Installations without a job (such as local runs) apply the change from the dashboard itself, so the account running the dashboard needs Deny Admin.
-- Every execution writes one JSON line to Cloud Logging (counts only, no e-mail addresses). Exit codes: `0` (applied, nothing to do, dry run, or stopped by a safety gate), `1` (a change failed or an unexpected error; the next run tries again), `2` (configuration error such as an unconfigured workspace, the Antigravity module turned off, no settings bucket or the `iam_allow_swap` backend; `reason` says which).
-- Run it once now: `gcloud run jobs execute ai-control-plane-enforcer --region REGION --project PROJECT_ID --wait`
-
-**Settings and switching**
-
-| deploy.env (installer flag) | UI setting key | Default | Description |
-|---|---|---|---|
-| `ENFORCEMENT_BACKEND` (`--enforcement-backend`) | `governance.antigravity.enforcement_backend` | `iam_allow_swap` | `iam_allow_swap` / `iam_deny` / `notify_only` |
-| `DENY_ATTACHMENT` (`--deny-attachment`) | `governance.antigravity.deny_attachment` | `projects` | `projects` / `scope` |
-| `ENFORCEMENT_JOB_REGION` (`--enforcement-job-region`) | - | `REGION` | Region of the job and its schedule |
-| `GRANT_ORG_ROLES` (`--grant-org-roles`) | - | `false` | Whether the deployment grants the two organization roles |
-| `ENFORCEMENT_SCHEDULE` | - | `*/5 * * * *` | How often the job runs (`off`: only with Run enforcement now) |
-| Set by the deployment (`ENFORCEMENT_JOB`) | `governance.antigravity.enforcement_job` (not editable in the UI) | - | The job the dashboard asks to run |
-
-- The policy ID is `governance.antigravity.deny_policy_id` (default `ai-control-plane-caps`); it can be changed in `config.yaml` only and must start with `ai-control-plane-`.
-- A value saved in the UI (Settings > Governance policy) wins over deploy.env (9.1). When you change one, set the other to the same value (in the UI, resetting to the default also works). Only a deployment creates the job, the schedule and the organization roles, so deploy first when switching to `iam_deny`.
-- When switching away from `iam_allow_swap`, people already suspended or blocked with a marker role are handed over by the dashboard's maintenance run (every 15 minutes by default). They get their access role back once the new method no longer needs the marker: with `iam_deny` when the deny policy lists them, or when no always-block rule or running suspension applies and they are within their limits; with `notify_only` when their running suspension has ended and no always-block rule applies. This uses the dashboard service account's project IAM write role (`ENABLE_GOVERNANCE_ACTIONS="true"`), so keep that role until everyone is handed over. The people still waiting and any error are shown in the enforcement status, and everyone released is written to the audit log (`marker_release`).
-
-```bash
-scripts/deploy.sh --project PROJECT_ID --enforcement-backend iam_deny                    # prints the organization role commands
-scripts/deploy.sh --project PROJECT_ID --enforcement-backend iam_deny --grant-org-roles  # when an organization administrator deploys
-```
-
-- `scripts/install.sh` takes the same flags and saves them in `deploy.PROJECT_ID.env` for later deployments.
-- Terraform (section 10): `enforcement_backend = "iam_deny"`; the organization roles are granted with `grant_org_roles = true` and `organization_id`, otherwise an organization administrator runs the commands in the output `organization_role_commands`.
-
-**Rollback**
-
-1. Release the suspensions while the backend is still `iam_deny`. Cap suspensions end when the settlement period ends (the 1st of the month by default; with credit caps at the weekly reset or on the 1st); to end them now, give an **Always allow** rule or a higher individual limit, and delete **Always block** rules. When nobody is left in the policy, the next job run deletes the managed policy (it never leaves an empty policy behind).
-2. Switch the backend back: choose `iam_allow_swap` in the UI and deploy again with `ENFORCEMENT_BACKEND="iam_allow_swap"` (or `--enforcement-backend iam_allow_swap`). The deployment removes the job's schedule, brings back the web enforcement scheduler, and the dashboard stops calling the job. The job and its service account stay unused until `teardown.sh` removes them. Between the UI change and the deployment, job runs end with exit code 2 (`backend_not_supported`) and change nothing.
-3. To release everyone at once, delete the managed policy yourself (needs Deny Admin on the organization). Deleting it ends every suspension and block it lists; with `iam_allow_swap`, the next enforcement run suspends people who are still over their limit through the allow policy. Run it for every attachment point (primary project, linked projects, and with `scope` the folder or organization).
-
-```bash
-gcloud iam policies get ai-control-plane-caps \
-  --attachment-point=cloudresourcemanager.googleapis.com/projects/PROJECT_ID --kind=denypolicies --format=json
-gcloud iam policies delete ai-control-plane-caps \
-  --attachment-point=cloudresourcemanager.googleapis.com/projects/PROJECT_ID --kind=denypolicies
-# scope attachment: cloudresourcemanager.googleapis.com/folders/FOLDER_ID or .../organizations/ORGANIZATION_ID
-```
-
-- `teardown.sh` first removes the job's schedule and the job, then deletes the managed policy on the primary and linked projects, the projects added in the dashboard and the folders or organization of the workspace scope (administrator blocks end too), and removes the organization roles or prints the commands to remove them (section 15). Policies it cannot delete, or that are attached elsewhere, are deleted with the printed command.
-
-### 8.10 Unit and project budgets, administrator decisions, notify only
-
-**Monthly budgets per organization unit and project** (Chargeback > Monthly budgets)
-
-On top of the personal caps and the organization-wide budget (`org_paid_budget_month`), every organization unit (the organization structure of 7.12) and every project can have a monthly paid budget in USD. It lets you manage many projects split by division the same way from one page.
-
-| Target | Action | When the budget is used up |
-|---|---|---|
-| Unit | Suspend people (`suspend`) | The people attributed to the unit or a unit below it are suspended while nothing is free for them, until the 1st of the next month (the same rule as the organization budget). With weekly free credit, the credit that returns each week can still be used; with fixed caps per period, people with paid usage this month are suspended until the 1st. |
-| Unit | Send to review (`review`) | Those people go to the review queue, in automatic mode too, and wait for an administrator decision. |
-| Unit, project | Notify only (`notify`) | Threshold alerts only. |
-| Project | Hard cap (`hard_cap`, workspace projects only) | Alerts, and with Google spend caps turned on, Google stops the project's Gemini Platform usage (below). |
-
-- **Spend**: the chargeable amounts (beyond the free credit) of the month's chargeback rows, in integer cents. A unit covers its sub-units; a project counts the usage recorded in it. A budget is used up when its spend reaches it; 0 allows no paid usage at all.
-- **How it is measured**: with weekly free credit, from the enforcement ledgers (8.3) on every run; with fixed caps per period, from the month's chargeback report (cached for 5 minutes). Budgets are in USD, so they only apply to a USD report; otherwise a warning is shown.
-- The suspension reason is `unit_budget`, and the safety gates and the change budget (8.6, 8.9) apply as usual. People with an always-allow rule are never suspended.
-- Spend attributed to a unit only through a project label (`chargeback.project_unit_label`) counts in the status, reports and alerts but never triggers a suspension or a review: project owners set labels, so suspensions and reviews follow only the person and `project:` mappings of the organization CSV.
-- **Alerts**: each threshold (default 50, 80, 100%) is announced once per month to the webhook (`AI Control Plane budgets: ...`, no e-mail addresses) and written to the audit log (`budget_alert`). Applying runs (the schedule, Run enforcement now) send them, so they are sent with notify only too.
-- At most 5,000 budgets, one per unit and per project. A save replaces the whole list and is audited (`budgets_save`, counts only).
-- API: `GET /api/v1/budgets`, `POST /api/v1/budgets` (administrators, `{"nodes": [...]}`).
-
-**Google spend caps (project hard caps)**
-
-- Uses spend cap budgets of the Cloud Billing Budget API. When the project's Gemini Platform cost reaches the amount, Google pauses new Gemini Platform usage in that project for the rest of the month and lifts the cap at the start of the next month. An administrator can lift it earlier (**Lift cap**; Google says usage resumes within about an hour).
-- Google's constraints: one project, one service, calendar month, credits excluded, thresholds fixed at 50, 80 and 100%. It is not instant, so usage can go a little over.
-- **Measurement differs**: Google measures all Gemini Platform usage of the project at list price (before credits), while the dashboard budget counts the paid share attributed to the project. Usage billed under Gemini Platform is therefore stopped no later than the dashboard budget is used up. **Usage billed under other services (for example the Gemini API) and subscription costs are not covered. Check in the billing export which service your Antigravity usage is billed under first.**
-- Setup: turn on **Manage Google spend caps** (`governance.antigravity.spend_caps`) in Settings > Governance policy > Enforcement and enter the billing account ID (`workspace.billing.account_id`). The Cloud Billing Budget API (`billingbudgets.googleapis.com`) must be enabled on the dashboard project (`scripts/deploy.sh` tries to enable it), and the runtime service account needs budget permissions on the billing account including `billing.budgets.configureSpendCap` (for example Billing Account Administrator, `roles/billing.admin`, or a custom role with that permission). The deployment never grants billing account roles. Reseller billing accounts are not supported.
-- **Scope**: hard caps are allowed only for workspace projects (the primary project, configured projects and projects found by auto-discovery or in the scope). Saving a hard cap for another project fails validation; an existing cap outside the workspace shows **Not in this workspace** and is never created or changed (lifting still works). If the project list cannot be read, nothing is created or changed and hard-cap saves are refused.
-- Apply: in Chargeback > Monthly budgets > **Google spend caps**, check with **Preview changes**, then select **Apply spend caps**. Enforcement runs never change spend caps. Only budgets the dashboard created (display name `AI Control Plane cap: PROJECT_ID`) are changed; caps that are no longer needed are reported, not deleted (delete them in the Cloud console). Before an update or a lift, the budget must cover exactly that project (by project number) and Gemini Platform and have a spend cap; otherwise it shows **Not managed by the control plane** (`not_owned`) and is left alone. The check reads the project number (Resource Manager) and the service (Cloud Billing Catalog), cached for 24 hours, so a lift also needs `resourcemanager.projects.get` on the project for the runtime service account. An applied run writes the counts per status and the per-project changes (project, operation, status, amount; at most 200) to the audit log (`spend_caps_apply`). On a billing account whose currency is not USD, no cap is created, so that an exchange rate cannot move the point where Google stops usage.
-- API: `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply` (`{"dryRun": true}` by default), `POST /api/v1/budgets/spend-caps/lift` (`{"project": "PROJECT_ID"}`).
-- Checked on a test environment: the product code created a spend cap budget (high amount) for the test project. Google stored one project (project number), the Gemini Platform service (`services/C7E2-9256-1C43`), `EXCLUDE_ALL_CREDITS`, the calendar month, thresholds 0.5, 0.8 and 1.0, and `spendCap.outputState=CONFIGURED`. Planning again gave no change (`none`), and the budget was deleted afterwards. The moment Google stops usage (ENFORCED) was not observed.
-
-**Administrator decisions with the deny policy**
-
-With `iam_deny`, administrator decisions (suspend and allow in the review queue, always-allow and always-block rules, allow and block on the user page) are recorded in the settings bucket first, and an enforcement run writes the deny policy. With an enforcement job, the dashboard only asks the job to run and shows the result as `queued`; the dashboard service account never writes deny policies. Without a job, the dashboard runs once right away. Either way IAM can take a few minutes to put it into effect (the limits table of 8.9).
-
-- A suspension approved in the review queue applies in manual mode too and lasts for the current settlement period (with weekly free credit, until the next weekly reset). An approved suspension that is not applied yet is cancelled by **Allow**.
-- When an always-block rule is deleted with access restored, the next run removes the deny entry (unless the person is over a cap again by then). Without restoring access, the person stays suspended until the current settlement period ends.
-- Allowing a person suspended by a cap creates an always-allow rule for the current settlement period.
-
-**Notify only (`notify_only`)**
-
-- Computes like manual review mode, shows the review queue and sends budget alerts and the webhook, but suspends and restores nobody: it never reads or changes the allow policy and writes no deny entries. No write role is needed. The only exception is the cleanup of deny policies left from an earlier `iam_deny` period (below).
-- Suspension decisions and allow or block on the user page are refused (with a hint to change the enforcement method in Settings > Governance policy); exception rules are only recorded.
-- After switching away from `iam_deny`, deny policies written earlier are shown as a warning in the enforcement status while they remain, and applying runs try to delete them (every administrator run, at most hourly for scheduled runs). Without Deny Admin for the account running the dashboard they cannot be deleted, so delete them with the commands of 8.9. Do the same after changing the policy ID.
-
-**Enforcement status API**: `GET /api/v1/governance/antigravity/enforcement` returns the enforcement method, attachment, policy ID, denied permissions, surge guard settings, the enforcement job's latest execution, the denied principals per attachment point (share of the 2,500 limit, read errors, outside changes), leftover policies, the marker role holders left by the allow-policy method (8.9) and the spend cap status. It only reads and is cached for 60 seconds. Administrator decisions and Run enforcement now clear the cache, but what the enforcement job applies afterwards can show up to 60 seconds later.
+- The AI Control Plane's own enforcement engine: the allow-policy marker swap (`iam_allow_swap`), the IAM deny policy writer, the enforcement Cloud Run job, the Cloud Scheduler job for enforcement, real-time Pub/Sub usage events, the Cloud Billing spend-cap engine and the caps drill (`scripts/caps_drill.py`).
+- The old entry points (`POST /api/v1/governance/antigravity/enforce` called with a scheduler OIDC token, `POST /api/v1/governance/antigravity/usage-event`, bulk suspension `/cap`, marker role setup `/setup`) answer `410 Gone`. Delete the scheduler jobs and subscriptions left by an earlier deployment with `scripts/acp_freeze_enforcement.sh --delete` ([14.3](#143-upgrading)).
 
 ---
 
@@ -1275,7 +1039,7 @@ Later values override earlier values.
 4. Environment variables (set by `scripts/deploy.sh` from `deploy.env`)
 5. Settings saved in the UI (settings bucket)
 
-Items changed in the UI are marked "Customized", and you can use **Reset to defaults** for each section. Items the deployment decides (`security.auth_mode`, `iap_audience`, `google_client_id`, `public_base_url`, `sign_in_bridge_url`, `bridge_return_url`, `guest_access`, `guest_redact_terms` and `governance.antigravity.scheduler_invokers`, `enforcement_job`, `deny_policy_id`, `usage_events_subscription`) cannot be changed in the UI, only in a settings file or environment variable.
+Items changed in the UI are marked "Customized", and you can use **Reset to defaults** for each section. Items the deployment decides (`security.auth_mode`, `iap_audience`, `google_client_id`, `public_base_url`, `sign_in_bridge_url`, `bridge_return_url`, `guest_access`, `guest_redact_terms` and `governance.antigravity.scheduler_invokers`, `deny_policy_id`, and `caps_api.*`) cannot be changed in the UI, only in a settings file or environment variable.
 
 ### 9.2 Main settings
 
@@ -1297,9 +1061,10 @@ Items changed in the UI are marked "Customized", and you can use **Reset to defa
 | `agent_lifecycle` | `idle_days`, `deprecation_days` | Thresholds for idle agents and deprecation candidates |
 | `finops` | `spike_threshold_pct`, `spike_min_delta` | Cost spike thresholds |
 | `pricing` | `currency`, `sync_time` (default `00:00`), `sync_timezone`, `model_aliases`, `model_overrides`, `alert_price_change_pct`, `alert_fx_change_pct`, `public_sources`, `fx_sources` | Official price and exchange rate sync, token-based cost estimates |
-| `governance.antigravity` | `cap_model` (`period` default / `credit_budget`). Period caps: `period` (`daily` / `weekly` / `monthly` default / `custom` / `all` = last 90 days), `window` (`calendar` default / `rolling`), `reset_day` (default `1`), `reset_weekday` (default `0` = Monday), `reset_time` (default `00:00`), `reset_timezone` (empty = workspace time zone), `cycle_days`, `cycle_start`, `cost_cap`, `token_cap`, `request_cap` (`0` = off), `currency`. Credit caps: `credit_per_user_month`, `credit_source` (`license` default), `credit_by_tier`, `paid_budget_month` (-1 no limit, 0 credits only), `org_paid_budget_month`, `credit_model_prefixes`. Common: `enforcement_mode` (`manual` default / `auto`), `pricing_source`, `model_prices`, marker roles, change budget (`change_budget_min` 10, `change_budget_ratio` 0.2), `max_log_entries`, `webhook_url`, the enforcement method `enforcement_backend`, `deny_attachment`, `deny_policy_id`, `deny_ge_app`, `deny_agent_platform`, `surge_guard_min`, `surge_guard_ratio` (8.9), `spend_caps` (8.10), deployment settings `scheduler_invokers`, `enforcement_job`, `usage_events_subscription` | Antigravity cap policy |
+| `governance.antigravity` | `cap_model` (`period` default / `credit_budget`). Period caps: `period` (`daily` / `weekly` / `monthly` default / `custom` / `all` = last 90 days), `window` (`calendar` default / `rolling`), `reset_day` (default `1`), `reset_weekday` (default `0` = Monday), `reset_time` (default `00:00`), `reset_timezone` (empty = workspace time zone), `cycle_days`, `cycle_start`, `cost_cap`, `token_cap`, `request_cap` (`0` = off), `currency`. Credit caps: `credit_per_user_month`, `credit_source` (`license` default), `credit_by_tier`, `paid_budget_month` (-1 no limit, 0 credits only), `org_paid_budget_month`, `credit_model_prefixes`. Common: `enforcement_mode` (`manual` default / `auto`), `webhook_url`, the enforcement method `enforcement_backend` (`iam_deny` default / `notify_only`), `deny_ge_app`, `deny_agent_platform`, `surge_guard_min`, `surge_guard_ratio`, `spend_caps` (allows project hard caps, [8.3](#83-what-each-screen-does)), deployment setting `scheduler_invokers`. Cap and settlement period values are synced to the Caps API policy on save, and the page shows the Caps API policy ([8.2](#82-getting-started)) | Antigravity cap policy |
 | `chargeback` | `allocation_mode` (`credit_share` default / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | Chargeback ([7.12](#712-chargeback-people-projects-organization)) |
 | `telemetry` | `discovery.*`, `ai.*` (`model` default `gemini-4-argon`), `inference.*`, `routing.*` (dataset `telemetry_routed`, sampling, minimum severity, retention, daily GiB caps) | Telemetry Extensions |
+| `caps_api` | `base_url` (`CAPS_API_BASE_URL`), `read_timeout_seconds` (20), `write_timeout_seconds` (60), `max_retries` (2, idempotent GETs only), `cache_ttl_seconds` (60), `stale_ttl_seconds` (900) | Caps API connection. The key is never in the settings; it is read only from the `CAPS_API_KEY` environment variable (Secret Manager mount). Not editable in the UI. |
 | `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI Analyst query limits (default 10 GB, 500 rows), and whether viewers may use it (default `false`) |
 
 ### 9.3 Environment variables
@@ -1328,10 +1093,11 @@ Values that `scripts/deploy.sh` sets on Cloud Run, and that you set when you run
 | `IAP_ACCESS_RESOURCE`, `IAP_ORG_DOMAIN`, `IAP_OAUTH_CLIENT` | IAP resource managed from the UI (the sign-in bridge), primary domain of the organization, IAP OAuth client type (set by the deployment) |
 | `GUEST_ACCESS`, `GUEST_REDACT_TERMS` | `security.guest_access`, `security.guest_redact_terms` |
 | `SETTINGS_BUCKET` | `storage.gcs_bucket` |
-| `SCHEDULER_INVOKERS` | `governance.antigravity.scheduler_invokers`: service accounts that may call the scheduler routes (enforcement, maintenance, pricing sync, routing guard, usage events) with an OIDC token (comma separated) |
-| `RUNTIME_SERVICE_ACCOUNT` | The deployment's runtime service account, also accepted on the maintenance, pricing sync, routing guard and usage event routes (if unset, the Cloud Run metadata server value) |
-| `ENFORCEMENT_BACKEND`, `DENY_ATTACHMENT` | `governance.antigravity.enforcement_backend`, `governance.antigravity.deny_attachment` |
-| `ENFORCEMENT_JOB`, `USAGE_EVENTS_SUBSCRIPTION` | `governance.antigravity.enforcement_job` (`projects/P/locations/R/jobs/J`), `governance.antigravity.usage_events_subscription` (`projects/P/subscriptions/S`) |
+| `SCHEDULER_INVOKERS` | `governance.antigravity.scheduler_invokers`: service accounts that may call the scheduler routes (maintenance, pricing sync, routing guard) with an OIDC token (comma separated) |
+| `RUNTIME_SERVICE_ACCOUNT` | The deployment's runtime service account, also accepted on the maintenance, pricing sync and routing guard routes (if unset, the Cloud Run metadata server value) |
+| `CAPS_API_BASE_URL` | `caps_api.base_url`: Caps API URL (https; http only for a loopback host in local tests) |
+| `CAPS_API_KEY` | Caps API key. Read only from the environment, never from a settings file (on Cloud Run, mounted from the secret `SERVICE_NAME-caps-api-key`). Never written to logs or shown in the UI. |
+| `MAINTENANCE_MONITOR` | `1` starts the in-process maintenance monitor in a local run (`AUTH_MODE=local`) too. By default it does not start there, so a local run does not touch a live settings bucket. |
 | `PRICING_CURRENCY`, `PRICING_SYNC_TIME` | `pricing.currency`, `pricing.sync_time` |
 | `TELEMETRY_AI_MODEL`, `TELEMETRY_DATASET`, `TELEMETRY_DATASET_LOCATION` | `telemetry.ai.model`, `telemetry.routing.dataset`, `telemetry.routing.dataset_location` |
 | `AI_DEFAULT_MODEL`, `AI_LOCATION` | `ai_engine.default_model`, `ai_engine.location` |
@@ -1351,7 +1117,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 | Model catalog | Automatic tracking of new models, turning off tracking for individual models |
 | AI engine | Default model, fallback model order, allowed models, connection test |
 | Data collection and cost | Pricing/FX sync schedule & currency, manual model rates & aliases, telemetry discovery limits, Gemini telemetry analysis settings, field hints & display renames, BigQuery routing cost controls |
-| Governance policy | Antigravity cap policy (cap model, settlement period, enforcement mode), enforcement method (allow-policy swap, deny policy, notify only) and Google spend caps, marker roles, change budget, webhook, AI Analyst limits, agent lifecycle, cost spike thresholds |
+| Governance policy | Antigravity cap policy (cap model, settlement period, enforcement mode; synced to the Caps API policy), enforcement method (deny policy, notify only) and project hard caps, webhook, AI Analyst limits, agent lifecycle, cost spike thresholds |
 | Chargeback | Allocation, project label that names an organization unit, seat price per edition, BigQuery dataset for month close copies |
 | About | Version, workspace project, Cloud Run service and revision, whether the settings store is durable and its last change, data handling |
 
@@ -1359,13 +1125,13 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 
 ## 10. Deploying with Terraform (optional)
 
-`terraform/` is provided for organizations that manage infrastructure as code. In IAP mode (`auth_mode = "iap"`), it creates the service account, least-privilege IAM, the required APIs, a private settings bucket, Cloud Run and direct IAP on Cloud Run, and with `enforcement_backend = "iam_deny"` also the enforcement job and its Cloud Scheduler job. It requires Google provider 7.x. Google sign-in mode and its secrets, the enforcement schedule of `iam_allow_swap` and `notify_only`, and the maintenance schedule are created only by `scripts/deploy.sh`; turn on the audit log sink, Data Access logs and Gemini Enterprise logs with `scripts/prepare.sh`. It does not create the custom roles (marker roles: **Create marker roles** on the Antigravity Controls page; the license reader; the Agent Gateway manager; the Gemini Enterprise feature manager `CustomAiControlPlaneGeFeatureManager`) or grants on linked projects and workspace scopes either. Without the feature manager role, the feature matrix is read-only. Without the license reader role, Gemini Enterprise seats stay hidden ([14.5](#145-when-gemini-enterprise-lives-in-another-project)).
+`terraform/` is provided for organizations that manage infrastructure as code. In IAP mode (`auth_mode = "iap"`), it creates the service account, least-privilege IAM, the required APIs, a private settings bucket, Cloud Run and direct IAP on Cloud Run, and sets the Caps API URL (`caps_api_base_url`) and key secret (`caps_api_key_secret`, mounted as `CAPS_API_KEY`) on the dashboard. It creates no enforcement job, enforcement schedule, Pub/Sub usage events or organization Deny roles; `removed {}` blocks drop those resources of earlier module versions from the Terraform state. It requires Google provider 7.x. Terraform does not create the Caps API key secret, so create it first (the secret created by `scripts/deploy.sh` works too). Google sign-in mode and its secrets and the maintenance schedule are created only by `scripts/deploy.sh`; turn on the audit log sink, Data Access logs and Gemini Enterprise logs with `scripts/prepare.sh`. It does not create the custom roles (the license reader; the Agent Gateway manager; the Gemini Enterprise feature manager `CustomAiControlPlaneGeFeatureManager`) or grants on linked projects and workspace scopes either. Without the feature manager role, the feature matrix is read-only. Without the license reader role, Gemini Enterprise seats stay hidden ([14.5](#145-when-gemini-enterprise-lives-in-another-project)).
 
 ```bash
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.2.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.3.0 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1386,16 +1152,14 @@ terraform apply
 | `admin_emails` | `[]` | Administrators |
 | `ai_default_model`, `ai_location` | `gemini-3.8-flash`, `global` | AI engine |
 | `enable_governance_actions` | `false` | Write roles for control features |
-| `organization_id` | `""` | Organization ID for the inherited binding check and the organization roles |
-| `enforcement_backend`, `deny_attachment`, `enforcement_job_region`, `enforcement_schedule` | `iam_allow_swap`, `projects`, `""` (`region`), `*/5 * * * *` | Enforcement method and the `iam_deny` enforcement job ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job)) |
-| `grant_org_roles` | `false` | Grants the `iam_deny` organization roles (`false`: an organization administrator runs the commands of the output `organization_role_commands`) |
-| `realtime_enforcement` | `false` | Real-time enforcement (Pub/Sub push). Created only with `enable_iap = false` (behind an external load balancer with IAP) and `enable_governance_actions = true` or `iam_deny`. Linked projects get no log sink. |
-| `public_base_url` | `""` (the run.app URL) | Public URL of the dashboard, for example the load balancer's. When set, or when real-time enforcement is on, it becomes `PUBLIC_BASE_URL`, the audience of the Pub/Sub push token. |
+| `caps_api_base_url` | - | URL of the Caps API installed first (`CAPS_API_BASE_URL`) |
+| `caps_api_key_secret` | - | Name of the Secret Manager secret that holds the Caps API key. The runtime service account reads only this secret, mounted as `CAPS_API_KEY`. |
+| `public_base_url` | `""` (the run.app URL) | Public URL of the dashboard, for example the load balancer's. When set, it becomes `PUBLIC_BASE_URL`. |
 | `enable_optional_apis` | `true` | Also enables the Cloud Trace, Model Armor, Network Services, Network Security and Cloud Billing Budget APIs. `false` when an organization policy blocks one of them |
 | `settings_bucket_name`, `settings_bucket_location` | `""` (`PROJECT_ID-control-plane-settings`), `""` (`region`) | Settings bucket. The default name differs from `scripts/deploy.sh` (`PROJECT_ID-SERVICE_NAME-settings`). |
 | `cpu`, `memory`, `min_instances`, `max_instances`, `ingress` | `1`, `1Gi`, `0`, `3`, `INGRESS_TRAFFIC_ALL` | Runtime resources |
 
-Outputs: `service_url`, `service_account_email`, `settings_bucket`, `iap_audience`, `enforcement_job`, `enforcer_service_account_email`, `usage_events_subscription`, `organization_role_commands`. A project without an organization cannot create the OAuth client in code. For such a project, turn on IAP once in the Security tab of the Cloud Run console first, then apply.
+Outputs: `service_url`, `service_account_email`, `settings_bucket`, `iap_audience`. Remove the deleted variables (`enforcement_backend`, `deny_attachment`, `enforcement_job_region`, `enforcement_schedule`, `grant_org_roles`, `realtime_enforcement`) and outputs (`enforcement_job`, `enforcer_service_account_email`, `usage_events_subscription`, `organization_role_commands`) from `terraform.tfvars` and from anything that references them. A project without an organization cannot create the OAuth client in code. For such a project, turn on IAP once in the Security tab of the Cloud Run console first, then apply.
 
 ---
 
@@ -1412,7 +1176,7 @@ gcloud auth application-default login            # read real data with your own 
 python3 src/backend_server.py
 ```
 
-Open `http://127.0.0.1:8088`. In local mode (`auth_mode: auto`, outside Cloud Run), only connections from this computer (a loopback address) are accepted, as the administrator. Locally, too, the UI shows only real data from the connected project. Settings are saved in `data/settings.json` (excluded from Git).
+Open `http://127.0.0.1:8088`. In local mode (`auth_mode: auto`, outside Cloud Run), only connections from this computer (a loopback address) are accepted, as the administrator. Locally, too, the UI shows only real data from the connected project. Settings are saved in `data/settings.json` (excluded from Git). For the caps pages, set `CAPS_API_BASE_URL` and `CAPS_API_KEY` in the environment. With `AUTH_MODE=local` the in-process maintenance monitor does not start (this protects a live settings bucket); set `MAINTENANCE_MONITOR=1` to start it.
 
 Running as a container (to check that the image starts):
 
@@ -1431,15 +1195,16 @@ Check it with `curl http://127.0.0.1:8080/healthz`, which returns `{"status": "o
 ## 12. Security model
 
 - **Authentication**: Uses one of Google sign-in (bridge or OAuth client), IAP signed header (JWT) verification, or a loopback administrator for local development (refused on Cloud Run; there is no anonymous mode). Sessions are tokens signed with HMAC-SHA256 using purpose-derived keys, stored in a `__Host-` cookie (HttpOnly, Secure, SameSite=Lax). Sessions of accounts removed from the approved list become invalid immediately.
-- **Authorization**: There are two roles, admin and viewer (guests of demos: [5.3](#53-guest-access-demo-only)). All write APIs are for administrators only; the only exceptions are the scheduler and Pub/Sub routes, which authenticate with OIDC tokens ([16.2](#162-api-contract)).
-- **CSRF**: A double-submit cookie (`__Host-cp_csrf`, HttpOnly, SameSite=Strict) and the `X-CSRF-Token` header are verified with a constant-time comparison. Write requests with `Sec-Fetch-Site: cross-site` are rejected. Only the scheduler and Pub/Sub routes (enforcement, maintenance, pricing sync, routing guard, usage events) authenticate with a Google OIDC token (issuer, audience URL, verified e-mail, allowed service account) instead of CSRF, and the usage event route cannot be called with a session.
+- **Authorization**: There are two roles, admin and viewer (guests of demos: [5.3](#53-guest-access-demo-only)). All write APIs are for administrators only; the only exceptions are the scheduler routes, which authenticate with OIDC tokens ([16.2](#162-api-contract)).
+- **CSRF**: A double-submit cookie (`__Host-cp_csrf`, HttpOnly, SameSite=Strict) and the `X-CSRF-Token` header are verified with a constant-time comparison. Write requests with `Sec-Fetch-Site: cross-site` are rejected. Only the scheduler routes (maintenance, pricing sync, routing guard) authenticate with a Google OIDC token (issuer, audience URL, verified e-mail, allowed service account) instead of CSRF.
 - **Browser protection**: Nonce-based Content-Security-Policy (no inline scripts or styles), `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, and HSTS over HTTPS.
-- **Personal data minimization**: For viewers, emails are masked on the server, and Model Armor raw text and uploaded file names are not provided. The last octet of caller IPs is hidden. Tokens, cookies, CSRF values and raw prompt text are not written to logs, and upstream error messages are logged only with quoted literals and email addresses removed. Viewers see settings read-only, without deployment identifiers. In the enforcement status, viewers and guests see only whether Google spend caps are on, configured and any error; per-project caps, budget names (which contain the billing account ID) and the plan are for administrators only. Viewers do not get the access actions of user details (`iam.actions`).
+- **Personal data minimization**: For viewers, emails are masked on the server, and Model Armor raw text and uploaded file names are not provided. The last octet of caller IPs is hidden. Tokens, cookies, CSRF values and raw prompt text are not written to logs, and upstream error messages are logged only with quoted literals and email addresses removed. Viewers see settings read-only, without deployment identifiers. In the enforcement status, viewers and guests see only whether project hard caps are on; per-project caps and the plan are for administrators only. Viewers do not get the access actions of user details (`iam.actions`).
 - **Query safety**: All BigQuery values are passed as parameters, and table and column identifiers are used only after regex validation. `maximum_bytes_billed` is applied to every query.
-- **Rate limits**: Per user, 240 general requests per minute, 20 AI requests per minute, 10 governance writes per minute and 6 forced data source re-checks per minute; 120 sign-in attempts per minute per IP address, 30 AI requests per minute for all guests together and 6,000 Pub/Sub usage events per minute.
+- **Rate limits**: Per user, 240 general requests per minute, 20 AI requests per minute, 10 governance writes per minute and 6 forced data source re-checks per minute; 120 sign-in attempts per minute per IP address and 30 AI requests per minute for all guests together. Every user shares one Caps API key, so Caps API reads are cached and writes are never retried automatically.
 - **Agent details**: the project, region and engine ID are validated and matched against the engines the workspace lists, so the dashboard's service account cannot be used to read projects or engines outside that list. Traces return allow-listed attributes only (no prompts, responses, tool arguments or results), and trace IDs of other workloads are answered with "not found". The playground is for administrators only, and every call is audited.
-- **IAM change protection**: Safety gates (G1 to G7), change budget, atomic etag-based updates, no changes to users that cannot be controlled, audit log. Only the enforcement job's service account writes deny policies, and invariants (policy ID prefix `ai-control-plane-`, allow-listed permissions, people only) are checked before applying ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job)).
-- **Secrets**: No service account keys are used. The session signing key, the initial admin password and the OAuth client secret are in Secret Manager, and customer values are kept in `deploy.env`, `config.local.yaml` (both excluded from Git) or environment variables. The container runs as a non-root user (UID 10001).
+- **No IAM Deny rights**: the runtime service account has no IAM Deny role and no `roles/iam.roleAdmin`. Blocks (IAM deny policy) and safety gates live in one place, the Caps API, and only the Caps API enforcer job can write deny policies ([Section 8](#8-antigravity-per-user-caps-and-suspension)). `roles/resourcemanager.projectIamAdmin` stays for this release only, to clean up after earlier releases ([6.6](#66-runtime-service-account-permissions)).
+- **Caps API key**: a scoped key (`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`; never `admin`) is kept in the Secret Manager secret `SERVICE_NAME-caps-api-key`, readable only by the runtime service account. The key is never in a settings file, the settings bucket or the UI settings; it is read only from the `CAPS_API_KEY` environment variable and is not printed when the deployment issues it. The `Authorization` header is never logged, and the Caps API client uses only https with TLS 1.2 or later and does not follow redirects. The browser never calls the Caps API.
+- **Secrets**: No service account keys are used. The session signing key, the initial admin password, the OAuth client secret and the Caps API key are in Secret Manager, and customer values are kept in `deploy.env`, `config.local.yaml` (both excluded from Git) or environment variables. The container runs as a non-root user (UID 10001).
 
 ---
 
@@ -1449,13 +1214,12 @@ Most of the costs that this dashboard creates are small. Actual amounts depend o
 
 | Item | Where the cost comes from | How to reduce it |
 |---|---|---|
-| Cloud Run | While requests are handled. The enforcement schedule (every 5 minutes by default), maintenance (every 15 minutes by default) and real-time usage events also run an instance briefly. | With `MIN_INSTANCES=0` (default), instances stop when there are no requests. Longer `ENFORCEMENT_SCHEDULE` and `MAINTENANCE_SCHEDULE` intervals mean fewer calls. |
-| Cloud Run job (`iam_deny`) | Every enforcement job run (every 5 minutes by default) | Adjust `ENFORCEMENT_SCHEDULE` |
+| Cloud Run | While requests are handled. Maintenance (every 15 minutes by default) also runs an instance briefly. | With `MIN_INSTANCES=0` (default), instances stop when there are no requests. A longer `MAINTENANCE_SCHEDULE` interval means fewer calls. |
 | BigQuery | Bytes scanned by page queries, ingestion and storage of telemetry routes | Per-query cap `bigquery.max_bytes_billed` (default 20 GB), 120-second result cache, partition expiration on audit log tables, per-route sampling, retention and daily GiB caps |
 | Cloud Logging | Data Access audit log ingestion volume | Turn on only the services you need (`ENABLE_DATA_ACCESS_LOGS`) |
-| Pub/Sub | Real-time enforcement: one message per Antigravity request | `REALTIME_ENFORCEMENT=false` skips it |
 | Cloud Build, Artifact Registry | Build time during deployment, image storage | Clean up old images |
-| Cloud Scheduler, Secret Manager, Cloud Storage | Jobs (cap enforcement, maintenance), secrets, settings files | Very small |
+| Cloud Scheduler, Secret Manager, Cloud Storage | Maintenance job, secrets, settings files | Very small |
+| Caps API | Usage aggregation, enforcer job, scheduler, Pub/Sub usage events (costs of the Caps API deployment) | See the Caps API documentation |
 | Gemini on Gemini Platform | AI Analyst questions, spike cause analysis, telemetry source analysis, agent playground (runs the deployed agent) | No cost when not used; the modules or `telemetry.ai.enabled` can be turned off |
 
 Example of limiting the retention period of audit log tables (120 days):
@@ -1472,7 +1236,7 @@ bq update --time_partitioning_expiration 10368000 PROJECT_ID:ge_analytics.modela
 
 ### 14.1 Data source health
 
-The **Data sources** icon in the top bar shows the connection status and latency of the BigQuery audit logs, billing export, Discovery Engine, Agent Engine, Cloud Monitoring, Cloud Logging, IAM policy, AI engine and settings store. The notice at the top of each page tells you which values are empty because of which source.
+The **Data sources** icon in the top bar shows the connection status and latency of the BigQuery audit logs, billing export, Discovery Engine, Agent Engine, Cloud Monitoring, Cloud Logging, IAM policy, AI engine, settings store and Caps API (connected, version, time zone mismatch). The notice at the top of each page tells you which values are empty because of which source.
 
 ### 14.2 Common issues
 
@@ -1498,33 +1262,74 @@ The **Data sources** icon in the top bar shows the connection status and latency
 | Apply results show **Failed** (permission) | The runtime service account lacks `discoveryengine.engines.update` in that project. Run `scripts/deploy.sh` again with `ENABLE_GOVERNANCE_ACTIONS=true` to grant `CustomAiControlPlaneGeFeatureManager`, or grant Discovery Engine Editor |
 | License seats are empty or too low | `roles/discoveryengine.viewer` and the license reader custom role `CustomAiControlPlaneLicenseReader` (in the primary and every linked project), and whether every location your subscriptions are distributed to is in `DISCOVERY_ENGINE_LOCATIONS` (leave it empty in `deploy.env` and run `scripts/deploy.sh` again to detect them) |
 | Access denied on `discoveryengine.*` (licenseConfigs, userLicenses, engines) or on the `user_activity` table | The runtime service account has no access to the project where Gemini Enterprise runs, usually because the dashboard was installed into another project. Install into the Gemini Enterprise project or link it with `--link-projects`; for a dashboard that is already installed, run the grant commands in [14.5](#145-when-gemini-enterprise-lives-in-another-project). |
-| 0 Antigravity users | Whether the `inference_response` log exists in the project (Antigravity for organizations). Agents in a personal setup do not write this log. |
-| All Antigravity states are `UNKNOWN` | The `resourcemanager.projects.getIamPolicy` permission (`roles/iam.securityReviewer`) |
-| Suspend/restore buttons are refused | Whether you redeployed with `ENABLE_GOVERNANCE_ACTIONS=true`, whether the marker roles exist, and the gate results |
-| The cost cap is not applied | Whether Token prices in the Cap policy card show "no prices found", or a model shows "No price". Check that `cloudbilling.googleapis.com` is enabled and that the billing export is connected. |
-| Suspended users are not restored after the settlement period ends | With the enforcement schedule (`ENFORCEMENT_SCHEDULE`) off or in IAP mode, select **Run enforcement now** after the period ends. When no scheduled run has happened for two hours, the page shows **Automatic enforcement has stopped**. |
-| People over a cap are suspended only at scheduled runs, not right away | Check that the enforcement mode is **Automatic** (manual review and `notify_only` have no real-time enforcement), that the Pub/Sub subscription `SERVICE_NAME-agy-usage-push` and the log sink `SERVICE_NAME-agy-usage` exist, and that the access mode is not IAP. The Antigravity Controls page shows the last usage event and how often real-time enforcement started. If the schedule or the real-time setup fails, or the deployment falls back to IAP, the deployment removes `USAGE_EVENTS_SUBSCRIPTION` and `SCHEDULER_INVOKERS` from the service and prints what it removed, so the dashboard shows them as not configured. |
-| Deny-policy enforcement stops at `G1_POLICY_READABLE` (permission denied) | Check the organization roles (Deny Admin for the enforcement job's service account, Deny Reviewer for the runtime service account). An organization administrator runs the `gcloud organizations add-iam-policy-binding` commands printed at the end of the deployment ([8.9](#89-deny-policy-enforcement-and-the-enforcement-job)). |
-| Deny-policy enforcement stops at `G1_POLICY_READABLE` (429, `RESOURCE_EXHAUSTED`) | The default IAM policy API quota (10 policy reads per minute per quota project of the caller) was exceeded. With many attachment points use `DENY_ATTACHMENT=scope` (folder or organization), or request a higher `iam.googleapis.com` Policy Read Requests quota in Service Usage (the limits table of [8.9](#89-deny-policy-enforcement-and-the-enforcement-job)). |
-| Some suspensions fail with `The principal ... was not found` | A deleted account or a mistyped address. The dashboard leaves that account out, applies the rest and shows the failure with its reason. For a mistyped always-block rule, delete it and create it again with the right address. |
-| The enforcement job ends with exit code 2 | A configuration error (`reason`: workspace not configured, Antigravity module off, no settings bucket, the `iam_allow_swap` backend and others). Make the enforcement method in the UI match `ENFORCEMENT_BACKEND` and deploy again. |
-| Cloud Billing Budget API error on the Google spend caps card | Enable `billingbudgets.googleapis.com` in the dashboard project (the quota project): `gcloud services enable billingbudgets.googleapis.com --project PROJECT_ID`. On a permission error, check that the runtime service account has budget permissions on the billing account including `billing.budgets.configureSpendCap` ([8.10](#810-unit-and-project-budgets-administrator-decisions-notify-only)). |
-| "Exception rules are not stored durably" warning | There is no `SETTINGS_BUCKET`. Deploying with `deploy.sh` creates it automatically. |
+| 0 Antigravity users | Whether the `inference_response` log exists in the project (Antigravity for organizations), and whether the Caps API collects that project's usage (see the Caps API documentation). Agents in a personal setup do not write this log. |
+| Caps pages answer `503 caps_api_not_configured` | `CAPS_API_BASE_URL` and the key secret (`CAPS_API_KEY`) are missing. Install the Caps API and deploy again with `--caps-api-url` (and `--caps-api-project` if needed) ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
+| All Antigravity states are `UNKNOWN` (`CAPS_API_UNAVAILABLE`) | Check the Caps API item on the health page (connected, version). A revoked key or missing scope gives 401 or 403; deploying again with `ROTATE_CAPS_API_KEY=1` issues a new key. |
+| The health page reports a Caps API time zone mismatch | The Caps API counts days in its own workspace time zone. Align the two time zones, or allow for different day boundaries. |
+| Suspensions or restores happen at unexpected times | The Caps API enforces, computes settlement periods and restores. Check the Caps API enforcer job and scheduler and its audit log (see the Caps API documentation). |
+| The deployment prints a notice about earlier enforcement resources | The enforcement scheduler and job, or the `SERVICE_NAME-agy-usage` topic, subscription and sinks of an earlier release still exist. Delete them with `scripts/acp_freeze_enforcement.sh --delete`, in the order of [14.3](#143-upgrading). |
+| Calls from an old scheduler job or subscription get `410 Gone` | A scheduler job or push subscription left by an earlier deployment. Delete it with `scripts/acp_freeze_enforcement.sh --delete`. |
+| A project hard cap cannot be applied | Check that **Manage hard caps** (`governance.antigravity.spend_caps`) is on, and the Caps API project cap error message. The Caps API applies hard caps (see the Caps API documentation). |
+| "Settings are not stored durably" warning | There is no `SETTINGS_BUCKET`. Deploying with `deploy.sh` creates it automatically. |
 
 ### 14.3 Upgrading
 
-Run the one-liner again (`bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project PROJECT_ID`), or update the repository and run `scripts/deploy.sh --project PROJECT_ID`. Both reuse the saved `deploy.<PROJECT_ID>.env` (linked projects, region, administrators, enforcement options and so on), so add only the flags you want to change. Flags given to `install.sh` are saved in that file for later runs; flags given to `scripts/deploy.sh` apply to that run only. To clear the saved linked projects or viewers, add `--link-projects none` or `--viewers none` (any case); an empty value is refused. UI settings, exception rules, suspension records and widget layouts are in the settings bucket and are kept.
+Run the one-liner again (`bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project PROJECT_ID`), or update the repository and run `scripts/deploy.sh --project PROJECT_ID`. Both reuse the saved `deploy.<PROJECT_ID>.env` (linked projects, region, administrators and so on), so add only the flags you want to change. Flags given to `install.sh` are saved in that file for later runs; flags given to `scripts/deploy.sh` apply to that run only. To clear the saved linked projects or viewers, add `--link-projects none` or `--viewers none` (any case); an empty value is refused. UI settings, budgets and widget layouts are in the settings bucket and are kept.
 
-A project you unlink (`none` or a shorter list) keeps the runtime service account's read roles and two log sinks: `SERVICE_NAME-ai-logs` keeps writing to that project's `ge_analytics` dataset, and `SERVICE_NAME-agy-usage` keeps sending to the primary project's topic. `teardown.sh` only cleans the projects it is told about and removes the whole deployment, so unless that project has its own dashboard, clean it up by hand (default service name):
+**From 2.2.x or earlier to 2.3.0 (move to the Caps API)**
+
+From 2.3.0 on, only the Caps API enforces. Existing deployments are not changed automatically, so follow this order. In another order, people can be suspended twice, or people who were suspended can get access back. Both scripts default to a dry run (they print the commands) and change things only with `--apply`.
+
+1. **Install the Caps API**, and set its policy to the same scope as the existing AI Control Plane (Antigravity) ([Install](#install)).
+2. **Freeze AI Control Plane enforcement.** This sets the enforcement mode to manual, pauses the enforcement scheduler jobs and turns the real-time push subscription into a pull subscription (reversible).
+
+   ```bash
+   scripts/acp_freeze_enforcement.sh --project HUB_PROJECT_ID --region REGION \
+     --settings gs://SETTINGS_BUCKET/control-plane/settings.json --apply
+   ```
+
+3. **Migrate to the Caps API.** Exception rules become Caps user rules, running suspensions (approved and held ones too) become Caps blocks (`until` = the end of the suspension), and project budgets become Caps project caps (`apply: false`). Suspensions must become Caps blocks; otherwise the first Caps API run restores those people. Add `--apply-policy` to move the policy too (without it an existing Caps policy is never overwritten). The key is read only from the `CAPS_API_KEY` environment variable.
+
+   ```bash
+   CAPS_API_BASE_URL=https://CAPS_API_URL CAPS_API_KEY=... \
+     python3 scripts/migrate_acp_to_caps.py --settings gs://SETTINGS_BUCKET/control-plane/settings.json   # plan only
+   CAPS_API_BASE_URL=https://CAPS_API_URL CAPS_API_KEY=... \
+     python3 scripts/migrate_acp_to_caps.py --settings gs://SETTINGS_BUCKET/control-plane/settings.json --apply
+   ```
+
+4. **Deploy this release**: `scripts/deploy.sh --project HUB_PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID`. The deployment does not delete the earlier enforcement resources; it prints a notice when it finds them.
+5. **Delete the earlier enforcement resources.** This deletes the scheduler jobs, the push subscription, the `SERVICE_NAME-agy-usage` log sinks in the primary and linked projects, and the deny policy `ai-control-plane-caps` at every attachment point recorded in the settings. It cannot be undone (people listed in that policy get access back unless the Caps API blocks them).
+
+   ```bash
+   scripts/acp_freeze_enforcement.sh --project HUB_PROJECT_ID --region REGION \
+     --settings gs://SETTINGS_BUCKET/control-plane/settings.json --sink-projects LINKED_A,LINKED_B --apply --delete
+   ```
+
+6. **Remove the remaining resources and IAM bindings** (the deployment no longer creates or uses them; default service name):
+   - the Cloud Run job `ai-control-plane-enforcer` and its job IAM (`roles/run.jobsExecutor` and `roles/run.viewer` for the runtime service account, `roles/run.jobsExecutor` for the scheduler service account), and the Cloud Scheduler job `ai-control-plane-enforcer` and the older `ai-control-plane-enforce`
+   - the service account `ai-control-plane-enforcer@` (with its read roles in the primary and linked projects, billing dataset access and settings bucket access) and `ai-control-plane-scheduler@` when it was used only for enforcement
+   - the Pub/Sub topic `ai-control-plane-agy-usage`, the subscription `ai-control-plane-agy-usage-push`, `roles/pubsub.publisher` of the sink writers, and `roles/iam.serviceAccountTokenCreator` of the Pub/Sub service agent on the runtime service account
+   - organization roles: `roles/iam.denyAdmin` of the enforcer service account and `roles/iam.denyReviewer` of the runtime service account
+   - `roles/iam.roleAdmin` of the runtime service account. Keep `roles/resourcemanager.projectIamAdmin` until the next release, so this release's maintenance can clean up the remaining marker roles.
+   - the marker roles `CustomAntigravityCapBlocked` and `CustomAntigravityAdminBlocked` (when no binding uses them)
+
+   ```bash
+   HUB=HUB_PROJECT_ID; ORG=ORGANIZATION_ID; REGION=REGION
+   gcloud run jobs delete ai-control-plane-enforcer --region "$REGION" --project "$HUB" --quiet
+   gcloud organizations remove-iam-policy-binding "$ORG" \
+     --member "serviceAccount:ai-control-plane-enforcer@${HUB}.iam.gserviceaccount.com" --role roles/iam.denyAdmin
+   gcloud organizations remove-iam-policy-binding "$ORG" \
+     --member "serviceAccount:ai-control-plane-sa@${HUB}.iam.gserviceaccount.com" --role roles/iam.denyReviewer
+   gcloud projects remove-iam-policy-binding "$HUB" \
+     --member "serviceAccount:ai-control-plane-sa@${HUB}.iam.gserviceaccount.com" --role roles/iam.roleAdmin --condition=None
+   gcloud iam service-accounts delete "ai-control-plane-enforcer@${HUB}.iam.gserviceaccount.com" --project "$HUB" --quiet
+   ```
+
+A project you unlink (`none` or a shorter list) keeps the runtime service account's read roles and the log sink `SERVICE_NAME-ai-logs`, which keeps writing to that project's `ge_analytics` dataset. If an `SERVICE_NAME-agy-usage` sink of an earlier release is left, delete it with step 5 above. `teardown.sh` only cleans the projects it is told about and removes the whole deployment, so unless that project has its own dashboard, clean it up by hand (default service name):
 
 ```bash
 DROPPED=DROPPED_PROJECT_ID; HUB=HUB_PROJECT_ID
 SA="serviceAccount:ai-control-plane-sa@${HUB}.iam.gserviceaccount.com"
-# The real-time sink's writer identity was allowed to publish to the primary project's topic: revoke that first.
-WRITER="$(gcloud logging sinks describe ai-control-plane-agy-usage --project "$DROPPED" --format='value(writerIdentity)')"
-gcloud pubsub topics remove-iam-policy-binding ai-control-plane-agy-usage --project "$HUB" \
-  --member "$WRITER" --role roles/pubsub.publisher
-gcloud logging sinks delete ai-control-plane-agy-usage --project "$DROPPED" --quiet
 gcloud logging sinks delete ai-control-plane-ai-logs --project "$DROPPED" --quiet   # the dataset and its logs stay
 for role in roles/bigquery.dataViewer roles/logging.viewer roles/logging.privateLogViewer roles/monitoring.viewer \
     roles/aiplatform.viewer roles/discoveryengine.viewer roles/iam.securityReviewer roles/modelarmor.viewer \
@@ -1535,7 +1340,7 @@ for role in roles/bigquery.dataViewer roles/logging.viewer roles/logging.private
 done
 ```
 
-With `iam_deny`, revoke `roles/bigquery.dataViewer`, `roles/logging.viewer`, `roles/logging.privateLogViewer`, `roles/discoveryengine.viewer` and the license reader role of the enforcement job's service account (`ai-control-plane-enforcer@HUB_PROJECT_ID.iam.gserviceaccount.com`) the same way. If you created telemetry routes for that project in the dashboard, also delete its sinks described as `AI Control Plane telemetry route` in Logging > Log Router.
+If you created telemetry routes for that project in the dashboard, also delete its sinks described as `AI Control Plane telemetry route` in Logging > Log Router.
 
 ### 14.4 Customer project preflight (organization policies, VPC Service Controls)
 
@@ -1570,13 +1375,13 @@ Use `--skip-preflight-blockers` only when you are sure a finding is wrong.
 
 If the dashboard was installed into a new project while Gemini Enterprise runs in an existing one, the runtime service account has no access to that project: the Gemini Enterprise pages stay empty and show access-denied notices for `discoveryengine.*` and `user_activity`. The final deployment summary then warns `No Gemini Enterprise app or seats found`.
 
-- **Recommended: install into the Gemini Enterprise project itself.** Antigravity governance (suspending and restoring over-cap users, individual allow and block), the marker roles and all IAM actions act on the primary project's IAM policy, and the Antigravity users' access role (`roles/discoveryengine.agentspaceUser`) lives in the Gemini Enterprise project.
+- **Recommended: install into the Gemini Enterprise project itself.** Gemini Enterprise feature management and license seats work on the primary project. Antigravity caps and blocks are applied by the Caps API to the projects it manages (see the Caps API documentation).
 
   ```bash
   scripts/deploy.sh --project GE_PROJECT_ID
   ```
 
-- **Alternative: link it read-only.** Keep the current project as the primary project and link the Gemini Enterprise project with `--link-projects` to see its usage, license seats and logs. Controls still act on the primary project only. The deploying account needs Owner on the Gemini Enterprise project.
+- **Alternative: link it read-only.** Keep the current project as the primary project and link the Gemini Enterprise project with `--link-projects` to see its usage, license seats and logs. Gemini Enterprise feature management still acts on the primary project only. The deploying account needs Owner on the Gemini Enterprise project.
 
   ```bash
   scripts/deploy.sh --project HUB_PROJECT_ID --link-projects GE_PROJECT_ID
@@ -1616,24 +1421,16 @@ Then add the Gemini Enterprise project under **Settings > Workspace and data sou
 ## 15. Removal
 
 ```bash
-scripts/teardown.sh --project PROJECT_ID                 # deletes scheduler jobs, real-time enforcement Pub/Sub, the enforcement job, services, telemetry route sinks, IAM bindings, service accounts and secrets
-scripts/teardown.sh --project PROJECT_ID --delete-data   # also deletes the settings bucket (UI settings, exception rules, suspension records, widget layouts), the audit log sink and the telemetry dataset the dashboard created
+scripts/teardown.sh --project PROJECT_ID                 # deletes scheduler jobs, services, telemetry route sinks, IAM bindings, service accounts and secrets (and enforcement resources of earlier releases, if any)
+scripts/teardown.sh --project PROJECT_ID --delete-data   # also deletes the settings bucket (UI settings, budgets, widget layouts), the audit log sink and the telemetry dataset the dashboard created
 scripts/teardown.sh --project PROJECT_ID --delete-roles  # also deletes the custom roles no binding uses any more
 scripts/teardown.sh --project PROJECT_ID --dry-run       # only prints what would be deleted
 ```
 
-`teardown.sh` reads `deploy.<PROJECT_ID>.env` (else a `deploy.env` for the same project, or `--config`), the linked projects (`SCAN_PROJECTS` or `--link-projects`; `none` cleans no linked project) and the settings saved in the settings bucket (projects added in the dashboard, workspace scope, deny policy ID, marker roles), and removes in this order. It asks for the project ID once more before it starts (`--yes` skips the question). `--region` and `--enforcement-job-region` override the regions of the services and the enforcement job.
-
-1. **Enforcement stops first**, so nobody can be suspended again: Cloud Scheduler jobs (`SERVICE_NAME-enforcer`, `SERVICE_NAME-enforce`, `SERVICE_NAME-maintenance`, the older `SERVICE_NAME-pricing-sync`), real-time enforcement (the Pub/Sub subscription, the log sink `SERVICE_NAME-agy-usage` in the primary and linked projects, the topic), the enforcement job (Cloud Run job `SERVICE_NAME-enforcer`) and the Cloud Run services (dashboard, sign-in bridge).
-2. **Users suspended by caps are restored**: the access role is given back first, then the marker role is removed. Administrator blocks are kept and listed; add `--restore-blocked-users` to restore them too.
-3. **Deny policies** (when deployed with `iam_deny` or when the enforcement job's service account exists): the managed deny policy (`ai-control-plane-caps`) is deleted on the primary and linked projects, the projects added in the dashboard and the folders or organization of the workspace scope (administrator blocks end too). Policies it cannot delete, or that are attached elsewhere, are deleted with the printed command.
-4. **Telemetry route sinks** (sinks described as `AI Control Plane telemetry route`, in the primary and linked projects).
-5. **IAM bindings** in the primary, linked and billing projects, the sharing entries on the billing and audit datasets, and the **organization roles** of deny-policy enforcement (Deny Admin, Deny Reviewer; without permission the removal commands are printed).
-6. **Service accounts** (runtime, builder, scheduler, sign-in bridge, enforcement job) and **secrets** (session signing key, OAuth client secret, connected OAuth client secret, admin password).
-7. With `--delete-roles`, the **custom roles** no binding uses any more (marker roles, `CustomAiControlPlaneGatewayManager`, and `CustomAiControlPlaneLicenseReader` and `CustomAiControlPlaneGeFeatureManager` in the primary and linked projects). The marker roles stay while another dashboard in the same project still uses the license reader role.
-8. With `--delete-data`, the settings bucket, the audit log sink (`SERVICE_NAME-ai-logs`) and the telemetry dataset the dashboard created (only when it has the `managed-by=ai-control-plane` label).
-
-The BigQuery audit log dataset, the Artifact Registry repository, the Data Access audit log settings and Agent Gateway resources created from the dashboard are not deleted; the script prints the delete commands or where to find them. The observability setting of Gemini Enterprise apps is kept too; turn it off in the console under the app > Configurations > Observability if needed. Roles that the preflight (step 0) granted to the deploying account are not revoked either; remove them in IAM if needed. Without `--delete-roles` the custom roles are kept and the delete commands are printed, because a deleted role ID cannot be created again for up to 37 days, so a reinstall in that time could not create its marker roles.
+- `teardown.sh` reads `deploy.<PROJECT_ID>.env` (else a `deploy.env` for the same project, or `--config`), the linked projects (`SCAN_PROJECTS` or `--link-projects`; `none` cleans no linked project) and the settings saved in the settings bucket, and removes the resources the dashboard created. It asks for the project ID once more before it starts (`--yes` skips the question). Check the order and targets first with `--dry-run`.
+- Enforcement resources left by an earlier release (enforcement scheduler and job, `SERVICE_NAME-agy-usage` Pub/Sub and sinks, the deny policy `ai-control-plane-caps`, the enforcer service account, organization Deny roles, marker roles) are cleaned up too when they exist. During an upgrade, use `scripts/acp_freeze_enforcement.sh --delete` from [14.3](#143-upgrading) first.
+- **The Caps API is not removed.** Caps, blocks and exception rules stay in the Caps API, and Caps API enforcement continues. Revoke the Caps API key AI Control Plane used in the Caps API (key management in the Caps API documentation); to remove the Caps API too, follow its removal guide.
+- The BigQuery audit log dataset, the Artifact Registry repository, the Data Access audit log settings and Agent Gateway resources created from the dashboard are not deleted; the script prints the delete commands or where to find them. The observability setting of Gemini Enterprise apps is kept too; turn it off in the console under the app > Configurations > Observability if needed. Roles that the preflight (step 0) granted to the deploying account are not revoked either; remove them in IAM if needed. Without `--delete-roles` the custom roles are kept and the delete commands are printed; a deleted role ID cannot be created again for up to 37 days.
 
 ---
 
@@ -1642,13 +1439,13 @@ The BigQuery audit log dataset, the Artifact Registry repository, the Data Acces
 ### 16.1 Tests
 
 ```bash
-./scripts/test.sh                                          # all offline suites (unit tests, bash -n, prepublish scan, AI Analyst validate, Antigravity caps drill)
+./scripts/test.sh                                          # all offline suites (unit tests, bash -n, prepublish scan, AI Analyst validate)
 ./scripts/test.sh --live --project PROJECT_ID --mutate     # live Cloud Run end-to-end verification (including connector & route mutations)
 python3 -m unittest discover -s tests/unit -v              # unit tests only
-python3 scripts/caps_drill.py --lang en                    # Antigravity credit caps drill, one month (8.8)
+PYTHONPATH=tests/freshclock:src:. python3 -m unittest discover -s tests/unit   # again with a fresh monotonic clock (as in CI)
 ```
 
-The unit tests verify code behavior and do not connect to Google Cloud. Test inputs use only reserved domains (`example.com` and others), and the tests are not included in the container image. GitHub Actions (`.github/workflows/tests.yml`) runs them on every push and pull request, together with `bash -n` on the scripts, the prepublish scan and the offline validation of the AI Analyst golden dataset.
+The unit tests verify code behavior and do not connect to Google Cloud. Test inputs use only reserved domains (`example.com` and others), and the tests are not included in the container image. The Caps API is replaced in tests by a fake Caps API server (with fault injection), and response shapes are checked against the Caps API `openapi.yaml` contract. The caps drill (`scripts/caps_drill.py`) was removed together with the AI Control Plane enforcement engine. GitHub Actions (`.github/workflows/tests.yml`) runs the unit tests on every push and pull request, runs them once more with a fresh monotonic clock (`time.monotonic()` near 0, as in a new Cloud Run sandbox; `tests/freshclock`), together with `bash -n` on the scripts, the prepublish scan and the offline validation of the AI Analyst golden dataset.
 
 **Prepublish scan (release gate).** Run it before every push:
 
@@ -1666,15 +1463,16 @@ It scans the files Git would publish and fails on secrets (private keys, API key
 
 - Every response has the format `{"data": ..., "meta": {"generatedAt", "cached", "range", "sources", "warnings"}}`. Errors are `{"error": {"code", "message"}}` and do not contain stack traces or raw SQL error text.
 - Fields whose data could not be read are `null`, and the cause goes into `meta.warnings`. 0 and "unknown" are kept distinct.
-- Role column: **Public** without sign-in, **Signed in** any approved account (guests too for GET when guest access is on), **Admin** administrators only, **OIDC** a Google OIDC token of an allowed service account (`SCHEDULER_INVOKERS` on the enforcement route; the runtime service account too on the other OIDC routes). Routes of a disabled module return `module_disabled`.
+- Routes that need the Caps API answer `503` with `{"error": {"code": "caps_api_not_configured", "message": remediation}}` when the Caps API is not configured ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). The combined Overview, Users and Models routes answer `200` with `caps_api_not_configured` in `meta.warnings`. Writes that cannot reach the Caps API answer `503`.
+- Role column: **Public** without sign-in, **Signed in** any approved account (guests too for GET when guest access is on), **Admin** administrators only, **OIDC** a Google OIDC token of an allowed service account (`SCHEDULER_INVOKERS` and the runtime service account). Routes of a disabled module return `module_disabled`.
 - Every route registered in `src/controlplane/app.py`:
 
 | Path | Role | Description |
 |---|---|---|
 | `GET /api/v1/auth/state`, `POST /api/v1/auth/login` | Public | Sign-in state (also the deployment's readiness check), ID/password sign-in |
 | `POST /api/v1/auth/logout` | Signed in | Sign out |
-| `GET /api/v1/bootstrap`, `GET /api/v1/session` | Signed in | UI startup data (project list and currencies included), session and CSRF token |
-| `GET /api/v1/health` | Signed in | Data source health |
+| `GET /api/v1/bootstrap`, `GET /api/v1/session` | Signed in | UI startup data (project list, currencies and the last `capsApi` check included), session and CSRF token |
+| `GET /api/v1/health` | Signed in | Data source health, including the Caps API check and the `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`) |
 | `GET /api/v1/settings` | Signed in | Read settings (viewers get a read-only view without deployment identifiers) |
 | `POST /api/v1/settings`, `POST /api/v1/settings/reset` | Admin | Save settings, reset a section |
 | `GET /api/v1/ai/models` | Signed in | Models available to the AI engine |
@@ -1696,19 +1494,19 @@ It scans the files Git would publish and fails on secrets (private keys, API key
 | `POST /api/v1/agent-platform/agent/playground` | Admin | Agent playground |
 | `GET /api/v1/model-armor/summary`, `/events` | Signed in | Model Armor |
 | `GET /api/v1/users`, `/users/detail` | Signed in | User list and details (an address without any activity returns 404, also with `part`; viewers get no access actions) |
-| `POST /api/v1/users/access-action` | Admin | Block and restore all AI access |
-| `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | Signed in | Antigravity cap status (prices, review queue, suspensions, exception rules), monthly usage report, enforcement status, settlement period preview |
+| `POST /api/v1/users/access-action` | Admin | Block and restore all AI access (Caps API block and unblock) |
+| `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | Signed in | Antigravity cap status (review queue, suspensions, exception rules), monthly usage report (Caps API billing ledger), enforcement card (Caps API policy, project caps), settlement period preview |
 | `GET /api/v1/governance/audit-log`, `GET /api/v1/governance/antigravity/agent-activity` | Signed in | Audit log, agent activity in your cloud |
-| `POST /api/v1/governance/antigravity/cap`, `/user-action`, `/setup`, `/review`, `/exceptions`, `/exceptions/delete` | Admin | Bulk suspension, individual allow and disallow, marker role setup, review decisions, exception rules |
-| `POST /api/v1/governance/antigravity/enforce` | Admin or OIDC | Enforcement run (Run enforcement now, enforcement schedule) |
-| `POST /api/v1/governance/antigravity/usage-event` | OIDC | Real-time usage events from Pub/Sub push (cannot be called with a session) |
+| `POST /api/v1/governance/antigravity/user-action`, `/review`, `/exceptions`, `/exceptions/delete` | Admin | Individual allow and disallow, review decisions, exception rules (all through the Caps API) |
+| `POST /api/v1/governance/antigravity/enforce` | Admin | Run enforcement now (Caps API `POST /v1/caps/enforce`, `dryRun: false`). Scheduler OIDC calls get `410 Gone` |
+| `POST /api/v1/governance/antigravity/cap`, `/setup`, `/usage-event` | - | Removed features (bulk suspension, marker role setup, Pub/Sub usage events): `410 Gone` |
 | `GET /api/v1/finops/summary`, `GET /api/v1/finops/pricing` | Signed in | Cost & FinOps, official price and exchange rate status |
 | `POST /api/v1/finops/pricing/sync` | Admin or OIDC | Official price and exchange rate sync |
 | `POST /api/v1/finops/pricing/ack` | Admin | Acknowledge price and exchange rate alerts |
 | `POST /api/v1/finops/spikes/analyze` | Signed in (guests too) | AI analysis of a cost spike |
 | `GET /api/v1/chargeback/summary`, `GET /api/v1/chargeback/report`, `GET /api/v1/org/tree`, `GET /api/v1/budgets` | Signed in | Chargeback, organization tree, budget status |
 | `POST /api/v1/chargeback/close`, `POST /api/v1/org/import`, `POST /api/v1/budgets` | Admin | Month close, organization CSV import (body up to 8 MB), saving budgets |
-| `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply`, `POST /api/v1/budgets/spend-caps/lift` | Admin | Google spend caps: read, apply, lift |
+| `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply`, `POST /api/v1/budgets/spend-caps/lift` | Admin | Project hard caps: read, apply, lift (Caps API `/v1/caps/projects`) |
 | `GET /api/v1/scope/projects` | Signed in | Projects of the workspace scope |
 | `GET /api/v1/scope/candidates` | Admin | Search of projects, folders and organizations for the scope picker |
 | `GET /api/v1/telemetry/discover`, `/connectors`, `/connectors/data`, `/routing` | Signed in | Telemetry Extensions source discovery, dashboards, data, routing status |

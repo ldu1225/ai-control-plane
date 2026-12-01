@@ -1,7 +1,8 @@
 # AI Control Plane — 원클릭 설치 (One-Click Setup)
 
 이 가이드는 **AI Control Plane**을 Google Cloud 프로젝트에 자동으로 배포합니다.
-API 활성화, 전용 서비스 계정과 IAM 역할, Cloud Storage 설정 저장소, Secret Manager 키, BigQuery 감사 로그 데이터셋 및 싱크, Data Access 감사 로그, Gemini Enterprise 사용 로그(프롬프트 로깅 포함), Antigravity 사용자별 한도 집행 일정(Cloud Scheduler)과 실시간 집행(Pub/Sub), 일일 공개 단가·환율 확인, Cloud Run 서비스까지 **한 번에 자동 구성**됩니다.
+API 활성화, 전용 서비스 계정과 IAM 역할, Cloud Storage 설정 저장소, Secret Manager 키(Caps API 키 포함), BigQuery 감사 로그 데이터셋 및 싱크, Data Access 감사 로그, Gemini Enterprise 사용 로그(프롬프트 로깅 포함), 유지관리 일정(Cloud Scheduler: 일일 공개 단가·환율 확인), Cloud Run 서비스까지 **한 번에 자동 구성**됩니다.
+Antigravity 사용자별 사용량, 한도, 차단, 집행은 **Caps API**(`gcp-ai-usage-caps-api`)가 맡습니다. 그래서 Caps API를 먼저 설치하고, 그 주소를 이 설치에 넘깁니다.
 
 ---
 
@@ -13,19 +14,26 @@ API 활성화, 전용 서비스 계정과 IAM 역할, Cloud Storage 설정 저�
 
 - 선택한 프로젝트의 **소유자(roles/owner)** 권한, 또는 편집자 + 프로젝트 IAM 관리자 권한
 - 결제 계정이 연결된 프로젝트 (설치 스크립트가 확인하고, 가능하면 자동으로 연결합니다)
-- 조직(Organization)은 없어도 됩니다. 거부 정책으로 집행하는 옵션(`--enforcement-backend iam_deny`)을 쓸 때만 조직이 필요합니다.
+- **먼저 설치한 Caps API**와 그 주소(`https://...run.app`). 아직 없다면 Caps API 저장소의 설치 명령으로 먼저 설치합니다(IAM Deny 차단에 필요한 조직 역할은 Caps API 설치가 부여하며, 조직 관리자 권한이 필요합니다):
+  ```bash
+  bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) --project {{project-id}} --grant-org-roles
+  ```
+- API 키를 이 설치가 발급하게 하려면 Caps API가 설치된 프로젝트의 부트스트랩 키 시크릿(`gcp-ai-usage-caps-api-bootstrap-key`)을 읽을 수 있어야 합니다. AI Control Plane 자체는 조직 역할이 필요 없습니다.
 
 ---
 
 ## Step 2. 원클릭 설치 실행
 
-아래 명령은 Step 1에서 고른 프로젝트에 배포합니다. 처음 실행할 때는 컨테이너 이미지를 빌드하므로 시간이 조금 걸립니다.
+아래 명령은 Step 1에서 고른 프로젝트에 배포합니다. `CAPS_API_URL`을 Caps API 주소로 바꿉니다. `--caps-api-project`는 Caps API가 설치된 프로젝트로, 설치가 그 프로젝트의 부트스트랩 키로 범위를 제한한 API 키를 발급해 Secret Manager(`ai-control-plane-caps-api-key`)에 저장합니다(화면에 출력하지 않음). 처음 실행할 때는 컨테이너 이미지를 빌드하므로 시간이 조금 걸립니다.
 
 ```bash
-./scripts/install.sh --project {{project-id}}
+./scripts/install.sh --project {{project-id}} \
+  --caps-api-url https://CAPS_API_URL --caps-api-project {{project-id}}
 ```
 
-> **팁 — 다른 방법으로 실행하기**
+배포는 먼저 Caps API가 응답하는지(`GET /v1/health`)와 키로 정책을 읽을 수 있는지(`GET /v1/caps/policy`) 확인합니다.
+
+> **팁 — 다른 방법으로 실행하기** (어느 방법이든 `--caps-api-url`과, 키를 발급하려면 `--caps-api-project`를 함께 줍니다)
 > - **질문에 답하면서 설치** (프로젝트 번호, 함께 볼 프로젝트, 리전, 관리자, 뷰어를 차례로 묻습니다. Enter는 기본값):
 >   ```bash
 >   ./scripts/install.sh
@@ -39,8 +47,7 @@ API 활성화, 전용 서비스 계정과 IAM 역할, Cloud Storage 설정 저�
 >   ./scripts/install.sh --projects my-project-1,my-project-2
 >   ```
 > - **무엇이 바뀌는지만 미리 보기** (아무것도 만들지 않음): 명령 끝에 `--dry-run`
-> - **조회 전용 설치** (IAM 쓰기 권한 없이 대시보드와 시뮬레이션만): `--read-only`
-> - **거부 정책으로 Antigravity 한도 집행** (조직 필요, 전용 Cloud Run 작업이 적용): `--enforcement-backend iam_deny`
+> - **조회 전용 설치** (IAM 쓰기 권한 없이 대시보드만): `--read-only`
 > - 전체 옵션: `./scripts/install.sh --help`, `./scripts/deploy.sh --help`
 
 ---
@@ -63,7 +70,7 @@ API 활성화, 전용 서비스 계정과 IAM 역할, Cloud Storage 설정 저�
 
 ## 삭제하기
 
-대시보드가 만든 리소스를 지웁니다. 한도 때문에 정지된 사용자는 먼저 원래 권한을 돌려받습니다.
+대시보드가 만든 리소스를 지웁니다. Caps API와 그 안의 한도·차단은 지우지 않으므로 Caps API 집행은 계속됩니다.
 
 ```bash
 ./scripts/teardown.sh --project {{project-id}}
