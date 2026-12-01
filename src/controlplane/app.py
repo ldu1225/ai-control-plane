@@ -9,7 +9,7 @@ import sys
 import threading
 import urllib.parse
 
-from . import __version__, config, timeutil
+from . import __version__, caps_client, config, timeutil
 from .ai import AiEngine
 from .auth import GoogleSignIn, SignInBridge, safe_next
 from .cache import TTLCache
@@ -252,6 +252,9 @@ class App:
         self.site = StaticSite(WEB_ROOT, __version__)
         self.router = ROUTER
         self.settings = SettingsManager(base, make_store(base, self.gcp, self.environ))
+        # Caps API client: configured only when CAPS_API_BASE_URL and CAPS_API_KEY are both set (feature flag for the
+        # Caps-backed read paths); its GET cache is shared by every request of this process.
+        self.caps_client = caps_client.from_settings(base, self.environ)
         self.user_docs = UserDocStore(self.settings.store)
         self.aux_docs = AuxDocStore(self.settings.store)
         mode = resolve_auth_mode(base["security"]["auth_mode"], self.environ)

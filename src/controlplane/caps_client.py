@@ -1,0 +1,445 @@
+"""Server-side client for the Caps API (gcp-ai-usage-caps-api), standard library only.
+
+The control plane is a backend-for-frontend here: the browser never talks to the Caps API. Properties:
+
+- TLS 1.2 or newer for https, and HTTP redirects are refused (a misconfigured base URL can never send the API key to
+  another host). http is accepted only for a loopback host outside Cloud Run (local tests).
+- The API key comes only from the environment (CAPS_API_KEY, mounted from Secret Manager on Cloud Run). It is never
+  logged, never put in an error message and never stored in the settings.
+- Reads: 20 s timeout, at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504 and connection errors, with
+  backoff that honours Retry-After. Writes: 60 s timeout, never retried, and they fail closed (CapsApiError, which
+  callers turn into HTTP 503). After a successful write the read cache is invalidated.
+- One in-process cache per client (shared by every request of the process): identical GETs within 60 s are served from
+  memory, and concurrent identical GETs are coalesced into one upstream call. When the Caps API is unreachable, the
+  last good response up to 15 minutes old is served with stale=True (degraded mode); there is no local fallback
+  computation.
+- Feature flag: the client is `configured` only when both CAPS_API_BASE_URL and CAPS_API_KEY are set. Callers keep
+  their existing local code path otherwise.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import contextvars
+import email.utils
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+LOG = logging.getLogger("controlplane.caps_client")
+
+READ_TIMEOUT = 20
+WRITE_TIMEOUT = 60
+MAX_RETRIES = 2
+CACHE_TTL = 60
+STALE_TTL = 15 * 60
+MAX_PARALLEL = 6
+MAX_RETRY_AFTER = 10
+RETRY_STATUSES = (429, 502, 503, 504)
+# A failed upstream call is remembered this long, so requests that waited on it do not call again at once.
+FAILURE_MEMORY = 2.0
+MAX_CACHE_ENTRIES = 512
+USER_AGENT = "ai-control-plane-caps-client/1.0"
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_SECRET_RE = re.compile(r"(gcpai_[A-Za-z0-9_\-]+|[Bb]earer\s+[A-Za-z0-9._\-]+)")
+
+
+class CapsApiError(Exception):
+    """A failed Caps API call. `message` is safe to show: it never holds the API key or a raw upstream body."""
+
+    def __init__(self, status, code, message, err_type="api_error"):
+        super().__init__("%s %s" % (status, code))
+        self.status = int(status)
+        self.code = str(code)
+        self.err_type = str(err_type)
+        self.message = sanitize_message(message)
+
+    @property
+    def unavailable(self):
+        """True when the Caps API could not be reached or answered with a server-side or rate-limit error."""
+        return self.status in (0, 429, 500, 502, 503, 504)
+
+
+class CapsReply:
+    """A GET result: data (the JSON body), stale (served from the degraded-mode copy) and age_seconds."""
+
+    __slots__ = ("data", "stale", "age_seconds")
+
+    def __init__(self, data, stale=False, age_seconds=0):
+        self.data = data
+        self.stale = bool(stale)
+        self.age_seconds = int(age_seconds)
+
+
+def sanitize_message(text, limit=300):
+    """Upstream text without credentials or control characters, truncated."""
+    text = _SECRET_RE.sub("[redacted]", str(text or ""))
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    return text[:limit]
+
+
+def validate_base_url(url, environ=None):
+    """Returns the normalized base URL (no trailing slash) or raises ValueError. https only; http only for a loopback
+    host and never on Cloud Run. No credentials, query, fragment or path."""
+    environ = os.environ if environ is None else environ
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if len(raw) > 300 or re.search(r"[\x00-\x20\x7f]", raw):
+        raise ValueError("CAPS_API_BASE_URL is not a valid URL")
+    parts = urllib.parse.urlsplit(raw)
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("CAPS_API_BASE_URL must not contain credentials, a query or a fragment")
+    if parts.path not in ("", "/") or not parts.hostname:
+        raise ValueError("CAPS_API_BASE_URL must be a base URL such as https://caps-api.example.com")
+    try:
+        parts.port  # noqa: B018 - raises ValueError on an invalid port
+    except ValueError:
+        raise ValueError("CAPS_API_BASE_URL has an invalid port")
+    if parts.scheme == "https":
+        return raw.rstrip("/")
+    if parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS and not environ.get("K_SERVICE"):
+        return raw.rstrip("/")
+    raise ValueError("CAPS_API_BASE_URL must use https (http is accepted only for a loopback host in local tests)")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # pylint: disable=too-many-arguments
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+def _cache_key(path, params):
+    clean = tuple(sorted((str(k), _param_text(v)) for k, v in (params or {}).items() if v is not None and v != ""))
+    return (path, clean)
+
+
+def _param_text(value):
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    return str(value)
+
+
+def _retry_after(headers):
+    """Seconds from a Retry-After header (delta seconds or HTTP date), capped, or None."""
+    raw = (headers.get("Retry-After") if headers is not None else None) or ""
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return min(MAX_RETRY_AFTER, int(raw))
+    try:
+        when = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    return max(0.0, min(MAX_RETRY_AFTER, when.timestamp() - time.time()))
+
+
+class CapsClient:
+    """See the module docstring. One instance per process (App.caps_client)."""
+
+    def __init__(self, base_url="", api_key="", *, environ=None, read_timeout=READ_TIMEOUT,
+                 write_timeout=WRITE_TIMEOUT, max_retries=MAX_RETRIES, cache_ttl=CACHE_TTL, stale_ttl=STALE_TTL,
+                 sleep=time.sleep, clock=time.monotonic):
+        self.base_url = validate_base_url(base_url, environ)
+        self._api_key = (api_key or "").strip()
+        self.read_timeout = read_timeout
+        self.write_timeout = write_timeout
+        self.max_retries = max(0, int(max_retries))
+        self.cache_ttl = cache_ttl
+        self.stale_ttl = max(stale_ttl, cache_ttl)
+        self._sleep = sleep
+        self._clock = clock
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
+        self._lock = threading.Lock()
+        self._entries = {}      # key -> (fetched_at, data)
+        self._failures = {}     # key -> (failed_at, CapsApiError)
+        self._key_locks = {}
+        self._generation = 0
+        self.upstream_calls = 0  # number of HTTP attempts (tests and diagnostics)
+
+    def __repr__(self):  # never shows the key
+        return "CapsClient(base_url=%r, configured=%s)" % (self.base_url, self.configured)
+
+    @property
+    def configured(self):
+        return bool(self.base_url and self._api_key)
+
+    @property
+    def key_fingerprint(self):
+        return hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()[:12] if self._api_key else ""
+
+    @staticmethod
+    def quote(segment):
+        return urllib.parse.quote(str(segment), safe="")
+
+    # -- cache -----------------------------------------------------------------------------------------------
+    def invalidate(self, prefix=None):
+        """Drops cached GET responses (all, or those whose path starts with prefix), including the degraded-mode
+        copies: after a write, older data must not be shown as current."""
+        with self._lock:
+            self._generation += 1
+            for key in [k for k in self._entries if prefix is None or k[0].startswith(prefix)]:
+                del self._entries[key]
+            for key in [k for k in self._failures if prefix is None or k[0].startswith(prefix)]:
+                del self._failures[key]
+
+    def _key_lock(self, key):
+        with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                if len(self._key_locks) > 4096:
+                    self._key_locks = {k: v for k, v in self._key_locks.items() if v.locked()}
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def _lookup(self, key):
+        with self._lock:
+            return self._entries.get(key)
+
+    def _store(self, key, data, generation):
+        with self._lock:
+            if generation != self._generation:
+                return  # a write invalidated the cache while this read was in flight
+            self._entries[key] = (self._clock(), data)
+            self._failures.pop(key, None)
+            while len(self._entries) > MAX_CACHE_ENTRIES:
+                oldest = min(self._entries, key=lambda k: self._entries[k][0])
+                del self._entries[oldest]
+
+    # -- public calls ------------------------------------------------------------------------------------------
+    def get(self, path, params=None, fresh=False):
+        """GET a /v1/ path. Returns a CapsReply; raises CapsApiError when the call fails and no copy younger than
+        stale_ttl exists (or the error is not an availability error, such as 400/401/403/404)."""
+        self._require(path)
+        key = _cache_key(path, params)
+        hit = self._lookup(key)
+        if hit is not None and not fresh and self._clock() - hit[0] < self.cache_ttl:
+            return CapsReply(hit[1], False, self._clock() - hit[0])
+        with self._key_lock(key):
+            hit = self._lookup(key)
+            now = self._clock()
+            if hit is not None and not fresh and now - hit[0] < self.cache_ttl:
+                return CapsReply(hit[1], False, now - hit[0])
+            with self._lock:
+                failed = self._failures.get(key)
+                generation = self._generation
+            if failed is not None and now - failed[0] < FAILURE_MEMORY:
+                return self._degrade(key, failed[1])
+            try:
+                data = self._call("GET", path, params=params)
+            except CapsApiError as err:
+                with self._lock:
+                    self._failures[key] = (self._clock(), err)
+                return self._degrade(key, err)
+            self._store(key, data, generation)
+            return CapsReply(data, False, 0)
+
+    def get_all(self, path, params=None, data_key="data", max_pages=20):
+        """GET every page of a Caps list (has_more / next_cursor). Returns a CapsReply whose data is the first page's
+        envelope with `data` holding all items and `truncated` True when max_pages was reached."""
+        items = []
+        stale = False
+        age = 0
+        cursor = None
+        first = None
+        truncated = False
+        for page_no in range(max_pages):
+            page_params = dict(params or {})
+            if cursor:
+                page_params["cursor"] = cursor
+            reply = self.get(path, page_params)
+            stale = stale or reply.stale
+            age = max(age, reply.age_seconds)
+            page = reply.data if isinstance(reply.data, dict) else {}
+            if first is None:
+                first = dict(page)
+            items.extend(page.get(data_key) or [])
+            cursor = page.get("next_cursor")
+            if not page.get("has_more") or not cursor:
+                break
+            if page_no == max_pages - 1:
+                truncated = True
+        out = dict(first or {})
+        out[data_key] = items
+        out["truncated"] = truncated
+        return CapsReply(out, stale, age)
+
+    def write(self, method, path, body=None, headers=None):
+        """PUT / POST / DELETE: one attempt (never retried), 60 s timeout, raises CapsApiError on any failure
+        (fail closed). On success the read cache is invalidated."""
+        method = method.upper()
+        if method not in ("PUT", "POST", "DELETE", "PATCH"):
+            raise ValueError("write() is for PUT, POST, PATCH and DELETE")
+        self._require(path)
+        try:
+            return self._call(method, path, body=body, headers=headers)
+        finally:
+            # Even a failed write may have changed state upstream (for example a timeout after the commit).
+            self.invalidate()
+
+    def run_parallel(self, tasks, max_workers=MAX_PARALLEL):
+        """Runs {name: fn} on a small thread pool (at most 6 Caps calls at a time) and returns
+        {name: (True, value) | (False, exception)}. Context variables are copied into each worker."""
+        results = {}
+        if not tasks:
+            return results
+        workers = max(1, min(int(max_workers), MAX_PARALLEL, len(tasks)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps") as pool:
+            futures = {}
+            for name, fn in tasks.items():
+                ctx = contextvars.copy_context()
+                futures[pool.submit(ctx.run, fn)] = name
+            for fut in concurrent.futures.as_completed(futures):
+                name = futures[fut]
+                try:
+                    results[name] = (True, fut.result())
+                except Exception as err:  # pylint: disable=broad-except
+                    results[name] = (False, err)
+        return results
+
+    # -- internals -------------------------------------------------------------------------------------------
+    def _require(self, path):
+        if not self.configured:
+            raise CapsApiError(503, "caps_api_not_configured", "The Caps API is not configured.",
+                               "configuration_error")
+        if not isinstance(path, str) or not path.startswith("/v1/") or ".." in path or "?" in path or "#" in path:
+            raise ValueError("Caps API paths must start with /v1/ and carry no query string")
+
+    def _degrade(self, key, err):
+        hit = self._lookup(key)
+        if err.unavailable and hit is not None:
+            age = self._clock() - hit[0]
+            if age < self.stale_ttl:
+                LOG.warning("caps api unavailable path=%s code=%s; serving cached copy age_s=%d", key[0], err.code,
+                            int(age))
+                return CapsReply(hit[1], True, age)
+        raise err
+
+    def _call(self, method, path, params=None, body=None, headers=None):
+        query = ""
+        if params:
+            clean = {str(k): _param_text(v) for k, v in params.items() if v is not None and v != ""}
+            if clean:
+                query = "?" + urllib.parse.urlencode(sorted(clean.items()))
+        url = self.base_url + path + query
+        req_headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+        for name, value in (headers or {}).items():
+            if str(name).lower() not in ("authorization", "host"):
+                req_headers[name] = value
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            req_headers["Content-Type"] = "application/json"
+        read = method == "GET"
+        attempts = (self.max_retries + 1) if read else 1
+        timeout = self.read_timeout if read else self.write_timeout
+        last = None
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=payload, headers=req_headers, method=method)
+            # Added separately so it is never part of req_headers (which callers could log).
+            req.add_unredirected_header("Authorization", "Bearer " + self._api_key)
+            delay = None
+            with self._lock:
+                self.upstream_calls += 1
+            try:
+                with self._opener.open(req, timeout=timeout) as resp:  # nosec B310 - https or loopback only
+                    raw = resp.read()
+                    try:
+                        return json.loads(raw.decode("utf-8")) if raw else {}
+                    except ValueError:
+                        raise CapsApiError(502, "caps_api_bad_response", "The Caps API returned invalid JSON.",
+                                           "upstream_error")
+            except urllib.error.HTTPError as err:
+                last = self._http_error(err)
+                if read and err.code in RETRY_STATUSES:
+                    delay = _retry_after(err.headers)
+                else:
+                    raise last
+            except CapsApiError:
+                raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
+                reason = getattr(err, "reason", err)
+                timed_out = isinstance(reason, TimeoutError) or "timed out" in str(reason).lower()
+                last = CapsApiError(0, "caps_api_timeout" if timed_out else "caps_api_unreachable",
+                                    "The Caps API timed out." if timed_out else "The Caps API could not be reached.",
+                                    "upstream_error")
+                if not read:
+                    raise last
+            if attempt + 1 < attempts:
+                if delay is None:
+                    delay = min(MAX_RETRY_AFTER, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25)  # nosec B311
+                self._sleep(delay)
+        raise last
+
+    @staticmethod
+    def _http_error(err):
+        try:
+            raw = err.read().decode("utf-8", "replace")
+        except Exception:  # pylint: disable=broad-except
+            raw = ""
+        info = {}
+        try:
+            parsed = json.loads(raw) if raw else {}
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                info = parsed["error"]
+        except ValueError:
+            info = {}
+        if 300 <= err.code < 400:
+            return CapsApiError(502, "caps_api_redirect_refused", "The Caps API answered with a redirect, which is "
+                                                                   "refused.", "upstream_error")
+        code = str(info.get("code") or "http_%d" % err.code)
+        return CapsApiError(err.code, code, info.get("message") or "The Caps API request failed (HTTP %d)." % err.code,
+                            str(info.get("type") or "api_error"))
+
+
+def api_error_for(err):
+    """The ACP API error for a failed Caps call made on behalf of a write route (fail closed): HTTP 503 when the Caps
+    API is unreachable, rate limited, failing, not configured or refuses the control plane's own key (401/403); the
+    caller's mistakes (400 / 404 / 409) keep their meaning. Messages never include the key."""
+    from .httpkit import ApiError  # local import keeps this module free of server dependencies
+    if isinstance(err, CapsApiError) and err.status in (400, 404, 409):
+        code = {400: "bad_request", 404: "not_found", 409: "conflict"}[err.status]
+        return ApiError(code, "Caps API: %s" % err.message)
+    return ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
+
+
+def from_settings(settings, environ=None):
+    """A client for the effective settings (caps_api.*) and the environment key CAPS_API_KEY. An invalid base URL
+    is logged (without the key) and yields an unconfigured client, so the local code paths stay in use."""
+    environ = os.environ if environ is None else environ
+    cfg = (settings or {}).get("caps_api") or {}
+    base = cfg.get("base_url") or ""
+    key = environ.get("CAPS_API_KEY") or ""
+    kwargs = {"read_timeout": int(cfg.get("read_timeout_seconds") or READ_TIMEOUT),
+              "write_timeout": int(cfg.get("write_timeout_seconds") or WRITE_TIMEOUT),
+              "max_retries": int(cfg.get("max_retries") if cfg.get("max_retries") is not None else MAX_RETRIES),
+              "cache_ttl": int(cfg.get("cache_ttl_seconds") or CACHE_TTL),
+              "stale_ttl": int(cfg.get("stale_ttl_seconds") or STALE_TTL)}
+    try:
+        return CapsClient(base, key, environ=environ, **kwargs)
+    except ValueError as err:
+        LOG.error("caps api disabled: %s", err)
+        return CapsClient("", "", environ=environ)
+
+
+def client_for(ctx):
+    """The process client of a request context, or None when the Caps API is not configured (callers then keep the
+    local code path)."""
+    client = getattr(getattr(ctx, "app", None), "caps_client", None)
+    return client if (client is not None and client.configured) else None

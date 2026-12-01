@@ -348,6 +348,18 @@ DEFAULTS = {
         "alert_price_change_pct": 0.5,
         "alert_fx_change_pct": 1.0,
     },
+    # Caps API (gcp-ai-usage-caps-api) used as the source of per-user usage, model tokens and the price list when both
+    # base_url (CAPS_API_BASE_URL) and the CAPS_API_KEY environment variable are set; otherwise the local code paths
+    # stay in use. The key is never part of the settings: it is read from the environment only (Secret Manager mount).
+    # Not editable from the UI.
+    "caps_api": {
+        "base_url": "",
+        "read_timeout_seconds": 20,
+        "write_timeout_seconds": 60,
+        "max_retries": 2,
+        "cache_ttl_seconds": 60,
+        "stale_ttl_seconds": 900,
+    },
     "analyst": {
         "max_bytes_billed": 10000000000,
         "max_rows": 500,
@@ -451,6 +463,17 @@ def valid_base_url(url):
     if parts.scheme == "https":
         return True
     return parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1")
+
+
+def valid_caps_base_url(url):
+    """Caps API base URL: https://host[:port] (no credentials, path, query or fragment); http only for a loopback host
+    outside Cloud Run (local tests). Empty = not configured."""
+    from .caps_client import validate_base_url  # local import: caps_client has no dependency on config
+    try:
+        validate_base_url(url)
+    except ValueError:
+        return False
+    return True
 
 
 def valid_logo_url(url):
@@ -939,6 +962,12 @@ VALIDATORS = {
     "governance.antigravity.surge_guard_min": _int(1, 100000),
     "governance.antigravity.surge_guard_ratio": _float(0.01, 1.0),
     "governance.antigravity.spend_caps": _bool,
+    "caps_api.base_url": _pred(valid_caps_base_url, "https base URL (http only for a loopback host in tests)"),
+    "caps_api.read_timeout_seconds": _int(1, 120),
+    "caps_api.write_timeout_seconds": _int(1, 300),
+    "caps_api.max_retries": _int(0, 5),
+    "caps_api.cache_ttl_seconds": _int(0, 3600),
+    "caps_api.stale_ttl_seconds": _int(0, 86400),
     "analyst.max_bytes_billed": _int(10000000, 10 ** 13),
     "analyst.max_rows": _int(1, 5000),
     "analyst.allow_viewers": _bool,
@@ -1185,6 +1214,8 @@ ENV_MAP = {
     "TELEMETRY_DATASET_LOCATION": "telemetry.routing.dataset_location",
     "HOST": "server.host",
     "PORT": "server.port",
+    # The Caps API key is not mapped here on purpose: caps_client reads CAPS_API_KEY from the environment directly.
+    "CAPS_API_BASE_URL": "caps_api.base_url",
 }
 # Comma-separated list values.
 LIST_ENV_MAP = {
@@ -1405,7 +1436,7 @@ def reset_keys(section, keys):
 
 # Deployment identifiers that viewers do not need: shown as *** in the viewer's read-only settings view.
 VIEWER_HIDDEN_KEYS = ("storage.gcs_bucket", "security.google_client_id", "security.iap_audience",
-                      "workspace.billing.account_id", "security.guest_redact_terms")
+                      "workspace.billing.account_id", "security.guest_redact_terms", "caps_api.base_url")
 
 
 def mask_settings_for_viewer(effective):
