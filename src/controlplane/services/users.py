@@ -14,6 +14,8 @@ from .gemini_enterprise import (ACTIVITY_UPLOAD_NOTE, AGENT_NAMES_CTE, act_ctes,
                                 directory_for, ev_cte, file_items_sql, file_rows_to_items, msg_ctes, prompt_caps)
 from .model_armor import armor_ctes, attribution_ctes, events_query
 from .notebooklm import audit_fields, nb_ctes
+from .. import caps_client
+from . import caps_usage
 from . import governance
 
 LOG = logging.getLogger("controlplane.users")
@@ -27,11 +29,12 @@ MAX_USERS = 2000
 MODEL_CALL_METHODS = r"(GenerateContent|StreamGenerateContent|Predict|RawPredict|StreamRawPredict|ChatCompletions)"
 
 
-def long_ctes(ctx, start_param="start_ts"):
+def long_ctes(ctx, start_param="start_ts", caps_api=False):
     """Builds CTEs and the long-format union.
 
     Returns (ctes, parts, labels, agy_in_sql, available) where `available` is the set of metric
-    keys that have a source in this workspace."""
+    keys that have a source in this workspace. caps_api=True (Caps API configured): Antigravity requests and tokens and
+    Gemini Platform calls are not read here; the caller takes them from the Caps API."""
     ctes = []
     parts = []
     labels = []
@@ -42,7 +45,7 @@ def long_ctes(ctx, start_param="start_ts"):
     dsrc = ctx.audit_source(AUDIT_DATA_ACCESS)
     osrc = ctx.audit_source(ARMOR_OPS)
     agy_src = None
-    if ctx.settings["governance"]["antigravity"].get("usage_source") in ("auto", "bigquery"):
+    if not caps_api and ctx.settings["governance"]["antigravity"].get("usage_source") in ("auto", "bigquery"):
         agy_src = ctx.audit_source(AGY_SINK, optional=True)
     act_ok = False
     caps_m = caps_a = None
@@ -85,11 +88,13 @@ def long_ctes(ctx, start_param="start_ts"):
             parts.append("SELECT email AS email, 'notebooklmActivity' AS metric, 1 AS value, ts AS ts FROM nb")
             parts.append("SELECT email AS email, 'notebooklmPrompts' AS metric, 1 AS value, MIN(ts) AS ts FROM nb "
                          "WHERE prompt_key IS NOT NULL GROUP BY email, prompt_key")
-            ctes.append("apc AS (SELECT %s AS ts, LOWER(%s) AS email FROM da_src t WHERE %s = 'aiplatform.googleapis.com' "
-                        "AND REGEXP_CONTAINS(%s, r'%s'))" % (f["ts"], f["principal"], f["service"], f["method"],
-                                                             MODEL_CALL_METHODS))
-            parts.append("SELECT email AS email, 'agentPlatformCalls' AS metric, 1 AS value, ts AS ts FROM apc")
-            available.update({"notebooklmActivity", "notebooklmPrompts", "agentPlatformCalls"})
+            available.update({"notebooklmActivity", "notebooklmPrompts"})
+            if not caps_api:
+                ctes.append("apc AS (SELECT %s AS ts, LOWER(%s) AS email FROM da_src t WHERE %s = "
+                            "'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s'))"
+                            % (f["ts"], f["principal"], f["service"], f["method"], MODEL_CALL_METHODS))
+                parts.append("SELECT email AS email, 'agentPlatformCalls' AS metric, 1 AS value, ts AS ts FROM apc")
+                available.add("agentPlatformCalls")
     if osrc and act_ok:
         c, caps = armor_ctes(osrc, start_param)
         if caps["verdict"] and caps["corr"]:
@@ -154,7 +159,8 @@ def user_table(ctx, rng):
     Returns {"users": {email: metrics}, "available": [metric keys with a readable source],
     "sourced": bool}. `sourced` is False when no contributing source could be read; the
     user list is then unknown (null in responses), never an empty list."""
-    ctes, parts, labels, agy_in_sql, available = long_ctes(ctx)
+    caps = caps_client.client_for(ctx) is not None
+    ctes, parts, labels, agy_in_sql, available = long_ctes(ctx, caps_api=caps)
     users = {}
     sourced = False
     if parts:
@@ -180,7 +186,10 @@ def user_table(ctx, rng):
                          "Only the %d most active users are listed." % MAX_USERS)
     else:
         available = set()
-    if not agy_in_sql and ctx.settings["modules"].get("antigravity", True):
+    if caps:
+        _merge_caps_users(ctx, rng, users, available)
+        sourced = sourced or bool(available & {"antigravityRequests", "agentPlatformCalls"})
+    elif not agy_in_sql and ctx.settings["modules"].get("antigravity", True):
         usage = governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
         if usage.ok:
             sourced = True
@@ -199,6 +208,33 @@ def user_table(ctx, rng):
         sourced = True
         ctx.add_source("bigquery:%s" % ctx.audit_dataset)
     return {"users": users, "available": sorted(available), "sourced": sourced}
+
+
+def _merge_caps_users(ctx, rng, users, available):
+    """Adds the Caps API per-person Antigravity requests / tokens and Gemini Platform calls to user_table rows (in
+    place). Nothing is added (and the metrics stay unavailable) when the Caps API cannot be read."""
+    caps = caps_usage.user_rows(ctx, rng)
+    if caps is None:
+        return
+    with_agy = ctx.settings["modules"].get("antigravity", True)
+    available.add("agentPlatformCalls")
+    if with_agy:
+        available.update({"antigravityRequests", "antigravityTokens"})
+    for email, row in caps["rows"].items():
+        if "@" not in email:
+            continue
+        agy = caps_usage.surface_counts(row, "antigravity") if with_agy else {"requests": 0, "tokens": 0}
+        gp = caps_usage.surface_counts(row, "gemini_platform")
+        if not (agy["requests"] or agy["tokens"] or gp["requests"]):
+            continue
+        m = users.setdefault(email, {k: 0 for k in METRICS + ACTIVITY_METRICS})
+        m.setdefault("lastActive", None)
+        m["antigravityRequests"] += agy["requests"]
+        m["antigravityTokens"] += agy["tokens"]
+        m["agentPlatformCalls"] += gp["requests"]
+        last = caps_usage.last_active(row)
+        if last is not None and (m.get("lastActive") is None or last > m["lastActive"]):
+            m["lastActive"] = last
 
 
 def _metric(m, key, available):
@@ -360,17 +396,31 @@ def _model_sort_key(row):
             row.get("email") or "", row.get("model") or "")
 
 
+def _cost_basis(model_rows):
+    """costBasis of a per-person total from its Caps model rows: one shared basis, else "mixed"."""
+    bases = {r.get("costBasis") for r in model_rows if r.get("cost") is not None and r.get("costBasis")}
+    if not bases:
+        return "list_price"
+    return bases.pop() if len(bases) == 1 else "mixed"
+
+
 def list_users(ctx):
     rng = ctx.range
     out = {"kpis": {"activeUsers": None, "antigravityUsers": None, "overCap": None, "manualActionRequired": None,
                     "enforceableCoverage": None, "estimatedCost": None},
            "currency": None, "users": None, "userModels": [], "iamAvailable": False}
+    caps = caps_client.client_for(ctx) is not None
     tasks = {"rows": lambda: ctx.memo("user_table", rng, lambda c: user_table(c, rng)),
-             "iam": lambda: iam_context(ctx),
-             "ap_models": lambda: _agent_platform_models(ctx, rng)}
-    if ctx.settings["modules"].get("antigravity", True):
-        tasks["agy_models"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
-        tasks["pricing"] = lambda: _user_pricing(ctx)
+             "iam": lambda: iam_context(ctx)}
+    if caps:
+        # Per-person Antigravity and Gemini Platform model rows and list-price costs (the same cached Caps answer
+        # user_table reads).
+        tasks["caps"] = lambda: caps_usage.user_rows(ctx, rng)
+    else:
+        tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng)
+        if ctx.settings["modules"].get("antigravity", True):
+            tasks["agy_models"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
+            tasks["pricing"] = lambda: _user_pricing(ctx)
     res = ctx.run_composite(tasks)
     ok, table = res["rows"]
     if not ok:
@@ -396,10 +446,23 @@ def list_users(ctx):
     prefixes = governance.credit_prefixes(ag)
     pricing = res["pricing"][1] if ("pricing" in res and res["pricing"][0]) else None
     ccy = pricing.currency if pricing is not None else None
+    caps_rows = res["caps"][1] if ("caps" in res and res["caps"][0]) else None
+    if caps_rows is not None:
+        ccy = caps_rows.get("currency") or None
     out["currency"] = ccy
     user_models = []
     models_by_email = {}
     entries_by_email = {}
+    if caps_rows is not None:
+        for email, crow in caps_rows["rows"].items():
+            if "@" not in email:
+                continue
+            entries = caps_usage.model_entries(crow, prefixes, ccy, email=email)
+            if not ctx.settings["modules"].get("antigravity", True):
+                entries = [e for e in entries if e["surface"] != "antigravity"]
+            user_models.extend(entries)
+            models_by_email.setdefault(email, set()).update(e["model"] for e in entries)
+            entries_by_email.setdefault(email, []).extend(entries)
     if "agy_models" in res and res["agy_models"][0] and res["agy_models"][1].ok:
         for email, urec in res["agy_models"][1].users.items():
             if not email or "@" not in email:
@@ -426,22 +489,26 @@ def list_users(ctx):
         if est_cost is not None:
             total_cost += est_cost
             any_cost = True
-        rows.append({"uid": uid_for(email), "email": email, "surfaces": surfaces_of(m),
-                     "models": sorted(models_by_email.get(email) or ()),
-                     "byModel": u_models,
-                     "estimatedCost": est_cost, "costPartial": cost_partial,
-                     "currency": ccy if est_cost is not None else None,
-                     "gePrompts": _metric(m, "gePrompts", available),
-                     "agentCalls": _metric(m, "agentCalls", available),
-                     "notebooklmPrompts": _metric(m, "notebooklmPrompts", available),
-                     "antigravityRequests": _metric(m, "antigravityRequests", available),
-                     "antigravityTokens": _metric(m, "antigravityTokens", available),
-                     "agentPlatformCalls": _metric(m, "agentPlatformCalls", available),
-                     "armorBlocks": _metric(m, "armorBlocks", available),
-                     "fileUploads": _metric(m, "fileUploads", available),
-                     "lastActive": iso(m.get("lastActive")),
-                     "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map,
-                                    custom_cache=custom_cache)})
+        row = {"uid": uid_for(email), "email": email, "surfaces": surfaces_of(m),
+               "models": sorted(models_by_email.get(email) or ()),
+               "byModel": u_models,
+               "estimatedCost": est_cost, "costPartial": cost_partial,
+               "currency": ccy if est_cost is not None else None,
+               "gePrompts": _metric(m, "gePrompts", available),
+               "agentCalls": _metric(m, "agentCalls", available),
+               "notebooklmPrompts": _metric(m, "notebooklmPrompts", available),
+               "antigravityRequests": _metric(m, "antigravityRequests", available),
+               "antigravityTokens": _metric(m, "antigravityTokens", available),
+               "agentPlatformCalls": _metric(m, "agentPlatformCalls", available),
+               "armorBlocks": _metric(m, "armorBlocks", available),
+               "fileUploads": _metric(m, "fileUploads", available),
+               "lastActive": iso(m.get("lastActive")),
+               "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map,
+                              custom_cache=custom_cache)}
+        if caps:
+            # Caps API costs are estimates at list (or contract) price, not billed amounts (FinOps shows those).
+            row["costBasis"] = _cost_basis(u_models) if est_cost is not None else None
+        rows.append(row)
     rows.sort(key=lambda r: (-(r["estimatedCost"] if r["estimatedCost"] is not None else -1.0),
                              -sum(r[k] or 0 for k in ("gePrompts", "agentCalls", "notebooklmPrompts",
                                                       "antigravityRequests", "agentPlatformCalls")), r["email"]))
@@ -512,8 +579,9 @@ def detail(ctx):
     tasks = {}
     no_agent_column = False
     msrc = asrc = osrc = None
+    caps = caps_client.client_for(ctx) is not None
     if want_activity:
-        ctes, parts, labels, agy_in_sql, available = long_ctes(ctx)
+        ctes, parts, labels, agy_in_sql, available = long_ctes(ctx, caps_api=caps)
         from .gemini_enterprise import GE_ACTIVITY, GE_INFERENCE, GE_MESSAGE
         msrc = ctx.audit_source(GE_MESSAGE)
         asrc = ctx.audit_source(GE_ACTIVITY)
@@ -543,12 +611,18 @@ def detail(ctx):
             tasks["armor"] = lambda: events_query(ctx, osrc, asrc, rng, verdict="blocked", limit=50, email=email)
     else:
         parts, labels, agy_in_sql, available = [], [], False, set()
-    if want_core or not agy_in_sql:
+    if caps:
+        # The person's Antigravity and Gemini Platform usage (models, list-price costs) and, per Antigravity client,
+        # hourly facts that give byClient and the request series in the workspace time zone.
+        tasks["caps_user"] = lambda: caps_usage.user_rows(ctx, rng, email=email)
+        tasks["caps_clients"] = lambda: caps_usage.client_facts(ctx, rng, email)
+    elif want_core or not agy_in_sql:
         # Without the inference log table in the activity SQL, the activity part needs the Antigravity series too.
         tasks["agy"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts(), email=email, rng=rng)
     if want_core:
-        tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng, email=email)
-        tasks["pricing"] = lambda: _user_pricing(ctx)
+        if not caps:
+            tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng, email=email)
+            tasks["pricing"] = lambda: _user_pricing(ctx)
         tasks["iam"] = lambda: iam_context(ctx)
     if hinted and part is not None:
         # One part sees only some of a person's traces; the uid lookup (alongside, mostly from cached tables) sees the
@@ -610,16 +684,47 @@ def detail(ctx):
                                 for k, v in usage.by_client.items()), key=lambda x: -x["tokens"])
     if "ap_models" in res and res["ap_models"][0]:
         models_all.extend(_ap_model_entries(res["ap_models"][1], include_user=False))
+    caps_ccy = None
+    if caps:
+        ok, got = res.get("caps_user") or (False, None)
+        if ok and got is not None:
+            caps_ccy = got.get("currency") or None
+            row = got["rows"].get(email) or {}
+            with_agy = ctx.settings["modules"].get("antigravity", True)
+            agy = caps_usage.surface_counts(row, "antigravity")
+            gp = caps_usage.surface_counts(row, "gemini_platform")
+            if with_agy:
+                metrics["antigravityRequests"] = agy["requests"]
+                metrics["antigravityTokens"] = agy["tokens"]
+                available |= {"antigravityRequests", "antigravityTokens"}
+            metrics["agentPlatformCalls"] = gp["requests"]
+            available.add("agentPlatformCalls")
+            last = caps_usage.last_active(row)
+            if last is not None and (last_active is None or last > last_active):
+                last_active = last
+            if want_core:
+                models_all = caps_usage.model_entries(row, prefixes, caps_ccy)
+                if not with_agy:
+                    models_all = [m for m in models_all if m["surface"] != "antigravity"]
+                by_model = [m for m in models_all if m["surface"] == "antigravity"] if with_agy else None
+        ok, got = res.get("caps_clients") or (False, None)
+        if ok and got is not None and ctx.settings["modules"].get("antigravity", True):
+            series["antigravityRequests"] = list(got["series"])
+            if want_core:
+                by_client = got["byClient"]
     models_all.sort(key=_model_sort_key)
     model_totals = None
     if want_core:
         priced_models = [r["cost"] for r in models_all if r.get("cost") is not None]
+        total_ccy = caps_ccy if caps else (pricing.currency if pricing is not None else None)
         model_totals = {
             "models": len(models_all),
             "cost": round(sum(priced_models), 6) if priced_models else None,
             "costPartial": any(bool(r.get("costPartial")) for r in models_all),
-            "currency": pricing.currency if (pricing is not None and priced_models) else None,
+            "currency": total_ccy if priced_models else None,
         }
+        if caps:
+            model_totals["costBasis"] = _cost_basis(models_all) if priced_models else None
     # Lists stay null unless their source query succeeded.
     agents = None
     if "agents" in res:
