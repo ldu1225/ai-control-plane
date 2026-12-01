@@ -7,6 +7,7 @@ clauses and keep the copies shown in the READMEs identical to it.
 """
 
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 from unittest import mock
@@ -23,6 +25,99 @@ import support  # noqa: F401  (puts src/ on sys.path)
 from controlplane import config
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+# ---------------------------------------------------------------------------------------------- fake Caps API
+# deploy.sh needs the Caps API (installed first): CAPS_API_BASE_URL is required, a real run checks GET /v1/health and
+# GET /v1/caps/policy with the key and may issue the key (POST /v1/admin/api-keys with the bootstrap key). The scripts
+# in this module run against this loopback fake (CAPS_ALLOW_LOOPBACK_HTTP=1 admits http://127.0.0.1 only); the fake
+# gcloud answers the bootstrap key secret with CAPS_BOOTSTRAP_KEY. None of these keys is real.
+CAPS_BOOTSTRAP_KEY = "gcpai_bootstrap_test_key_not_a_secret"
+CAPS_REVOKED_KEY = "gcpai_revoked_test_key_not_a_secret"
+CAPS_KEY_SCOPES = ["usage:read", "caps:read", "caps:write", "users:write", "models:read"]
+
+
+class FakeCaps:
+    """State of the fake Caps API: every request is recorded as (method, path, Authorization header, JSON body)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self, health=200, health_body=None):
+        with self.lock:
+            self.requests, self.issued = [], []
+            self.health, self.health_body = health, health_body or {"status": "ok", "version": "1.4.8"}
+
+
+FAKE_CAPS = FakeCaps()
+
+
+class _FakeCapsHandler(http.server.BaseHTTPRequestHandler):
+    def _answer(self, code, body):
+        data = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"null") if length else None
+        auth = self.headers.get("Authorization")
+        with FAKE_CAPS.lock:
+            FAKE_CAPS.requests.append((self.command, self.path, auth, body))
+        return auth, body
+
+    def do_GET(self):  # pylint: disable=invalid-name
+        auth, _ = self._record()
+        if self.path == "/v1/health":
+            self._answer(FAKE_CAPS.health, FAKE_CAPS.health_body)
+        elif self.path == "/v1/caps/policy":
+            ok = (auth or "").startswith("Bearer gcpai_") and auth != "Bearer " + CAPS_REVOKED_KEY
+            self._answer(200 if ok else 401, {"enforcement_mode": "auto"} if ok else
+                         {"error": {"type": "auth", "code": "invalid_api_key", "message": "invalid key"}})
+        else:
+            self._answer(404, {"error": {"type": "not_found", "code": "not_found", "message": self.path}})
+
+    def do_POST(self):  # pylint: disable=invalid-name
+        auth, _ = self._record()
+        if self.path == "/v1/admin/api-keys" and auth == "Bearer " + CAPS_BOOTSTRAP_KEY:
+            with FAKE_CAPS.lock:
+                key = "gcpai_issued_test_key_%d_not_a_secret" % (len(FAKE_CAPS.issued) + 1)
+                FAKE_CAPS.issued.append(key)
+            self._answer(201, {"key": key, "id": "k%d" % len(FAKE_CAPS.issued)})
+        else:
+            self._answer(403, {"error": {"type": "auth", "code": "forbidden", "message": "admin scope required"}})
+
+    def log_message(self, *args):  # pylint: disable=arguments-differ
+        pass
+
+
+_CAPS_SERVER = None
+_SAVED_ENV = {}
+_MODULE_ENV = ("CAPS_API_BASE_URL", "CAPS_ALLOW_LOOPBACK_HTTP", "CAPS_API_PROJECT", "CAPS_API_KEY",
+               "CAPS_API_SERVICE", "ROTATE_CAPS_API_KEY")
+
+
+def setUpModule():  # pylint: disable=invalid-name
+    """Starts the fake Caps API and points the scripts of this module at it (restored by tearDownModule)."""
+    global _CAPS_SERVER  # pylint: disable=global-statement
+    _CAPS_SERVER = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeCapsHandler)
+    threading.Thread(target=_CAPS_SERVER.serve_forever, daemon=True).start()
+    for key in _MODULE_ENV:
+        _SAVED_ENV[key] = os.environ.pop(key, None)
+    os.environ.update(CAPS_API_BASE_URL="http://127.0.0.1:%d" % _CAPS_SERVER.server_address[1],
+                      CAPS_ALLOW_LOOPBACK_HTTP="1", CAPS_API_PROJECT="demo-caps-proj")
+
+
+def tearDownModule():  # pylint: disable=invalid-name
+    _CAPS_SERVER.shutdown()
+    _CAPS_SERVER.server_close()
+    for key, value in _SAVED_ENV.items():
+        os.environ.pop(key, None)
+        if value is not None:
+            os.environ[key] = value
 NON_AUDIT_LOGS = ("discoveryengine.googleapis.com/gemini_enterprise_user_activity",
                   "discoveryengine.googleapis.com/gen_ai_user_message",
                   "modelarmor.googleapis.com/sanitize_operations",
@@ -1235,26 +1330,19 @@ class DeploySummaryAndConsentTest(unittest.TestCase):
 
 ENFORCER_SA = "ai-control-plane-enforcer@demo-hub-proj.iam.gserviceaccount.com"
 SCHEDULER_SA = "ai-control-plane-scheduler@demo-hub-proj.iam.gserviceaccount.com"
-ENFORCER_JOB_NAME = "projects/demo-hub-proj/locations/asia-northeast3/jobs/ai-control-plane-enforcer"
-# Answers the calls of grant_org_deny_roles; FAKE_ORG picks the scenario and every call is logged.
-FAKE_ORG_GCLOUD = """#!/usr/bin/env python3
-import json, os, sys
-args = sys.argv[1:]
-with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(" ".join(args) + "\\n")
-mode = os.environ.get("FAKE_ORG", "org")
-if args[:2] == ["projects", "get-ancestors"]:
-    if mode == "unreadable":
-        sys.exit(1)
-    chain = [{"id": "demo-hub-proj", "type": "project"}]
-    if mode != "none":
-        chain += [{"id": "4455", "type": "folder"}, {"id": "998877665544", "type": "organization"}]
-    print(json.dumps(chain))
-    sys.exit(0)
-if args[:2] == ["organizations", "add-iam-policy-binding"]:
-    sys.exit(1 if mode == "refused" else 0)
-sys.exit(0)
-"""
+CAPS_KEY_SECRET = "ai-control-plane-caps-api-key"
+# Flags and deploy.env settings of the retired local enforcement engine: accepted, warned about and ignored.
+LEGACY_FLAGS = (("--enforcement-schedule", "*/5 * * * *"), ("--no-enforcement-schedule",), ("--realtime-enforcement",),
+                ("--no-realtime-enforcement",), ("--enforcement-backend", "iam_deny"), ("--deny-attachment", "scope"),
+                ("--enforcement-job-region", "us-central1"), ("--grant-org-roles",), ("--no-grant-org-roles",))
+LEGACY_CONFIG = ('ENFORCEMENT_SCHEDULE="*/5 * * * *"\nREALTIME_ENFORCEMENT="true"\nENFORCEMENT_BACKEND="iam_deny"\n'
+                 'DENY_ATTACHMENT="scope"\nENFORCEMENT_JOB_REGION="us-central1"\nGRANT_ORG_ROLES="true"\n')
+# What earlier releases created for the local enforcement engine; a deployment now creates none of it.
+RETIRED_NEEDLES = ("run jobs ", "ai-control-plane-enforcer", "scheduler jobs create http ai-control-plane-enforce ",
+                   "pubsub", "agy-usage", "organizations add-iam-policy-binding", "roles/iam.denyAdmin",
+                   "roles/iam.denyReviewer", "roles/iam.roleAdmin", "CustomAntigravity", "SCHEDULER_INVOKERS",
+                   "USAGE_EVENTS_SUBSCRIPTION", "ENFORCEMENT_BACKEND=", "ENFORCEMENT_JOB=", "DENY_ATTACHMENT=",
+                   "serviceAccountTokenCreator", "run.jobsExecutor", "ai-control-plane-scheduler")
 
 
 def lines_with(text, needle):
@@ -1269,25 +1357,284 @@ def copy_scripts(ws, *rels):
         os.chmod(os.path.join(ws, rel), 0o755)
 
 
-class DenyPolicyEnforcementDeployTest(unittest.TestCase):
-    """ENFORCEMENT_BACKEND=iam_deny (README 8.9): a Cloud Run job applies suspensions with an IAM deny policy on the
-    enforcement schedule as its own service account, the web endpoint's scheduler is not created (no double
-    enforcement), and the organization roles are granted only with GRANT_ORG_ROLES=true. The default backend deploys
-    exactly what it did before."""
+class CapsApiDeployTest(unittest.TestCase):
+    """The Caps API (installed first) runs usage, caps and their enforcement: deploy.sh creates none of the local
+    enforcement resources of earlier releases, accepts their flags and settings with a warning, mounts the Caps API key
+    from Secret Manager for the runtime service account only and needs CAPS_API_BASE_URL plus a key source."""
 
-    def deploy(self, *args, config="", expect_ok=True):
+    def deploy(self, *args, config="", expect_ok=True, **fake):
         with tempfile.TemporaryDirectory() as tmp:
-            log = os.path.join(tmp, "calls.log")
-            env = dict(os.environ, PATH=f"{write_stub_bin(tmp, log)}:{os.environ.get('PATH', '')}")
+            env, log = fake_env(tmp, **fake)
             path = os.path.join(tmp, "deploy.env")
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write('PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\n' + config)
-            res = subprocess.run(["bash", os.path.join(ROOT, "scripts/deploy.sh"), "--config", path, *args, "--dry-run"],
-                                 capture_output=True, text=True, env=env, check=False)
+            res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", path, *args, "--dry-run"], env)
+            calls = read_log(log)
         if expect_ok:
             self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
             self.assertIn("Deployment complete: demo-hub-proj", res.stdout)
-        return res
+        return res, calls
+
+    def test_deploy_creates_no_local_enforcement_resources(self):
+        res, calls = self.deploy("--link-projects", "demo-spoke-a", config=LEGACY_CONFIG)
+        for needle in RETIRED_NEEDLES:
+            self.assertNotIn(needle, res.stdout + res.stderr, needle)
+            self.assertNotIn(needle, calls, needle)
+        self.assertIn("ignored settings of the retired local enforcement engine: ENFORCEMENT_SCHEDULE REALTIME_ENFORCEMENT "
+                      "ENFORCEMENT_BACKEND DENY_ATTACHMENT ENFORCEMENT_JOB_REGION GRANT_ORG_ROLES", res.stderr)
+        # Project IAM Admin stays for one more release (release of leftover marker roles); the maintenance tick stays.
+        self.assertIn("--member serviceAccount:%s --role roles/resourcemanager.projectIamAdmin" % HUB_SA, res.stderr)
+        self.assertIn("[dry-run] scheduler job ai-control-plane-maintenance: */15 * * * *", res.stdout)
+        self.assertIn("[dry-run] a real deployment lists leftovers of the retired local enforcement engine", res.stdout)
+        deploy, common = read("scripts/deploy.sh"), read("scripts/lib/common.sh")
+        for gone in ("gcloud run jobs deploy", "pubsub topics create", "pubsub subscriptions create",
+                     "grant_org_deny_roles", "ensure_antigravity_marker_roles", "ensure_usage_events_sink",
+                     "roles/iam.roleAdmin)", "ensure_scheduler_sa", "--oauth-service-account-email"):
+            self.assertNotIn(gone, deploy, gone)
+        for gone in ("grant_org_deny_roles()", "ensure_antigravity_marker_roles()", "ensure_usage_events_sink()",
+                     "pubsub.topics.setIamPolicy"):
+            self.assertNotIn(gone, common, gone)
+        self.assertIn("removed in a later release", deploy.lower())
+
+    def test_removed_flags_warn_instead_of_failing(self):
+        for flag in LEGACY_FLAGS:
+            res, calls = self.deploy(*flag)
+            self.assertIn("ignored: %s (enforcement runs in the Caps API" % flag[0], res.stderr, flag)
+            self.assertNotIn("run jobs ", calls, flag)
+
+    def test_runtime_service_account_reads_only_the_caps_key_secret(self):
+        for config in ("", 'ACCESS_MODE="iap"\nIAP_MEMBERS="example.org"\n'):
+            res, _ = self.deploy(config=config)
+            bindings = lines_with(res.stderr, "secrets add-iam-policy-binding %s " % CAPS_KEY_SECRET)
+            self.assertEqual(len(bindings), 1, res.stderr)
+            self.assertIn("--member serviceAccount:%s --role roles/secretmanager.secretAccessor" % HUB_SA, bindings[0])
+            main = lines_with(res.stderr, "gcloud run deploy ai-control-plane --")
+            self.assertTrue(main)
+            for line in main:
+                self.assertIn("CAPS_API_KEY=%s:latest" % CAPS_KEY_SECRET, line)
+                self.assertIn("##CAPS_API_BASE_URL=%s##" % os.environ["CAPS_API_BASE_URL"], line)
+            for line in lines_with(res.stderr, "gcloud run deploy ai-control-plane-signin"):
+                self.assertNotIn("CAPS_API", line)  # the sign-in bridge never gets the key
+
+    def test_caps_api_url_is_required_and_validated(self):
+        res, calls = self.deploy(expect_ok=False, CAPS_API_BASE_URL=None)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("CAPS_API_BASE_URL is required: install the Caps API first", res.stderr)
+        self.assertIn("--caps-api-url", res.stderr)
+        self.assertNotIn("run deploy", calls)
+        for bad in ("http://caps.example.org", "https://user:pw@caps.example.org", "https://caps.example.org/?a=1",
+                    "ftp://caps.example.org"):
+            res, _ = self.deploy("--caps-api-url", bad, expect_ok=False)
+            self.assertNotEqual(res.returncode, 0, bad)
+            self.assertIn("must be an https:// URL", res.stderr, bad)
+        res, _ = self.deploy("--caps-api-url", "https://caps.example.org/", CAPS_API_BASE_URL=None)
+        self.assertIn("##CAPS_API_BASE_URL=https://caps.example.org##", res.stderr)
+        self.assertIn("[dry-run] Caps API preflight skipped", res.stdout)
+
+    def test_key_sources_and_their_order(self):
+        res, calls = self.deploy(CAPS_API_KEY="gcpai_from_env_test_key")
+        self.assertIn("[dry-run] store CAPS_API_KEY from the environment as a new version of %s" % CAPS_KEY_SECRET,
+                      res.stdout)
+        self.assertNotIn("gcpai_from_env_test_key", res.stdout + res.stderr + calls)
+        res, calls = self.deploy(FAKE_EXISTING=CAPS_KEY_SECRET)
+        self.assertIn("[dry-run] reuse the key stored in %s" % CAPS_KEY_SECRET, res.stdout)
+        self.assertNotIn("secrets versions access", calls)  # a dry run reads no secret value
+        issue = ("[dry-run] issue the API key ai-control-plane@demo-hub-proj (scopes usage:read caps:read caps:write "
+                 "users:write models:read) at %s/v1/admin/api-keys with %s of demo-caps-proj, and store it in %s")
+        res, calls = self.deploy()
+        self.assertIn(issue % (os.environ["CAPS_API_BASE_URL"], "gcp-ai-usage-caps-api-bootstrap-key", CAPS_KEY_SECRET),
+                      res.stdout)
+        self.assertNotIn("bootstrap-key", calls)
+        res, _ = self.deploy("--rotate-caps-api-key", config='CAPS_API_SERVICE="team-caps"\n', FAKE_EXISTING=CAPS_KEY_SECRET)
+        self.assertIn(issue % (os.environ["CAPS_API_BASE_URL"], "team-caps-bootstrap-key", CAPS_KEY_SECRET), res.stdout)
+        res, _ = self.deploy(expect_ok=False, CAPS_API_PROJECT=None)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("no Caps API key: %s holds none yet" % CAPS_KEY_SECRET, res.stderr)
+        self.assertIn("--caps-api-project CAPS_PROJECT", res.stderr)
+        self.assertIn("export CAPS_API_KEY", res.stderr)
+        res, _ = self.deploy("--rotate-caps-api-key", expect_ok=False, CAPS_API_PROJECT=None,
+                             FAKE_EXISTING=CAPS_KEY_SECRET)
+        self.assertIn("--rotate-caps-api-key needs --caps-api-project", res.stderr)
+        res, _ = self.deploy(expect_ok=False, CAPS_API_KEY="not-a-caps-key")
+        self.assertIn("CAPS_API_KEY does not look like a Caps API key", res.stderr)
+        self.assertNotIn("not-a-caps-key", res.stdout + res.stderr)
+
+    def test_the_key_never_reaches_output_argv_or_logs(self):
+        deploy = read("scripts/deploy.sh")
+        # The key from the environment is only moved into a private file and unset at once.
+        uses = [line for line in deploy.splitlines() if re.search(r"\$\{?CAPS_API_KEY\b", line)]
+        self.assertEqual(uses, ['if [[ -n "${CAPS_API_KEY-}" ]]; then',
+                                "  (umask 077; printf '%s' \"$CAPS_API_KEY\" >\"$CAPS_KEY_FILE\")"])
+        self.assertIn("unset CAPS_API_KEY", deploy)
+        # Key files are never expanded into a variable, an argument or a message.
+        self.assertNotRegex(deploy, r"\$\((cat|<)\s*\"?\$\{?CAPS_(KEY|BOOT)_FILE")
+        for line in deploy.splitlines():
+            if re.match(r"\s*(echo|info|warn|log|die|run)\b", line):
+                self.assertNotIn("CAPS_KEY_FILE", line)
+                self.assertNotIn("CAPS_BOOT_FILE", line)
+        # curl gets the key from a header file (-H @file); nothing on its command line carries a token.
+        bearer = [line for line in deploy.splitlines() if "Bearer" in line]
+        self.assertEqual(len(bearer), 2, bearer)
+        self.assertIn("printf 'Authorization: Bearer '; tr -d '\\r\\n' <\"$CAPS_KEY_FILE\"; printf '\\n'; } >\"$hdr\")",
+                      bearer[0])
+        self.assertIn('headers={"Authorization": "Bearer " + boot', bearer[1])  # inside the Python issuer
+        self.assertIn('args+=(-H "@${hdr}")', deploy)
+        self.assertIn("--max-redirs 0", deploy)
+        self.assertIn('--data-file="$CAPS_KEY_FILE"', deploy)
+        self.assertNotIn("--set-env-vars CAPS_API_KEY", deploy)
+
+
+class CapsApiRealRunTest(unittest.TestCase):
+    """Real runs (no --dry-run) against the fake gcloud and the fake Caps API: the Caps API is checked before anything
+    is deployed, the key is issued, stored and checked without ever reaching the output or a command line, and
+    leftovers of the retired local enforcement engine are reported, never deleted."""
+
+    CONFIG = ('PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\nCREATE_LOG_SINK="false"\n'
+              'ENABLE_DATA_ACCESS_LOGS="false"\nENABLE_GE_OBSERVABILITY="false"\n'
+              'IMAGE="asia-northeast3-docker.pkg.dev/demo-hub-proj/acp/acp:test"\n'
+              # .invalid names never resolve, so the readiness probe ends at once without reaching any server.
+              'PUBLIC_BASE_URL="https://dashboard.invalid"\n')
+
+    def deploy(self, *args, expect_ok=True, health=200, health_body=None, **fake):
+        FAKE_CAPS.reset(health=health, health_body=health_body)
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = fake_env(tmp, **fake)
+            path = os.path.join(tmp, "deploy.env")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(self.CONFIG)
+            res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", path, *args], env)
+            calls = read_log(log).splitlines()
+        if expect_ok:
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertIn("Deployment complete: demo-hub-proj", res.stdout)
+        return res, calls, list(FAKE_CAPS.requests)
+
+    @staticmethod
+    def first(calls, prefix):
+        return next(i for i, call in enumerate(calls) if call.startswith(prefix))
+
+    def assert_secret_kept(self, secret, res, calls):
+        self.assertNotIn(secret, res.stdout + res.stderr)
+        self.assertEqual([c for c in calls if secret in c and not c.startswith("STORED ")], [])
+
+    def test_first_deploy_issues_stores_and_checks_a_key(self):
+        res, calls, reqs = self.deploy()
+        self.assertEqual(reqs[0][:3], ("GET", "/v1/health", None))  # the public health check carries no key
+        posts = [r for r in reqs if r[0] == "POST"]
+        self.assertEqual(len(posts), 1, reqs)
+        self.assertEqual(posts[0][1:], ("/v1/admin/api-keys", "Bearer " + CAPS_BOOTSTRAP_KEY,
+                                        {"name": "ai-control-plane@demo-hub-proj", "scopes": CAPS_KEY_SCOPES}))
+        issued = FAKE_CAPS.issued[0]
+        self.assertEqual([r[2] for r in reqs if r[1] == "/v1/caps/policy"], ["Bearer " + issued])
+        self.assertIn("secrets versions access latest --secret gcp-ai-usage-caps-api-bootstrap-key --project "
+                      "demo-caps-proj", calls)
+        adds = [c for c in calls if c.startswith("secrets versions add %s " % CAPS_KEY_SECRET)]
+        self.assertEqual(len(adds), 1, calls)
+        self.assertNotIn("--data-file=-", adds[0])
+        self.assertEqual([c for c in calls if c.startswith("STORED ")], ["STORED " + issued])
+        for secret in (issued, CAPS_BOOTSTRAP_KEY):
+            self.assert_secret_kept(secret, res, calls)
+        # Stored before the service is deployed; mounted as a secret; no extra revision, nothing of the old engine.
+        self.assertLess(self.first(calls, "secrets versions add %s " % CAPS_KEY_SECRET),
+                        self.first(calls, "run deploy ai-control-plane --"))
+        deploys = [c for c in calls if c.startswith("run deploy ai-control-plane --")]
+        self.assertEqual(len(deploys), 1, deploys)
+        self.assertIn("CAPS_API_KEY=%s:latest" % CAPS_KEY_SECRET, deploys[0])
+        self.assertIn("##CAPS_API_BASE_URL=%s" % os.environ["CAPS_API_BASE_URL"], deploys[0])
+        changes = "\n".join(c for c in calls if " describe " not in " %s " % c)  # leftover lookups are read-only
+        for needle in RETIRED_NEEDLES:
+            self.assertNotIn(needle, changes, needle)
+        self.assertEqual([c for c in calls if c.startswith("run services update")], [])
+        self.assertNotIn("Leftovers of the retired local enforcement engine", res.stderr)
+        self.assertIn("Caps API healthy (GET /v1/health: HTTP 200)", res.stdout)
+        self.assertIn("Caps API key accepted (GET /v1/caps/policy: HTTP 200)", res.stdout)
+
+    def test_key_from_the_environment_is_checked_then_stored(self):
+        key = "gcpai_env_test_key_not_a_secret"
+        res, calls, reqs = self.deploy(CAPS_API_KEY=key)
+        self.assertFalse([r for r in reqs if r[0] == "POST"])
+        self.assertEqual([r[2] for r in reqs if r[1] == "/v1/caps/policy"], ["Bearer " + key])
+        self.assertEqual([c for c in calls if c.startswith("STORED ")], ["STORED " + key])
+        self.assertNotIn("bootstrap-key", "\n".join(calls))
+        self.assert_secret_kept(key, res, calls)
+
+    def test_rerun_reuses_the_stored_key(self):
+        key = "gcpai_stored_test_key_not_a_secret"
+        res, calls, reqs = self.deploy(FAKE_EXISTING=CAPS_KEY_SECRET, FAKE_CAPS_KEY=key)
+        self.assertFalse([r for r in reqs if r[0] == "POST"])
+        self.assertEqual([r[2] for r in reqs if r[1] == "/v1/caps/policy"], ["Bearer " + key])
+        self.assertFalse([c for c in calls if c.startswith("secrets versions add %s " % CAPS_KEY_SECRET)])
+        self.assertIn("reusing the Caps API key stored in %s" % CAPS_KEY_SECRET, res.stdout)
+        self.assert_secret_kept(key, res, calls)
+        # --rotate-caps-api-key issues a new key even though one is stored.
+        res, calls, reqs = self.deploy("--rotate-caps-api-key", FAKE_EXISTING=CAPS_KEY_SECRET, FAKE_CAPS_KEY=key)
+        self.assertEqual(len([r for r in reqs if r[0] == "POST"]), 1)
+        self.assertEqual([c for c in calls if c.startswith("STORED ")], ["STORED " + FAKE_CAPS.issued[0]])
+
+    def test_unhealthy_api_or_refused_key_stops_before_anything_is_deployed(self):
+        for kwargs, message in (({"health": 503}, "GET /v1/health returned HTTP 503"),
+                                ({"health_body": {"status": "degraded"}}, "reports status 'degraded'"),
+                                ({"FAKE_EXISTING": CAPS_KEY_SECRET, "FAKE_CAPS_KEY": CAPS_REVOKED_KEY},
+                                 "the Caps API refused the key (GET /v1/caps/policy returned HTTP 401)")):
+            res, calls, _ = self.deploy(expect_ok=False, **kwargs)
+            self.assertNotEqual(res.returncode, 0, kwargs)
+            self.assertIn(message, res.stderr, kwargs)
+            for prefix in ("run deploy", "builds submit", "iam service-accounts create"):
+                self.assertFalse([c for c in calls if c.startswith(prefix)], (kwargs, prefix))
+        self.assertIn("caps:read", res.stderr)
+        self.assert_secret_kept(CAPS_REVOKED_KEY, res, calls)
+        # Without a running Caps API the deployment stops with the URL to fix.
+        res, calls, _ = self.deploy(expect_ok=False, CAPS_API_BASE_URL="http://127.0.0.1:9")
+        self.assertIn("is not reachable or not healthy (GET /v1/health returned HTTP 000", res.stderr)
+        self.assertFalse([c for c in calls if c.startswith("run deploy")])
+
+    def test_legacy_resources_are_reported_never_deleted(self):
+        policy = json.dumps({"bindings": [{"role": "roles/iam.roleAdmin", "members": ["serviceAccount:" + HUB_SA]}]})
+        existing = ",".join((CAPS_KEY_SECRET, "ai-control-plane-enforcer", "ai-control-plane-agy-usage-push",
+                             "ai-control-plane-agy-usage", ENFORCER_SA))
+        res, calls, _ = self.deploy(FAKE_EXISTING=existing, FAKE_CAPS_KEY="gcpai_stored_test_key_not_a_secret",
+                                    FAKE_POLICY=policy)
+        err = res.stderr
+        for item in ("Cloud Scheduler job ai-control-plane-enforcer (asia-northeast3)",
+                     "Cloud Run job ai-control-plane-enforcer (asia-northeast3)",
+                     "Pub/Sub push subscription ai-control-plane-agy-usage-push",
+                     "Pub/Sub topic ai-control-plane-agy-usage", "log sink ai-control-plane-agy-usage (demo-hub-proj)",
+                     "service account " + ENFORCER_SA, "roles/iam.roleAdmin of %s on demo-hub-proj" % HUB_SA):
+            self.assertIn("  - " + item, err)
+        self.assertNotIn("service account " + SCHEDULER_SA, err)
+        self.assertIn("scripts/acp_freeze_enforcement.sh --project demo-hub-proj --region asia-northeast3 --job-region "
+                      "asia-northeast3 --service ai-control-plane --settings "
+                      "gs://demo-hub-proj-ai-control-plane-settings/control-plane/settings.json --delete", err)
+        for cmd in ("gcloud organizations remove-iam-policy-binding ORGANIZATION_ID --member=serviceAccount:%s "
+                    "--role=roles/iam.denyAdmin --condition=None" % ENFORCER_SA,
+                    "gcloud organizations remove-iam-policy-binding ORGANIZATION_ID --member=serviceAccount:%s "
+                    "--role=roles/iam.denyReviewer --condition=None" % HUB_SA,
+                    "gcloud projects remove-iam-policy-binding demo-hub-proj --member=serviceAccount:%s "
+                    "--role=roles/iam.roleAdmin --condition=None" % HUB_SA,
+                    "gcloud iam service-accounts delete %s --project demo-hub-proj" % ENFORCER_SA):
+            self.assertIn(cmd, err)
+        for prefix in ("scheduler jobs delete ai-control-plane-enforce", "scheduler jobs pause", "run jobs delete",
+                       "pubsub subscriptions delete", "pubsub subscriptions modify", "pubsub topics delete",
+                       "logging sinks delete", "iam service-accounts delete", "projects remove-iam-policy-binding",
+                       "organizations ", "iam policies delete", "run services update"):
+            self.assertFalse([c for c in calls if c.startswith(prefix)], prefix)
+
+    def test_iap_fallback_revision_keeps_the_caps_settings(self):
+        res, calls, _ = self.deploy(
+            FAKE_EXISTING=CAPS_KEY_SECRET, FAKE_CAPS_KEY="gcpai_stored_test_key_not_a_secret",
+            FAKE_FAIL_RE=r"^run deploy ai-control-plane --.*( --no-invoker-iam-check | --allow-unauthenticated )")
+        deploys = [c for c in calls if c.startswith("run deploy ai-control-plane --")]
+        self.assertEqual(len(deploys), 3, deploys)  # without invoker check, with allUsers, then behind IAP
+        self.assertIn("--iap --invoker-iam-check", deploys[-1])
+        self.assertIn("CAPS_API_KEY=%s:latest" % CAPS_KEY_SECRET, deploys[-1])
+        self.assertIn("##CAPS_API_BASE_URL=", deploys[-1])
+        self.assertEqual([c for c in calls if c.startswith("run services update")], [])
+        self.assertIn("Organization policies block a public entry", res.stderr)
+
+
+class LegacyEnforcementTeardownTest(unittest.TestCase):
+    """teardown.sh still removes what the retired local enforcement engine of earlier releases created (the job, its
+    schedule, the real-time Pub/Sub resources and the deny policy), in a safe order."""
 
     def teardown(self, config, *args):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1301,207 +1648,6 @@ class DenyPolicyEnforcementDeployTest(unittest.TestCase):
             calls = read_log(log).splitlines()
         self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
         return res, calls
-
-    def run_org_roles(self, mode, grant, dry="0"):
-        with tempfile.TemporaryDirectory() as tmp:
-            log = os.path.join(tmp, "calls.log")
-            stub = os.path.join(tmp, "gcloud")
-            with open(stub, "w", encoding="utf-8") as fh:
-                fh.write(FAKE_ORG_GCLOUD)
-            os.chmod(stub, 0o755)
-            env = dict(os.environ, PATH=f"{tmp}:{os.environ.get('PATH', '')}", FAKE_ORG=mode, FAKE_GCLOUD_LOG=log)
-            cmd = ('source "%s"; DRY_RUN=%s; grant_org_deny_roles demo-hub-proj %s %s %s; '
-                   'echo "commands=${#ORG_DENY_ROLE_COMMANDS[@]}"') % (
-                os.path.join(ROOT, "scripts/lib/common.sh"), dry, ENFORCER_SA, HUB_SA, grant)
-            res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, check=False)
-            calls = read_log(log).splitlines()
-        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
-        return res, calls
-
-    @staticmethod
-    def org_commands(org):
-        return ["gcloud organizations add-iam-policy-binding %s --member=serviceAccount:%s --role=roles/iam.denyAdmin "
-                "--condition=None" % (org, ENFORCER_SA),
-                "gcloud organizations add-iam-policy-binding %s --member=serviceAccount:%s --role=roles/iam.denyReviewer "
-                "--condition=None" % (org, HUB_SA)]
-
-    def test_default_backend_deploys_no_job_and_keeps_the_web_scheduler(self):
-        res = self.deploy()
-        for text in (res.stdout, res.stderr):
-            self.assertNotIn("ai-control-plane-enforcer", text)
-            self.assertNotIn("run jobs ", text)
-            self.assertNotIn("organization roles", text)
-        self.assertIn("scheduler jobs create http ai-control-plane-enforce --project demo-hub-proj", res.stderr)
-        self.assertIn("##SCHEDULER_INVOKERS=%s" % SCHEDULER_SA, res.stderr)
-        self.assertNotIn("ENFORCEMENT_JOB=", res.stderr)
-
-    def test_iam_deny_runs_the_job_on_the_schedule_instead_of_the_web_endpoint(self):
-        res = self.deploy("--link-projects", "demo-spoke-a", config='ENFORCEMENT_BACKEND="iam_deny"\n')
-        err = res.stderr
-        self.assertIn("gcloud iam service-accounts create ai-control-plane-enforcer --project demo-hub-proj", err)
-        job = lines_with(err, "run jobs deploy ai-control-plane-enforcer")
-        self.assertEqual(len(job), 1, err)
-        for part in ("--region asia-northeast3", "--service-account %s" % ENFORCER_SA,
-                     "--command python --args=-m,controlplane.enforce_job", "--tasks 1 --max-retries 0 --task-timeout 600s",
-                     "##SETTINGS_BUCKET=demo-hub-proj-ai-control-plane-settings", "##ENFORCEMENT_BACKEND=iam_deny",
-                     "##ENFORCEMENT_JOB=" + ENFORCER_JOB_NAME, "##PYTHONPATH=/app/src"):
-            self.assertIn(part, job[0])
-        self.assertNotIn("--set-secrets", job[0])  # it serves no requests and signs nobody in
-        sched = lines_with(err, "scheduler jobs create http ai-control-plane-enforcer ")
-        self.assertEqual(len(sched), 1, err)
-        for part in ("--location asia-northeast3", "--schedule */5 * * * *",
-                     "--uri https://run.googleapis.com/v2/%s:run --http-method POST" % ENFORCER_JOB_NAME,
-                     "--oauth-service-account-email %s" % SCHEDULER_SA):
-            self.assertIn(part, sched[0])
-        # No double enforcement: the web endpoint's scheduler and its invoker allow-list are not set up.
-        self.assertNotIn("scheduler jobs create http ai-control-plane-enforce ", err)
-        self.assertNotIn("--oidc-service-account-email", err)
-        self.assertNotIn("SCHEDULER_INVOKERS", err)
-        # Only the dashboard ("Run now", status card) and the scheduler may run the job, on this job only.
-        for member, role in ((HUB_SA, "roles/run.jobsExecutor"), (HUB_SA, "roles/run.viewer"),
-                             (SCHEDULER_SA, "roles/run.jobsExecutor")):
-            self.assertIn("run jobs add-iam-policy-binding ai-control-plane-enforcer --project demo-hub-proj --region "
-                          "asia-northeast3 --member serviceAccount:%s --role %s" % (member, role), err)
-        # `gcloud run jobs add-iam-policy-binding` has no --condition flag; passing one stops the deployment (seen live).
-        job_bindings = lines_with(err, "run jobs add-iam-policy-binding")
-        self.assertEqual(len(job_bindings), 3, err)
-        for line in job_bindings:
-            self.assertNotIn("--condition", line)
-        service = lines_with(err, "gcloud run deploy ai-control-plane ")
-        self.assertTrue(service)
-        for line in service:
-            self.assertIn("##ENFORCEMENT_BACKEND=iam_deny", line)
-            self.assertIn("##ENFORCEMENT_JOB=" + ENFORCER_JOB_NAME, line)
-        # The job's account gets read roles and audit writes only; Deny Admin comes from the organization.
-        roles = set(re.findall(r"projects add-iam-policy-binding demo-hub-proj --member serviceAccount:%s --role (\S+)"
-                               % re.escape(ENFORCER_SA), err))
-        self.assertEqual(roles, {"roles/bigquery.dataViewer", "roles/bigquery.jobUser", "roles/discoveryengine.viewer",
-                                 "roles/logging.viewer", "roles/logging.privateLogViewer", "roles/logging.logWriter",
-                                 "roles/serviceusage.serviceUsageConsumer"})
-        self.assertIn("--member serviceAccount:%s --role roles/storage.objectAdmin" % ENFORCER_SA, err)
-        self.assertIn("[dry-run] grant enforcement job read roles on demo-spoke-a -> %s" % ENFORCER_SA, res.stdout)
-        self.assertIn("[dry-run] organization roles not granted (GRANT_ORG_ROLES=false)", res.stdout)
-        self.assertIn("Antigravity caps: deny-policy enforcement by the Cloud Run job ai-control-plane-enforcer "
-                      "(asia-northeast3) */5 * * * *", res.stdout)
-        self.assertTrue(config.ENFORCEMENT_JOB_RE.match(ENFORCER_JOB_NAME))
-
-    def test_job_region_attachment_and_org_grants_from_the_command_line(self):
-        res = self.deploy("--enforcement-backend", "iam_deny", "--enforcement-job-region", "us-central1",
-                          "--deny-attachment", "scope", "--grant-org-roles")
-        job_name = "projects/demo-hub-proj/locations/us-central1/jobs/ai-control-plane-enforcer"
-        job = lines_with(res.stderr, "run jobs deploy ai-control-plane-enforcer")[0]
-        self.assertIn("--region us-central1", job)
-        self.assertIn("##DENY_ATTACHMENT=scope", job)
-        sched = lines_with(res.stderr, "scheduler jobs create http ai-control-plane-enforcer ")[0]
-        self.assertIn("--location us-central1", sched)
-        self.assertIn("--uri https://run.googleapis.com/v2/%s:run" % job_name, sched)
-        service = lines_with(res.stderr, "gcloud run deploy ai-control-plane ")[0]
-        self.assertIn("--region asia-northeast3", service)  # the dashboard stays in REGION
-        self.assertIn("##ENFORCEMENT_JOB=" + job_name, service)
-        self.assertIn("[dry-run] organization roles on the organization of demo-hub-proj: roles/iam.denyAdmin -> %s, "
-                      "roles/iam.denyReviewer -> %s" % (ENFORCER_SA, HUB_SA), res.stdout)
-
-    def test_iam_deny_keeps_its_schedule_in_iap_and_read_only_installs(self):
-        # The scheduler calls the Cloud Run Admin API, not the dashboard: IAP never applies and the dashboard's account
-        # needs no write role.
-        res = self.deploy("--read-only", config='ACCESS_MODE="iap"\nIAP_MEMBERS="example.org"\n'
-                                                'ENFORCEMENT_BACKEND="iam_deny"\n')
-        self.assertTrue(lines_with(res.stderr, "scheduler jobs create http ai-control-plane-enforcer "))
-        self.assertNotIn("no Antigravity enforcement schedule", res.stderr)
-        res = self.deploy("--no-enforcement-schedule", config='ENFORCEMENT_BACKEND="iam_deny"\n')
-        self.assertTrue(lines_with(res.stderr, "run jobs deploy ai-control-plane-enforcer"))
-        self.assertFalse(lines_with(res.stderr, "scheduler jobs create http ai-control-plane-enforce"))
-        self.assertNotIn("--member serviceAccount:%s --role roles/run.jobsExecutor" % SCHEDULER_SA, res.stderr)
-        self.assertIn("Run enforcement now runs ai-control-plane-enforcer", res.stdout)
-
-    def test_notify_only_needs_no_job_no_org_role_and_no_write_role(self):
-        res = self.deploy("--read-only", config='ENFORCEMENT_BACKEND="notify_only"\n')
-        for text in (res.stdout, res.stderr):
-            self.assertNotIn("ai-control-plane-enforcer", text)
-            self.assertNotIn("roles/resourcemanager.projectIamAdmin", text)
-            self.assertNotIn("organization roles", text)
-        self.assertIn("scheduler jobs create http ai-control-plane-enforce --project demo-hub-proj", res.stderr)
-        self.assertIn("##ENFORCEMENT_BACKEND=notify_only", res.stderr)
-        self.assertIn("Antigravity caps: notify only (plans and notifications; access never changes)", res.stdout)
-
-    def test_invalid_enforcement_settings_stop_the_deployment(self):
-        for bad, message in (('ENFORCEMENT_BACKEND="deny"', "ENFORCEMENT_BACKEND must be iam_allow_swap, iam_deny or "
-                                                            "notify_only"),
-                             ('DENY_ATTACHMENT="folder"', "DENY_ATTACHMENT must be projects or scope"),
-                             ('GRANT_ORG_ROLES="yes"', "GRANT_ORG_ROLES must be true or false"),
-                             ('ENFORCEMENT_JOB_REGION="Seoul"', "invalid ENFORCEMENT_JOB_REGION")):
-            res = self.deploy(config=bad + "\n", expect_ok=False)
-            self.assertNotEqual(res.returncode, 0, msg=bad)
-            self.assertIn(message, res.stderr)
-
-    def test_org_roles_are_granted_only_with_grant_org_roles(self):
-        res, calls = self.run_org_roles("org", "true")
-        self.assertEqual([c for c in calls if c.startswith("organizations ")], [
-            "organizations add-iam-policy-binding 998877665544 --member=serviceAccount:%s --role=roles/iam.denyAdmin "
-            "--condition=None --quiet" % ENFORCER_SA,
-            "organizations add-iam-policy-binding 998877665544 --member=serviceAccount:%s --role=roles/iam.denyReviewer "
-            "--condition=None --quiet" % HUB_SA])
-        self.assertIn("granted roles/iam.denyAdmin to serviceAccount:%s on organization 998877665544" % ENFORCER_SA,
-                      res.stdout)
-        self.assertIn("commands=0", res.stdout)
-        self.assertEqual(res.stderr, "")
-        res, calls = self.run_org_roles("org", "false")
-        self.assertFalse([c for c in calls if c.startswith("organizations ")])
-        self.assertIn("(GRANT_ORG_ROLES=false)", res.stderr)
-        for cmd in self.org_commands("998877665544"):
-            self.assertIn(cmd, res.stderr)
-        self.assertIn("commands=2", res.stdout)
-
-    def test_refused_or_unreadable_organization_prints_the_commands(self):
-        res, calls = self.run_org_roles("refused", "true")
-        self.assertEqual(len([c for c in calls if c.startswith("organizations add-iam-policy-binding")]), 2)
-        self.assertIn("could not grant the organization roles", res.stderr)
-        for cmd in self.org_commands("998877665544"):
-            self.assertIn(cmd, res.stderr)
-        res, calls = self.run_org_roles("unreadable", "true")
-        self.assertFalse([c for c in calls if c.startswith("organizations ")])
-        for cmd in self.org_commands("ORGANIZATION_ID"):
-            self.assertIn(cmd, res.stderr)
-        self.assertIn("gcloud projects get-ancestors demo-hub-proj", res.stderr)
-
-    def test_project_without_organization_cannot_use_deny_policies(self):
-        res, calls = self.run_org_roles("none", "true")
-        self.assertFalse([c for c in calls if c.startswith("organizations ")])
-        self.assertIn("demo-hub-proj has no organization", res.stderr)
-        self.assertIn("(ENFORCEMENT_BACKEND=iam_deny) is unavailable here", res.stderr)
-        self.assertIn("[한국어 안내] demo-hub-proj 프로젝트에는 조직이 없습니다", res.stderr)
-        self.assertIn("commands=0", res.stdout)
-
-    def test_org_roles_dry_run_changes_nothing(self):
-        res, calls = self.run_org_roles("org", "true", dry="1")
-        self.assertEqual(calls, [])
-        self.assertIn("[dry-run] organization roles on the organization of demo-hub-proj: roles/iam.denyAdmin -> %s"
-                      % ENFORCER_SA, res.stdout)
-
-    def test_install_forwards_and_saves_the_enforcement_settings(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            log = os.path.join(tmp, "calls.log")
-            ws = os.path.join(tmp, "ws")  # install.sh writes deploy.<project>.env next to the scripts
-            copy_scripts(ws, "scripts/install.sh", "scripts/deploy.sh", "scripts/lib/common.sh")
-            env = dict(os.environ, PATH=f"{write_stub_bin(tmp, log)}:{os.environ.get('PATH', '')}",
-                       ACP_SAVE_ENV_ON_DRY_RUN="1")
-            base = ["bash", os.path.join(ws, "scripts/install.sh"), "--project", "demo-hub-proj",
-                    "--admins", "admin@example.org"]
-            res = subprocess.run(base + ["--enforcement-backend", "iam_deny", "--deny-attachment", "scope",
-                                         "--enforcement-job-region", "us-central1", "--grant-org-roles", "--dry-run"],
-                                 cwd=ws, capture_output=True, text=True, env=env, check=False)
-            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
-            self.assertTrue(lines_with(res.stderr, "run jobs deploy ai-control-plane-enforcer"))
-            with open(os.path.join(ws, "deploy.demo-hub-proj.env"), encoding="utf-8") as fh:
-                saved = fh.read()
-            # Values outside the allowed choices stop the installer before anything is saved or deployed.
-            bad = subprocess.run(base + ["--enforcement-backend", "deny", "--dry-run"],
-                                 cwd=ws, capture_output=True, text=True, env=env, check=False)
-        for line in ('ENFORCEMENT_BACKEND="iam_deny"', 'DENY_ATTACHMENT="scope"', 'ENFORCEMENT_JOB_REGION="us-central1"',
-                     'GRANT_ORG_ROLES="true"'):
-            self.assertIn(line, saved)
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("--enforcement-backend must be one of: iam_allow_swap iam_deny notify_only", bad.stderr)
 
     def test_teardown_stops_the_job_before_deleting_the_deny_policy(self):
         res, calls = self.teardown('ENFORCEMENT_BACKEND="iam_deny"\nENFORCEMENT_JOB_REGION="us-central1"\n', "--yes")
@@ -1534,107 +1680,35 @@ class DenyPolicyEnforcementDeployTest(unittest.TestCase):
                       res.stdout)
         self.assertIn("ai-control-plane-enforcer (asia-northeast3)", res.stdout)
 
-    def test_settings_are_documented_and_match_the_application(self):
-        example = read("deploy.env.example")
-        for line in ('ENFORCEMENT_BACKEND="iam_allow_swap"', 'DENY_ATTACHMENT="projects"', 'ENFORCEMENT_JOB_REGION=""',
-                     'GRANT_ORG_ROLES="false"'):
-            self.assertRegex(example, r"(?m)^%s" % re.escape(line))
-        usage = subprocess.run(["bash", os.path.join(ROOT, "scripts/deploy.sh"), "--help"],
-                               capture_output=True, text=True, check=False).stdout
-        for flag in ("--enforcement-backend", "--deny-attachment", "--enforcement-job-region", "--grant-org-roles"):
-            self.assertIn(flag, usage)
-        self.assertIn("--enforcement-backend iam_deny", subprocess.run(
-            ["bash", os.path.join(ROOT, "scripts/install.sh"), "--help"], capture_output=True, text=True,
-            check=False).stdout)
-        # The variables the scripts and Terraform set are the ones the application reads, with the same choices.
-        terraform = read("terraform/main.tf")
-        for env_name in ("ENFORCEMENT_BACKEND", "DENY_ATTACHMENT", "ENFORCEMENT_JOB"):
-            self.assertIn(env_name, config.ENV_MAP)
-            self.assertIn("%s " % env_name, terraform)
-        deploy = read("scripts/deploy.sh")
-        self.assertIn("iam_allow_swap|iam_deny|notify_only) ;;", deploy)
-        self.assertIn("projects|scope) ;;", deploy)
-        backend = config.VALIDATORS["governance.antigravity.enforcement_backend"]
-        attachment = config.VALIDATORS["governance.antigravity.deny_attachment"]
-        for value in ("iam_allow_swap", "iam_deny", "notify_only"):
-            self.assertEqual(backend(value), value)
-        for value in ("projects", "scope"):
-            self.assertEqual(attachment(value), value)
-        with self.assertRaises(config.Invalid):
-            backend("deny")
+    def test_teardown_dry_run_includes_realtime_pubsub_resources(self):
+        res, _ = self.teardown("", "--dry-run")
+        self.assertIn("ai-control-plane-agy-usage-push", res.stdout)
+        self.assertIn("ai-control-plane-agy-usage", res.stdout)
 
-    def test_readmes_document_the_settings_and_the_rollback_command(self):
+    def test_teardown_keeps_the_documented_rollback_command(self):
         self.assertIn('gcloud iam policies delete "$DENY_POLICY_ID" --attachment-point="$point" --kind=denypolicies',
                       read("scripts/teardown.sh"))
-        for readme, heading in (("README.md", "### 8.9 거부 정책 집행과 집행 작업"),
-                                ("README.en.md", "### 8.9 Deny-policy enforcement and the enforcement job")):
-            text = read(readme)
-            self.assertIn(heading, text, readme)
-            start = text.index(heading)
-            section = text[start:text.index("\n## 9. ", start)]
-            self.assertIn("gcloud iam policies delete ai-control-plane-caps \\\n  --attachment-point=cloudresourcemanager."
-                          "googleapis.com/projects/PROJECT_ID --kind=denypolicies", section, readme)
-            for key in ("ENFORCEMENT_BACKEND", "DENY_ATTACHMENT", "ENFORCEMENT_JOB_REGION", "GRANT_ORG_ROLES",
-                        "roles/iam.denyAdmin", "roles/iam.denyReviewer", "roles/run.jobsExecutor", "2,500"):
-                self.assertIn(key, section, (readme, key))
 
-
-class RealtimeEnforcementScriptTest(unittest.TestCase):
-    def _deploy_dry_run(self, extra_args=(), env_lines=""):
-        with tempfile.TemporaryDirectory() as tmp:
-            log = os.path.join(tmp, "calls.log")
-            cfg = os.path.join(tmp, "deploy.env")
-            with open(cfg, "w", encoding="utf-8") as fh:
-                fh.write('PROJECT_ID="demo-hub-proj"\nREGION="asia-northeast3"\nADMIN_EMAILS="admin@example.org"\n'
-                         'ACCESS_MODE="google"\nCREATE_LOG_SINK="false"\n' + env_lines)
-            env = dict(os.environ, PATH=f"{write_stub_bin(tmp, log)}:{os.environ.get('PATH', '')}")
-            res = subprocess.run(
-                ["bash", os.path.join(ROOT, "scripts/deploy.sh"), "--config", cfg, "--dry-run", *extra_args],
-                cwd=ROOT, capture_output=True, text=True, env=env, check=False,
-            )
-            return res
-
-    def test_deploy_enables_realtime_by_default_even_without_bq_sink(self):
-        res = self._deploy_dry_run()
-        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
-        self.assertIn("USAGE_EVENTS_SUBSCRIPTION=projects/demo-hub-proj/subscriptions/ai-control-plane-agy-usage-push",
-                      res.stderr)
-        self.assertIn("Pub/Sub topic ai-control-plane-agy-usage + log sink ai-control-plane-agy-usage", res.stdout)
-        self.assertIn("Real-time caps:", res.stdout)
-
-    def test_deploy_no_realtime_flag_and_iap_disable_push(self):
-        res_off = self._deploy_dry_run(extra_args=("--no-realtime-enforcement",))
-        self.assertEqual(res_off.returncode, 0, msg=(res_off.stdout, res_off.stderr))
-        self.assertNotIn("USAGE_EVENTS_SUBSCRIPTION=", res_off.stderr)
-        self.assertNotIn("Pub/Sub topic ai-control-plane-agy-usage", res_off.stdout)
-
-        res_iap = self._deploy_dry_run(env_lines='ACCESS_MODE="iap"\nIAP_MEMBERS="user:admin@example.org"\n')
-        self.assertEqual(res_iap.returncode, 0, msg=(res_iap.stdout, res_iap.stderr))
-        self.assertNotIn("USAGE_EVENTS_SUBSCRIPTION=", res_iap.stderr)
-
-    def test_teardown_dry_run_includes_realtime_pubsub_resources(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            log = os.path.join(tmp, "calls.log")
-            cfg = os.path.join(tmp, "deploy.env")
-            with open(cfg, "w", encoding="utf-8") as fh:
-                fh.write('PROJECT_ID="demo-hub-proj"\nREGION="asia-northeast3"\n')
-            env = dict(os.environ, PATH=f"{write_stub_bin(tmp, log)}:{os.environ.get('PATH', '')}")
-            res = subprocess.run(
-                ["bash", os.path.join(ROOT, "scripts/teardown.sh"), "--config", cfg, "--dry-run"],
-                cwd=ROOT, capture_output=True, text=True, env=env, check=False,
-            )
-            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
-            self.assertIn("ai-control-plane-agy-usage-push", res.stdout)
-            self.assertIn("ai-control-plane-agy-usage", res.stdout)
-
-    def test_realtime_setting_documented_and_wired_in_terraform(self):
-        self.assertRegex(read("deploy.env.example"), r'(?m)^REALTIME_ENFORCEMENT="true"')
-        tf = read("terraform/main.tf")
-        self.assertIn("USAGE_EVENTS_SUBSCRIPTION", tf)
-        self.assertIn('resource "google_pubsub_subscription" "usage_events_push"', tf)
-        self.assertIn('resource "google_logging_project_sink" "usage_events"', tf)
-        common = read("scripts/lib/common.sh")
-        self.assertNotRegex(common, r"gcloud pubsub topics add-iam-policy-binding[^\n]*\\\n[^\n]*--condition")
+    def test_caps_settings_are_documented_and_match_the_application(self):
+        example = read("deploy.env.example")
+        for line in ('CAPS_API_BASE_URL=""', 'CAPS_API_PROJECT=""', 'CAPS_API_SERVICE="gcp-ai-usage-caps-api"',
+                     'ROTATE_CAPS_API_KEY="0"'):
+            self.assertRegex(example, r"(?m)^%s" % re.escape(line))
+        self.assertNotRegex(example, r"(?m)^CAPS_API_KEY=")  # the key never goes in the file
+        for key in ("ENFORCEMENT_SCHEDULE", "REALTIME_ENFORCEMENT", "ENFORCEMENT_BACKEND", "DENY_ATTACHMENT",
+                    "ENFORCEMENT_JOB_REGION", "GRANT_ORG_ROLES"):
+            self.assertNotRegex(example, r"(?m)^%s=" % key)
+        usage = subprocess.run(["bash", os.path.join(ROOT, "scripts/deploy.sh"), "--help"],
+                               capture_output=True, text=True, check=False).stdout
+        for flag in ("--caps-api-url", "--caps-api-project", "--rotate-caps-api-key", "--enforcement-backend",
+                     "--[no-]grant-org-roles", "Ignored with a warning"):
+            self.assertIn(flag, usage)
+        install = subprocess.run(["bash", os.path.join(ROOT, "scripts/install.sh"), "--help"],
+                                 capture_output=True, text=True, check=False).stdout
+        self.assertIn("--caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID", install)
+        self.assertIn("Accepted and ignored with a warning", install)
+        self.assertEqual(config.ENV_MAP.get("CAPS_API_BASE_URL"), "caps_api.base_url")
+        self.assertIn("CAPS_API_BASE_URL", read("terraform/main.tf"))
 
 
 # Fake gcloud for the deploy, install and teardown runs below: every call is logged; FAKE_EXISTING lists resource names
@@ -1642,7 +1716,8 @@ class RealtimeEnforcementScriptTest(unittest.TestCase):
 # FAKE_SETTINGS is the dashboard's settings object (gcloud storage cat); FAKE_FAIL lists call prefixes that fail and
 # FAKE_FAIL_RE is a regular expression for calls that fail. FAKE_SAY maps regular expressions to the output of matching
 # calls (printed before a FAKE_FAIL exit, so a failing call can explain itself). The Cloud Build config of every
-# `builds submit` is logged on a CONFIG line (newlines as " | ").
+# `builds submit` is logged on a CONFIG line (newlines as " | "), the content of a secret version added from a file on a
+# STORED line. `secrets versions access` prints FAKE_BOOTSTRAP_KEY for the Caps bootstrap key and FAKE_CAPS_KEY otherwise.
 FAKE_GCLOUD = """#!/usr/bin/env python3
 import json, os, re, sys
 args = sys.argv[1:]
@@ -1652,6 +1727,10 @@ with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as fh:
     if args[:2] == ["builds", "submit"] and "--config" in args:
         with open(args[args.index("--config") + 1], encoding="utf-8") as cfg:
             fh.write("CONFIG " + cfg.read().replace("\\n", " | ") + "\\n")
+    data_files = [a[len("--data-file="):] for a in args if a.startswith("--data-file=") and a != "--data-file=-"]
+    if args[:3] == ["secrets", "versions", "add"] and data_files:
+        with open(data_files[0], encoding="utf-8") as data:
+            fh.write("STORED " + data.read() + "\\n")
 if "--data-file=-" in args:
     sys.stdin.read()  # as gcloud does: the writer of the pipe must never see a closed pipe
 existing = [s for s in os.environ.get("FAKE_EXISTING", "").split(",") if s]
@@ -1683,6 +1762,10 @@ elif "run deploy --help" in line:
     print("--iap --no-iap --no-invoker-iam-check")
 elif "storage cat" in line:
     print(os.environ.get("FAKE_SETTINGS", ""))
+elif args[:3] == ["secrets", "versions", "access"] and any(a.endswith("-bootstrap-key") for a in args):
+    sys.stdout.write(os.environ.get("FAKE_BOOTSTRAP_KEY", "gcpai_bootstrap_test_key_not_a_secret"))
+elif args[:3] == ["secrets", "versions", "access"]:
+    sys.stdout.write(os.environ.get("FAKE_CAPS_KEY", ""))
 elif "describe" in args:
     sys.exit(0 if any(name in args for name in existing) else 1)
 sys.exit(0)
@@ -1715,7 +1798,11 @@ def fake_env(tmp, **extra):
         os.chmod(os.path.join(bin_dir, name), 0o755)
     log = os.path.join(tmp, "calls.log")
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}", FAKE_GCLOUD_LOG=log)
-    env.update(extra)
+    for key, value in extra.items():  # None takes a variable out of the environment
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     return env, log
 
 
@@ -1792,6 +1879,8 @@ class DeploySettingsParityTest(unittest.TestCase):
 
     def test_example_file_deploys_as_is(self):
         example = read("deploy.env.example").replace('PROJECT_ID="your-project-id"', 'PROJECT_ID="demo-hub-proj"')
+        example = example.replace('CAPS_API_BASE_URL=""', 'CAPS_API_BASE_URL="https://caps.example.org"')
+        example = example.replace('CAPS_API_PROJECT=""', 'CAPS_API_PROJECT="demo-caps-proj"')
         res, _ = self.deploy(config=example)
         self.assertIn("Deployment complete: demo-hub-proj", res.stdout)
 
@@ -1825,28 +1914,27 @@ class DeploySettingsParityTest(unittest.TestCase):
         res, _ = self.deploy("--maintenance-schedule", "*/20 * * * *", config=base + 'PRICING_SYNC_SCHEDULE="off"\n')
         self.assertIn("[dry-run] scheduler job ai-control-plane-maintenance: */20 * * * *", res.stdout)
 
-    def test_stale_web_enforcement_job_is_removed_when_no_schedule_applies(self):
+    def test_legacy_enforcement_schedulers_are_never_touched(self):
         base = 'PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\n'
-        for extra, args, why in (("", ("--no-enforcement-schedule",), "ENFORCEMENT_SCHEDULE off"),
-                                 ("", ("--read-only",), "read-only install"),
-                                 ('ACCESS_MODE="iap"\nIAP_MEMBERS="example.org"\n', (), "IAP access mode")):
-            res, _ = self.deploy(*args, config=base + extra, FAKE_EXISTING="ai-control-plane-enforce")
-            self.assertIn("[dry-run] remove scheduler job ai-control-plane-enforce (%s)" % why, res.stdout, args)
-        res, _ = self.deploy(config=base, FAKE_EXISTING="ai-control-plane-enforce")
-        self.assertNotIn("remove scheduler job ai-control-plane-enforce", res.stdout)
-        self.assertIn("scheduler jobs update http ai-control-plane-enforce", res.stderr)
+        for extra, args in (("", ("--no-enforcement-schedule",)), ("", ("--read-only",)),
+                            ('ACCESS_MODE="iap"\nIAP_MEMBERS="example.org"\n', ())):
+            res, calls = self.deploy(*args, config=base + extra,
+                                     FAKE_EXISTING="ai-control-plane-enforce,ai-control-plane-enforcer")
+            self.assertNotIn("ai-control-plane-enforce ", res.stdout + res.stderr, args)
+            self.assertNotIn("scheduler jobs update http ai-control-plane-enforce", calls, args)
+            self.assertNotIn("scheduler jobs delete", calls, args)
 
     def test_fresh_project_needs_scheduler_for_the_maintenance_tick_and_linked_traces(self):
         deploy = read("scripts/deploy.sh")
         self.assertRegex(deploy, r'\[\[ "\$MAINTENANCE_SCHEDULE" != "off" && "\$ACCESS_MODE" != "iap" \]\] && NEED_SCHED=1')
         linked = deploy[deploy.index("LINKED_READ_ROLES=("):deploy.index(")", deploy.index("LINKED_READ_ROLES=("))]
         self.assertIn("roles/cloudtrace.user", linked)
-        # Turning real-time enforcement off removes the sinks of the linked projects and the topic as well.
-        off = deploy[deploy.index('elif [[ "$DRY_RUN" != "1" ]]; then\n  # Real-time enforcement off'):]
-        off = off[:off.index("\nfi\n")]
-        self.assertIn('for sink_proj in "$PROJECT_ID" ${CLEAN_LINKED[@]+"${CLEAN_LINKED[@]}"}; do', off)
-        self.assertIn('gcloud pubsub topics delete "$USAGE_EVENTS_TOPIC"', off)
-        self.assertLess(off.index("subscriptions delete"), off.index("topics delete"))
+        # The maintenance tick is the only scheduler job; Pub/Sub and its sinks belong to the Caps API now.
+        self.assertIn("NEED_SCHED=0\n", deploy)
+        pubsub = [line for line in deploy.splitlines() if "gcloud pubsub" in line]
+        self.assertEqual(len(pubsub), 2, pubsub)  # only the read-only leftover lookups
+        for line in pubsub:
+            self.assertIn(" describe ", line)
 
     def test_none_clears_linked_projects_and_viewers_of_the_config(self):
         cfg = ('PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\nSCAN_PROJECTS="demo-spoke-a"\n'
@@ -1863,83 +1951,14 @@ class DeploySettingsParityTest(unittest.TestCase):
         res, _ = self.deploy("--viewers", "", config=cfg, expect_ok=False)
         self.assertIn("--viewers needs a value", res.stderr)
 
-    def test_enforcement_schedule_off_is_case_insensitive(self):
+    def test_legacy_settings_with_any_value_are_ignored(self):
         base = 'PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\n'
-        for value in ("OFF", "None"):
-            res, _ = self.deploy(config=base + 'ENFORCEMENT_SCHEDULE="%s"\n' % value)
-            self.assertNotIn("scheduler jobs create http ai-control-plane-enforce ", res.stderr, value)
+        for value in ("OFF", "None", "*/5 * * * *", "bogus"):
+            res, calls = self.deploy(config=base + 'ENFORCEMENT_SCHEDULE="%s"\nENFORCEMENT_BACKEND="%s"\n' % (value, value))
+            self.assertIn("ignored settings of the retired local enforcement engine: ENFORCEMENT_SCHEDULE "
+                          "ENFORCEMENT_BACKEND", res.stderr, value)
             self.assertNotIn("SCHEDULER_INVOKERS", res.stderr, value)
-            self.assertIn("enforcement schedule: on-demand from the dashboard (ENFORCEMENT_SCHEDULE off)", res.stdout)
-
-
-class ServiceEnvMatchesSetupTest(unittest.TestCase):
-    """The dashboard shows the enforcement schedule and the real-time push as configured from SCHEDULER_INVOKERS and
-    USAGE_EVENTS_SUBSCRIPTION, so the service keeps them only when the -enforce job and the push subscription exist. A
-    real run (no --dry-run) against the fake gcloud: the IAP fallback never sets them, and a failed Pub/Sub setup
-    takes the subscription out again with one extra revision."""
-
-    CONFIG = ('PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\nCREATE_LOG_SINK="false"\n'
-              'ENABLE_DATA_ACCESS_LOGS="false"\nENABLE_GE_OBSERVABILITY="false"\n'
-              'IMAGE="asia-northeast3-docker.pkg.dev/demo-hub-proj/acp/acp:test"\n'
-              # .invalid names never resolve, so the readiness probe ends at once without reaching any server.
-              'PUBLIC_BASE_URL="https://dashboard.invalid"\n')
-    SUBSCRIPTION = "USAGE_EVENTS_SUBSCRIPTION=projects/demo-hub-proj/subscriptions/ai-control-plane-agy-usage-push"
-
-    def deploy(self, **fake):
-        with tempfile.TemporaryDirectory() as tmp:
-            env, log = fake_env(tmp, **fake)
-            path = os.path.join(tmp, "deploy.env")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(self.CONFIG)
-            res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", path], env)
-            calls = read_log(log).splitlines()
-        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
-        self.assertIn("Deployment complete: demo-hub-proj", res.stdout)
-        return res, calls
-
-    @staticmethod
-    def service_deploys(calls):
-        return [c for c in calls if c.startswith("run deploy ai-control-plane --")]
-
-    @staticmethod
-    def updates(calls):
-        return [c for c in calls if c.startswith("run services update")]
-
-    def test_schedule_and_push_set_up_keep_both_without_another_revision(self):
-        res, calls = self.deploy()
-        deploys = self.service_deploys(calls)
-        self.assertEqual(len(deploys), 1, deploys)
-        self.assertIn("##SCHEDULER_INVOKERS=%s" % SCHEDULER_SA, deploys[0])
-        self.assertIn("##" + self.SUBSCRIPTION, deploys[0])
-        self.assertTrue([c for c in calls if c.startswith("scheduler jobs create http ai-control-plane-enforce ")])
-        self.assertEqual(self.updates(calls), [])
-        self.assertIn("Real-time caps: active", res.stdout)
-
-    def test_failed_pubsub_setup_takes_the_subscription_out_again(self):
-        res, calls = self.deploy(FAKE_FAIL="logging sinks create ai-control-plane-agy-usage ")
-        self.assertEqual(self.updates(calls), [
-            "run services update ai-control-plane --project demo-hub-proj --region asia-northeast3 "
-            "--remove-env-vars USAGE_EVENTS_SUBSCRIPTION --quiet"])
-        self.assertIn("removed USAGE_EVENTS_SUBSCRIPTION from ai-control-plane", res.stdout)
-        self.assertNotIn("Real-time caps: active", res.stdout)
-        # The -enforce job exists, so its variable stays.
-        self.assertIn("##SCHEDULER_INVOKERS=%s" % SCHEDULER_SA, self.service_deploys(calls)[0])
-        res, calls = self.deploy(FAKE_FAIL="logging sinks create ai-control-plane-agy-usage |run services update")
-        self.assertIn("could not remove USAGE_EVENTS_SUBSCRIPTION from ai-control-plane", res.stderr)
-        self.assertIn("--remove-env-vars USAGE_EVENTS_SUBSCRIPTION", res.stderr)
-
-    def test_iap_fallback_revision_never_announces_schedule_or_push(self):
-        res, calls = self.deploy(
-            FAKE_FAIL_RE=r"^run deploy ai-control-plane --.*( --no-invoker-iam-check | --allow-unauthenticated )")
-        deploys = self.service_deploys(calls)
-        self.assertEqual(len(deploys), 3, deploys)  # without invoker check, with allUsers, then behind IAP
-        self.assertIn("--iap --invoker-iam-check", deploys[-1])
-        for key in ("SCHEDULER_INVOKERS", "USAGE_EVENTS_SUBSCRIPTION"):
-            self.assertNotIn(key, deploys[-1])
-        self.assertEqual(self.updates(calls), [])
-        self.assertFalse([c for c in calls if c.startswith("scheduler jobs create http ai-control-plane-enforce ")])
-        self.assertFalse([c for c in calls if c.startswith("pubsub subscriptions create")])
-        self.assertIn("Organization policies block a public entry", res.stderr)
+            self.assertNotIn("scheduler jobs create http ai-control-plane-enforce", calls, value)
 
 
 class InstallerRerunTest(unittest.TestCase):
@@ -1962,17 +1981,30 @@ class InstallerRerunTest(unittest.TestCase):
             res = self.install(ws, env, "--project", "demo-hub-proj", "--admins", "admin@example.org",
                                "--no-realtime-enforcement", "--no-maintenance-schedule", "--access-mode", "password",
                                "--service-name", "acp-two", "--dataset-location", "US", "--org-name", "Example Org",
-                               "--enforcement-schedule", "*/10 * * * *")
+                               "--enforcement-schedule", "*/10 * * * *", "--enforcement-backend", "iam_deny",
+                               "--grant-org-roles", "--caps-api-url", "https://caps.example.org/",
+                               "--caps-api-project", "demo-caps-proj", "--rotate-caps-api-key")
             with open(os.path.join(ws, "deploy.demo-hub-proj.env"), encoding="utf-8") as fh:
                 saved = fh.read()
+            bad = run_script(os.path.join(ws, "scripts/install.sh"), ["--project", "demo-hub-proj", "--caps-api-url",
+                                                                       "http://caps.example.org", "--dry-run"], env,
+                             cwd=ws)
         self.assertIn("maintenance schedule: off", res.stdout)
-        self.assertNotIn("USAGE_EVENTS_SUBSCRIPTION=", res.stderr)
         self.assertIn("Deploying acp-two to demo-hub-proj (asia-northeast3)", res.stdout)
-        for line in ('REALTIME_ENFORCEMENT="false"', 'MAINTENANCE_SCHEDULE="off"', 'ACCESS_MODE="password"',
-                     'SERVICE_NAME="acp-two"', 'DATASET_LOCATION="US"', 'ORGANIZATION_NAME="Example Org"',
-                     'ENFORCEMENT_SCHEDULE="*/10 * * * *"', 'ADMIN_EMAILS="admin@example.org"'):
+        self.assertIn("ignored: --no-realtime-enforcement --enforcement-schedule --enforcement-backend --grant-org-roles",
+                      res.stderr)
+        self.assertIn("##CAPS_API_BASE_URL=https://caps.example.org##", res.stderr)
+        self.assertIn("[dry-run] issue the API key ai-control-plane@demo-hub-proj", res.stdout)
+        for line in ('MAINTENANCE_SCHEDULE="off"', 'ACCESS_MODE="password"', 'SERVICE_NAME="acp-two"',
+                     'DATASET_LOCATION="US"', 'ORGANIZATION_NAME="Example Org"', 'ADMIN_EMAILS="admin@example.org"',
+                     'CAPS_API_BASE_URL="https://caps.example.org"', 'CAPS_API_PROJECT="demo-caps-proj"'):
             self.assertIn(line, saved)
+        for key in ("REALTIME_ENFORCEMENT", "ENFORCEMENT_SCHEDULE", "ENFORCEMENT_BACKEND", "GRANT_ORG_ROLES",
+                    "ROTATE_CAPS_API_KEY", "CAPS_API_KEY="):
+            self.assertNotIn(key, saved)  # a saved rotation would issue a new key on every run
         self.assertEqual(saved.count("DATASET_LOCATION="), 1)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--caps-api-url must be an https:// URL", bad.stderr)
 
     def test_rerun_without_flags_keeps_saved_settings_and_hand_edits(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2262,25 +2294,63 @@ class RestoreHelperTest(unittest.TestCase):
 
 
 class TerraformAndTutorialTest(unittest.TestCase):
-    def test_terraform_realtime_push_names_the_public_url(self):
+    def test_terraform_reads_the_caps_api_and_forgets_the_retired_engine(self):
         tf, variables = read("terraform/main.tf"), read("terraform/variables.tf")
-        self.assertIn('PUBLIC_BASE_URL = var.public_base_url != "" || local.realtime_enabled ? local.public_base_url : ""',
-                      tf)
-        push = tf[tf.index('resource "google_pubsub_subscription" "usage_events_push"'):]
-        self.assertIn('push_endpoint = "${local.run_url}${local.usage_event_path}"', push)
-        self.assertIn('audience              = "${local.public_base_url}${local.usage_event_path}"', push)
-        self.assertIn("(local.deny_enabled || var.enable_governance_actions)", tf)
+        example = read("terraform/terraform.tfvars.example")
+        self.assertIn('PUBLIC_BASE_URL = var.public_base_url != "" ? local.public_base_url : ""', tf)
         for role in ("roles/logging.privateLogViewer", "roles/cloudtrace.user", "roles/modelarmor.viewer",
                      "roles/networkservices.viewer", "roles/networksecurity.viewer"):
             self.assertIn('"%s"' % role, tf[tf.index("read_roles = ["):tf.index("]", tf.index("read_roles = ["))])
-        for api in ("cloudtrace", "modelarmor", "networkservices", "networksecurity", "billingbudgets"):
+        for api in ("cloudtrace", "modelarmor", "networkservices", "networksecurity", "billingbudgets", "secretmanager"):
             self.assertIn('"%s.googleapis.com"' % api, tf)
-        for name in ("public_base_url", "enable_optional_apis"):
+        for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
-            self.assertRegex(read("terraform/terraform.tfvars.example"), r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.2.0", variables)
-        self.assertIn("ai-control-plane:2.2.0", read("terraform/terraform.tfvars.example"))
+            self.assertRegex(example, r"(?m)^%s\s+=" % name)
+        self.assertIn("ai-control-plane:2.3.0", variables)
+        self.assertIn("ai-control-plane:2.3.0", example)
         self.assertIn("Not created by this module", tf)
+        # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
+        caps_var = variables[variables.index('variable "caps_api_base_url"'):]
+        caps_var = caps_var[:caps_var.index("\n}\n")]
+        self.assertNotIn("default", caps_var)
+        self.assertIn('regex("^https://', caps_var)
+        self.assertIn('caps_api_key_secret = var.caps_api_key_secret != "" ? var.caps_api_key_secret : '
+                      '"${var.service_name}-caps-api-key"', tf)
+        self.assertIn('CAPS_API_BASE_URL = trimsuffix(var.caps_api_base_url, "/")', tf)
+        self.assertIn('name = "CAPS_API_KEY"', tf)
+        self.assertIn("secret_key_ref {", tf)
+        accessor = tf[tf.index('resource "google_secret_manager_secret_iam_member" "caps_api_key_accessor"'):]
+        accessor = accessor[:accessor.index("\n}\n")]
+        self.assertIn('role      = "roles/secretmanager.secretAccessor"', accessor)
+        self.assertIn("member    = local.sa_member", accessor)
+        self.assertNotIn('resource "google_secret_manager_secret" ', tf)          # values are never managed here
+        self.assertNotIn('resource "google_secret_manager_secret_version"', tf)
+        # Retired engine: every address it used is forgotten without destroying it; nothing of it is created.
+        self.assertRegex(tf, r'required_version = ">= 1\.7\.0"')
+        removed = re.findall(r"removed \{\n  from = (\S+)\n\n  lifecycle \{\n    destroy = false\n  \}\n\}", tf)
+        self.assertEqual(sorted(removed), sorted([
+            "google_service_account.enforcer_sa", "google_project_iam_member.enforcer",
+            "google_bigquery_dataset_iam_member.enforcer_billing_reader", "google_project_iam_member.enforcer_quota_consumer",
+            "google_storage_bucket_iam_member.enforcer_settings_object_admin", "google_cloud_run_v2_job.enforcer",
+            "google_cloud_run_v2_job_iam_member.dashboard_runner", "google_service_account.scheduler_sa",
+            "google_cloud_run_v2_job_iam_member.scheduler_runner", "google_cloud_scheduler_job.enforcer",
+            "google_organization_iam_member.enforcer_deny_admin", "google_organization_iam_member.dashboard_deny_reviewer",
+            "google_pubsub_topic.usage_events", "google_logging_project_sink.usage_events",
+            "google_pubsub_topic_iam_member.usage_events_sink_publisher",
+            "google_service_account_iam_member.pubsub_token_creator",
+            "google_cloud_run_v2_service_iam_member.usage_events_invoker", "google_pubsub_subscription.usage_events_push"]))
+        self.assertEqual(len(re.findall(r"(?m)^    destroy = false$", tf)), len(removed))
+        self.assertIn("scripts/acp_freeze_enforcement.sh --delete", tf)
+        for gone in ('resource "google_pubsub', 'resource "google_cloud_run_v2_job', 'resource "google_cloud_scheduler_job',
+                     '"roles/iam.denyAdmin"', '"roles/iam.denyReviewer"', '"roles/iam.roleAdmin"', "ENFORCEMENT_BACKEND",
+                     "USAGE_EVENTS_SUBSCRIPTION", "ENFORCEMENT_JOB ", "local.deny_enabled", "local.realtime_enabled"):
+            self.assertNotIn(gone, tf, gone)
+        for gone in ("enforcement_backend", "deny_attachment", "enforcement_job_region", "enforcement_schedule",
+                     "realtime_enforcement", "grant_org_roles", "enforcer_service_account_id",
+                     "scheduler_service_account_id"):
+            self.assertNotIn('variable "%s"' % gone, variables, gone)
+            self.assertNotRegex(example, r"(?m)^%s\s+=" % gone)
+        self.assertIn('"roles/resourcemanager.projectIamAdmin"', tf)
 
     def test_tutorial_uses_flags_the_scripts_accept(self):
         text = read("TUTORIAL.md")
@@ -2306,12 +2376,9 @@ class TerraformAndTutorialTest(unittest.TestCase):
             self.assertIn("Gemini Data Analytics", text, rel)
         # The example no longer pins the dataset location (empty = REGION, the same default as before).
         self.assertRegex(read("deploy.env.example"), r'(?m)^DATASET_LOCATION=""')
-        # The module allows auth_mode iap/auto only, so real-time enforcement needs an external load balancer with IAP.
-        variables = read("terraform/variables.tf")
-        realtime = variables[variables.index('variable "realtime_enforcement"'):]
-        realtime = realtime[:realtime.index("\n}\n")]
-        self.assertIn("external HTTPS load balancer with IAP", realtime)
-        self.assertIn("enable_iap = false", realtime)
+        # The maintenance tick no longer hands marker roles over between enforcement methods.
+        self.assertNotIn("marker role hand-over", read("deploy.env.example"))
+        self.assertIn("Caps credit runs", " ".join(read("deploy.env.example").replace("#", " ").split()))
 
 
 # Answers `org-policies describe ... --effective` with FAKE_POLICIES (constraint name -> effective policy).
@@ -2440,7 +2507,6 @@ class DeploymentEdgeCasesHardeningTest(unittest.TestCase):
             "bigquery.datasets.update",
             "iam.roles.create",
             "artifactregistry.repositories.setIamPolicy",
-            "pubsub.topics.setIamPolicy",
             "storage.buckets.setIamPolicy",
             "secretmanager.secrets.setIamPolicy",
             "run.services.setIamPolicy",
@@ -2457,10 +2523,12 @@ class DeploymentEdgeCasesHardeningTest(unittest.TestCase):
         verdict = self._run_preflight_py(handler)
         self.assertEqual(verdict["status"], "bootstrap")
         for role in ("roles/bigquery.admin", "roles/iam.roleAdmin", "roles/artifactregistry.admin",
-                     "roles/pubsub.admin", "roles/storage.admin", "roles/secretmanager.admin",
+                     "roles/storage.admin", "roles/secretmanager.admin",
                      "roles/run.admin", "roles/iam.serviceAccountAdmin", "roles/logging.configWriter",
                      "roles/iap.admin"):
             self.assertIn(role, verdict["missing_roles"])
+        # The retired real-time enforcement push needed Pub/Sub admin; nothing asks for it any more.
+        self.assertNotIn("roles/pubsub.admin", verdict["missing_roles"])
         # Editor already has discoveryengine.engines.update; do not grant roles/discoveryengine.admin unnecessarily.
         self.assertNotIn("roles/discoveryengine.admin", verdict["missing_roles"])
 
@@ -2561,7 +2629,7 @@ class DeploymentEdgeCasesHardeningTest(unittest.TestCase):
         self.assertEqual(group_entries[0]["role"], "WRITER")
         self.assertFalse(any("group:" in str(a.get("userByEmail", "")) for a in saved["access"]))
 
-    def test_cloud_scheduler_blocked_falls_back_cleanly_and_removes_stale_env(self):
+    def test_cloud_scheduler_blocked_falls_back_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             env, log = fake_env(tmp, FAKE_FAIL="scheduler jobs create ")
             # Fast no-op sleep so retry exhaustion finishes immediately in unit tests.
@@ -2571,15 +2639,13 @@ class DeploymentEdgeCasesHardeningTest(unittest.TestCase):
             os.chmod(sleep_stub, 0o755)
             cfg = os.path.join(tmp, "deploy.env")
             with open(cfg, "w", encoding="utf-8") as fh:
-                fh.write(ServiceEnvMatchesSetupTest.CONFIG)
+                fh.write(CapsApiRealRunTest.CONFIG)
             res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", cfg], env)
             calls = read_log(log).splitlines()
         self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
-        self.assertIn("could not create Cloud Scheduler job ai-control-plane-enforce", res.stderr)
-        self.assertIn("removed SCHEDULER_INVOKERS from ai-control-plane", res.stdout)
-        self.assertIn("no enforcement schedule", res.stdout)
-        self.assertIn("run services update ai-control-plane --project demo-hub-proj --region asia-northeast3 "
-                      "--remove-env-vars SCHEDULER_INVOKERS --quiet", calls)
+        self.assertIn("could not create ai-control-plane-maintenance; the in-process monitor still runs scheduled work",
+                      res.stderr)
+        self.assertFalse([c for c in calls if c.startswith("run services update")])  # no extra revision
 
     def test_existing_hub_dataset_location_aligns_linked_projects_and_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2613,8 +2679,8 @@ class DeploymentEdgeCasesHardeningTest(unittest.TestCase):
             with open(cfg, "w", encoding="utf-8") as fh:
                 fh.write('PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\n'
                          'SCAN_PROJECTS="demo-spoke-a"\nENABLE_DATA_ACCESS_LOGS="false"\n'
-                         'ENABLE_GE_OBSERVABILITY="false"\nREALTIME_ENFORCEMENT="false"\n'
-                         'MAINTENANCE_SCHEDULE="off"\nENFORCEMENT_SCHEDULE="off"\n'
+                         'ENABLE_GE_OBSERVABILITY="false"\n'
+                         'MAINTENANCE_SCHEDULE="off"\n'
                          'IMAGE="asia-northeast3-docker.pkg.dev/demo-hub-proj/acp/acp:test"\n'
                          'PUBLIC_BASE_URL="https://dashboard.invalid"\n')
             res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", cfg], env)

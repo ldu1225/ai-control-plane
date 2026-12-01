@@ -164,11 +164,14 @@ class PreflightTest(unittest.TestCase):
 
     def test_restricted_services_split_required_and_optional(self):
         policies = {"serviceuser.services": {"listPolicy": {"deniedValues": ["discoveryengine.googleapis.com",
+                                                                             "cloudscheduler.googleapis.com",
                                                                              "pubsub.googleapis.com"]}}}
         rc, out, err = self.run_preflight(policies)
         self.assertEqual(rc, 0, err)
         self.assertIn("discoveryengine.googleapis.com 금지", err)
-        self.assertIn("pubsub.googleapis.com 금지", err)
+        self.assertIn("cloudscheduler.googleapis.com 금지", err)
+        # Pub/Sub served only the retired real-time enforcement push (the Caps API has its own): not reported.
+        self.assertNotIn("pubsub.googleapis.com 금지", err)
         policies = {"serviceuser.services": {"listPolicy": {"deniedValues": ["run.googleapis.com"]}}}
         rc, out, err = self.run_preflight(policies)
         self.assertEqual(rc, 1)

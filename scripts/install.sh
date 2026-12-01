@@ -22,9 +22,9 @@
 #      bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
 #        --prepare-only --project PROJECT_ID
 #
-#   6) Per-user caps enforced with an IAM deny policy by a dedicated Cloud Run job (README 8.9):
+#   The Caps API is installed first (it runs per-user usage, caps and their enforcement); pass its URL and project:
 #      bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-#        --project PROJECT_ID --enforcement-backend iam_deny [--grant-org-roles]
+#        --project PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID
 #
 # Running the command again updates the deployment. The settings of every run are saved in
 # deploy.PROJECT_ID.env next to the scripts; a later run (or scripts/deploy.sh --project PROJECT_ID) keeps them
@@ -59,9 +59,9 @@ Run directly in Google Cloud Shell (or macOS/Linux) — no manual git clone or c
      bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
        --prepare-only --project PROJECT_ID
 
-  6) Per-user caps enforced with an IAM deny policy by a dedicated Cloud Run job (README 8.9):
+  Install the Caps API first (per-user usage, caps and their enforcement run there), then pass its URL and project:
      bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-       --project PROJECT_ID --enforcement-backend iam_deny [--grant-org-roles]
+       --project PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID
 
 Options
   --project ID / --projects ID1,ID2   Project to deploy into, or one separate deployment per project
@@ -83,14 +83,18 @@ Options
   --dataset NAME  --dataset-location LOC  --ge-locations LIST  --vpc-network NAME  --vpc-subnet NAME
   --read-only | --no-read-only  --[no-]data-access-logs  --[no-]log-prompts
   --[no-]prepare-linked-projects  --[no-]auto-discover-projects
-  --enforcement-schedule CRON | --no-enforcement-schedule  --[no-]realtime-enforcement
   --maintenance-schedule CRON | --no-maintenance-schedule
-  --enforcement-backend iam_allow_swap|iam_deny|notify_only  --deny-attachment projects|scope
-  --enforcement-job-region REGION  --[no-]grant-org-roles
+  --caps-api-url URL                  Caps API base URL (required, https; install the Caps API first)
+  --caps-api-project ID               Project of the Caps API: issues this dashboard's API key with its bootstrap
+                                      key once (the key itself is stored in Secret Manager, never in a file)
   --worker-pool POOL                  Build the image in this Cloud Build private pool
                                       (projects/P/locations/R/workerPools/NAME, or NAME in --region)
   Passed to scripts/deploy.sh for this run only: --config FILE  --skip-preflight-blockers
   --image IMAGE                       Deploy this prebuilt image (REGION-docker.pkg.dev/...) instead of building one
+  --rotate-caps-api-key               Issue a new Caps API key (needs --caps-api-project) instead of reusing it
+  Accepted and ignored with a warning (enforcement runs in the Caps API):
+  --enforcement-schedule CRON | --no-enforcement-schedule  --[no-]realtime-enforcement
+  --enforcement-backend MODE  --deny-attachment MODE  --enforcement-job-region REGION  --[no-]grant-org-roles
 
 Running the command again updates the deployment in place. Settings are saved per project in
 deploy.PROJECT_ID.env next to the scripts (git-ignored); later runs keep them unless a flag gives a new value.
@@ -242,18 +246,15 @@ while [[ $# -gt 0 ]]; do
     --billing-account) need_val "$@"; save_setting BILLING_ACCOUNT_ID "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --vpc-network) need_val "$@"; save_setting VPC_NETWORK "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --vpc-subnet) need_val "$@"; save_setting VPC_SUBNET "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --enforcement-schedule) need_val "$@"; save_setting ENFORCEMENT_SCHEDULE "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --maintenance-schedule) need_val "$@"; save_setting MAINTENANCE_SCHEDULE "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --enforcement-backend)
-      need_val "$@"; one_of "$1" "$2" iam_allow_swap iam_deny notify_only
-      save_setting ENFORCEMENT_BACKEND "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --deny-attachment)
-      need_val "$@"; one_of "$1" "$2" projects scope
-      save_setting DENY_ATTACHMENT "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --enforcement-job-region)
+    --caps-api-url)
       need_val "$@"
-      [[ "$2" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || die "$1 must be a region such as asia-northeast3"
-      save_setting ENFORCEMENT_JOB_REGION "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+      valid_caps_api_url "${2%/}" || die "$1 must be an https:// URL without credentials, query or fragment"
+      save_setting CAPS_API_BASE_URL "${2%/}"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --caps-api-project) need_val "$@"; save_setting CAPS_API_PROJECT "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    # Retired local enforcement engine: passed on (deploy.sh warns that they are ignored), never saved.
+    --enforcement-schedule|--enforcement-backend|--deny-attachment|--enforcement-job-region)
+      need_val "$@"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --worker-pool) need_val "$@"; save_setting CLOUD_BUILD_WORKER_POOL "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     # Deploy switches.
     --read-only) save_setting ENABLE_GOVERNANCE_ACTIONS false; EXTRA_ARGS+=("$1"); shift ;;
@@ -262,15 +263,12 @@ while [[ $# -gt 0 ]]; do
     --no-prepare-linked-projects) save_setting PREPARE_LINKED_PROJECTS false; EXTRA_ARGS+=("$1"); shift ;;
     --auto-discover-projects) save_setting SCAN_ALL_PROJECTS true; EXTRA_ARGS+=("$1"); shift ;;
     --no-auto-discover-projects) save_setting SCAN_ALL_PROJECTS false; EXTRA_ARGS+=("$1"); shift ;;
-    --no-enforcement-schedule) save_setting ENFORCEMENT_SCHEDULE off; EXTRA_ARGS+=("$1"); shift ;;
-    --realtime-enforcement) save_setting REALTIME_ENFORCEMENT true; EXTRA_ARGS+=("$1"); shift ;;
-    --no-realtime-enforcement) save_setting REALTIME_ENFORCEMENT false; EXTRA_ARGS+=("$1"); shift ;;
     --no-maintenance-schedule) save_setting MAINTENANCE_SCHEDULE off; EXTRA_ARGS+=("$1"); shift ;;
-    --grant-org-roles) save_setting GRANT_ORG_ROLES true; EXTRA_ARGS+=("$1"); shift ;;
-    --no-grant-org-roles) save_setting GRANT_ORG_ROLES false; EXTRA_ARGS+=("$1"); shift ;;
-    # Passed to deploy.sh for this run only (never saved).
+    --no-enforcement-schedule|--realtime-enforcement|--no-realtime-enforcement|--grant-org-roles|--no-grant-org-roles)
+      EXTRA_ARGS+=("$1"); shift ;;
+    # Passed to deploy.sh for this run only (never saved; a saved rotation would issue a new key on every run).
     --config|--image) need_val "$@"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --skip-preflight-blockers) EXTRA_ARGS+=("$1"); shift ;;
+    --skip-preflight-blockers|--rotate-caps-api-key) EXTRA_ARGS+=("$1"); shift ;;
     -h|--help) show_install_help 0 ;;
     *) echo "unknown argument: $1" >&2; show_install_help 2 ;;
   esac
@@ -288,6 +286,16 @@ saved_setting() {
   local file="$ROOT/deploy.${1}.env"
   [[ -f "$file" ]] || return 0
   bash -c 'set +u; source "$1" >/dev/null 2>&1 || true; key="$2"; printf "%s" "${!key:-}"' _ "$file" "$2" 2>/dev/null || true
+}
+
+# saved_caps_url: the Caps API URL this run already has (flag, saved setting of the chosen project, or environment).
+saved_caps_url() {
+  local i value=""
+  for i in ${SAVE_KEYS[@]+"${!SAVE_KEYS[@]}"}; do
+    [[ "${SAVE_KEYS[$i]}" == "CAPS_API_BASE_URL" ]] && value="${SAVE_VALS[$i]}"
+  done
+  [[ -z "$value" && -n "${PREV_PROJECT:-}" ]] && value="$(saved_setting "$PREV_PROJECT" CAPS_API_BASE_URL)"
+  printf '%s' "${value:-${CAPS_API_BASE_URL:-}}"
 }
 
 PROJ_LINES=()
@@ -377,6 +385,19 @@ if [[ -z "$TARGET_PROJECTS" && "$AUTO_YES" == "0" && ( -t 0 || "${ACP_FORCE_WIZA
     [[ -n "$DEF_VIEWERS" || -z "$PREV_PROJECT" ]] || DEF_VIEWERS="$(saved_setting "$PREV_PROJECT" ALLOWED_USERS)"
     read -r -p "  $((4 + STEP_OFFSET)). Viewer email(s) (optional, comma-separated) [${DEF_VIEWERS}${DEF_VIEWERS:+; none clears}]: " INPUT_VIEWERS
     CLI_VIEWERS="$(trim_ws "${INPUT_VIEWERS:-$DEF_VIEWERS}")"
+
+    # The Caps API URL is asked only when neither a flag, the saved settings nor the environment give it.
+    if [[ -z "$(saved_caps_url)" ]]; then
+      INPUT_CAPS_URL=""
+      read -r -p "  $((5 + STEP_OFFSET)). Caps API URL (install the Caps API first; https://...): " INPUT_CAPS_URL || true
+      INPUT_CAPS_URL="$(trim_ws "${INPUT_CAPS_URL:-}")"
+      if [[ -n "$INPUT_CAPS_URL" ]]; then
+        valid_caps_api_url "${INPUT_CAPS_URL%/}" || die "the Caps API URL must be an https:// URL"
+        INPUT_CAPS_URL="${INPUT_CAPS_URL%/}"
+        save_setting CAPS_API_BASE_URL "$INPUT_CAPS_URL"
+        EXTRA_ARGS+=(--caps-api-url "$INPUT_CAPS_URL")
+      fi
+    fi
   fi
 elif [[ -z "$TARGET_PROJECTS" ]]; then
   [[ -n "$ACTIVE_PROJECT" ]] || die "pass --project PROJECT_ID (no active gcloud project)"

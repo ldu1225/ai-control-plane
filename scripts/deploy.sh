@@ -32,20 +32,21 @@
 #   --billing-account ID    Cloud Billing account ID to link if the project is unbilled
 #   --read-only             Skip IAM governance write roles (ENABLE_GOVERNANCE_ACTIONS=false)
 #   --no-read-only          Grant them again (ENABLE_GOVERNANCE_ACTIONS=true, the default)
-#   --enforcement-schedule CRON  Antigravity cap enforcement runs (default */5 * * * *: restores suspended
-#                           users at each reset; suspends over-cap users only in automatic mode)
-#   --no-enforcement-schedule    No scheduled runs (enforce from the dashboard after every period reset)
-#   --realtime-enforcement / --no-realtime-enforcement  Pub/Sub push for immediate automatic cap enforcement
-#                           (default on; off in IAP mode, with notify_only and with --read-only unless iam_deny)
-#   --maintenance-schedule CRON  Cloud Scheduler tick for the daily price check, the telemetry route budget guard and
-#                           the marker role hand-over (default */15 * * * *; not created in IAP mode)
+#   --caps-api-url URL      Caps API base URL (required, https). Install the Caps API first: per-user usage, caps
+#                           and their enforcement run there, and this dashboard reads and changes them through it
+#   --caps-api-project ID   Project of the Caps API. Used once to issue this dashboard's API key with the Caps
+#                           bootstrap key (CAPS_API_SERVICE-bootstrap-key, default gcp-ai-usage-caps-api-bootstrap-key)
+#                           when the secret SERVICE_NAME-caps-api-key holds no key yet
+#   --rotate-caps-api-key   Issue a new key (needs --caps-api-project) instead of reusing the stored one. The key is
+#                           never a flag: export CAPS_API_KEY in the shell once to store a key you already have
+#   --maintenance-schedule CRON  Cloud Scheduler tick for the daily price check, the telemetry route budget guard,
+#                           Caps credit runs and the release of leftover marker roles (default */15 * * * *; not
+#                           created in IAP mode)
 #   --no-maintenance-schedule    No maintenance job (run the price check from the FinOps page)
-#   --enforcement-backend MODE   iam_allow_swap (default: swap direct bindings) | iam_deny (IAM deny policy applied
-#                           by a dedicated Cloud Run job) | notify_only (plan and notify, never change access)
-#   --deny-attachment MODE  iam_deny: projects (default: every workspace project) | scope (its folders/organization)
-#   --enforcement-job-region REGION  Region of the enforcement job and its schedule (default: --region)
-#   --grant-org-roles / --no-grant-org-roles  iam_deny: grant Deny Admin / Deny Reviewer on the organization, or
-#                           print the commands for an organization administrator (default)
+#   --enforcement-schedule CRON, --no-enforcement-schedule, --[no-]realtime-enforcement, --enforcement-backend MODE,
+#   --deny-attachment MODE, --enforcement-job-region REGION, --[no-]grant-org-roles
+#                           Ignored with a warning (enforcement runs in the Caps API); accepted so older commands,
+#                           deploy.env files and saved settings keep working
 #   --data-access-logs / --no-data-access-logs  Enable Data Access audit logs (default) or leave them unchanged
 #   --log-prompts / --no-log-prompts  Gemini Enterprise usage logs with prompt/response logging (default) or without
 #                           (sensitiveLoggingEnabled)
@@ -89,16 +90,14 @@ CLI_READ_ONLY=""
 CLI_DATA_ACCESS_LOGS=""
 CLI_PREPARE_LINKED=""
 CLI_SCAN_ALL=""
-CLI_ENFORCEMENT_SCHEDULE=""
-CLI_REALTIME_ENFORCEMENT=""
 CLI_LOG_PROMPTS=""
 CLI_DATASET=""
 CLI_DATASET_LOCATION=""
 CLI_GE_LOCATIONS=""
-CLI_ENFORCEMENT_BACKEND=""
-CLI_DENY_ATTACHMENT=""
-CLI_ENFORCEMENT_JOB_REGION=""
-CLI_GRANT_ORG_ROLES=""
+CLI_CAPS_API_URL=""
+CLI_CAPS_API_PROJECT=""
+CLI_ROTATE_CAPS_KEY=""
+IGNORED_FLAGS=()   # flags of the retired local enforcement engine: accepted, warned about, ignored
 CLI_MAINTENANCE_SCHEDULE=""
 CLI_VPC_NETWORK=""
 CLI_VPC_SUBNET=""
@@ -128,17 +127,16 @@ while [[ $# -gt 0 ]]; do
     --billing-account) need_arg "$@"; CLI_BILLING_ACCOUNT="$2"; shift 2 ;;
     --read-only) CLI_READ_ONLY="1"; shift ;;
     --no-read-only) CLI_READ_ONLY="0"; shift ;;
-    --enforcement-schedule) need_arg "$@"; CLI_ENFORCEMENT_SCHEDULE="$2"; shift 2 ;;
-    --no-enforcement-schedule) CLI_ENFORCEMENT_SCHEDULE="off"; shift ;;
-    --realtime-enforcement) CLI_REALTIME_ENFORCEMENT="true"; shift ;;
-    --no-realtime-enforcement) CLI_REALTIME_ENFORCEMENT="false"; shift ;;
     --maintenance-schedule) need_arg "$@"; CLI_MAINTENANCE_SCHEDULE="$2"; shift 2 ;;
     --no-maintenance-schedule) CLI_MAINTENANCE_SCHEDULE="off"; shift ;;
-    --enforcement-backend) need_arg "$@"; CLI_ENFORCEMENT_BACKEND="$2"; shift 2 ;;
-    --deny-attachment) need_arg "$@"; CLI_DENY_ATTACHMENT="$2"; shift 2 ;;
-    --enforcement-job-region) need_arg "$@"; CLI_ENFORCEMENT_JOB_REGION="$2"; shift 2 ;;
-    --grant-org-roles) CLI_GRANT_ORG_ROLES="true"; shift ;;
-    --no-grant-org-roles) CLI_GRANT_ORG_ROLES="false"; shift ;;
+    --caps-api-url) need_arg "$@"; CLI_CAPS_API_URL="$2"; shift 2 ;;
+    --caps-api-project) need_arg "$@"; CLI_CAPS_API_PROJECT="$2"; shift 2 ;;
+    --rotate-caps-api-key) CLI_ROTATE_CAPS_KEY="1"; shift ;;
+    # Retired local enforcement engine (enforcement runs in the Caps API): accepted and ignored with a warning.
+    --enforcement-schedule|--enforcement-backend|--deny-attachment|--enforcement-job-region)
+      need_arg "$@"; IGNORED_FLAGS+=("$1"); shift 2 ;;
+    --no-enforcement-schedule|--realtime-enforcement|--no-realtime-enforcement|--grant-org-roles|--no-grant-org-roles)
+      IGNORED_FLAGS+=("$1"); shift ;;
     --data-access-logs) CLI_DATA_ACCESS_LOGS="true"; shift ;;
     --no-data-access-logs) CLI_DATA_ACCESS_LOGS="false"; shift ;;
     --log-prompts) CLI_LOG_PROMPTS="true"; shift ;;
@@ -227,12 +225,9 @@ SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-${AUTO_DISCOVER_PROJECTS:-}}"
 [[ -n "$CLI_LOG_PROMPTS" ]] && GE_PROMPT_LOGGING="$CLI_LOG_PROMPTS"
 [[ -n "$CLI_PREPARE_LINKED" ]] && PREPARE_LINKED_PROJECTS="$CLI_PREPARE_LINKED"
 [[ -n "$CLI_SCAN_ALL" ]] && SCAN_ALL_PROJECTS="$CLI_SCAN_ALL"
-[[ -n "$CLI_ENFORCEMENT_SCHEDULE" ]] && ENFORCEMENT_SCHEDULE="$CLI_ENFORCEMENT_SCHEDULE"
-[[ -n "$CLI_REALTIME_ENFORCEMENT" ]] && REALTIME_ENFORCEMENT="$CLI_REALTIME_ENFORCEMENT"
-[[ -n "$CLI_ENFORCEMENT_BACKEND" ]] && ENFORCEMENT_BACKEND="$CLI_ENFORCEMENT_BACKEND"
-[[ -n "$CLI_DENY_ATTACHMENT" ]] && DENY_ATTACHMENT="$CLI_DENY_ATTACHMENT"
-[[ -n "$CLI_ENFORCEMENT_JOB_REGION" ]] && ENFORCEMENT_JOB_REGION="$CLI_ENFORCEMENT_JOB_REGION"
-[[ -n "$CLI_GRANT_ORG_ROLES" ]] && GRANT_ORG_ROLES="$CLI_GRANT_ORG_ROLES"
+[[ -n "$CLI_CAPS_API_URL" ]] && CAPS_API_BASE_URL="$CLI_CAPS_API_URL"
+[[ -n "$CLI_CAPS_API_PROJECT" ]] && CAPS_API_PROJECT="$CLI_CAPS_API_PROJECT"
+[[ -n "$CLI_ROTATE_CAPS_KEY" ]] && ROTATE_CAPS_API_KEY="1"
 # Flags the one-command installer forwards (install.sh); the installer's env snapshot cannot override them.
 [[ -n "$CLI_LOG_PROMPTS" ]] && GE_PROMPT_LOGGING="$CLI_LOG_PROMPTS"
 [[ -n "$CLI_DATASET" ]] && AUDIT_DATASET="$CLI_DATASET"
@@ -249,6 +244,19 @@ SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-${AUTO_DISCOVER_PROJECTS:-}}"
 is_none() { [[ "$(trim_ws "${1:-}" | tr '[:upper:]' '[:lower:]')" == "none" ]]; }
 is_none "${SCAN_PROJECTS:-}" && SCAN_PROJECTS=""
 is_none "${ALLOWED_USERS:-}" && ALLOWED_USERS=""
+
+# Caps API key handed over in the environment (CAPS_API_KEY, a one-time import; it never belongs in deploy.env): moved
+# at once into a private file and taken out of the environment, so no child process (gcloud, curl) inherits it and it
+# never appears on a command line or in the output. Step 1 stores it in Secret Manager; the file is deleted on exit.
+CAPS_KEY_DIR="$(umask 077; mktemp -d)"
+CAPS_KEY_FILE="${CAPS_KEY_DIR}/key"
+trap 'rm -rf "$CAPS_KEY_DIR"' EXIT
+CAPS_KEY_SOURCE=""   # env | secret | issued
+if [[ -n "${CAPS_API_KEY-}" ]]; then
+  (umask 077; printf '%s' "$CAPS_API_KEY" >"$CAPS_KEY_FILE")
+  CAPS_KEY_SOURCE="env"
+fi
+unset CAPS_API_KEY
 
 for tool in gcloud bq python3; do command -v "$tool" >/dev/null || die "$tool is required"; done
 ACCOUNT="$(ensure_gcloud_auth)"
@@ -303,34 +311,32 @@ fi
 DISCOVERY_ENGINE_LOCATIONS="${DISCOVERY_ENGINE_LOCATIONS:-}"
 AGENT_ENGINE_REGIONS="${AGENT_ENGINE_REGIONS:-}"
 ENABLE_GOVERNANCE_ACTIONS="${ENABLE_GOVERNANCE_ACTIONS:-true}"
-# Antigravity cap enforcement runs. They restore suspended users when a settlement period resets (in every
-# enforcement mode) and, in automatic mode only, suspend users over their cap. On by default so nobody stays
-# suspended past a reset; "off" (or --no-enforcement-schedule) leaves it to "Run enforcement now" in the dashboard.
-# An empty value (older deploy.env files had ENFORCEMENT_SCHEDULE="") keeps the default.
-ENFORCEMENT_SCHEDULE_EXPLICIT=0
-[[ -n "$(trim_ws "${ENFORCEMENT_SCHEDULE:-}")" ]] && ENFORCEMENT_SCHEDULE_EXPLICIT=1
-ENFORCEMENT_SCHEDULE="$(trim_ws "${ENFORCEMENT_SCHEDULE:-}")"
-[[ -n "$ENFORCEMENT_SCHEDULE" ]] || ENFORCEMENT_SCHEDULE="*/5 * * * *"
-case "$(printf '%s' "$ENFORCEMENT_SCHEDULE" | tr '[:upper:]' '[:lower:]')" in off|none) ENFORCEMENT_SCHEDULE="" ;; esac
-# Real-time Antigravity cap enforcement: routes businessaicode.googleapis.com/inference_response to a Pub/Sub push
-# subscription posting to /api/v1/governance/antigravity/usage-event so automatic mode triggers suspension right away
-# instead of waiting for the next scheduled run. The schedule stays the safety net for period resets.
-REALTIME_ENFORCEMENT_EXPLICIT=0
-[[ -n "$(trim_ws "${REALTIME_ENFORCEMENT:-}")" ]] && REALTIME_ENFORCEMENT_EXPLICIT=1
-REALTIME_ENFORCEMENT="$(trim_ws "${REALTIME_ENFORCEMENT:-true}" | tr '[:upper:]' '[:lower:]')"
-# How suspensions are applied (governance.antigravity.enforcement_backend, README 8.9). iam_allow_swap: the web service
-# swaps direct bindings in the primary project's allow policy. iam_deny: suspended people are listed in an IAM deny
-# policy (deny is evaluated before allow, so group, inherited and workforce access stop too), applied by the Cloud Run
-# job <service>-enforcer whose service account alone gets Deny Admin on the organization (GRANT_ORG_ROLES=true grants
-# it, otherwise the commands are printed); ENFORCEMENT_SCHEDULE then runs that job. notify_only: plans and
-# notifications only. The backend can also be switched in the dashboard (Settings > Governance policy).
-ENFORCEMENT_BACKEND="$(trim_ws "${ENFORCEMENT_BACKEND:-iam_allow_swap}" | tr '[:upper:]' '[:lower:]')"
-DENY_ATTACHMENT="$(trim_ws "${DENY_ATTACHMENT:-projects}" | tr '[:upper:]' '[:lower:]')"
-ENFORCEMENT_JOB_REGION="$(trim_ws "${ENFORCEMENT_JOB_REGION:-}")"
-GRANT_ORG_ROLES="$(trim_ws "${GRANT_ORG_ROLES:-false}" | tr '[:upper:]' '[:lower:]')"
+# Caps API (install it first; README): per-user Antigravity usage, caps and their enforcement (suspension, restore,
+# real-time usage events, schedules, deny policies) run in the Caps API. The dashboard calls it with an API key kept in
+# Secret Manager (SERVICE_NAME-caps-api-key, mounted as CAPS_API_KEY) and creates no enforcement resources itself.
+CAPS_API_BASE_URL="$(trim_ws "${CAPS_API_BASE_URL:-}")"
+CAPS_API_BASE_URL="${CAPS_API_BASE_URL%/}"
+CAPS_API_PROJECT="$(normalize_project_id "${CAPS_API_PROJECT:-}")"
+CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
+case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
+  *) ROTATE_CAPS_API_KEY=0 ;;
+esac
+CAPS_KEY_SECRET_NAME="${SERVICE_NAME}-caps-api-key"
+CAPS_BOOTSTRAP_SECRET="${CAPS_API_SERVICE}-bootstrap-key"
+# Settings of the retired local enforcement engine (older deploy.env files and saved deploy.PROJECT_ID.env snapshots):
+# ignored with a warning. ENFORCEMENT_JOB_REGION is still used to look for that engine's leftovers (end of step 8).
+LEGACY_ENFORCEMENT_KEYS=()
+for _key in ENFORCEMENT_SCHEDULE REALTIME_ENFORCEMENT ENFORCEMENT_BACKEND DENY_ATTACHMENT ENFORCEMENT_JOB_REGION \
+    GRANT_ORG_ROLES; do
+  [[ -n "${!_key-}" ]] && LEGACY_ENFORCEMENT_KEYS+=("$_key")
+done
+LEGACY_JOB_REGION="$(trim_ws "${ENFORCEMENT_JOB_REGION-}")"
+[[ "$LEGACY_JOB_REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || LEGACY_JOB_REGION="$REGION"
 # Scheduler tick for scheduled work: the daily official price and exchange-rate check (at pricing.sync_time, default
-# 00:00 in the workspace timezone; a setting, not a cron here), the telemetry route budget guard and the hand-over of
-# marker roles when the enforcement method changes. "off" (or "none") disables it.
+# 00:00 in the workspace timezone; a setting, not a cron here), the telemetry route budget guard, Caps credit runs and,
+# for one more release, the release of marker roles left by the retired local enforcement engine. "off" (or "none")
+# disables it.
 MAINTENANCE_SCHEDULE="$(trim_ws "${MAINTENANCE_SCHEDULE:-*/15 * * * *}")"
 # Earlier releases had a fixed-time price job (PRICING_SYNC_SCHEDULE); "off"/"none" there still turns scheduling off
 # unless --maintenance-schedule is given.
@@ -410,48 +416,24 @@ if [[ "$MAINTENANCE_SCHEDULE" != "off" ]]; then
   read -r -a _cron_fields <<<"$MAINTENANCE_SCHEDULE"
   [[ "${#_cron_fields[@]}" -eq 5 ]] || die "MAINTENANCE_SCHEDULE must be a 5-field cron expression (for example */15 * * * *) or off"
 fi
-case "$ENFORCEMENT_BACKEND" in
-  iam_allow_swap|iam_deny|notify_only) ;;
-  *) die "ENFORCEMENT_BACKEND must be iam_allow_swap, iam_deny or notify_only" ;;
-esac
-case "$DENY_ATTACHMENT" in
-  projects|scope) ;;
-  *) die "DENY_ATTACHMENT must be projects or scope" ;;
-esac
-[[ -n "$ENFORCEMENT_JOB_REGION" ]] || ENFORCEMENT_JOB_REGION="$REGION"
-[[ "$ENFORCEMENT_JOB_REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] \
-  || die "invalid ENFORCEMENT_JOB_REGION '${ENFORCEMENT_JOB_REGION}' (for example 'asia-northeast3')"
-if [[ -n "$ENFORCEMENT_SCHEDULE" ]]; then
-  read -r -a _cron_fields <<<"$ENFORCEMENT_SCHEDULE"
-  [[ "${#_cron_fields[@]}" -eq 5 ]] || die "ENFORCEMENT_SCHEDULE must be a 5-field cron expression (for example */5 * * * *) or off"
-  if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
-    # Cloud Scheduler runs the enforcement job through the Cloud Run Admin API: the call never passes IAP and the
-    # web service account needs no write role, so every access mode and read-only installs keep the schedule.
-    :
-  elif [[ "$ENABLE_GOVERNANCE_ACTIONS" != "true" && "$ENFORCEMENT_BACKEND" != "notify_only" ]]; then
-    [[ "$ENFORCEMENT_SCHEDULE_EXPLICIT" == "1" ]] && die "ENFORCEMENT_SCHEDULE needs ENABLE_GOVERNANCE_ACTIONS=true"
-    ENFORCEMENT_SCHEDULE=""  # read-only install: nothing is ever suspended, so there is nothing to restore
-  elif [[ "$ACCESS_MODE" == "iap" ]]; then
-    [[ "$ENFORCEMENT_SCHEDULE_EXPLICIT" == "1" ]] && die "ENFORCEMENT_SCHEDULE needs ACCESS_MODE google, google_oauth or password (IAP blocks the scheduler's OIDC token)"
-    warn "IAP access mode: no Antigravity enforcement schedule (IAP blocks the scheduler's OIDC token); run enforcement from the dashboard after each period reset"
-    ENFORCEMENT_SCHEDULE=""
-  fi
+[[ -n "$CAPS_API_BASE_URL" ]] || die "CAPS_API_BASE_URL is required: install the Caps API first (its deployment prints the URL), then pass --caps-api-url https://... or set CAPS_API_BASE_URL in ${WHERE_LABEL}. Usage, caps and enforcement run in the Caps API."
+valid_caps_api_url "$CAPS_API_BASE_URL" \
+  || die "CAPS_API_BASE_URL '${CAPS_API_BASE_URL}' must be an https:// URL without credentials, query or fragment (for example https://gcp-ai-usage-caps-api-PROJECT_NUMBER.REGION.run.app)"
+[[ -z "$CAPS_API_PROJECT" ]] || validate_project_id "$CAPS_API_PROJECT" "${WHERE_LABEL} (CAPS_API_PROJECT)"
+[[ "$CAPS_API_SERVICE" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]] \
+  || die "CAPS_API_SERVICE '${CAPS_API_SERVICE}' must be the Cloud Run service name of the Caps API (default gcp-ai-usage-caps-api)"
+if [[ ${#IGNORED_FLAGS[@]} -gt 0 ]]; then
+  warn "ignored: ${IGNORED_FLAGS[*]} (enforcement runs in the Caps API: manage caps, enforcement mode and schedules there or on this dashboard's caps pages)"
+fi
+if [[ ${#LEGACY_ENFORCEMENT_KEYS[@]} -gt 0 ]]; then
+  warn "ignored settings of the retired local enforcement engine: ${LEGACY_ENFORCEMENT_KEYS[*]} (enforcement runs in the Caps API; remove them from deploy.env or deploy.${PROJECT_ID}.env)"
 fi
 PREFLIGHT_STRICT="$(trim_ws "${PREFLIGHT_STRICT:-true}" | tr '[:upper:]' '[:lower:]')"
 ENABLE_LINKED_TELEMETRY_ROUTING="$(trim_ws "${ENABLE_LINKED_TELEMETRY_ROUTING:-true}" | tr '[:upper:]' '[:lower:]')"
-for flag in CREATE_LOG_SINK ENABLE_DATA_ACCESS_LOGS ENABLE_GE_OBSERVABILITY GE_PROMPT_LOGGING ENABLE_GOVERNANCE_ACTIONS PREPARE_LINKED_PROJECTS GRANT_ORG_ROLES REALTIME_ENFORCEMENT PREFLIGHT_STRICT ENABLE_LINKED_TELEMETRY_ROUTING; do
+for flag in CREATE_LOG_SINK ENABLE_DATA_ACCESS_LOGS ENABLE_GE_OBSERVABILITY GE_PROMPT_LOGGING ENABLE_GOVERNANCE_ACTIONS PREPARE_LINKED_PROJECTS PREFLIGHT_STRICT ENABLE_LINKED_TELEMETRY_ROUTING; do
   [[ "${!flag}" == "true" || "${!flag}" == "false" ]] || die "$flag must be true or false"
 done
-if [[ "$REALTIME_ENFORCEMENT" == "true" ]]; then
-  if [[ "$ENFORCEMENT_BACKEND" == "notify_only" ]] \
-      || [[ "$ENFORCEMENT_BACKEND" != "iam_deny" && "$ENABLE_GOVERNANCE_ACTIONS" != "true" ]]; then
-    REALTIME_ENFORCEMENT="false"
-  elif [[ "$ACCESS_MODE" == "iap" ]]; then
-    [[ "$REALTIME_ENFORCEMENT_EXPLICIT" == "1" ]] \
-      && warn "IAP access mode: real-time Pub/Sub push is off (IAP blocks Pub/Sub OIDC tokens); scheduled runs still apply"
-    REALTIME_ENFORCEMENT="false"
-  fi
-fi
+
 if [[ -n "$SCAN_ALL_PROJECTS" ]]; then
   SCAN_ALL_PROJECTS="$(printf '%s' "$SCAN_ALL_PROJECTS" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
   [[ "$SCAN_ALL_PROJECTS" == "true" || "$SCAN_ALL_PROJECTS" == "false" ]] || die "SCAN_ALL_PROJECTS must be true or false"
@@ -486,7 +468,7 @@ done
 PROJECT_NUMBER=""
 GCLOUD_ERR="$(mktemp)"
 IAM_CACHE="$(mktemp)"
-trap 'rm -f "$GCLOUD_ERR" "$IAM_CACHE"' EXIT
+trap 'rm -f "$GCLOUD_ERR" "$IAM_CACHE"; rm -rf "$CAPS_KEY_DIR"' EXIT
 
 # Bootstrap foundational control-plane APIs first so brand-new empty projects can answer project/IAM APIs.
 bootstrap_foundation_apis "$PROJECT_ID"
@@ -515,41 +497,65 @@ BASE_URL="${PUBLIC_BASE_URL:-$RUN_URL}"
 BASE_URL="${BASE_URL%/}"
 BRIDGE_URL="https://${BRIDGE_NAME}-${PROJECT_NUMBER}.${REGION}.run.app"
 IAP_AGENT="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
-SCHEDULER_SA_ID="${SERVICE_NAME:0:20}-scheduler"
-SCHEDULER_SA="${SCHEDULER_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 BRIDGE_SA_ID="${SERVICE_NAME:0:23}-signin"
 BRIDGE_SA="${BRIDGE_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
-ENFORCE_URL="${BASE_URL}/api/v1/governance/antigravity/enforce"
-# iam_deny: the Cloud Run job that applies suspensions, its own service account and the scheduler job that runs it.
-ENFORCER_SA_ID="${SERVICE_NAME:0:21}-enforcer"
-ENFORCER_SA="${ENFORCER_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
-ENFORCER_JOB="${SERVICE_NAME}-enforcer"
-ENFORCER_SCHED_JOB="${SERVICE_NAME}-enforcer"
-ENFORCEMENT_JOB_NAME="projects/${PROJECT_ID}/locations/${ENFORCEMENT_JOB_REGION}/jobs/${ENFORCER_JOB}"
-ENFORCER_RUN_URI="https://run.googleapis.com/v2/${ENFORCEMENT_JOB_NAME}:run"
-# Real-time Antigravity usage events: Log Router sink -> Pub/Sub topic -> push subscription -> dashboard endpoint.
-USAGE_EVENTS_TOPIC="${SERVICE_NAME}-agy-usage"
-USAGE_EVENTS_SUB_ID="${SERVICE_NAME}-agy-usage-push"
-USAGE_EVENTS_SUB_NAME="projects/${PROJECT_ID}/subscriptions/${USAGE_EVENTS_SUB_ID}"
-USAGE_EVENTS_SINK="${SERVICE_NAME}-agy-usage"
-USAGE_EVENT_URL="${BASE_URL}/api/v1/governance/antigravity/usage-event"
-PUBSUB_AGENT="service-${PROJECT_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com"
 
 NEED_BUILD=0; [[ -z "$IMAGE" ]] && NEED_BUILD=1
 NEED_SINK=0; [[ "$CREATE_LOG_SINK" == "true" ]] && NEED_SINK=1
 NEED_IAP=0; [[ "$ACCESS_MODE" == "google" || "$ACCESS_MODE" == "iap" ]] && NEED_IAP=1
-NEED_SCHED=0; [[ -n "$ENFORCEMENT_SCHEDULE" ]] && NEED_SCHED=1
-# The maintenance tick is a Cloud Scheduler job as well (not created in IAP mode, where the scheduler cannot call in).
+# The maintenance tick is the only Cloud Scheduler job (not created in IAP mode, where the scheduler cannot call in).
+NEED_SCHED=0
 [[ "$MAINTENANCE_SCHEDULE" != "off" && "$ACCESS_MODE" != "iap" ]] && NEED_SCHED=1
 NEED_AUDIT=0; [[ "$ENABLE_DATA_ACCESS_LOGS" == "true" ]] && NEED_AUDIT=1
-NEED_REALTIME=0; [[ "$REALTIME_ENFORCEMENT" == "true" && "$ACCESS_MODE" != "iap" ]] && NEED_REALTIME=1
 
 log "Deploying ${SERVICE_NAME} to ${PROJECT_ID} (${REGION}) as ${ACCOUNT}"
 info "access mode: ${ACCESS_MODE}    dashboard URL: ${BASE_URL}"
 [[ "$DRY_RUN" == "1" ]] && info "dry run: commands that change anything are printed, not executed"
+info "Caps API: ${CAPS_API_BASE_URL} (usage, caps and enforcement; key in Secret Manager ${CAPS_KEY_SECRET_NAME})"
+
+# caps_api_get PATH [auth]: GET CAPS_API_BASE_URL/PATH with curl, no redirects, https only (loopback http only in
+# offline tests). Prints the HTTP status (000 when unreachable) and leaves the body in $CAPS_KEY_DIR/body. With auth the
+# key goes in a header file read by curl (-H @file): never on a command line, in the environment or in the output.
+caps_api_get() {
+  local hdr="${CAPS_KEY_DIR}/auth.hdr" code
+  local -a args=(-sS -o "${CAPS_KEY_DIR}/body" -w '%{http_code}' --max-time 20 --connect-timeout 10 --max-redirs 0
+    -H 'Accept: application/json')
+  [[ "$CAPS_API_BASE_URL" == https://* ]] && args+=(--proto '=https')
+  if [[ "${2:-}" == "auth" ]]; then
+    (umask 077; { printf 'Authorization: Bearer '; tr -d '\r\n' <"$CAPS_KEY_FILE"; printf '\n'; } >"$hdr")
+    args+=(-H "@${hdr}")
+  fi
+  code="$(curl "${args[@]}" "${CAPS_API_BASE_URL}$1" 2>"${CAPS_KEY_DIR}/curl.err" || true)"
+  rm -f "$hdr"
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+  printf '%s' "$code"
+}
+# Caps API preflight, before anything is built or deployed: the public health endpoint answers HTTP 200 (and
+# status "ok" when it reports one). The key is checked against GET /v1/caps/policy once it is known (step 1).
+if [[ "$DRY_RUN" == "1" ]]; then
+  info "[dry-run] Caps API preflight skipped (a real run checks GET ${CAPS_API_BASE_URL}/v1/health and GET /v1/caps/policy with the key)"
+else
+  command -v curl >/dev/null || die "curl is required for the Caps API preflight"
+  CAPS_HEALTH_CODE="$(caps_api_get /v1/health)"
+  [[ "$CAPS_HEALTH_CODE" == "200" ]] \
+    || die "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
+  CAPS_HEALTH_STATUS="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYHEALTH'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:  # pylint: disable=broad-except
+    doc = None
+status = doc.get("status") if isinstance(doc, dict) else None
+print("" if status is None else str(status)[:40])
+PYHEALTH
+)"
+  [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
+    || die "Caps API ${CAPS_API_BASE_URL} reports status '${CAPS_HEALTH_STATUS}' on GET /v1/health (expected ok); fix the Caps API first, then re-run"
+  info "Caps API healthy (GET /v1/health: HTTP 200)"
+fi
 
 # Verify caller IAM permissions upfront (and auto-grant missing deployment roles when caller has IAM Admin).
-preflight_caller_permissions deploy "$PROJECT_ID" "$ACCOUNT" "$NEED_BUILD" "$NEED_SINK" "$NEED_IAP" "$NEED_SCHED" "$NEED_AUDIT" "$NEED_REALTIME"
+preflight_caller_permissions deploy "$PROJECT_ID" "$ACCOUNT" "$NEED_BUILD" "$NEED_SINK" "$NEED_IAP" "$NEED_SCHED" "$NEED_AUDIT"
 
 # Verify Cloud Billing is linked (auto-links when accessible) and detect account ID.
 DETECTED_BA="$(ensure_project_billing "$PROJECT_ID" "$BILLING_ACCOUNT_ID")"
@@ -592,12 +598,124 @@ SID_APIS=(
   logging.googleapis.com
   bigquery.googleapis.com
 )
-if [[ "$REALTIME_ENFORCEMENT" == "true" ]]; then
-  run gcloud services enable pubsub.googleapis.com --project "$PROJECT_ID" --quiet >/dev/null 2>&1 \
-    || warn "could not enable pubsub.googleapis.com (real-time enforcement push will be skipped)"
-  SID_APIS+=(pubsub.googleapis.com)
-fi
 ensure_service_identities "$PROJECT_ID" "$PROJECT_NUMBER" "${SID_APIS[@]}"
+
+# Caps API key (Secret Manager: SERVICE_NAME-caps-api-key), in this order: CAPS_API_KEY from the environment (stored as a
+# new version), the key the secret already holds (re-run; --rotate-caps-api-key skips it), or a new key issued with the
+# Caps bootstrap key of CAPS_API_PROJECT. The key is never printed, never on a command line and never in deploy.env.
+log "Caps API key (Secret Manager: ${CAPS_KEY_SECRET_NAME})"
+caps_store_key() {  # adds the key file as a new version of the secret (the file path, never the key, is an argument)
+  local attempt
+  ensure_secret_created "$CAPS_KEY_SECRET_NAME" "$PROJECT_ID" "$REGION" \
+    || die "could not create secret ${CAPS_KEY_SECRET_NAME} in ${PROJECT_ID}"
+  for attempt in 1 2 3 4; do
+    if gcloud secrets versions add "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" --data-file="$CAPS_KEY_FILE" \
+        >/dev/null 2>"$GCLOUD_ERR"; then
+      info "stored the Caps API key as a new version of ${CAPS_KEY_SECRET_NAME}"
+      return 0
+    fi
+    [[ $attempt -lt 4 ]] && sleep 4
+  done
+  die "could not add a version to ${CAPS_KEY_SECRET_NAME}: $(tail -n 2 "$GCLOUD_ERR")"
+}
+caps_check_key() {  # GET /v1/caps/policy with the key: 200, or stop with the reason
+  local code
+  code="$(caps_api_get /v1/caps/policy auth)"
+  case "$code" in
+    200) info "Caps API key accepted (GET /v1/caps/policy: HTTP 200)" ;;
+    401|403) die "the Caps API refused the key (GET /v1/caps/policy returned HTTP ${code}): it is invalid, revoked or lacks the scope caps:read. Issue a new one with --rotate-caps-api-key --caps-api-project CAPS_PROJECT, or export CAPS_API_KEY with a key that has the scopes usage:read caps:read caps:write users:write models:read, then re-run." ;;
+    *) die "Caps API key check failed: GET ${CAPS_API_BASE_URL}/v1/caps/policy returned HTTP ${code}; fix the Caps API, then re-run." ;;
+  esac
+}
+if [[ "$CAPS_KEY_SOURCE" == "env" ]]; then
+  [[ "$ROTATE_CAPS_API_KEY" == "1" ]] && warn "--rotate-caps-api-key ignored: the key from CAPS_API_KEY is stored instead"
+  grep -q '^gcpai_' "$CAPS_KEY_FILE" || die "CAPS_API_KEY does not look like a Caps API key (keys start with gcpai_)"
+elif [[ "$ROTATE_CAPS_API_KEY" != "1" ]] && gcloud secrets describe "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" >/dev/null 2>&1; then
+  if [[ "$DRY_RUN" == "1" ]]; then
+    CAPS_KEY_SOURCE="secret"
+  elif (umask 077; gcloud secrets versions access latest --secret "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" \
+      >"$CAPS_KEY_FILE" 2>/dev/null) && grep -q '^gcpai_' "$CAPS_KEY_FILE"; then
+    CAPS_KEY_SOURCE="secret"
+  else
+    : >"$CAPS_KEY_FILE"
+    warn "${CAPS_KEY_SECRET_NAME} holds no usable key (no enabled version, or not a gcpai_ key); issuing a new one"
+  fi
+fi
+if [[ -z "$CAPS_KEY_SOURCE" ]]; then
+  if [[ -z "$CAPS_API_PROJECT" ]]; then
+    [[ "$ROTATE_CAPS_API_KEY" == "1" ]] && die "--rotate-caps-api-key needs --caps-api-project (the project of the Caps API, whose bootstrap key issues the new key)"
+    die "no Caps API key: ${CAPS_KEY_SECRET_NAME} holds none yet. Either pass --caps-api-project CAPS_PROJECT (issues a key with ${CAPS_BOOTSTRAP_SECRET}; your account needs roles/secretmanager.secretAccessor on that secret), or export CAPS_API_KEY with a key issued by your Caps API (scopes usage:read caps:read caps:write users:write models:read), then re-run."
+  fi
+  CAPS_KEY_SOURCE="issued"
+fi
+CAPS_KEY_NAME="ai-control-plane@${PROJECT_ID}"
+CAPS_KEY_SCOPES="usage:read caps:read caps:write users:write models:read"
+if [[ "$DRY_RUN" == "1" ]]; then
+  case "$CAPS_KEY_SOURCE" in
+    env) info "[dry-run] store CAPS_API_KEY from the environment as a new version of ${CAPS_KEY_SECRET_NAME}" ;;
+    secret) info "[dry-run] reuse the key stored in ${CAPS_KEY_SECRET_NAME}" ;;
+    issued) info "[dry-run] issue the API key ${CAPS_KEY_NAME} (scopes ${CAPS_KEY_SCOPES}) at ${CAPS_API_BASE_URL}/v1/admin/api-keys with ${CAPS_BOOTSTRAP_SECRET} of ${CAPS_API_PROJECT}, and store it in ${CAPS_KEY_SECRET_NAME}" ;;
+  esac
+else
+  case "$CAPS_KEY_SOURCE" in
+    env)
+      caps_check_key
+      caps_store_key ;;
+    secret)
+      info "reusing the Caps API key stored in ${CAPS_KEY_SECRET_NAME} (--rotate-caps-api-key issues a new one)"
+      caps_check_key ;;
+    issued)
+      info "issuing the Caps API key ${CAPS_KEY_NAME} (scopes ${CAPS_KEY_SCOPES}) with ${CAPS_BOOTSTRAP_SECRET} of ${CAPS_API_PROJECT}"
+      CAPS_BOOT_FILE="${CAPS_KEY_DIR}/bootstrap"
+      if ! (umask 077; gcloud secrets versions access latest --secret "$CAPS_BOOTSTRAP_SECRET" --project "$CAPS_API_PROJECT" \
+          >"$CAPS_BOOT_FILE" 2>"$GCLOUD_ERR") || [[ ! -s "$CAPS_BOOT_FILE" ]]; then
+        rm -f "$CAPS_BOOT_FILE"
+        die "cannot read ${CAPS_BOOTSTRAP_SECRET} in ${CAPS_API_PROJECT} as ${ACCOUNT}: $(tail -n 1 "$GCLOUD_ERR")
+  Grant the deploying account access to that secret once (or export CAPS_API_KEY with a key you already have):
+    gcloud secrets add-iam-policy-binding ${CAPS_BOOTSTRAP_SECRET} --project ${CAPS_API_PROJECT} --member=\"${CALLER_MEMBER}\" --role=\"roles/secretmanager.secretAccessor\""
+      fi
+      # The bootstrap key is read from its file inside Python and sent in a request header; the new key is written to
+      # the private key file (mode 0600). Neither is printed or passed as an argument.
+      if ! python3 - "$CAPS_BOOT_FILE" "$CAPS_KEY_FILE" "$CAPS_API_BASE_URL" "$CAPS_KEY_NAME" $CAPS_KEY_SCOPES <<'PYISSUE'
+import json, os, sys, urllib.error, urllib.request
+boot_path, out_path, base, name = sys.argv[1:5]
+scopes = sys.argv[5:]
+with open(boot_path, encoding="utf-8") as fh:
+    boot = fh.read().strip()
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+req = urllib.request.Request(base + "/v1/admin/api-keys", method="POST",
+                             data=json.dumps({"name": name[:120], "scopes": scopes}).encode("utf-8"),
+                             headers={"Authorization": "Bearer " + boot, "Content-Type": "application/json",
+                                      "Accept": "application/json"})
+try:
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as resp:
+        doc = json.load(resp)
+except urllib.error.HTTPError as err:
+    sys.exit("POST /v1/admin/api-keys returned HTTP %d (the bootstrap key needs the admin scope)" % err.code)
+except Exception as err:  # pylint: disable=broad-except
+    sys.exit("POST /v1/admin/api-keys failed (%s)" % type(err).__name__)
+key = doc.get("key") if isinstance(doc, dict) else None
+if not isinstance(key, str) or not key.startswith("gcpai_"):
+    sys.exit("POST /v1/admin/api-keys returned no gcpai_ key")
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(key)
+PYISSUE
+      then
+        rm -f "$CAPS_BOOT_FILE"
+        die "could not issue a Caps API key at ${CAPS_API_BASE_URL} (see the reason above)"
+      fi
+      rm -f "$CAPS_BOOT_FILE"
+      # Stored first, so a later failure never leaves an issued key behind that the next run cannot reuse.
+      caps_store_key
+      caps_check_key ;;
+  esac
+fi
+rm -f "$CAPS_KEY_FILE"
 
 # ------------------------------------------------------------------------------- 2. settings bucket
 log "2/8 Settings bucket gs://${SETTINGS_BUCKET}"
@@ -633,10 +751,6 @@ fi
 if [[ -z "$IMAGE" ]]; then
   ensure_sa "$BUILD_SA_ID" "$BUILD_SA" "AI Control Plane image builder" \
     "Least-privilege Cloud Build identity for ${SERVICE_NAME}"
-fi
-if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
-  ensure_sa "$ENFORCER_SA_ID" "$ENFORCER_SA" "AI Control Plane enforcement job" \
-    "Identity of the ${ENFORCER_JOB} Cloud Run job: applies Antigravity cap suspensions with an IAM deny policy"
 fi
 
 gcloud projects get-iam-policy "$PROJECT_ID" --format=json >"$IAM_CACHE" 2>/dev/null || echo "{}" >"$IAM_CACHE"
@@ -695,7 +809,10 @@ OPTIONAL_RUNTIME_ROLES=(
   roles/networkservices.viewer
   roles/networksecurity.viewer
 )
-GOVERNANCE_ROLES=(roles/resourcemanager.projectIamAdmin roles/iam.roleAdmin)
+# Governance write role, for ONE more release only: the dashboard uses Project IAM Admin to release the marker roles
+# the retired local enforcement engine left on users (maintenance tick) and for the legacy "restore AI access" action.
+# Removed in a later release. roles/iam.roleAdmin is no longer granted: marker roles are not created any more.
+GOVERNANCE_ROLES=(roles/resourcemanager.projectIamAdmin)
 for role in "${RUNTIME_ROLES[@]}"; do grant_member "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$role"; done
 for role in "${OPTIONAL_RUNTIME_ROLES[@]}"; do grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$role"; done
 # Google Cloud's predefined roles/discoveryengine.viewer omits userStores.listUserLicenses; grant a read-only custom role (or fallback).
@@ -730,9 +847,6 @@ else
 fi
 if [[ "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
   for role in "${GOVERNANCE_ROLES[@]}"; do grant_member "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$role"; done
-  # Marker roles for per-user Antigravity caps (Gemini Enterprise User without businessaicode.*), created now so
-  # suspensions work right after installation without the "Create marker roles" step.
-  ensure_antigravity_marker_roles "$PROJECT_ID"
   # Gemini Enterprise > Feature management: change the feature switches of Gemini Enterprise apps (least privilege).
   grant_ge_feature_manager "$PROJECT_ID" "$SA_EMAIL"
   # Least-privilege custom role for managing Agent Gateway resources, IAP authorization extensions and policies.
@@ -774,26 +888,6 @@ fi
 grant_optional_role "$PROJECT_ID" "serviceAccount:${RUN_SERVICE_AGENT}" "roles/run.serviceAgent"
 run retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
   --member "serviceAccount:${SA_EMAIL}" --role roles/storage.objectAdmin >/dev/null
-# iam_deny enforcement job: the read access the runtime uses for usage (inference logs, BigQuery sink tables and the
-# billing export for prices), logs and licenses, audit entries (logging.logEntries.create) and the settings object,
-# which it reads the administrators' policy from and records suspensions and runs in. Nothing else at project level:
-# its only IAM write access is Deny Admin on the organization (step 8).
-ENFORCER_ROLES=(
-  roles/bigquery.dataViewer
-  roles/bigquery.jobUser
-  roles/discoveryengine.viewer
-  roles/logging.viewer
-  roles/logging.privateLogViewer
-  roles/logging.logWriter
-  roles/serviceusage.serviceUsageConsumer
-)
-ENFORCER_LINKED_ROLES=(roles/bigquery.dataViewer roles/logging.viewer roles/logging.privateLogViewer roles/discoveryengine.viewer)
-if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
-  for role in "${ENFORCER_ROLES[@]}"; do grant_member "$PROJECT_ID" "serviceAccount:${ENFORCER_SA}" "$role"; done
-  grant_optional_role "$PROJECT_ID" "serviceAccount:${ENFORCER_SA}" "$LICENSE_READER_ROLE"
-  run retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-    --member "serviceAccount:${ENFORCER_SA}" --role roles/storage.objectAdmin >/dev/null
-fi
 
 # Auto-discover BigQuery Billing Export table when BILLING_TABLE is not configured.
 BILLING_SCAN_PROJECT="${BILLING_PROJECT_ID:-$PROJECT_ID}"
@@ -821,16 +915,6 @@ if [[ -n "$BILLING_PROJECT_ID" && "$BILLING_PROJECT_ID" != "$PROJECT_ID" ]]; the
       --role roles/bigquery.dataViewer --condition=None --quiet >/dev/null 2>&1 || true
   else
     warn "no caller access on external billing dataset ${BILLING_PROJECT_ID}:${BILLING_DATASET} (continuing deployment normally; FinOps can be connected later by granting BigQuery Data Viewer on that dataset to ${SA_EMAIL})"
-  fi
-fi
-if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" && -n "$BILLING_PROJECT_ID" && "$BILLING_PROJECT_ID" != "$PROJECT_ID" \
-      && -n "$BILLING_DATASET" ]]; then
-  if [[ "$DRY_RUN" == "1" ]]; then
-    info "[dry-run] grant BigQuery Data Viewer on ${BILLING_PROJECT_ID}:${BILLING_DATASET} -> ${ENFORCER_SA} (this dataset only)"
-  elif grant_dataset_role "$BILLING_PROJECT_ID" "$BILLING_DATASET" READER "$ENFORCER_SA"; then
-    info "granted BigQuery Data Viewer on ${BILLING_PROJECT_ID}:${BILLING_DATASET} to ${ENFORCER_SA} (this dataset only)"
-  else
-    warn "could not grant BigQuery Data Viewer on ${BILLING_PROJECT_ID}:${BILLING_DATASET} to ${ENFORCER_SA}; the enforcement job then prices tokens from the public price list"
   fi
 fi
 
@@ -882,19 +966,6 @@ if [[ -n "$SCAN_PROJECTS" ]]; then
     # Gemini Enterprise > Feature management changes the apps of linked projects too (governance actions only).
     if [[ "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
       grant_ge_feature_manager "$lp" "$SA_EMAIL"
-    fi
-    # iam_deny: the enforcement job reads usage, logs and licenses of every workspace project (read roles only).
-    if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
-      if [[ "$DRY_RUN" == "1" ]]; then
-        info "[dry-run] grant enforcement job read roles on ${lp} -> ${ENFORCER_SA}"
-      else
-        for lrole in "${ENFORCER_LINKED_ROLES[@]}"; do
-          gcloud projects add-iam-policy-binding "$lp" --member "serviceAccount:${ENFORCER_SA}" \
-            --role "$lrole" --condition=None --quiet >/dev/null 2>&1 \
-            || warn "could not grant ${lrole} on linked project ${lp} to ${ENFORCER_SA}"
-        done
-      fi
-      grant_license_reader "$lp" "$ENFORCER_SA" "$LICENSE_READER_ROLE_ID" "$LICENSE_READER_PERMS"
     fi
   done
   if [[ ${#CLEAN_LINKED[@]} -gt 0 ]]; then
@@ -1258,6 +1329,11 @@ fi
 run retry gcloud secrets add-iam-policy-binding "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" \
   --member "serviceAccount:${SA_EMAIL}" --role roles/secretmanager.secretAccessor --condition=None >/dev/null
 MAIN_SECRETS="${SECRETS},ADMIN_INITIAL_PASSWORD=${ADMIN_SECRET_NAME}:latest"
+# Caps API key (stored in step 1): only the dashboard's runtime service account may read it, on this secret only; it
+# reaches the service as the CAPS_API_KEY environment variable (Secret Manager mount), never as a plain value.
+run retry gcloud secrets add-iam-policy-binding "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" \
+  --member "serviceAccount:${SA_EMAIL}" --role roles/secretmanager.secretAccessor --condition=None >/dev/null
+MAIN_SECRETS="${MAIN_SECRETS},CAPS_API_KEY=${CAPS_KEY_SECRET_NAME}:latest"
 ADMIN_PW_CMD="gcloud secrets versions access latest --secret=${ADMIN_SECRET_NAME} --project=${PROJECT_ID}"
 
 # ------------------------------------------------------------------------------- 6. data sources & auto-detection
@@ -1356,11 +1432,11 @@ if [[ "$GUEST_ACCESS" == "true" ]]; then
   add_env GUEST_REDACT_TERMS "$GUEST_REDACT_TERMS"
   warn "guest access is on: anyone with the link can browse read-only, identifiers hidden (demo use only)"
 fi
-# How suspensions are applied (README 8.9). With iam_deny the dashboard's "Run now" asks Cloud Run to run the job.
-add_env ENFORCEMENT_BACKEND "$ENFORCEMENT_BACKEND"
-add_env DENY_ATTACHMENT "$DENY_ATTACHMENT"
-[[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]] && add_env ENFORCEMENT_JOB "$ENFORCEMENT_JOB_NAME"
-# The maintenance tick and real-time usage-event push authenticate as this deployment's own service account.
+# Caps API base URL (its key is the CAPS_API_KEY secret mount). ENFORCEMENT_BACKEND, DENY_ATTACHMENT, ENFORCEMENT_JOB,
+# USAGE_EVENTS_SUBSCRIPTION and SCHEDULER_INVOKERS of earlier releases are not set any more; --set-env-vars replaces
+# every variable of the service, so an update also takes them off an existing service.
+add_env CAPS_API_BASE_URL "$CAPS_API_BASE_URL"
+# The maintenance tick authenticates as this deployment's own service account.
 add_env RUNTIME_SERVICE_ACCOUNT "$SA_EMAIL"
 add_env PRICING_SYNC_TIME "$PRICING_SYNC_TIME"
 add_env PRICING_CURRENCY "$PRICING_CURRENCY"
@@ -1372,18 +1448,6 @@ add_env TELEMETRY_DATASET_LOCATION "$DATASET_LOCATION"   # routed telemetry stay
 IAP_ORG_DOMAIN="$(iap_org_domain "$PROJECT_ID")"
 [[ -n "$IAP_ORG_DOMAIN" ]] && info "organization domain: ${IAP_ORG_DOMAIN}"
 add_env IAP_ORG_DOMAIN "$IAP_ORG_DOMAIN"
-# The dashboard shows the enforcement schedule and the real-time push as configured from these two variables:
-# SCHEDULER_INVOKERS (Cloud Scheduler's account may call the enforcement endpoint) and USAGE_EVENTS_SUBSCRIPTION (the
-# push subscription). Both are set up in step 8, after this deployment, so they stay out of ENV_VARS: the Direct Cloud
-# Run IAP fallback leaves them out (neither call passes IAP), the enforcement job does not need them, and step 8 takes
-# out again whatever it could not set up.
-LIVE_ENV=""; LIVE_SCHED_ENV=0; LIVE_RT_ENV=0
-if [[ -n "$ENFORCEMENT_SCHEDULE" && "$ENFORCEMENT_BACKEND" != "iam_deny" ]]; then
-  LIVE_ENV+="##SCHEDULER_INVOKERS=${SCHEDULER_SA}"; LIVE_SCHED_ENV=1
-fi
-if [[ "$REALTIME_ENFORCEMENT" == "true" ]]; then
-  LIVE_ENV+="##USAGE_EVENTS_SUBSCRIPTION=${USAGE_EVENTS_SUB_NAME}"; LIVE_RT_ENV=1
-fi
 COMMON=(--image "$IMAGE" --project "$PROJECT_ID" --region "$REGION" --cpu-boost --quiet)
 [[ -n "$ORGPOL_BINAUTHZ" ]] && COMMON+=(--binary-authorization "$ORGPOL_BINAUTHZ")
 [[ -n "$VPC_NETWORK" ]] && COMMON+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress all-traffic)
@@ -1428,13 +1492,11 @@ deploy_main_resilient() {
     return 0
   fi
   warn "organization policy blocks unauthenticated Cloud Run entry; automatically switching ${SERVICE_NAME} to Direct Cloud Run IAP..."
-  # Neither Cloud Scheduler's nor Pub/Sub's token passes IAP: the schedule and push variables (LIVE_ENV) stay out.
   local iap_env="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
   retry gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
     --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
     --set-env-vars "$iap_env" --set-secrets "$MAIN_SECRETS" \
     || die "Cloud Run deployment failed under all access modes for ${PROJECT_ID}"
-  LIVE_SCHED_ENV=0; LIVE_RT_ENV=0
   retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
     --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
   configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
@@ -1493,19 +1555,19 @@ case "$ACCESS_MODE" in
       # creates such clients (IAP's OAuth Admin API is shut down).
       configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$BRIDGE_NAME" bridge "$BRIDGE_MEMBERS"
       grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/iap.admin"
-      MAIN_ENV="${ENV_VARS}${LIVE_ENV}##AUTH_MODE=google##SIGN_IN_BRIDGE_URL=${BRIDGE_URL}##PUBLIC_BASE_URL=${BASE_URL}"
+      MAIN_ENV="${ENV_VARS}##AUTH_MODE=google##SIGN_IN_BRIDGE_URL=${BRIDGE_URL}##PUBLIC_BASE_URL=${BASE_URL}"
       MAIN_ENV+="##IAP_ACCESS_RESOURCE=projects/${PROJECT_NUMBER}/iap_web/cloud_run-${REGION}/services/${BRIDGE_NAME}"
       [[ -n "${IAP_OAUTH_CLIENT:-}" ]] && MAIN_ENV+="##IAP_OAUTH_CLIENT=${IAP_OAUTH_CLIENT}"
     else
-      MAIN_ENV="${ENV_VARS}${LIVE_ENV}##AUTH_MODE=google##PUBLIC_BASE_URL=${BASE_URL}"
+      MAIN_ENV="${ENV_VARS}##AUTH_MODE=google##PUBLIC_BASE_URL=${BASE_URL}"
     fi
     deploy_main_resilient "$MAIN_ENV"
     ;;
   password)
-    deploy_main_resilient "${ENV_VARS}${LIVE_ENV}##AUTH_MODE=google##PUBLIC_BASE_URL=${BASE_URL}"
+    deploy_main_resilient "${ENV_VARS}##AUTH_MODE=google##PUBLIC_BASE_URL=${BASE_URL}"
     ;;
   google_oauth)
-    deploy_main_resilient "${ENV_VARS}${LIVE_ENV}##AUTH_MODE=google##GOOGLE_OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID}##PUBLIC_BASE_URL=${BASE_URL}"
+    deploy_main_resilient "${ENV_VARS}##AUTH_MODE=google##GOOGLE_OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID}##PUBLIC_BASE_URL=${BASE_URL}"
     ;;
   iap)
     IAP_ENV="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
@@ -1523,23 +1585,6 @@ case "$ACCESS_MODE" in
     ;;
 esac
 
-# iam_deny: the enforcement job. The same image runs one enforcement cycle per execution as the enforcer service
-# account, with the dashboard's configuration and settings bucket (README 8.9). It serves no requests and nobody signs
-# in to it, so it gets no secrets and no LIVE_ENV; PYTHONPATH makes `python -m controlplane.enforce_job` find the
-# package in /app/src.
-if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
-  JOB_DEPLOY=(--image "$IMAGE" --project "$PROJECT_ID" --region "$ENFORCEMENT_JOB_REGION"
-    --service-account "$ENFORCER_SA" --command python --args=-m,controlplane.enforce_job
-    --tasks 1 --max-retries 0 --task-timeout 600s --memory "$MEMORY" --cpu "$CPU"
-    --set-env-vars "${ENV_VARS}##PUBLIC_BASE_URL=${BASE_URL}##PYTHONPATH=/app/src"
-    --labels app=ai-control-plane --quiet)
-  [[ -n "$ORGPOL_BINAUTHZ" ]] && JOB_DEPLOY+=(--binary-authorization "$ORGPOL_BINAUTHZ")
-  [[ -n "$VPC_NETWORK" ]] && JOB_DEPLOY+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress all-traffic)
-  info "enforcement job ${ENFORCER_JOB} (${ENFORCEMENT_JOB_REGION}) runs as ${ENFORCER_SA}"
-  run retry gcloud run jobs deploy "$ENFORCER_JOB" "${JOB_DEPLOY[@]}" \
-    || die "could not deploy the enforcement job ${ENFORCER_JOB}; fix the error above and re-run, or deploy with ENFORCEMENT_BACKEND=iam_allow_swap"
-fi
-
 # ------------------------------------------------------------------------------- 8. scheduler & live readiness probe
 log "8/8 Schedule & readiness check"
 remove_scheduler_job() {  # remove_scheduler_job NAME LOCATION WHY: deletes a scheduler job of an earlier deployment
@@ -1553,173 +1598,13 @@ remove_scheduler_job() {  # remove_scheduler_job NAME LOCATION WHY: deletes a sc
   fi
   return 0
 }
-ensure_scheduler_sa() {
-  if ! gcloud iam service-accounts describe "$SCHEDULER_SA" --project "$PROJECT_ID" >/dev/null 2>&1; then
-    run gcloud iam service-accounts create "$SCHEDULER_SA_ID" --project "$PROJECT_ID" \
-      --display-name "AI Control Plane enforcement scheduler"
-  fi
-}
-WEB_SCHED_READY=0   # 1 once the -enforce job that calls the dashboard exists (SCHEDULER_INVOKERS is kept only then)
-ENFORCER_SCHED_READY=0
-if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
-  # Who may run the enforcement job, on this job only: the dashboard's service account ("Run now", and reading the job
-  # and its executions for the status card) and the scheduler's service account (scheduled runs).
-  # `gcloud run jobs add-iam-policy-binding` takes no --condition flag (job policies have no conditional bindings).
-  for role in roles/run.jobsExecutor roles/run.viewer; do
-    run retry gcloud run jobs add-iam-policy-binding "$ENFORCER_JOB" --project "$PROJECT_ID" \
-      --region "$ENFORCEMENT_JOB_REGION" --member "serviceAccount:${SA_EMAIL}" --role "$role" \
-      --quiet >/dev/null
-  done
-  if [[ -n "$ENFORCEMENT_SCHEDULE" ]]; then
-    ensure_scheduler_sa
-    run retry gcloud run jobs add-iam-policy-binding "$ENFORCER_JOB" --project "$PROJECT_ID" \
-      --region "$ENFORCEMENT_JOB_REGION" --member "serviceAccount:${SCHEDULER_SA}" --role roles/run.jobsExecutor \
-      --quiet >/dev/null
-    # Cloud Scheduler calls the Cloud Run Admin API with an OAuth token (not the dashboard, so IAP never applies).
-    SCHED_ARGS=(--project "$PROJECT_ID" --location "$ENFORCEMENT_JOB_REGION" --schedule "$ENFORCEMENT_SCHEDULE"
-      --time-zone "$WORKSPACE_TIMEZONE" --uri "$ENFORCER_RUN_URI" --http-method POST --message-body '{}'
-      --oauth-service-account-email "$SCHEDULER_SA" --attempt-deadline 180s --max-retry-attempts 1 --quiet)
-    if gcloud scheduler jobs describe "$ENFORCER_SCHED_JOB" --project "$PROJECT_ID" --location "$ENFORCEMENT_JOB_REGION" >/dev/null 2>&1; then
-      if run retry_quiet gcloud scheduler jobs update http "$ENFORCER_SCHED_JOB" "${SCHED_ARGS[@]}" --update-headers Content-Type=application/json >/dev/null; then
-        ENFORCER_SCHED_READY=1
-      else
-        warn "could not update Cloud Scheduler job ${ENFORCER_SCHED_JOB} (Cloud Scheduler API blocked or unavailable in ${ENFORCEMENT_JOB_REGION}); select Run enforcement now in the dashboard after each period reset"
-      fi
-    else
-      if run retry_quiet gcloud scheduler jobs create http "$ENFORCER_SCHED_JOB" "${SCHED_ARGS[@]}" --headers Content-Type=application/json >/dev/null; then
-        ENFORCER_SCHED_READY=1
-      else
-        warn "could not create Cloud Scheduler job ${ENFORCER_SCHED_JOB} (Cloud Scheduler API blocked or unavailable in ${ENFORCEMENT_JOB_REGION}); select Run enforcement now in the dashboard after each period reset"
-      fi
-    fi
-    [[ "$ENFORCER_SCHED_READY" == "1" ]] \
-      && info "job ${ENFORCER_SCHED_JOB}: ${ENFORCEMENT_SCHEDULE} (${WORKSPACE_TIMEZONE}) -> Cloud Run job ${ENFORCER_JOB} (${ENFORCEMENT_JOB_REGION})"
-  else
-    remove_scheduler_job "$ENFORCER_SCHED_JOB" "$ENFORCEMENT_JOB_REGION" "ENFORCEMENT_SCHEDULE off"
-    info "enforcement schedule: on-demand from the dashboard (Run enforcement now runs ${ENFORCER_JOB})"
-  fi
-  # One enforcer at a time: the web endpoint's scheduler of an earlier deployment is removed, and with it the
-  # scheduler's right to call the web service.
-  remove_scheduler_job "${SERVICE_NAME}-enforce" "$REGION" "enforcement moved to the Cloud Run job ${ENFORCER_JOB}"
-  if [[ "$DRY_RUN" != "1" ]]; then
-    gcloud run services remove-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
-      --member "serviceAccount:${SCHEDULER_SA}" --role roles/run.invoker --condition=None --quiet >/dev/null 2>&1 || true
-  fi
-  grant_org_deny_roles "$PROJECT_ID" "$ENFORCER_SA" "$SA_EMAIL" "$GRANT_ORG_ROLES"
-else
-  if [[ -n "$ENFORCEMENT_SCHEDULE" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
-    ensure_scheduler_sa
-    JOB="${SERVICE_NAME}-enforce"
-    JOB_ARGS=(--project "$PROJECT_ID" --location "$REGION" --schedule "$ENFORCEMENT_SCHEDULE"
-      --time-zone "$WORKSPACE_TIMEZONE" --uri "$ENFORCE_URL" --http-method POST --message-body '{}'
-      --oidc-service-account-email "$SCHEDULER_SA" --oidc-token-audience "$ENFORCE_URL"
-      --attempt-deadline 300s --max-retry-attempts 1 --quiet)
-    if gcloud scheduler jobs describe "$JOB" --project "$PROJECT_ID" --location "$REGION" >/dev/null 2>&1; then
-      if run retry_quiet gcloud scheduler jobs update http "$JOB" "${JOB_ARGS[@]}" --update-headers Content-Type=application/json >/dev/null; then
-        WEB_SCHED_READY=1
-      else
-        warn "could not update Cloud Scheduler job ${JOB} (Cloud Scheduler API blocked or unavailable in ${REGION}); run enforcement from the dashboard after each period reset"
-      fi
-    else
-      if run retry_quiet gcloud scheduler jobs create http "$JOB" "${JOB_ARGS[@]}" --headers Content-Type=application/json >/dev/null; then
-        WEB_SCHED_READY=1
-      else
-        warn "could not create Cloud Scheduler job ${JOB} (Cloud Scheduler API blocked or unavailable in ${REGION}); run enforcement from the dashboard after each period reset"
-      fi
-    fi
-    if [[ "$WEB_SCHED_READY" == "1" ]]; then
-      info "job ${JOB}: ${ENFORCEMENT_SCHEDULE} (${WORKSPACE_TIMEZONE}) -> ${ENFORCE_URL}"
-      # When the organization requires IAM invoker checks (run.managed.requireInvokerIam) the service is not public and
-      # Cloud Run would reject the scheduler's OIDC call before the app sees it; restores would then never run.
-      run retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
-        --member "serviceAccount:${SCHEDULER_SA}" --role roles/run.invoker --condition=None --quiet >/dev/null \
-        || warn "could not grant roles/run.invoker on ${SERVICE_NAME} to ${SCHEDULER_SA}; if the service requires IAM invoker checks, scheduled enforcement (and automatic restores) will fail"
-    fi
-  else
-    # No scheduled runs (ENFORCEMENT_SCHEDULE off, a read-only install or IAP): the job of an earlier deployment would
-    # keep calling the dashboard on the old schedule, so it is removed with the scheduler's right to call the service.
-    if [[ "$EFFECTIVE_ACCESS_MODE" == "iap" ]]; then SCHED_OFF_WHY="IAP access mode"
-    elif [[ "$ENABLE_GOVERNANCE_ACTIONS" != "true" && "$ENFORCEMENT_BACKEND" != "notify_only" ]]; then SCHED_OFF_WHY="read-only install"
-    else SCHED_OFF_WHY="ENFORCEMENT_SCHEDULE off"; fi
-    remove_scheduler_job "${SERVICE_NAME}-enforce" "$REGION" "$SCHED_OFF_WHY"
-    if [[ "$DRY_RUN" != "1" ]]; then
-      gcloud run services remove-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
-        --member "serviceAccount:${SCHEDULER_SA}" --role roles/run.invoker --condition=None --quiet >/dev/null 2>&1 || true
-    fi
-    info "enforcement schedule: on-demand from the dashboard (${SCHED_OFF_WHY})"
-  fi
-  # Leaving iam_deny: the job's schedule of an earlier deployment is removed (one enforcer at a time). The job and its
-  # service account are kept until removed by hand (README 8.9), so a managed deny policy can still be cleaned up.
-  remove_scheduler_job "$ENFORCER_SCHED_JOB" "$ENFORCEMENT_JOB_REGION" "ENFORCEMENT_BACKEND=${ENFORCEMENT_BACKEND}"
-fi
+# The retired local enforcement engine (enforcer Cloud Run job and its schedule, the -enforce scheduler, real-time
+# Pub/Sub push and its log sinks, organization deny roles, marker roles) is not set up any more: the Caps API enforces
+# caps. Resources an earlier release created are never deleted here; the end of this step lists the ones it finds.
 
-# Real-time Antigravity cap enforcement (services/usage_events.py): routes each Antigravity inference log entry
-# through Pub/Sub push to POST /api/v1/governance/antigravity/usage-event with an OIDC token of the dashboard's
-# runtime service account. Automatic mode then starts enforcement as soon as a person reaches their cap instead of
-# waiting for the next scheduled run; the scheduled run stays the safety net for period resets.
-REALTIME_READY=0
-if [[ "$REALTIME_ENFORCEMENT" == "true" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
-  if [[ "$DRY_RUN" == "1" ]]; then
-    info "[dry-run] Pub/Sub topic ${USAGE_EVENTS_TOPIC} + log sink ${USAGE_EVENTS_SINK} -> push ${USAGE_EVENTS_SUB_ID} -> ${USAGE_EVENT_URL} (OIDC ${SA_EMAIL})"
-    REALTIME_READY=1
-  else
-    _rt_ok=1
-    if ! gcloud pubsub topics describe "$USAGE_EVENTS_TOPIC" --project "$PROJECT_ID" >/dev/null 2>&1; then
-      retry gcloud pubsub topics create "$USAGE_EVENTS_TOPIC" --project "$PROJECT_ID" --quiet >/dev/null 2>&1 \
-        || { warn "could not create Pub/Sub topic ${USAGE_EVENTS_TOPIC}; real-time cap enforcement skipped"; _rt_ok=0; }
-    fi
-    if [[ "$_rt_ok" == "1" ]]; then
-      ensure_usage_events_sink "$PROJECT_ID" "$PROJECT_ID" "$USAGE_EVENTS_TOPIC" "$USAGE_EVENTS_SINK" 0 || _rt_ok=0
-    fi
-    if [[ "$_rt_ok" == "1" && ${#CLEAN_LINKED[@]} -gt 0 && "$PREPARE_LINKED_PROJECTS" == "true" ]]; then
-      for lp in "${CLEAN_LINKED[@]}"; do
-        ensure_usage_events_sink "$lp" "$PROJECT_ID" "$USAGE_EVENTS_TOPIC" "$USAGE_EVENTS_SINK" 1 || true
-      done
-    fi
-    if [[ "$_rt_ok" == "1" ]]; then
-      retry gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" --project "$PROJECT_ID" \
-        --member "serviceAccount:${PUBSUB_AGENT}" --role roles/iam.serviceAccountTokenCreator \
-        --condition=None --quiet >/dev/null 2>&1 \
-        || warn "could not grant roles/iam.serviceAccountTokenCreator on ${SA_EMAIL} to ${PUBSUB_AGENT}; Pub/Sub OIDC push may fail on older projects"
-      gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
-        --member "serviceAccount:${SA_EMAIL}" --role roles/run.invoker --condition=None --quiet >/dev/null 2>&1 || true
-      PUSH_ARGS=(--project "$PROJECT_ID" --push-endpoint="$USAGE_EVENT_URL"
-        --push-auth-service-account="$SA_EMAIL" --push-auth-token-audience="$USAGE_EVENT_URL"
-        --ack-deadline=60 --min-retry-delay=10s --max-retry-delay=60s --message-retention-duration=10m --quiet)
-      if gcloud pubsub subscriptions describe "$USAGE_EVENTS_SUB_ID" --project "$PROJECT_ID" >/dev/null 2>&1; then
-        retry gcloud pubsub subscriptions update "$USAGE_EVENTS_SUB_ID" "${PUSH_ARGS[@]}" >/dev/null 2>&1 \
-          && REALTIME_READY=1 \
-          || warn "could not update Pub/Sub push subscription ${USAGE_EVENTS_SUB_ID}; scheduled enforcement still applies"
-      else
-        retry gcloud pubsub subscriptions create "$USAGE_EVENTS_SUB_ID" --topic="$USAGE_EVENTS_TOPIC" "${PUSH_ARGS[@]}" >/dev/null 2>&1 \
-          && REALTIME_READY=1 \
-          || warn "could not create Pub/Sub push subscription ${USAGE_EVENTS_SUB_ID}; scheduled enforcement still applies"
-      fi
-      [[ "$REALTIME_READY" == "1" ]] \
-        && info "real-time usage push ${USAGE_EVENTS_SUB_ID} -> ${USAGE_EVENT_URL} (OIDC ${SA_EMAIL})"
-    fi
-  fi
-elif [[ "$DRY_RUN" != "1" ]]; then
-  # Real-time enforcement off (or the dashboard fell back to IAP): remove what an earlier deployment created, the push
-  # subscription first so nothing is delivered any more, then the sinks of the hub and the linked projects and the topic.
-  if gcloud pubsub subscriptions describe "$USAGE_EVENTS_SUB_ID" --project "$PROJECT_ID" >/dev/null 2>&1; then
-    gcloud pubsub subscriptions delete "$USAGE_EVENTS_SUB_ID" --project "$PROJECT_ID" --quiet >/dev/null 2>&1 \
-      && info "removed Pub/Sub push subscription ${USAGE_EVENTS_SUB_ID} (real-time enforcement off)" || true
-  fi
-  for sink_proj in "$PROJECT_ID" ${CLEAN_LINKED[@]+"${CLEAN_LINKED[@]}"}; do
-    if gcloud logging sinks describe "$USAGE_EVENTS_SINK" --project "$sink_proj" >/dev/null 2>&1; then
-      gcloud logging sinks delete "$USAGE_EVENTS_SINK" --project "$sink_proj" --quiet >/dev/null 2>&1 \
-        && info "removed log sink ${USAGE_EVENTS_SINK} on ${sink_proj} (real-time enforcement off)" || true
-    fi
-  done
-  if gcloud pubsub topics describe "$USAGE_EVENTS_TOPIC" --project "$PROJECT_ID" >/dev/null 2>&1; then
-    gcloud pubsub topics delete "$USAGE_EVENTS_TOPIC" --project "$PROJECT_ID" --quiet >/dev/null 2>&1 \
-      && info "removed Pub/Sub topic ${USAGE_EVENTS_TOPIC} (real-time enforcement off)" || true
-  fi
-fi
-
-# Maintenance tick: daily official price/FX check at pricing.sync_time (Settings > Data collection and cost) and the
-# telemetry route budget guard. It replaces the earlier fixed-time pricing job, which is removed when found.
+# Maintenance tick: daily official price/FX check at pricing.sync_time (Settings > Data collection and cost), the
+# telemetry route budget guard, Caps credit runs and (one more release) the release of leftover marker roles. It
+# replaces the earlier fixed-time pricing job, which is removed when found.
 MAINT_JOB="${SERVICE_NAME}-maintenance"
 MAINT_URL="${BASE_URL}/api/v1/system/maintenance"
 LEGACY_PRICING_JOB="${SERVICE_NAME}-pricing-sync"
@@ -1753,22 +1638,6 @@ fi
 if [[ "$DRY_RUN" != "1" ]] && gcloud scheduler jobs describe "$LEGACY_PRICING_JOB" --project "$PROJECT_ID" --location "$REGION" >/dev/null 2>&1; then
   gcloud scheduler jobs delete "$LEGACY_PRICING_JOB" --project "$PROJECT_ID" --location "$REGION" --quiet >/dev/null 2>&1 \
     && info "removed ${LEGACY_PRICING_JOB} (replaced by ${MAINT_JOB})" || true
-fi
-
-# The revision of step 7 announced the enforcement schedule and the real-time push (LIVE_ENV) before step 8 set them
-# up. Whatever did not come up is taken out again, so the dashboard never shows it as configured: at most one more
-# revision, and only when something failed.
-STALE_ENV=()
-[[ "$LIVE_SCHED_ENV" == "1" && "$WEB_SCHED_READY" != "1" ]] && STALE_ENV+=(SCHEDULER_INVOKERS)
-[[ "$LIVE_RT_ENV" == "1" && "$REALTIME_READY" != "1" ]] && STALE_ENV+=(USAGE_EVENTS_SUBSCRIPTION)
-if [[ ${#STALE_ENV[@]} -gt 0 && "$DRY_RUN" != "1" ]]; then
-  STALE_CSV="$(IFS=','; echo "${STALE_ENV[*]}")"
-  if gcloud run services update "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
-      --remove-env-vars "$STALE_CSV" --quiet >/dev/null 2>&1; then
-    info "removed ${STALE_CSV} from ${SERVICE_NAME} (not set up, so the dashboard shows it as not configured)"
-  else
-    warn "could not remove ${STALE_CSV} from ${SERVICE_NAME}; the dashboard may show it as configured. Run: gcloud run services update ${SERVICE_NAME} --project ${PROJECT_ID} --region ${REGION} --remove-env-vars ${STALE_CSV}"
-  fi
 fi
 
 if [[ "$DRY_RUN" != "1" ]]; then
@@ -1844,36 +1713,48 @@ if [[ ${#CLEAN_LINKED[@]} -eq 0 && ",$DISABLED_MODULES," != *",gemini_enterprise
     warn "[한국어 안내] ${PROJECT_ID}에서 Gemini Enterprise 앱이나 라이선스 좌석을 찾지 못했습니다. Gemini Enterprise가 다른 프로젝트에서 운영 중이면 그 프로젝트에 설치하거나(권장: 거버넌스와 마커 역할은 대표 프로젝트의 IAM에 적용됩니다) --link-projects <GE 프로젝트>로 다시 실행하세요."
   fi
 fi
-case "$ENFORCEMENT_BACKEND" in
-  iam_deny)
-    if [[ "$ENFORCER_SCHED_READY" == "1" ]]; then
-      info "Antigravity caps: deny-policy enforcement by the Cloud Run job ${ENFORCER_JOB} (${ENFORCEMENT_JOB_REGION}) ${ENFORCEMENT_SCHEDULE} (${WORKSPACE_TIMEZONE}); suspended users are restored automatically at each period reset"
-    else
-      info "Antigravity caps: deny-policy enforcement by the Cloud Run job ${ENFORCER_JOB} (${ENFORCEMENT_JOB_REGION}); no schedule: select Run enforcement now in the dashboard after each period reset"
-    fi
-    [[ "$REALTIME_READY" == "1" ]] && info "Real-time caps: active via Pub/Sub push (${USAGE_EVENTS_SUB_ID} -> ${USAGE_EVENT_URL})"
-    if [[ ${#ORG_DENY_ROLE_COMMANDS[@]} -gt 0 ]]; then
-      warn "deny-policy enforcement starts once the organization roles above are granted (until then every run stops at the safety gates)"
-    fi
-    antigravity_readiness "$PROJECT_ID"
-    ;;
-  notify_only)
-    if [[ "$WEB_SCHED_READY" == "1" ]]; then
-      info "Antigravity caps: notify only (plans and notifications; access never changes); runs ${ENFORCEMENT_SCHEDULE} (${WORKSPACE_TIMEZONE})"
-    else
-      info "Antigravity caps: notify only (plans and notifications; access never changes)"
-    fi
-    antigravity_readiness "$PROJECT_ID"
-    ;;
-  *)
-    if [[ "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
-      if [[ "$WEB_SCHED_READY" == "1" ]]; then
-        info "Antigravity caps: enforcement runs ${ENFORCEMENT_SCHEDULE} (${WORKSPACE_TIMEZONE}); suspended users are restored automatically at each period reset"
-      else
-        info "Antigravity caps: no enforcement schedule; select Run enforcement now in the dashboard after each period reset"
-      fi
-      [[ "$REALTIME_READY" == "1" ]] && info "Real-time caps: active via Pub/Sub push (${USAGE_EVENTS_SUB_ID} -> ${USAGE_EVENT_URL})"
-      antigravity_readiness "$PROJECT_ID"
-    fi
-    ;;
-esac
+info "Caps API      : ${CAPS_API_BASE_URL} (usage, caps and enforcement; API key in Secret Manager ${CAPS_KEY_SECRET_NAME})"
+
+# Leftovers of the retired local enforcement engine (earlier releases). Read-only lookups after a real deployment;
+# nothing is deleted. The notice names the cleanup script and the IAM bindings an administrator removes by hand.
+LEGACY_ENFORCER_SA="${SERVICE_NAME:0:21}-enforcer@${PROJECT_ID}.iam.gserviceaccount.com"
+LEGACY_SCHEDULER_SA="${SERVICE_NAME:0:20}-scheduler@${PROJECT_ID}.iam.gserviceaccount.com"
+LEGACY_FOUND=()
+if [[ "$DRY_RUN" == "1" ]]; then
+  info "[dry-run] a real deployment lists leftovers of the retired local enforcement engine (read-only; nothing is deleted)"
+else
+  gcloud scheduler jobs describe "${SERVICE_NAME}-enforcer" --project "$PROJECT_ID" --location "$LEGACY_JOB_REGION" \
+    >/dev/null 2>&1 && LEGACY_FOUND+=("Cloud Scheduler job ${SERVICE_NAME}-enforcer (${LEGACY_JOB_REGION})")
+  gcloud scheduler jobs describe "${SERVICE_NAME}-enforce" --project "$PROJECT_ID" --location "$REGION" \
+    >/dev/null 2>&1 && LEGACY_FOUND+=("Cloud Scheduler job ${SERVICE_NAME}-enforce (${REGION})")
+  gcloud run jobs describe "${SERVICE_NAME}-enforcer" --project "$PROJECT_ID" --region "$LEGACY_JOB_REGION" \
+    >/dev/null 2>&1 && LEGACY_FOUND+=("Cloud Run job ${SERVICE_NAME}-enforcer (${LEGACY_JOB_REGION})")
+  gcloud pubsub subscriptions describe "${SERVICE_NAME}-agy-usage-push" --project "$PROJECT_ID" \
+    >/dev/null 2>&1 && LEGACY_FOUND+=("Pub/Sub push subscription ${SERVICE_NAME}-agy-usage-push")
+  gcloud pubsub topics describe "${SERVICE_NAME}-agy-usage" --project "$PROJECT_ID" \
+    >/dev/null 2>&1 && LEGACY_FOUND+=("Pub/Sub topic ${SERVICE_NAME}-agy-usage")
+  for _lp in "$PROJECT_ID" ${CLEAN_LINKED[@]+"${CLEAN_LINKED[@]}"}; do
+    gcloud logging sinks describe "${SERVICE_NAME}-agy-usage" --project "$_lp" \
+      >/dev/null 2>&1 && LEGACY_FOUND+=("log sink ${SERVICE_NAME}-agy-usage (${_lp})")
+  done
+  gcloud iam service-accounts describe "$LEGACY_ENFORCER_SA" --project "$PROJECT_ID" \
+    >/dev/null 2>&1 && LEGACY_FOUND+=("service account ${LEGACY_ENFORCER_SA}")
+  gcloud iam service-accounts describe "$LEGACY_SCHEDULER_SA" --project "$PROJECT_ID" \
+    >/dev/null 2>&1 && LEGACY_FOUND+=("service account ${LEGACY_SCHEDULER_SA}")
+  has_project_role "serviceAccount:${SA_EMAIL}" roles/iam.roleAdmin \
+    && LEGACY_FOUND+=("roles/iam.roleAdmin of ${SA_EMAIL} on ${PROJECT_ID}")
+fi
+if [[ ${#LEGACY_FOUND[@]} -gt 0 ]]; then
+  LEGACY_SINK_ARG=""
+  [[ -n "$NORMALIZED_SCAN_PROJECTS" ]] && LEGACY_SINK_ARG=" --sink-projects ${NORMALIZED_SCAN_PROJECTS}"
+  warn "Leftovers of the retired local enforcement engine (the Caps API enforces caps now; this deployment creates none of them and deletes nothing):"
+  for _item in "${LEGACY_FOUND[@]}"; do warn "  - ${_item}"; done
+  warn "Once the Caps API has taken over, delete them (dry run first; add --apply to execute):"
+  warn "  scripts/acp_freeze_enforcement.sh --project ${PROJECT_ID} --region ${REGION} --job-region ${LEGACY_JOB_REGION} --service ${SERVICE_NAME} --settings gs://${SETTINGS_BUCKET}/control-plane/settings.json${LEGACY_SINK_ARG} --delete"
+  warn "Then remove the IAM bindings and identities of that engine (organization administrator for the first two):"
+  warn "  gcloud organizations remove-iam-policy-binding ORGANIZATION_ID --member=serviceAccount:${LEGACY_ENFORCER_SA} --role=roles/iam.denyAdmin --condition=None"
+  warn "  gcloud organizations remove-iam-policy-binding ORGANIZATION_ID --member=serviceAccount:${SA_EMAIL} --role=roles/iam.denyReviewer --condition=None"
+  warn "  gcloud projects remove-iam-policy-binding ${PROJECT_ID} --member=serviceAccount:${SA_EMAIL} --role=roles/iam.roleAdmin --condition=None"
+  warn "  gcloud iam service-accounts delete ${LEGACY_ENFORCER_SA} --project ${PROJECT_ID}"
+  warn "  gcloud iam service-accounts delete ${LEGACY_SCHEDULER_SA} --project ${PROJECT_ID}"
+fi

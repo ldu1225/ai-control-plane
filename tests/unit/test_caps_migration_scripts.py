@@ -274,5 +274,167 @@ class FreezeScriptTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
+# Fake gcloud for the gs:// settings document and the deny policy deletions: the object lives in FAKE_OBJECT with its
+# generation in FAKE_OBJECT.gen; `storage cp ... --if-generation-match=N` fails (precondition) unless N is current,
+# FAKE_CONCURRENT_WRITE bumps the generation after the first read (a concurrent save), and `iam policies delete` answers
+# per attachment point from FAKE_DENY (JSON: point -> "ok" | "notfound" | "error"); with FAKE_MUTATE_FILE, every
+# deletion also adds an attachment point to that settings file (another writer recording a new point meanwhile).
+FAKE_GCS_GCLOUD = """#!/usr/bin/env python3
+import json, os, shutil, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+obj = os.environ["FAKE_OBJECT"]
+gen_file = obj + ".gen"
+gen = int(open(gen_file).read())
+if args[:3] == ["storage", "objects", "describe"]:
+    print(gen)
+    sys.exit(0)
+if args[:2] == ["storage", "cat"]:
+    want = args[2].rsplit("#", 1)[1] if "#" in args[2] else str(gen)
+    if want != str(gen):
+        sys.exit("no such generation")
+    sys.stdout.write(open(obj, encoding="utf-8").read())
+    if os.environ.get("FAKE_CONCURRENT_WRITE") == "1":
+        open(gen_file, "w").write(str(gen + 1))
+    sys.exit(0)
+if args[:2] == ["storage", "cp"]:
+    match = [a for a in args if a.startswith("--if-generation-match=")]
+    if not match or match[0].split("=", 1)[1] != str(gen):
+        sys.exit("ERROR: HTTPError 412: At least one of the pre-conditions you specified did not hold.")
+    shutil.copyfile(args[2], obj)
+    open(gen_file, "w").write(str(gen + 1))
+    sys.exit(0)
+if args[:3] == ["iam", "policies", "delete"]:
+    if os.environ.get("FAKE_MUTATE_FILE"):
+        doc = json.load(open(os.environ["FAKE_MUTATE_FILE"], encoding="utf-8"))
+        doc["governance"]["deny"]["attachments"].append("cloudresourcemanager.googleapis.com/projects/new-project")
+        json.dump(doc, open(os.environ["FAKE_MUTATE_FILE"], "w", encoding="utf-8"))
+    point = [a for a in args if a.startswith("--attachment-point=")][0].split("=", 1)[1].replace("%2F", "/")
+    answer = json.loads(os.environ.get("FAKE_DENY", "{}")).get(point, "ok")
+    if answer == "notfound":
+        sys.exit("ERROR: (gcloud.iam.policies.delete) NOT_FOUND: Requested entity was not found.")
+    if answer == "error":
+        sys.exit("ERROR: (gcloud.iam.policies.delete) PERMISSION_DENIED: Permission denied.")
+sys.exit(0)
+"""
+
+
+def load_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+class FreezeDenyRecordTest(unittest.TestCase):
+    """--delete --apply removes the recorded deny attachment points (governance.deny) from the settings document once
+    the policy is gone at every recorded point (deleted or NOT_FOUND), with a generation precondition, so a concurrent
+    save is never overwritten; a failed deletion keeps the record, and a dry run only says what it would do."""
+
+    POINTS = ["cloudresourcemanager.googleapis.com/projects/demo-project",
+              "cloudresourcemanager.googleapis.com/projects/linked-project1"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = os.path.join(self.tmp.name, "gcloud.log")
+        self.gcloud = os.path.join(self.tmp.name, "gcloud")
+        with open(self.gcloud, "w", encoding="utf-8") as fh:
+            fh.write(FAKE_GCS_GCLOUD)
+        os.chmod(self.gcloud, os.stat(self.gcloud).st_mode | stat.S_IEXEC)
+        self.obj = os.path.join(self.tmp.name, "object.json")
+        doc = settings_doc(mode="manual")
+        doc["governance"]["deny"]["attachments"] = list(self.POINTS)
+        with open(self.obj, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        with open(self.obj + ".gen", "w", encoding="utf-8") as fh:
+            fh.write("41")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_script(self, *args, settings="gs://demo-bucket/control-plane/settings.json", **env_extra):
+        env = dict(os.environ, GCLOUD=self.gcloud, FAKE_GCLOUD_LOG=self.log, FAKE_OBJECT=self.obj, **env_extra)
+        return subprocess.run(["bash", FREEZE, "--project", "demo-project", "--settings", settings] + list(args),
+                              capture_output=True, text=True, env=env, timeout=60, check=False)
+
+    def calls(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log, encoding="utf-8") as fh:
+            return [line.strip() for line in fh if line.strip()]
+
+    def doc(self):
+        with open(self.obj, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def generation(self):
+        with open(self.obj + ".gen", encoding="utf-8") as fh:
+            return int(fh.read())
+
+    def test_deleted_or_not_found_everywhere_clears_the_record_with_a_precondition(self):
+        res = self.run_script("--delete", "--apply", FAKE_DENY=json.dumps({self.POINTS[1]: "notfound"}))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("deny", self.doc()["governance"])
+        # Everything else in the document is kept.
+        self.assertEqual(len(self.doc()["governance"]["exceptions"]), 5)
+        self.assertIn("not found (already gone)", res.stdout)
+        self.assertIn("removed governance.deny (2 attachment point(s))", res.stdout)
+        calls = self.calls()
+        self.assertIn("storage cat gs://demo-bucket/control-plane/settings.json#41 --project=demo-project", calls)
+        writes = [c for c in calls if c.startswith("storage cp ")]
+        self.assertEqual(len(writes), 1, calls)
+        self.assertTrue(writes[0].endswith("gs://demo-bucket/control-plane/settings.json --if-generation-match=41 "
+                                           "--project=demo-project"), writes[0])
+        self.assertEqual(self.generation(), 42)
+        # Deletions run before the record is touched.
+        first_write = calls.index(writes[0])
+        self.assertTrue(all(i < first_write for i, c in enumerate(calls) if c.startswith("iam policies delete")))
+
+    def test_a_failed_deletion_keeps_the_record(self):
+        res = self.run_script("--delete", "--apply", FAKE_DENY=json.dumps({self.POINTS[0]: "error"}))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("failed: ERROR: (gcloud.iam.policies.delete) PERMISSION_DENIED", res.stdout)
+        self.assertIn("kept: the policy could not be confirmed gone at every recorded point", res.stdout)
+        self.assertEqual(self.doc()["governance"]["deny"]["attachments"], self.POINTS)
+        self.assertFalse([c for c in self.calls() if c.startswith("storage cp ")])
+        self.assertEqual(self.generation(), 41)
+
+    def test_a_concurrent_save_is_never_overwritten(self):
+        res = self.run_script("--delete", "--apply", FAKE_CONCURRENT_WRITE="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("changed since it was read or the write was refused", res.stderr)
+        self.assertEqual(self.doc()["governance"]["deny"]["attachments"], self.POINTS)
+
+    def test_a_changed_record_is_left_alone(self):
+        local = os.path.join(self.tmp.name, "local.json")
+        with open(self.obj, encoding="utf-8") as src, open(local, "w", encoding="utf-8") as dst:
+            dst.write(src.read())
+        res = self.run_script("--delete", "--apply", settings=local, FAKE_MUTATE_FILE=local)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("kept: the recorded attachment points changed since this script read them", res.stdout)
+        self.assertEqual(len(load_json(local)["governance"]["deny"]["attachments"]), 4)  # 2 recorded + 1 per deletion
+
+    def test_dry_run_only_says_what_it_would_do(self):
+        res = self.run_script("--delete")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("## 6. Remove the recorded attachment points (governance.deny)", res.stdout)
+        self.assertIn("with --apply, once the policy is deleted or NOT_FOUND at all 2 point(s): remove governance.deny",
+                      res.stdout)
+        self.assertFalse([c for c in self.calls() if c.startswith(("storage cp", "iam policies delete"))])
+        self.assertEqual(self.doc()["governance"]["deny"]["attachments"], self.POINTS)
+        self.assertEqual(self.generation(), 41)
+        # --delete also lists the topic and the enforcement job of the retired engine.
+        self.assertIn("pubsub topics delete ai-control-plane-agy-usage --project=demo-project", res.stdout)
+        self.assertIn("run jobs delete ai-control-plane-enforcer --region=us-central1", res.stdout)
+
+    def test_local_settings_file_is_cleared_too(self):
+        local = os.path.join(self.tmp.name, "local.json")
+        with open(self.obj, encoding="utf-8") as src, open(local, "w", encoding="utf-8") as dst:
+            dst.write(src.read())
+        res = self.run_script("--delete", "--apply", settings=local)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("deny", load_json(local)["governance"])
+        self.assertFalse([c for c in self.calls() if c.startswith("storage ")])
+
+
 if __name__ == "__main__":
     unittest.main()

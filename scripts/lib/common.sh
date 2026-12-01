@@ -182,6 +182,17 @@ validate_project_id() {
     || die "invalid PROJECT_ID '${pid}' in ${where}: enter only the lowercase Google Cloud project ID (for example 'my-project-123'), without 'project ' or spaces"
 }
 
+# valid_caps_api_url URL
+# True for an https:// base URL of the Caps API with a host, an optional port and path, and nothing else (no
+# credentials, query or fragment). Plain http is accepted only for a loopback host when CAPS_ALLOW_LOOPBACK_HTTP=1
+# (offline tests against a local fake; never on Cloud Run).
+valid_caps_api_url() {
+  local url="$1"
+  [[ "$url" =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] && return 0
+  [[ "${CAPS_ALLOW_LOOPBACK_HTTP-}" == "1" \
+      && "$url" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]
+}
+
 # Builds a <=63-character default Cloud Storage bucket name from PROJECT_ID and SERVICE_NAME.
 default_settings_bucket() {
   local pid="$1" svc="$2" candidate max_svc short_svc
@@ -599,7 +610,7 @@ enable_project_apis() {
       secretmanager.googleapis.com
     )
     # Cloud Build, IAP, Cloud Scheduler and Cloud Billing Catalog have automatic runtime fallbacks
-    # (local Docker build, ID/Password login, manual enforcement, and BigQuery/manual token pricing),
+    # (local Docker build, ID/Password login, in-process scheduled work, and BigQuery/manual token pricing),
     # so restricted billing/build/IAP APIs never abort deployment.
     [[ "$need_iap" == "1" ]] && core_apis+=(iap.googleapis.com)
     [[ "$need_sched" == "1" ]] && core_apis+=(cloudscheduler.googleapis.com)
@@ -924,7 +935,7 @@ print("%s|%s" % (ae_regions, ai_loc))
 PYAI
 }
 
-# _check_project_permissions MODE PROJECT NEED_BUILD NEED_SINK NEED_IAP NEED_SCHEDULER NEED_AUDIT_ADMIN [NEED_REALTIME]
+# _check_project_permissions MODE PROJECT NEED_BUILD NEED_SINK NEED_IAP NEED_SCHEDULER NEED_AUDIT_ADMIN
 # Calls Cloud Resource Manager projects.testIamPermissions and prints a single-line JSON verdict:
 #   status="ok"         every required permission is already present
 #   status="bootstrap"  some operational permissions are missing, but caller has setIamPolicy so script can self-grant
@@ -946,7 +957,6 @@ need_sink = sys.argv[4] == "1"
 need_iap = sys.argv[5] == "1"
 need_scheduler = sys.argv[6] == "1"
 need_audit_admin = sys.argv[7] == "1"
-need_realtime = len(sys.argv) > 8 and sys.argv[8] == "1"
 has_local_docker = os.environ.get("ACP_HAS_LOCAL_DOCKER") == "1"
 token = os.environ["ACP_ACCESS_TOKEN"]
 
@@ -997,8 +1007,6 @@ else:
         checks += [("iap.web.setIamPolicy", "roles/iap.admin")]
     if need_scheduler:
         checks += [("cloudscheduler.jobs.create", "roles/cloudscheduler.admin")]
-    if need_realtime:
-        checks += [("pubsub.topics.setIamPolicy", "roles/pubsub.admin")]
 
 all_perms = []
 for perm, _ in checks:
@@ -1074,20 +1082,23 @@ else:
 PYPREFLIGHT
 }
 
-# preflight_caller_permissions MODE PROJECT ACCOUNT [NEED_BUILD] [NEED_SINK] [NEED_IAP] [NEED_SCHEDULER] [NEED_AUDIT_ADMIN] [NEED_REALTIME]
+# preflight_caller_permissions MODE PROJECT ACCOUNT [NEED_BUILD] [NEED_SINK] [NEED_IAP] [NEED_SCHEDULER] [NEED_AUDIT_ADMIN]
 # Verifies caller IAM permissions upfront. When the caller has Project IAM Admin (setIamPolicy) but lacks
 # operational roles (such as Cloud Build Editor, Cloud Run Admin, Secret Manager Admin or IAP Admin),
 # automatically grants the missing roles to the caller and waits for IAM propagation. When the caller lacks
 # setIamPolicy as well (for example Editor/Viewer only), fails fast with exact copy-paste remediation commands.
+# Secret Manager admin covers the Caps API key secret (SERVICE_NAME-caps-api-key) the deployment stores; reading the
+# Caps API bootstrap key (another project, only when a key is issued) is checked by scripts/deploy.sh when it reads it.
+# The retired local enforcement engine needed Pub/Sub admin as well; nothing here asks for it any more.
 preflight_caller_permissions() {
   local mode="$1" project="$2" account="$3"
-  local need_build="${4:-1}" need_sink="${5:-1}" need_iap="${6:-0}" need_sched="${7:-0}" need_audit="${8:-0}" need_rt="${9:-0}"
+  local need_build="${4:-1}" need_sink="${5:-1}" need_iap="${6:-0}" need_sched="${7:-0}" need_audit="${8:-0}"
   local verdict status reason member roles_csv perms_csv role attempt docker_avail=0 iam_probe_err
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     docker_avail=1
   fi
   member="$(caller_iam_member "$account")"
-  verdict="$(ACP_HAS_LOCAL_DOCKER="$docker_avail" _check_project_permissions "$mode" "$project" "$need_build" "$need_sink" "$need_iap" "$need_sched" "$need_audit" "$need_rt")"
+  verdict="$(ACP_HAS_LOCAL_DOCKER="$docker_avail" _check_project_permissions "$mode" "$project" "$need_build" "$need_sink" "$need_iap" "$need_sched" "$need_audit")"
   status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status","skip"))' "$verdict" 2>/dev/null || echo "skip")"
   reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason",""))' "$verdict" 2>/dev/null || true)"
   if [[ "$status" == "ok" ]]; then
@@ -1134,7 +1145,7 @@ preflight_caller_permissions() {
     done
     for attempt in 1 2 3 4 5 6; do
       sleep 5
-      verdict="$(ACP_HAS_LOCAL_DOCKER="$docker_avail" _check_project_permissions "$mode" "$project" "$need_build" "$need_sink" "$need_iap" "$need_sched" "$need_audit" "$need_rt")"
+      verdict="$(ACP_HAS_LOCAL_DOCKER="$docker_avail" _check_project_permissions "$mode" "$project" "$need_build" "$need_sink" "$need_iap" "$need_sched" "$need_audit")"
       status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status","skip"))' "$verdict" 2>/dev/null || echo "skip")"
       [[ "$status" == "ok" ]] && break
     done
@@ -1210,7 +1221,6 @@ REQUIRED_APIS = {"run.googleapis.com", "artifactregistry.googleapis.com", "stora
 OPTIONAL_APIS = {"cloudbuild.googleapis.com": "Cloud Build (로컬 Docker 빌드로 대체)",
                  "iap.googleapis.com": "IAP 로그인 브리지 (ID/비밀번호 로그인으로 대체)",
                  "cloudscheduler.googleapis.com": "정기 작업 스케줄러 (인스턴스 내 실행으로 대체)",
-                 "pubsub.googleapis.com": "실시간 한도 집행 푸시 (5분 스케줄러로 대체)",
                  "aiplatform.googleapis.com": "AI 애널리스트·Agent Engine 화면",
                  "discoveryengine.googleapis.com": "Gemini Enterprise·Gemini Notebook 화면",
                  "monitoring.googleapis.com": "모델 사용량 지표", "modelarmor.googleapis.com": "Model Armor 화면"}
@@ -1984,62 +1994,7 @@ for item in items if isinstance(items, list) else []:
 '
 }
 
-# grant_org_deny_roles PROJECT ENFORCER_SA RUNTIME_SA GRANT
-# IAM deny policies are managed with Deny Admin (roles/iam.denyAdmin) and read with Deny Reviewer
-# (roles/iam.denyReviewer); both can be granted on an organization only. With GRANT=true (GRANT_ORG_ROLES) this grants
-# Deny Admin to the enforcement job's service account and Deny Reviewer to the dashboard's runtime service account on
-# PROJECT's organization (the deploying account needs resourcemanager.organizations.setIamPolicy there). Otherwise, or
-# when a grant is refused, it prints the exact commands for an organization administrator and keeps them in
-# ORG_DENY_ROLE_COMMANDS. Without an organization deny-policy enforcement is unavailable, and it says so. Never fails
-# the caller; with DRY_RUN=1 it only prints the plan.
-# TODO(security): Deny Admin is organization-wide (it exists on organizations only), so the job's account could manage
-# every deny policy in the organization; the job's invariants confine its writes to the fixed ai-control-plane-* policy.
-# Narrow the grant with an IAM condition on the policy name if IAM supports one for deny policies.
-ORG_DENY_ROLE_COMMANDS=()
-grant_org_deny_roles() {
-  local project="$1" enforcer="$2" runtime="$3" grant="${4:-false}" org="" lookup=0 pair member role cmd
-  local pairs=("serviceAccount:${enforcer}|roles/iam.denyAdmin" "serviceAccount:${runtime}|roles/iam.denyReviewer")
-  ORG_DENY_ROLE_COMMANDS=()
-  if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    if [[ "$grant" == "true" ]]; then
-      info "[dry-run] organization roles on the organization of ${project}: roles/iam.denyAdmin -> ${enforcer}, roles/iam.denyReviewer -> ${runtime}"
-    else
-      info "[dry-run] organization roles not granted (GRANT_ORG_ROLES=false): roles/iam.denyAdmin -> ${enforcer}, roles/iam.denyReviewer -> ${runtime}; the deployment prints the commands for an organization administrator"
-    fi
-    return 0
-  fi
-  org="$(project_org_id "$project")" || lookup=1
-  if [[ -z "$org" && "$lookup" == "0" ]]; then
-    warn "${project} has no organization. IAM deny policies are managed with Deny Admin, which can be granted on an organization only, so deny-policy enforcement (ENFORCEMENT_BACKEND=iam_deny) is unavailable here: use iam_allow_swap or notify_only."
-    warn "[한국어 안내] ${project} 프로젝트에는 조직이 없습니다. 거부 정책은 조직에서만 부여할 수 있는 Deny Admin 역할로 관리하므로 거부 정책 집행(ENFORCEMENT_BACKEND=iam_deny)을 쓸 수 없습니다. iam_allow_swap 또는 notify_only를 쓰세요."
-    return 0
-  fi
-  [[ -n "$org" ]] || org="ORGANIZATION_ID"
-  for pair in "${pairs[@]}"; do
-    member="${pair%%|*}"
-    role="${pair#*|}"
-    cmd="gcloud organizations add-iam-policy-binding ${org} --member=${member} --role=${role} --condition=None"
-    if [[ "$grant" == "true" && "$org" != "ORGANIZATION_ID" ]] && gcloud organizations add-iam-policy-binding "$org" \
-        --member="$member" --role="$role" --condition=None --quiet >/dev/null 2>&1; then
-      info "granted ${role} to ${member} on organization ${org}"
-    else
-      ORG_DENY_ROLE_COMMANDS+=("$cmd")
-    fi
-  done
-  [[ ${#ORG_DENY_ROLE_COMMANDS[@]} -gt 0 ]] || return 0
-  local hint=""
-  [[ "$org" == "ORGANIZATION_ID" ]] && hint=" (the organization of ${project} could not be read; find ORGANIZATION_ID with: gcloud projects get-ancestors ${project})"
-  if [[ "$grant" == "true" ]]; then
-    warn "could not grant the organization roles for deny-policy enforcement${hint}. An organization administrator runs:"
-  else
-    warn "deny-policy enforcement needs two organization roles that this deployment does not grant (GRANT_ORG_ROLES=false)${hint}. An organization administrator runs:"
-  fi
-  for cmd in "${ORG_DENY_ROLE_COMMANDS[@]}"; do
-    warn "  ${cmd}"
-  done
-  warn "[한국어 안내] 거부 정책 집행에는 조직 수준 역할 두 개(집행 작업 서비스 계정에 Deny Admin, 대시보드 서비스 계정에 Deny Reviewer)가 필요합니다. 조직 관리자에게 위 명령 실행을 요청하세요. 부여 전까지 집행 작업은 안전 게이트에서 멈추고 아무것도 바꾸지 않습니다."
-  return 0
-}
+
 
 # Log Router filter for the AI logs the dashboard reads (README 6.1 shows the same text).
 # Cloud Logging binds OR more tightly than AND, so the audit-log clause sits in its own parentheses.
@@ -2091,40 +2046,7 @@ ensure_ai_log_sink() {
   info "sink ${sink} -> ${project}:${dataset} (writer ${writer}: BigQuery Data Editor on this dataset only)"
 }
 
-# ensure_usage_events_sink SINK_PROJECT TOPIC_PROJECT TOPIC SINK [BEST_EFFORT]
-# Routes Antigravity inference logs (businessaicode.googleapis.com/inference_response) in SINK_PROJECT
-# to a Pub/Sub topic in TOPIC_PROJECT and grants the sink writer roles/pubsub.publisher on that topic.
-ensure_usage_events_sink() {
-  local sp="$1" topic_project="$2" topic="$3" sink="$4" best_effort="${5:-0}"
-  local dest filter writer sink_ok=0
-  dest="pubsub.googleapis.com/projects/${topic_project}/topics/${topic}"
-  filter='log_id("businessaicode.googleapis.com/inference_response")'
-  if gcloud logging sinks describe "$sink" --project "$sp" >/dev/null 2>&1; then
-    if gcloud logging sinks update "$sink" "$dest" --log-filter "$filter" \
-        --description "AI Control Plane real-time Antigravity usage events" --project "$sp" --quiet >/dev/null 2>&1; then
-      sink_ok=1
-    fi
-  else
-    if gcloud logging sinks create "$sink" "$dest" --log-filter "$filter" \
-        --description "AI Control Plane real-time Antigravity usage events" --project "$sp" --quiet >/dev/null 2>&1; then
-      sink_ok=1
-    fi
-  fi
-  if [[ "$sink_ok" != "1" ]]; then
-    [[ "$best_effort" == "1" ]] || warn "could not configure real-time usage log sink ${sink} on ${sp}"
-    return 1
-  fi
-  writer="$(gcloud logging sinks describe "$sink" --project "$sp" --format='value(writerIdentity)' 2>/dev/null || true)"
-  if [[ -n "$writer" ]]; then
-    retry gcloud pubsub topics add-iam-policy-binding "$topic" --project "$topic_project" \
-      --member "$writer" --role roles/pubsub.publisher --quiet >/dev/null 2>&1 || {
-        [[ "$best_effort" == "1" ]] || warn "could not grant roles/pubsub.publisher to ${writer} on ${topic}"
-        return 1
-      }
-  fi
-  info "real-time usage sink ${sink} on ${sp} -> topic ${topic}"
-  return 0
-}
+
 
 
 # prepare_linked_project_telemetry PROJECT DATASET LOCATION SINK CREATE_SINK ENABLE_AUDIT ENABLE_GE LOG_PROMPTS [FALLBACK_LOCATION]
@@ -2385,74 +2307,6 @@ ensure_ge_observability() { _ge_apps enable "$1" "$2" "${3:-true}"; }
 # comma separated; prints nothing when there are none or they cannot be read.
 ge_locations() { _ge_apps detect "$1" "$GE_LOCATIONS_ALL" false 2>/dev/null; }
 
-# ensure_antigravity_marker_roles PROJECT [ACCESS_ROLE]
-# Creates (or refreshes) the two marker roles per-user Antigravity caps assign instead of the access role:
-# CustomAntigravityCapBlocked (suspended by a cap) and CustomAntigravityAdminBlocked (blocked by an administrator).
-# Both are the access role (default Gemini Enterprise User) without businessaicode.* permissions, which is the
-# custom role Google documents for restricting AI developer tools: users keep the Gemini Enterprise app and only
-# lose Antigravity. Permissions that custom roles do not support are dropped and retried. Never fails the deploy.
-ensure_antigravity_marker_roles() {
-  local project="$1" access_role="${2:-roles/discoveryengine.agentspaceUser}"
-  if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    info "[dry-run] Antigravity marker roles CustomAntigravityCapBlocked and CustomAntigravityAdminBlocked in ${project} (${access_role} without businessaicode.*)"
-    return 0
-  fi
-  python3 - "$project" "$access_role" <<'PY' || warn "Antigravity marker roles are not ready in ${project}: open Antigravity controls and select Create marker roles"
-import json, subprocess, sys
-project, base = sys.argv[1], sys.argv[2]
-
-def gc(*args):
-    return subprocess.run(["gcloud", *args, "--quiet"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-
-got = gc("iam", "roles", "describe", base, "--format=json")
-if got.returncode != 0:
-    print("    warning: cannot read %s" % base, file=sys.stderr)
-    sys.exit(1)
-perms = [p for p in json.loads(got.stdout).get("includedPermissions") or [] if not p.startswith("businessaicode.")]
-if not perms:
-    print("    warning: %s has no permissions besides businessaicode.*" % base, file=sys.stderr)
-    sys.exit(1)
-roles = {
-    "CustomAntigravityCapBlocked": ("Antigravity Cap Blocked",
-        "Assigned by AI Control Plane when a user exceeds the Antigravity cap. Same as the access role without "
-        "businessaicode permissions."),
-    "CustomAntigravityAdminBlocked": ("Antigravity Admin Blocked",
-        "Assigned by an administrator to disallow Antigravity. Same as the access role without businessaicode "
-        "permissions."),
-}
-ok = True
-for role_id, (title, description) in roles.items():
-    gc("iam", "roles", "undelete", role_id, "--project", project)
-    desc = gc("iam", "roles", "describe", role_id, "--project", project, "--format=value(deleted)")
-    exists = desc.returncode == 0
-    if exists and desc.stdout.strip().lower() == "true":
-        print("    warning: marker role %s is in its 30-day deletion window in %s and cannot be recreated until purged (choose another role ID in Settings > Governance policy)"
-              % (role_id, project), file=sys.stderr)
-        ok = False
-        continue
-    use = list(perms)
-    done = False
-    for _ in range(5):
-        if exists:
-            res = gc("iam", "roles", "update", role_id, "--project", project, "--permissions", ",".join(use))
-        else:
-            res = gc("iam", "roles", "create", role_id, "--project", project, "--title", title,
-                     "--description", description, "--stage", "GA", "--permissions", ",".join(use))
-        if res.returncode == 0:
-            print("    marker role %s %s (%d permissions, businessaicode.* excluded)"
-                  % (role_id, "refreshed" if exists else "created", len(use)))
-            done = True
-            break
-        bad = [p for p in use if p in (res.stderr or "")]
-        if not bad:
-            tail = (res.stderr or "").strip().splitlines()
-            print("    warning: marker role %s: %s" % (role_id, tail[-1] if tail else "failed"), file=sys.stderr)
-            break
-        use = [p for p in use if p not in bad]
-    ok = ok and done
-sys.exit(0 if ok else 1)
-PY
-}
 
 # antigravity_readiness PROJECT
 # Prints whether per-user Antigravity usage can be measured in PROJECT: AI developer tools must be on

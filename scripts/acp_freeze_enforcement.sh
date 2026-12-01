@@ -12,17 +12,22 @@
 #   set enforcement_mode back in Settings.
 #
 # --delete (S6, after the migration created the Caps blocks for everyone the control plane had suspended):
-#   4. delete the scheduler jobs, the push subscription and the <service>-agy-usage log sinks (project and the
-#      --sink-projects), and
+#   4. delete the scheduler jobs, the push subscription, the <service>-agy-usage log sinks (project and the
+#      --sink-projects), the Pub/Sub topic <service>-agy-usage and the Cloud Run job <service>-enforcer,
 #   5. delete the control plane's deny policy ai-control-plane-caps at every attachment point recorded in the settings
 #      document (governance.deny.attachments). Not reversible: the people it lists regain access unless the Caps API
-#      blocks them.
+#      blocks them, and
+#   6. once the policy is gone at every recorded point (deleted, or NOT_FOUND), remove that record (governance.deny)
+#      from the settings document, again with a generation precondition; any other failure keeps the record.
+#   The service accounts <service>-enforcer and <service>-scheduler and the IAM bindings of the retired engine
+#   (organization Deny Admin / Deny Reviewer, Role Administrator) are listed by scripts/deploy.sh for manual removal.
 #
 # Usage:
 #   scripts/acp_freeze_enforcement.sh --project PROJECT [--region us-central1] [--job-region REGION]
 #       [--service ai-control-plane] [--settings gs://BUCKET/control-plane/settings.json | PATH]
 #       [--sink-projects p1,p2] [--apply] [--delete]
-# Reads (also in a dry run): the settings document (gcloud storage cat for gs://). Writes only with --apply.
+# Reads (also in a dry run): the settings document (gcloud storage objects describe + cat of that generation for
+# gs://). Writes only with --apply.
 set -euo pipefail
 
 GCLOUD="${GCLOUD:-gcloud}"
@@ -36,7 +41,7 @@ APPLY=0
 DELETE=0
 DENY_POLICY_ID_DEFAULT="ai-control-plane-caps"
 
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 die() { echo "error: $*" >&2; exit 2; }
 
 while [[ $# -gt 0 ]]; do
@@ -66,6 +71,7 @@ ENFORCER_JOB="${SERVICE}-enforcer"
 WEB_JOB="${SERVICE}-enforce"
 SUBSCRIPTION="${SERVICE}-agy-usage-push"
 SINK="${SERVICE}-agy-usage"
+TOPIC="${SERVICE}-agy-usage"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -85,15 +91,36 @@ run_soft() {  # run_soft CMD...: like run, but a failure (for example a resource
 }
 
 # --- settings document ----------------------------------------------------------------------------------------------
+# read_settings OUT: copies the current settings document to OUT. For gs:// it reads the object's generation first and
+# then exactly that generation (gs://B/O#GEN), leaving it in GEN, so a write with --if-generation-match=$GEN can never
+# overwrite a save made after the read.
+GEN=""
+read_settings() {
+  if [[ "$SETTINGS" == gs://* ]]; then
+    GEN="$("$GCLOUD" storage objects describe "$SETTINGS" --project="$PROJECT" --format='value(generation)')" \
+      || die "could not read the generation of $SETTINGS"
+    [[ "$GEN" =~ ^[0-9]+$ ]] || die "could not read the generation of $SETTINGS"
+    "$GCLOUD" storage cat "${SETTINGS}#${GEN}" --project="$PROJECT" > "$1" || die "could not read $SETTINGS"
+  else
+    [[ -f "$SETTINGS" ]] || die "settings file not found: $SETTINGS"
+    cp "$SETTINGS" "$1"
+  fi
+}
+# write_settings FILE: replaces the settings document with FILE (gs://: only if it is still generation GEN).
+write_settings() {
+  if [[ "$SETTINGS" == gs://* ]]; then
+    show "$GCLOUD" storage cp "$1" "$SETTINGS" --if-generation-match="$GEN" --project="$PROJECT"
+    [[ "$APPLY" == "1" ]] || return 0
+    "$GCLOUD" storage cp "$1" "$SETTINGS" --if-generation-match="$GEN" --project="$PROJECT" \
+      || die "could not write $SETTINGS (generation $GEN): it changed since it was read or the write was refused; run the script again"
+  else
+    run cp "$1" "$SETTINGS"
+  fi
+}
 SETTINGS_FILE=""
 if [[ -n "$SETTINGS" ]]; then
   SETTINGS_FILE="$WORK/settings.json"
-  if [[ "$SETTINGS" == gs://* ]]; then
-    "$GCLOUD" storage cat "$SETTINGS" --project="$PROJECT" > "$SETTINGS_FILE" || die "could not read $SETTINGS"
-  else
-    [[ -f "$SETTINGS" ]] || die "settings file not found: $SETTINGS"
-    cp "$SETTINGS" "$SETTINGS_FILE"
-  fi
+  read_settings "$SETTINGS_FILE"
 fi
 
 settings_value() {  # settings_value KIND: mode | deny_id | attachments (one per line)
@@ -128,14 +155,7 @@ doc = json.load(open(sys.argv[1], encoding="utf-8"))
 doc.setdefault("overrides", {}).setdefault("governance", {}).setdefault("antigravity", {})["enforcement_mode"] = "manual"
 json.dump(doc, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, indent=2, sort_keys=True)
 PY
-    if [[ "$SETTINGS" == gs://* ]]; then
-      GEN="$("$GCLOUD" storage objects describe "$SETTINGS" --project="$PROJECT" --format='value(generation)')"
-      [[ "$GEN" =~ ^[0-9]+$ ]] || die "could not read the generation of $SETTINGS"
-      run "$GCLOUD" storage cp "$WORK/settings.manual.json" "$SETTINGS" --if-generation-match="$GEN" \
-        --project="$PROJECT"
-    else
-      run cp "$WORK/settings.manual.json" "$SETTINGS"
-    fi
+    write_settings "$WORK/settings.manual.json"
   fi
 fi
 
@@ -161,12 +181,13 @@ fi
 
 if [[ "$DELETE" != "1" ]]; then
   echo "## 4-5. Deletion (S6) not requested"
-  echo "  pass --delete to delete $ENFORCER_JOB, $WEB_JOB, $SUBSCRIPTION, the $SINK sinks and the deny policy"
+  echo "  pass --delete to delete $ENFORCER_JOB, $WEB_JOB, $SUBSCRIPTION, the $SINK sinks, the topic $TOPIC, the Cloud Run"
+  echo "  job $ENFORCER_JOB and the deny policy"
   echo "  $DENY_ID (recorded at ${#ATTACHMENTS[@]} attachment point(s))"
   exit 0
 fi
 
-echo "## 4. Delete the scheduler jobs, the push subscription and the log sinks"
+echo "## 4. Delete the scheduler jobs, the push subscription, the log sinks, the topic and the enforcement job"
 run_soft "$GCLOUD" scheduler jobs delete "$ENFORCER_JOB" --location="$JOB_REGION" --project="$PROJECT" --quiet
 run_soft "$GCLOUD" scheduler jobs delete "$WEB_JOB" --location="$REGION" --project="$PROJECT" --quiet
 run_soft "$GCLOUD" pubsub subscriptions delete "$SUBSCRIPTION" --project="$PROJECT" --quiet
@@ -181,12 +202,58 @@ fi
 for p in "${SINK_TARGETS[@]}"; do
   run_soft "$GCLOUD" logging sinks delete "$SINK" --project="$p" --quiet
 done
+run_soft "$GCLOUD" pubsub topics delete "$TOPIC" --project="$PROJECT" --quiet
+run_soft "$GCLOUD" run jobs delete "$ENFORCER_JOB" --region="$JOB_REGION" --project="$PROJECT" --quiet
 
 echo "## 5. Delete the deny policy $DENY_ID at the recorded attachment points"
 if [[ ${#ATTACHMENTS[@]} -eq 0 ]]; then
   echo "  none recorded"
 fi
+# Every recorded point must end without the policy (deleted now, or NOT_FOUND) before its record is removed (step 6).
+DENY_GONE=1
 for ap in "${ATTACHMENTS[@]+"${ATTACHMENTS[@]}"}"; do
-  run_soft "$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${ap//\//%2F}" --kind=denypolicies --quiet
+  show "$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${ap//\//%2F}" --kind=denypolicies --quiet
+  [[ "$APPLY" == "1" ]] || continue
+  if OUT="$("$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${ap//\//%2F}" --kind=denypolicies --quiet 2>&1)"; then
+    echo "  deleted"
+  elif grep -Eiq 'NOT_FOUND|not found|404' <<<"$OUT"; then
+    echo "  not found (already gone)"
+  else
+    echo "  failed: $(tail -n 1 <<<"$OUT")"
+    DENY_GONE=0
+  fi
 done
+
+echo "## 6. Remove the recorded attachment points (governance.deny) from the settings document"
+if [[ -z "$SETTINGS_FILE" ]]; then
+  echo "  skipped: pass --settings to clear the record"
+elif [[ ${#ATTACHMENTS[@]} -eq 0 ]]; then
+  echo "  nothing recorded"
+elif [[ "$APPLY" != "1" ]]; then
+  echo "  with --apply, once the policy is deleted or NOT_FOUND at all ${#ATTACHMENTS[@]} point(s): remove governance.deny"
+  echo "  from $SETTINGS (generation precondition; a concurrent save is never overwritten)"
+elif [[ "$DENY_GONE" != "1" ]]; then
+  echo "  kept: the policy could not be confirmed gone at every recorded point; fix the failure above and run again"
+else
+  read_settings "$WORK/settings.current.json"
+  if python3 - "$WORK/settings.current.json" "$WORK/settings.cleared.json" "${ATTACHMENTS[@]}" <<'PY'
+import json, sys
+src, out, recorded = sys.argv[1], sys.argv[2], sorted(sys.argv[3:])
+doc = json.load(open(src, encoding="utf-8"))
+gov = doc.get("governance") if isinstance(doc.get("governance"), dict) else {}
+deny = gov.get("deny") if isinstance(gov.get("deny"), dict) else None
+if deny is None:
+    print("  already cleared")
+    sys.exit(1)
+if sorted(a for a in deny.get("attachments") or [] if isinstance(a, str)) != recorded:
+    print("  kept: the recorded attachment points changed since this script read them; run it again")
+    sys.exit(1)
+gov.pop("deny", None)
+json.dump(doc, open(out, "w", encoding="utf-8"), ensure_ascii=False, indent=2, sort_keys=True)
+PY
+  then
+    write_settings "$WORK/settings.cleared.json"
+    echo "  removed governance.deny (${#ATTACHMENTS[@]} attachment point(s))"
+  fi
+fi
 echo "# done ($MODE)"
