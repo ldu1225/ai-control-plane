@@ -20,3 +20,8 @@ workspace:
 
 security:
   admins: ["admin@example.com"]
+
+# Caps API (required): base URL of the Caps API installed first. The key is never put in this file: export
+# CAPS_API_KEY in the shell that runs the server (a key with usage:read caps:read caps:write users:write models:read).
+caps_api:
+  base_url: "https://your-caps-api-url.run.app"

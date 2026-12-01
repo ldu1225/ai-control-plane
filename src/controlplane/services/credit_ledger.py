@@ -34,6 +34,12 @@ CREDIT_MODEL_PREFIXES = ("gemini",)
 _MODEL_PATH_PREFIXES = ("publishers/google/models/", "models/")
 
 
+def credit_prefixes(ag):
+    """The model prefixes that the Antigravity license credit applies to (governance.antigravity
+    credit_model_prefixes, default CREDIT_MODEL_PREFIXES)."""
+    return tuple(p for p in ((ag or {}).get("credit_model_prefixes") or CREDIT_MODEL_PREFIXES) if p)
+
+
 def credit_eligible(model, prefixes=CREDIT_MODEL_PREFIXES):
     """True for model ids that draw on the included Antigravity credit (Gemini models)."""
     key = str(model or "").strip().lower()

@@ -253,7 +253,7 @@ RUN_REQUEST_TRIGGERS = ("usage", "admin")
 
 
 def _usage_events_record(raw):
-    """Real-time enforcement (services/usage_events.py), counts and times only: {"lastEventAt", "lastTriggerAt",
+    """Heartbeat of the retired local real-time enforcement (kept so older documents still load), counts and times only: {"lastEventAt", "lastTriggerAt",
     "lastTriggerVia" job|run, "triggers"}; None when absent."""
     if not isinstance(raw, dict):
         return None

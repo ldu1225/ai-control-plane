@@ -1,9 +1,10 @@
 """Internal chargeback: Antigravity usage cost, and optionally license seat cost, allocated to people, projects and
 organization units, with an immutable month close.
 
-The amounts are computed, not invoice lines: tokens x unit price per model (governance.billing_report, the same
-ledger as the caps), minus the included credit each person used when chargeback.allocation_mode is credit_share.
-Google bills per project, so each person's month is split over the projects they used (governance.project_split)
+The amounts are computed, not invoice lines: the Caps API chargeback ledger (GET /v1/billing/users: tokens x list
+or contract price per model, the same ledger as the caps), minus the included credit each person used when
+chargeback.allocation_mode is credit_share. Invoiced cost with credits and discounts stays on the FinOps page (billing
+export). Google bills per project, so each person's month is split over the projects they used (Caps per-project rows)
 and every (person, project) part is attributed to an organization unit (org_model.OrgModel.unit_for). All rollups
 are sums of the same integer-cent facts, so people, units, projects and the total always agree to the cent.
 
@@ -216,17 +217,14 @@ def _amounts(acc, unknown=False):
 # ---------------------------------------------------------------------------
 
 def _billing_report(ctx, month):
-    """governance.billing_report of `month` over every workspace project; in Caps mode the Caps chargeback figures
-    (services/caps_chargeback.py: GET /v1/billing/users, Caps credit, no local credit ledger on top)."""
+    """The Caps chargeback figures of `month` (services/caps_chargeback.py: GET /v1/billing/users, Caps credit, no local
+    credit ledger on top). A live month needs the Caps API (503 caps_api_not_configured without it); closed months are
+    served from their snapshot and never come here."""
     from .. import caps_client
-    if caps_client.client_for(ctx) is not None:
-        from . import caps_chargeback
-        return caps_chargeback.billing_report(ctx, month)
-    child = ctx.child()
-    child.params = dict(ctx.params or {}, month=month, project="all")
-    report = governance.billing_report(child)
-    ctx.absorb(child)
-    return report
+    from . import caps_chargeback, caps_governance
+    if caps_client.client_for(ctx) is None:
+        raise caps_governance.not_configured_error()
+    return caps_chargeback.billing_report(ctx, month)
 
 
 def _project_labels(ctx):

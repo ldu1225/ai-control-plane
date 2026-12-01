@@ -1,9 +1,10 @@
-"""Antigravity controls through the Caps API (S4): the status adapter and every write path.
+"""Antigravity controls through the Caps API: the status adapter and every write path.
 
-Used only when the Caps API client is configured (caps_client.client_for(ctx) is not None); the routes keep their local
-code path otherwise (app.py wraps each handler with dispatch()). The control plane stays a backend-for-frontend:
-its own administrator sign-in, CSRF check, viewer and guest redaction run in front of every handler here, and the
-browser never talks to the Caps API.
+The Caps API is the only enforcement engine: the control plane has no local cap evaluation, deny policy writer,
+enforcement job or usage-event receiver any more. Without the Caps API client (CAPS_API_BASE_URL and CAPS_API_KEY),
+every route here answers HTTP 503 caps_api_not_configured with a remediation message (app.py wraps each handler with
+require()). The control plane stays a backend-for-frontend: its own administrator sign-in, CSRF check, viewer and
+guest redaction run in front of every handler here, and the browser never talks to the Caps API.
 
 Write mapping (Caps API v1.4.9):
 - policy (POST /api/v1/settings, section governance)    -> PUT /v1/caps/policy (sync_policy, from system.py)
@@ -23,8 +24,9 @@ Every forwarded write is recorded in the control plane's own audit log with the 
 and the Caps request id of each call (D5). After a write the Caps client cache and the control plane's route caches are
 dropped, and status reads during the next minute ask the Caps API for fresh data.
 
-Retired in Caps mode (410 Gone): the scheduler / Pub/Sub enforcement entry points (POST .../enforce with a scheduler
-OIDC token, POST .../usage-event), the ad hoc cap run and the marker role setup of the allow-policy swap (D2).
+Retired (410 Gone): the scheduler / Pub/Sub enforcement entry points (POST .../enforce with a scheduler OIDC token,
+POST .../usage-event), the ad hoc cap run and the marker role setup of the allow-policy swap (D2). Old deployments may
+still call them until scripts/acp_freeze_enforcement.sh --delete removes the scheduler and the push subscription.
 """
 
 from __future__ import annotations
@@ -32,11 +34,15 @@ from __future__ import annotations
 # This module reuses governance helpers (rule validation, ledgers, evaluation) that are private to the local path.
 # pylint: disable=protected-access
 
+import copy
 import datetime as dt
 import logging
+import types
+import urllib.parse
 
 from .. import caps_client, identity, timeutil
 from ..caps_client import CapsApiError, CapsClient
+from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..security import uid_for
 from . import caps_usage, credit_ledger, governance
@@ -57,7 +63,8 @@ USAGE_USERS_PATH = caps_usage.USERS_PATH
 # Every Caps API operation this module uses (checked against the Caps OpenAPI document by test_caps_contract.py).
 ENDPOINTS = (("GET", POLICY_PATH), ("PUT", POLICY_PATH), ("GET", USERS_PATH), ("PUT", USER_RULE_PATH),
              ("DELETE", USER_RULE_PATH), ("POST", BLOCK_PATH), ("POST", UNBLOCK_PATH), ("POST", ENFORCE_PATH),
-             ("GET", AUDIT_PATH), ("GET", USAGE_USERS_PATH), ("GET", caps_usage.PRICING_PATH))
+             ("GET", AUDIT_PATH), ("GET", USAGE_USERS_PATH), ("GET", caps_usage.PRICING_PATH),
+             ("GET", "/v1/health"))
 
 USERS_PAGE = 500            # Caps maximum page size of /v1/caps/users
 USERS_MAX_PAGES = 20        # 10,000 people
@@ -79,6 +86,13 @@ GONE_CAP = ("Ad hoc cap runs are not available with the Caps API. Save the caps 
             "now instead.")
 GONE_SETUP = ("The allow-policy swap is retired with the Caps API, which enforces with IAM deny policies only, so no "
               "marker roles are created. Marker roles left from earlier are released by the maintenance tick.")
+NOT_CONFIGURED = ("This page needs the Caps API, which now runs every usage cap, block and enforcement for the AI "
+                  "Control Plane, and it is not configured. Install the Caps API first, then deploy the control "
+                  "plane with CAPS_API_BASE_URL and the API key secret (CAPS_API_KEY), see README section 8.")
+# The retired Pub/Sub push endpoint of the local real-time enforcement (old push subscriptions get 410).
+USAGE_EVENT_ROUTE = "/api/v1/governance/antigravity/usage-event"
+HEALTH_PATH = "/v1/health"
+HEALTH_TTL = 30
 ALLOW_SWAP_REFUSED = ("The allow-policy swap is not available with the Caps API. Choose the IAM deny policy or "
                       "notify only.")
 
@@ -91,24 +105,66 @@ def configured(ctx):
     return caps_client.client_for(ctx) is not None
 
 
-def dispatch(local_fn, caps_fn):
-    """A route handler that runs caps_fn when the Caps API client is configured and local_fn otherwise."""
+def not_configured_error():
+    return ApiError("caps_api_not_configured", NOT_CONFIGURED)
+
+
+def require(caps_fn):
+    """A route handler that runs caps_fn, or answers 503 caps_api_not_configured when the Caps API client is not
+    configured (the control plane has no local fallback for caps, usage and enforcement)."""
     def route(ctx, *args):
-        if caps_client.client_for(ctx) is not None:
-            return caps_fn(ctx, *args)
-        return local_fn(ctx, *args)
-    route.__name__ = getattr(local_fn, "__name__", "route")
-    route.__doc__ = getattr(local_fn, "__doc__", None)
-    route.local = local_fn
+        if caps_client.client_for(ctx) is None:
+            raise not_configured_error()
+        return caps_fn(ctx, *args)
+    route.__name__ = getattr(caps_fn, "__name__", "route")
+    route.__doc__ = getattr(caps_fn, "__doc__", None)
     route.caps = caps_fn
     return route
 
 
 def _require_client(ctx):
     client = caps_client.client_for(ctx)
-    if client is None:   # pragma: no cover - dispatch() only calls this module in Caps mode
-        raise ApiError("unavailable", "The Caps API is not configured.")
+    if client is None:
+        raise not_configured_error()
     return client
+
+
+def caps_api_status(ctx, probe=True):
+    """{"configured", "reachable", "version", "error"} of the Caps API for /api/v1/health and the bootstrap. The public
+    GET /v1/health is probed at most every HEALTH_TTL seconds (probe=False reads only the last probe). Never raises."""
+    client = caps_client.client_for(ctx)
+    out = {"configured": client is not None, "reachable": None, "version": None, "error": None,
+           "timezone": None, "timezoneMismatch": False}
+    if client is None:
+        out["error"] = "caps_api_not_configured"
+        return out
+    caps_tz = getattr(client, "caps_timezone", None)
+    workspace_tz = ((getattr(ctx, "settings", None) or {}).get("workspace") or {}).get("timezone")
+    if isinstance(caps_tz, str) and caps_tz:
+        out["timezone"] = caps_tz
+        out["timezoneMismatch"] = bool(workspace_tz) and caps_tz != workspace_tz
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    key = ("caps_api_health",)
+
+    def load():
+        try:
+            reply = client.get(HEALTH_PATH, fresh=True)
+        except CapsApiError as err:
+            return {"reachable": False, "version": None, "error": err.code or "caps_api_unavailable"}
+        data = reply.data if isinstance(reply.data, dict) else {}
+        version = data.get("version")
+        ok = str(data.get("status") or "ok").lower() in ("ok", "healthy", "pass") and not reply.stale
+        return {"reachable": ok, "version": version if isinstance(version, str) else None,
+                "error": None if ok else "caps_api_unavailable"}
+    if cache is None:
+        got = load() if probe else None
+    elif probe:
+        got, _ = cache.get_or_compute(key, HEALTH_TTL, load)
+    else:
+        _found, got = cache.get(key)
+    if isinstance(got, dict):
+        out.update(got)
+    return out
 
 
 def gone(message):
@@ -422,6 +478,31 @@ def _row_usage(row):
             "costPartial": bool(u.get("cost_partial"))}
 
 
+def _window_usage(window_row, prefixes, currency):
+    """_row_usage's shape for a person without a Caps cap row, from their Antigravity usage row of the window."""
+    sc = caps_usage.surface_counts(window_row, SURFACE)
+    models = [m for m in caps_usage.model_entries(window_row or {}, prefixes, currency) if m.get("surface") == SURFACE]
+    priced = [m["cost"] for m in models if m.get("cost") is not None]
+    return {"requests": sc["requests"], "tokens": sc["tokens"], "promptTokens": sc["promptTokens"],
+            "candidateTokens": sc["outputTokens"], "cachedTokens": sc["cachedTokens"],
+            "estimatedCost": round(sum(priced), 6) if priced else None,
+            "costPartial": any(bool(m.get("costPartial")) for m in models)}
+
+
+def is_service_account(email):
+    return isinstance(email, str) and email.endswith(".gserviceaccount.com") and "@" in email
+
+
+def caps_row_view(row):
+    """The Caps state of one /v1/caps/users row for the Users pages: {"state", "capsStatus", "restoreAt",
+    "blockedServices", "enforcementStatus"}; state follows caps_state (no row: allowed, nothing caps the person)."""
+    row = row if isinstance(row, dict) else {}
+    return {"state": caps_state(row) if row else EA, "capsStatus": row.get("status") or ("active" if not row else None),
+            "restoreAt": row.get("restore_at"),
+            "blockedServices": [s for s in row.get("blocked_services") or [] if isinstance(s, str)],
+            "enforcementStatus": row.get("enforcement_status")}
+
+
 def _sum_usage(rows_by_seg, email, segs, pick):
     out = {"requests": 0, "tokens": 0, "promptTokens": 0, "candidateTokens": 0, "cachedTokens": 0}
     for seg, rows in zip(segs, rows_by_seg):
@@ -501,7 +582,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         pricing = pr_reply.data if isinstance(pr_reply.data, dict) else {}
     else:
         _warn(ctx, caps_usage.PRICING_PATH, pr_reply)
-    rows = {}
+    rows, service_rows = {}, {}
     readable = ok_u
     if ok_u:
         _note(ctx, USERS_PATH, u_reply)
@@ -510,6 +591,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                 email = str(row.get("email") or "").strip().lower()
                 if identity.is_person_key(email):
                     rows[email] = row
+                elif is_service_account(email):
+                    service_rows[email] = row   # shown read-only (Users), never acted on from here
     else:
         _warn(ctx, USERS_PATH, u_reply)
     mode = mode or p.get("enforcement_mode") or ag.get("enforcement_mode") or "manual"
@@ -562,6 +645,11 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     if credit:
         for r in seg_rows:
             population |= set(r)
+    else:
+        # People with Antigravity usage in the window but no Caps cap row yet (under every cap): listed as allowed.
+        population |= {e for e, r in window_rows.items()
+                       if caps_usage.surface_counts(r, SURFACE)["requests"] or caps_usage.surface_counts(
+                           r, SURFACE)["tokens"]}
     population = {e for e in population if identity.is_person_key(e)}
 
     # Credit ledgers (D1).
@@ -657,7 +745,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                         "credit": dict(governance._credit_row(led, budget, known, org_or_unit),
                                        **(terms.get(email) or {}))})
         elif readable:
-            u = _row_usage(row)
+            u = _row_usage(row) if row else _window_usage(window_rows.get(email), prefixes, caps_currency)
             over = (row or {}).get("over_cap") if row else False
             util = (row or {}).get("utilization_pct")
             cap_usage = round(float(util) / 100.0, 4) if isinstance(util, (int, float)) else (0.0 if not row else None)
@@ -786,6 +874,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                 "denyPeople": {}, "budgetStatus": budget_status,
                 "periodEnd": parse_rfc3339(cw.get("end")) or next_reset,
                 "pricing": None, "credit": credit, "orgUsedUp": org_used_up, "capsRows": rows,
+                "capsServiceRows": service_rows,
                 "capsPolicy": p}
     return payload, internal
 
@@ -1319,11 +1408,24 @@ def enforcement_status(ctx):
     record = gstate.get("deny") or {}
     recorded = [ap for ap in record.get("attachments") or [] if isinstance(ap, str)]
     if recorded:
-        out["leftover"] = {"attachments": recorded, "policyId": record.get("policyId") or "ai-control-plane-caps"}
-        ctx.warn(caps_usage.source_label(POLICY_PATH), "partial_data",
-                 "The deny policy this control plane wrote before the Caps API took over remains recorded at %d "
-                 "attachment point(s); the people listed there stay denied until it is emptied and deleted "
-                 "(scripts/acp_freeze_enforcement.sh)." % len(recorded))
+        policy_id = record.get("policyId") or ag.get("deny_policy_id") or LEGACY_DENY_POLICY_ID
+        check = legacy_deny_leftover(ctx, recorded, policy_id)
+        if check["found"] or check["unknown"]:
+            out["leftover"] = {"attachments": check["found"] + check["unknown"], "policyId": policy_id,
+                               "found": check["found"], "unverified": check["unknown"]}
+            if check["found"]:
+                ctx.warn(LEGACY_DENY_SOURCE, "partial_data",
+                         "The deny policy %s that this control plane wrote before the Caps API took over still exists "
+                         "at %d attachment point(s); the people listed there stay denied until it is deleted "
+                         "(scripts/acp_freeze_enforcement.sh --delete)." % (policy_id, len(check["found"])))
+            else:
+                ctx.warn(LEGACY_DENY_SOURCE, "partial_data",
+                         "The deny policy %s that this control plane wrote before the Caps API took over could not be "
+                         "checked at %d recorded attachment point(s) (no permission to read deny policies or the IAM "
+                         "API is unavailable); run scripts/acp_freeze_enforcement.sh to check and remove it."
+                         % (policy_id, len(check["unknown"])))
+        else:
+            clear_legacy_deny_record(ctx, recorded)
     try:
         out["spendCaps"] = caps_budgets.spend_caps_status(ctx)
     except (ApiError, CapsApiError) as err:
@@ -1332,6 +1434,67 @@ def enforcement_status(ctx):
     if markers:
         out["markers"] = {key: markers.get(key) for key in ("at", "holders", "released", "waiting", "manual", "error")}
     return out
+
+
+LEGACY_DENY_POLICY_ID = "ai-control-plane-caps"
+LEGACY_DENY_SOURCE = "api:iam.denypolicies"
+LEGACY_DENY_URL = "https://iam.googleapis.com/v2/policies/%s/denypolicies/%s"
+LEGACY_DENY_TTL = 600            # seconds between reads of the same attachment points (IAM policy reads are rate limited)
+LEGACY_DENY_MAX_READS = 25       # attachment points read per check; the rest count as unverified
+
+
+def legacy_deny_leftover(ctx, recorded, policy_id):
+    """Reads the deny policy of the retired local engine at each recorded attachment point (GET .../denypolicies/ID),
+    at most LEGACY_DENY_MAX_READS points and once every LEGACY_DENY_TTL seconds (cached; the IAM policy API allows
+    few reads per minute). Returns {"found": [points where it exists], "unknown": [points that could not be read]};
+    a point that answers NOT_FOUND has no leftover policy."""
+    points = sorted({p for p in recorded if isinstance(p, str)})
+
+    def load():
+        found, unknown = [], []
+        for point in points[:LEGACY_DENY_MAX_READS]:
+            url = LEGACY_DENY_URL % (urllib.parse.quote(point, safe=""), urllib.parse.quote(policy_id, safe=""))
+            try:
+                ctx.rest("GET", url)
+            except GcpError as err:
+                if err.kind != "not_found":
+                    LOG.info("legacy deny policy read failed kind=%s", err.kind)
+                    unknown.append(point)
+                continue
+            found.append(point)
+        return {"found": found, "unknown": unknown + points[LEGACY_DENY_MAX_READS:]}
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is None:
+        return load()
+    got, _ = cache.get_or_compute(("legacy_deny", policy_id, tuple(points)), LEGACY_DENY_TTL, load,
+                                  cacheable=lambda r: not r["unknown"])
+    return got
+
+
+def clear_legacy_deny_record(ctx, recorded):
+    """Drops the recorded attachment points of the retired engine's deny policy from the governance state once every
+    one of them answered NOT_FOUND (only when the record still lists exactly those points). Never raises."""
+    def apply(state):
+        rec = state.get("deny") or {}
+        if sorted(rec.get("attachments") or []) == sorted(recorded):
+            state.pop("deny", None)
+    try:
+        governance.mutate_state(ctx, apply)
+    except ApiError as err:
+        LOG.warning("legacy deny record not cleared: %s", err.code)
+
+
+SPEND_CAP_VIEWER_KEYS = ("enabled", "accountConfigured", "error")
+
+
+def enforcement_viewer_view(data):
+    """GET .../enforcement for viewers and guests (the route's viewer_view, applied after the cache, which does not
+    know the caller): spend caps keep only SPEND_CAP_VIEWER_KEYS. Caps and desired amounts are keyed by project id,
+    which guest redaction cannot reach because dict keys are never scrubbed."""
+    caps = data.get("spendCaps") if isinstance(data, dict) else None
+    if not isinstance(caps, dict):
+        return data
+    return dict(data, spendCaps=dict({key: caps.get(key) for key in SPEND_CAP_VIEWER_KEYS}, adminOnly=True))
 
 
 def _caps_audit_rows(data, limit):
@@ -1461,6 +1624,23 @@ def overlay_settings(ctx, effective):
     return effective
 
 
+def policy_settings(ctx):
+    """ctx.settings with the cap policy fields (period, window, reset time zone and day, ...) replaced by the Caps
+    policy, the source of truth: a deep copy, ctx.settings is unchanged. Without the Caps API, or when its policy
+    cannot be read (a warning is added), the settings as they are."""
+    if caps_client.client_for(ctx) is None:
+        return ctx.settings
+    return overlay_settings(ctx, copy.deepcopy(ctx.settings))
+
+
+def period_preview(ctx):
+    """GET .../period-preview: governance.period_preview with its defaults (period, window, reset time zone, ...) taken
+    from the Caps policy when the Caps API is configured, so the preview matches the windows the Caps API enforces.
+    Parameters sent by the page (settings being edited) still win. Pure computation otherwise."""
+    view = types.SimpleNamespace(params=ctx.params, settings=policy_settings(ctx))
+    return governance.period_preview(view)
+
+
 def check_backend(values):
     """Refuses the allow-policy swap in Caps mode (D2)."""
     if isinstance(values, dict) and values.get("enforcement_backend") == "iam_allow_swap":
@@ -1546,9 +1726,8 @@ def access_action(ctx, action, uid=None, email=None, note=""):
                                    "Settings > Access control first.")
     prior = blocked.get(target) or {}
     if action == "unblock_all" and prior.get("removedRoles"):
-        # Blocked by the local path before the Caps API took over: it gives the removed roles back.
-        local = governance.set_user_ai_access(ctx, action, email=target, note=note)
-        restored = local.get("restoredRoles") or []
+        # Blocked by the retired local path before the Caps API took over: it gives the removed roles back.
+        restored = governance.restore_removed_roles(ctx, target)
     else:
         restored = []
     fw = Forwarder(ctx)

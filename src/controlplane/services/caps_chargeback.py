@@ -127,7 +127,8 @@ def governance_billing_report(ctx):
     credit report fields, so both page variants render). month= selects the month (default: the running month in the
     reset time zone); project= narrows the report to one project."""
     ag = ctx.settings["governance"]["antigravity"]
-    anchor = governance.period_anchor(ctx.settings)
+    # The month boundaries follow the Caps policy's reset time zone (the Caps API is the source of truth).
+    anchor = governance.period_anchor(caps_governance.policy_settings(ctx))
     tz = timeutil.get_zone(anchor["tz"])
     now = governance.utcnow()
     start_local, end_local = governance._report_month(ctx, tz, now)  # pylint: disable=protected-access

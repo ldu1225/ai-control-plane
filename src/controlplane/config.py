@@ -214,42 +214,31 @@ DEFAULTS = {
             # fixed: credit_per_user_month for everyone. Individual limit rules always win.
             "credit_source": "license",
             "credit_by_tier": list(DEFAULT_CREDIT_BY_TIER),
-            # Service accounts allowed to call the enforcement endpoint with a Google OIDC token
-            # (Cloud Scheduler). Configured in config.yaml or SCHEDULER_INVOKERS only.
+            # Service accounts allowed to call the scheduler routes (maintenance tick, price sync, telemetry route
+            # guard) with a Google OIDC token (Cloud Scheduler). Configured in config.yaml or SCHEDULER_INVOKERS only.
             "scheduler_invokers": [],
-            # How a suspension is applied (services/enforcers.py):
-            # iam_allow_swap: swap the person's direct user: binding for a marker role in the primary project's allow
-            #   policy (one project, direct bindings only); iam_deny: list the person in an IAM deny policy managed by
-            #   the control plane (works for group, inherited and workforce access and for many projects; needs Deny
-            #   Admin on the organization for the identity that applies it); notify_only: plan and notify, never change
-            #   access.
-            "enforcement_backend": "iam_allow_swap",
-            # Where the deny policy is attached: projects = every workspace project; scope = the folders or
-            # organization of workspace.scope_ids (inherited by every project below), else every project.
+            # How the Caps API applies a suspension (synced to its policy, PUT /v1/caps/policy): iam_deny lists the
+            # person in the Caps API's IAM deny policy (group, inherited and workforce access too); notify_only plans and
+            # notifies only. The Caps API enforcer holds the Deny Admin role; the control plane holds no IAM deny role.
+            # iam_allow_swap (the retired marker role swap) is refused on save and only still parses in older saved
+            # settings.
+            "enforcement_backend": "iam_deny",
+            # Shown on the enforcement card (the Caps API decides where its deny policy is attached).
             "deny_attachment": "projects",
-            # Id of the deny policy the control plane manages at each attachment point (fixed prefix; deployment
-            # setting). Other deny policies are never read for changes or modified.
+            # Id of the deny policy the retired local engine wrote ("ai-control-plane-caps"): the enforcement card
+            # checks that none is left at the recorded attachment points (scripts/acp_freeze_enforcement.sh removes it).
             "deny_policy_id": "ai-control-plane-caps",
             # Also deny the Gemini Enterprise assistant (discoveryengine assistants.assist) to suspended people.
             "deny_ge_app": False,
             # Also deny Gemini Platform model calls (aiplatform endpoints.predict) to suspended people: Antigravity
             # signed in with Application Default Credentials or pay-as-you-go calls Gemini Platform directly.
             "deny_agent_platform": False,
-            # Cloud Run job that applies suspensions with its own service account
-            # (projects/PROJECT/locations/REGION/jobs/JOB). Empty: the web service applies them itself.
-            # Deployment setting (config.yaml or ENFORCEMENT_JOB).
-            "enforcement_job": "",
-            # Pub/Sub push subscription that posts every Antigravity inference log entry to the usage-event endpoint
-            # (projects/PROJECT/subscriptions/SUBSCRIPTION), so that automatic mode suspends a person as soon as a cap
-            # is reached instead of at the next scheduled run. Deployment setting (config.yaml or
-            # USAGE_EVENTS_SUBSCRIPTION); empty = scheduled runs only.
-            "usage_events_subscription": "",
             # G7 surge guard: when one run would newly suspend at least surge_guard_min people and at least
             # surge_guard_ratio of the population, the run suspends nobody and asks for a manual review.
             "surge_guard_min": 10,
             "surge_guard_ratio": 0.5,
-            # Manage a Google Cloud spend cap budget (hard stop by Google) for every project budget node marked as a
-            # hard cap. Needs the billing account in workspace.billing.account_id and budget permissions.
+            # Create a Caps API project hard cap (PUT /v1/caps/projects/{id} action hard_cap) for every project
+            # budget node marked as a hard cap; off = project budgets only notify.
             "spend_caps": False,
         },
     },
@@ -348,10 +337,11 @@ DEFAULTS = {
         "alert_price_change_pct": 0.5,
         "alert_fx_change_pct": 1.0,
     },
-    # Caps API (gcp-ai-usage-caps-api) used as the source of per-user usage, model tokens and the price list when both
-    # base_url (CAPS_API_BASE_URL) and the CAPS_API_KEY environment variable are set; otherwise the local code paths
-    # stay in use. The key is never part of the settings: it is read from the environment only (Secret Manager mount).
-    # Not editable from the UI.
+    # Caps API (gcp-ai-usage-caps-api): required. It runs every per-user cap, block and enforcement and is the source
+    # of per-user Antigravity usage, model tokens and the price list. Configured when both base_url
+    # (CAPS_API_BASE_URL) and the CAPS_API_KEY environment variable are set; without it the caps pages answer 503
+    # caps_api_not_configured. The key is never part of the settings: it is read from the environment only (Secret
+    # Manager mount). Not editable from the UI.
     "caps_api": {
         "base_url": "",
         "read_timeout_seconds": 20,
@@ -640,8 +630,6 @@ SCOPE_ID_RE = re.compile(r"^[0-9]{1,30}$")
 LABEL_KEY_RE = re.compile(r"^([a-z][a-z0-9_\-]{0,62})?$")
 # Deny policy ids: lowercase letters, digits and hyphens, 63 characters at most, always with the control plane prefix.
 DENY_POLICY_ID_RE = re.compile(r"^ai-control-plane-[a-z0-9](?:[a-z0-9-]{0,44}[a-z0-9])?$")
-ENFORCEMENT_JOB_RE = re.compile(r"^(projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/locations/[a-z][a-z0-9-]{1,30}/jobs/"
-                                r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?$")
 
 
 def _tier_amount(value):
@@ -839,9 +827,6 @@ def _date_or_empty(value):
     return day.isoformat()
 
 
-# Pub/Sub subscription names: projects/PROJECT/subscriptions/ID (ID: 3-255 characters, starts with a letter; Pub/Sub
-# also allows ~ + %, which deployments never use).
-SUBSCRIPTION_RE = re.compile(r"^(projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/subscriptions/[A-Za-z][A-Za-z0-9_.-]{2,254})?$")
 
 VALIDATORS = {
     "product.name": _text(60, allow_empty=False),
@@ -955,10 +940,6 @@ VALIDATORS = {
                                                                       "'ai-control-plane-'"),
     "governance.antigravity.deny_ge_app": _bool,
     "governance.antigravity.deny_agent_platform": _bool,
-    "governance.antigravity.enforcement_job": _regex(ENFORCEMENT_JOB_RE, "Cloud Run job name "
-                                                                         "(projects/PROJECT/locations/REGION/jobs/JOB)"),
-    "governance.antigravity.usage_events_subscription": _regex(SUBSCRIPTION_RE, "Pub/Sub subscription name "
-                                                                                "(projects/PROJECT/subscriptions/ID)"),
     "governance.antigravity.surge_guard_min": _int(1, 100000),
     "governance.antigravity.surge_guard_ratio": _float(0.01, 1.0),
     "governance.antigravity.spend_caps": _bool,
@@ -1031,8 +1012,7 @@ for _module in MODULE_IDS:
 UI_LOCKED_KEYS = {"security.auth_mode", "security.iap_audience", "security.google_client_id",
                   "security.public_base_url", "security.sign_in_bridge_url", "security.bridge_return_url",
                   "security.guest_access", "security.guest_redact_terms",
-                  "governance.antigravity.scheduler_invokers", "governance.antigravity.enforcement_job",
-                  "governance.antigravity.deny_policy_id", "governance.antigravity.usage_events_subscription"}
+                  "governance.antigravity.scheduler_invokers", "governance.antigravity.deny_policy_id"}
 INTERNAL_KEYS = {"model_catalog.known_models", "telemetry.connectors"}
 
 EDITABLE_SECTIONS = ("product", "branding", "workspace", "security", "modules", "model_catalog",
@@ -1185,10 +1165,6 @@ ENV_MAP = {
     "AUDIT_DATASET_ID": "workspace.audit_dataset",
     "AUDIT_PROJECT": "workspace.audit_project",
     "SCOPE_TYPE": "workspace.scope_type",
-    "ENFORCEMENT_BACKEND": "governance.antigravity.enforcement_backend",
-    "ENFORCEMENT_JOB": "governance.antigravity.enforcement_job",
-    "USAGE_EVENTS_SUBSCRIPTION": "governance.antigravity.usage_events_subscription",
-    "DENY_ATTACHMENT": "governance.antigravity.deny_attachment",
     "BILLING_PROJECT_ID": "workspace.billing.project_id",
     "BILLING_DATASET_ID": "workspace.billing.dataset",
     "BILLING_TABLE_ID": "workspace.billing.table",

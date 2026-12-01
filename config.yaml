@@ -6,7 +6,8 @@
 # BILLING_DATASET_ID, BILLING_TABLE_ID, BILLING_ACCOUNT_ID, WORKSPACE_TIMEZONE, ORGANIZATION_NAME,
 # PRODUCT_NAME, DEFAULT_LOCALE, AUTH_MODE, IAP_AUDIENCE, ADMIN_EMAILS (comma separated), SETTINGS_BUCKET,
 # DISCOVERY_ENGINE_LOCATIONS and AGENT_ENGINE_REGIONS (comma separated), AI_DEFAULT_MODEL, AI_LOCATION,
-# HOST, PORT, CONFIG_PATH.
+# HOST, PORT, CONFIG_PATH, CAPS_API_BASE_URL. The Caps API key is read only from the CAPS_API_KEY environment
+# variable (Secret Manager mount ${SERVICE_NAME}-caps-api-key), never from a file.
 # All values below are placeholders. Replace them per customer or override them with environment
 # variables; do not commit customer identifiers to this file.
 
@@ -177,9 +178,11 @@ governance:
     output_price_per_million: 0   # applies to candidate and thinking tokens
     model_prices: []              # [{model: "gemini-3.8-pro", input: 0, output: 0, cached: 0}] (exact id or prefix;
                                   # cached = prompt tokens served from the prompt cache, optional)
-    enforcement_mode: "manual"    # manual = review queue | auto = scheduled runs suspend over-cap users
-    scheduler_invokers: []        # SCHEDULER_INVOKERS: service accounts allowed to call the enforce endpoint
-                                  # with a Google OIDC token (Cloud Scheduler); requires security.public_base_url
+    enforcement_mode: "manual"    # manual = review queue | auto = the Caps API suspends over-cap users (synced to
+                                  # its policy; the Caps API enforcer job applies it, not this service)
+    scheduler_invokers: []        # SCHEDULER_INVOKERS: service accounts allowed to call the scheduler routes
+                                  # (maintenance tick, price sync) with a Google OIDC token (Cloud Scheduler);
+                                  # requires security.public_base_url
     change_budget_min: 10
     change_budget_ratio: 0.2
     max_log_entries: 20000
@@ -268,6 +271,18 @@ pricing:
   model_overrides: []             # [{model: "acme-llm", input: 1.0, output: 4.0, cached: 0.1}] USD per 1M tokens
   alert_price_change_pct: 0.5     # alert when an official token price moves at least this much
   alert_fx_change_pct: 1.0        # alert when an exchange rate moves at least this much
+
+# Caps API (gcp-ai-usage-caps-api): required. Install it first; it runs every usage cap, block and enforcement, and
+# this control plane is the console over it (backend-for-frontend). Without base_url and the CAPS_API_KEY environment
+# variable the caps pages answer 503 caps_api_not_configured. Per-person costs from it are list-price estimates
+# (or contract prices set in the Caps API); invoiced cost with credits and discounts stays on the FinOps page.
+caps_api:
+  base_url: ""                    # CAPS_API_BASE_URL, https only (for example https://gcp-ai-usage-caps-api-....run.app)
+  read_timeout_seconds: 20
+  write_timeout_seconds: 60
+  max_retries: 2                  # idempotent GETs only; writes are never retried
+  cache_ttl_seconds: 60
+  stale_ttl_seconds: 900          # Caps API down: the last answer is shown with a warning for up to 15 minutes
 
 analyst:
   max_bytes_billed: 10000000000

@@ -9,7 +9,7 @@ import re
 from .. import caps_client, timeutil
 from ..cache import TTLCache
 from ..gcp import GcpError
-from .base import (AGY_SINK, bucket_sql, money, range_params, ratio, to_float, to_int)
+from .base import (bucket_sql, money, range_params, ratio, to_float)
 from .billing import ai_clause, billing_fields, excluded_clause, is_excluded
 from . import caps_usage
 from . import monitoring
@@ -317,23 +317,6 @@ def billing_rows(ctx, src, rng, per_bucket=True):
     return ctx.query(sql, params, "model_usage")
 
 
-def antigravity_rows(ctx, rng):
-    """Per bucket/model tokens from the optional BigQuery sink of inference logs."""
-    src = ctx.audit_source(AGY_SINK, optional=True)
-    if src is None:
-        return None, None
-    from .governance import agy_fields
-    f = agy_fields(src)
-    if not f["model"] or not f["total"]:
-        return None, src
-    sql = ("WITH %s\nSELECT %s AS bucket, LOWER(%s) AS model, SUM(IFNULL(%s, 0)) AS tokens, "
-           "SUM(IFNULL(%s, 0)) AS prompt_tokens, SUM(IFNULL(%s, 0)) AS candidate_tokens\n"
-           "FROM s t WHERE %s IS NOT NULL GROUP BY bucket, model"
-           % (src.cte("s", start="start_ts"), bucket_sql(f["ts"]), f["model"], f["total"], f["prompt"] or "0",
-              f["candidates"] or "0", f["model"]))
-    return ctx.query(sql, range_params(rng, with_prev=False), "model_usage"), src
-
-
 def usage_data(ctx, rng):
     """Collects and merges all model usage for a range (internal structure).
 
@@ -349,9 +332,9 @@ def usage_data(ctx, rng):
     tasks["tokens"] = lambda: monitoring.token_counts(ctx, rng.start_ts(), rng.end_ts())
     tasks["invocations"] = lambda: monitoring.invocation_counts(ctx, rng.start_ts(), rng.end_ts())
     if caps:
+        # Antigravity tokens come only from the Caps API (without it the model list has billing and Monitoring
+        # figures only, like a workspace without the old optional inference-log sink).
         tasks["caps"] = lambda: caps_usage.model_facts(ctx, rng)
-    else:
-        tasks["agy"] = lambda: antigravity_rows(ctx, rng)
     res = ctx.run(tasks)
     caps_data = None
     if caps:
@@ -474,29 +457,8 @@ def usage_data(ctx, rng):
             entry["inv"] = cur
     else:
         ctx.warn_error(label_inv, value, "Cloud Monitoring invocation metrics")
-    if caps:
-        if caps_data is not None:
-            _merge_caps_facts(caps_data, model, status, caps_platform)
-    else:
-        ok, value = res["agy"]
-        if ok:
-            rows, src = value
-            if rows is not None:
-                status["agy"] = True
-                ctx.add_source(src.label)
-                for row in rows:
-                    if not row.get("model"):
-                        continue
-                    key = normalize_model_id(row["model"])
-                    entry = model(key, display_name_for_id(row["model"]), authoritative=True)
-                    entry["sources"].add("antigravity")
-                    day = row.get("bucket")
-                    agy = entry["agy"].setdefault(day, {"tokens": 0, "prompt": 0, "candidate": 0})
-                    agy["tokens"] += to_int(row.get("tokens"))
-                    agy["prompt"] += to_int(row.get("prompt_tokens"))
-                    agy["candidate"] += to_int(row.get("candidate_tokens"))
-        else:
-            ctx.warn_error("bigquery:%s.%s" % (ctx.audit_dataset, AGY_SINK), value, "Antigravity inference logs")
+    if caps and caps_data is not None:
+        _merge_caps_facts(caps_data, model, status, caps_platform)
     for entry in models.values():
         if is_excluded(entry["key"].replace("-", " "), ctx.excluded_patterns):
             entry["excluded"] = True

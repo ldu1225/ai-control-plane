@@ -46,8 +46,31 @@ HOURLY_MAX_CHUNKS = 3        # up to 93 days in local-time buckets
 UTC = dt.timezone.utc
 
 
+NOT_CONFIGURED_SOURCE = "caps_api"
+NOT_CONFIGURED_WARNING = ("Antigravity usage comes from the Caps API, which is not configured: set CAPS_API_BASE_URL "
+                          "and the API key secret (CAPS_API_KEY). The other figures on this page are unaffected.")
+
+
 def source_label(path):
     return "caps_api:%s" % path
+
+
+def note_timezone(client, caps_tz):
+    """Remembers the time zone the Caps API counts usage days in (its /v1/usage answers name it). The Caps API takes
+    dates only (no exact instants), so a different workspace time zone shifts day boundaries a little; that is reported
+    once, by the health check and the bootstrap (caps_governance.caps_api_status), not as a warning on every page."""
+    text = str(caps_tz or "").strip()[:64]
+    if text and client is not None:
+        try:
+            client.caps_timezone = text
+        except AttributeError:   # pragma: no cover - a client without instance attributes
+            pass
+
+
+def warn_not_configured(ctx):
+    """One caps_api_not_configured warning on a mixed page (Users, Overview, Models) whose Antigravity part needs the
+    Caps API; the rest of the page still answers."""
+    ctx.warn(NOT_CONFIGURED_SOURCE, "caps_api_not_configured", NOT_CONFIGURED_WARNING)
 
 
 def _note(ctx, path, reply):
@@ -105,11 +128,7 @@ def user_rows(ctx, rng, email=None):
     _note(ctx, USERS_PATH, reply)
     data = reply.data
     caps_tz = ((data.get("range") or {}).get("timezone") or "").strip()
-    if caps_tz and caps_tz != ctx.tz_name:
-        ctx.warn(source_label(USERS_PATH), "caps_api_timezone",
-                 "The Caps API counts days in time zone %s and this workspace in %s, so per-user totals can cover "
-                 "slightly different hours. Set the Caps API workspace time zone to %s." % (caps_tz[:64], ctx.tz_name,
-                                                                                            ctx.tz_name))
+    note_timezone(client, caps_tz)
     rows = {}
     for row in data.get("data") or []:
         if not isinstance(row, dict):
@@ -186,7 +205,7 @@ def model_entries(row, prefixes, currency, email=None):
 
 
 def usage_object(ctx, rng, surface="antigravity"):
-    """A governance.Usage built from Caps per-user rows of one surface (the object overview.summary reads: .ok,
+    """A usage object (governance.Usage) built from Caps per-user rows of one surface (the object overview.summary reads: .ok,
     .users[email]["requests" / "tokens" / "last"]). ok=False after a warning when the Caps API cannot be read."""
     from .governance import Usage
     usage = Usage("caps_api")

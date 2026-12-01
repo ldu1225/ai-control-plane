@@ -46,6 +46,8 @@ ERROR_STATUS = {
     "rate_limited": 429,
     "upstream_error": 502,
     "unavailable": 503,
+    # The route needs the Caps API (caps, usage, enforcement) and CAPS_API_BASE_URL / CAPS_API_KEY are not set.
+    "caps_api_not_configured": 503,
     "internal": 500,
 }
 

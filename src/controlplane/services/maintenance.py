@@ -5,8 +5,9 @@ MAINTENANCE_SCHEDULE in scripts/deploy.sh) and from an in-process monitor, alway
   workspace timezone), so the schedule is changed in Settings without touching Cloud Scheduler;
 - the telemetry route budget guard on every tick (pause routes over budget, resume them at the next local day);
 - once a day, after the price check: retention re-application and group following for telemetry routes;
-- with the iam_deny or notify_only enforcement method, or the Caps API: the hand-over of marker roles left by
-  iam_allow_swap (governance.release_markers), so that switching the method never leaves anyone suspended;
+- with the Caps API: the hand-over of marker roles left by the retired allow-policy swap (governance.release_markers),
+  so that the move to the Caps API never leaves anyone suspended by a leftover marker role. This cleanup path stays for
+  one more release and is then removed together with the runtime's project IAM write role;
 - with the Caps API and credit caps in automatic mode: the credit cap run (caps_governance.credit_run, D1) every
   CAPS_CREDIT_SECONDS, because the Caps API does not evaluate the control plane's credit budgets itself.
 
@@ -118,11 +119,10 @@ def _caps_mode(app):
 
 
 def _release_markers(app, settings, actor, trigger, out):
-    """Task antigravity_markers (governance.release_markers) when the enforcement method is not iam_allow_swap."""
+    """Task antigravity_markers (governance.release_markers): marker roles left by the retired allow-policy swap,
+    released against the Caps API status (skipped without the Caps API, which decides who stays suspended)."""
     from . import governance
-    caps_mode = _caps_mode(app)
-    if not (settings.get("modules") or {}).get("antigravity", True) or \
-            (governance.enforcement_backend(settings) == "iam_allow_swap" and not caps_mode):
+    if not (settings.get("modules") or {}).get("antigravity", True) or not _caps_mode(app):
         return
 
     def due(rec):
@@ -282,19 +282,50 @@ def run(ctx):
     return {"results": results, "runs": status(ctx.app)}
 
 
+MONITOR_OPT_IN_ENV = "MAINTENANCE_MONITOR"
+
+
+def local_monitor_allowed(app, environ=None):
+    """False for a local development run (auth mode local) unless MAINTENANCE_MONITOR=1: a local run pointed at a
+    live SETTINGS_BUCKET and project would otherwise claim and run the live deployment's maintenance tasks (price
+    sync, marker release, credit caps)."""
+    env = os.environ if environ is None else environ
+    from ..security import resolve_auth_mode
+    configured = "auto"
+    if app is not None and getattr(app, "settings", None) is not None:
+        try:
+            settings, _ = app.settings.snapshot()
+            configured = ((settings.get("security") or {}).get("auth_mode") or "auto").strip().lower()
+        except Exception:  # pylint: disable=broad-except
+            configured = "auto"
+    try:
+        mode = resolve_auth_mode(configured, env)
+    except ValueError:
+        mode = configured
+    if mode != "local":
+        return True
+    return str(env.get(MONITOR_OPT_IN_ENV) or "").strip().lower() in ("1", "true", "yes")
+
+
 class MaintenanceMonitor:
     """In-process fallback for the scheduler tick (local runs, or IAP instances where Cloud Scheduler cannot call in).
-    On standard Cloud Run deployments, Cloud Scheduler invokes POST /api/v1/system/maintenance with dedicated CPU."""
+    On standard Cloud Run deployments, Cloud Scheduler invokes POST /api/v1/system/maintenance with dedicated CPU.
+    A local run (AUTH_MODE=local) starts it only with MAINTENANCE_MONITOR=1 (local_monitor_allowed)."""
 
-    def __init__(self, app, interval=MONITOR_SECONDS):
+    def __init__(self, app, interval=MONITOR_SECONDS, environ=None):
         self.app = app
         self.interval = interval
+        self.environ = environ
         self._stop = threading.Event()
         self._thread = None
 
     def start(self):
-        if cloud_run_scheduler_managed(self.app):
+        if cloud_run_scheduler_managed(self.app, self.environ):
             LOG.info("Cloud Run scheduler mode: skipping in-process maintenance thread (driven by Cloud Scheduler)")
+            return False
+        if not local_monitor_allowed(self.app, self.environ):
+            LOG.info("auth_mode=local: in-process maintenance thread not started (set %s=1 to run scheduled work "
+                     "against the configured project and settings bucket)", MONITOR_OPT_IN_ENV)
             return False
         if self._thread is None:
             self._thread = threading.Thread(target=self._loop, name="maintenance-monitor", daemon=True)

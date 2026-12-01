@@ -9,14 +9,13 @@ from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..schema import quote_ident
 from ..security import is_admin_email, uid_for
-from .base import (AGY_SINK, ARMOR_OPS, AUDIT_DATA_ACCESS, bucket_sql, human_sql, iso, range_params, to_int)
+from .base import (ARMOR_OPS, AUDIT_DATA_ACCESS, bucket_sql, human_sql, iso, range_params, to_int)
 from .gemini_enterprise import (ACTIVITY_UPLOAD_NOTE, AGENT_NAMES_CTE, act_ctes, activity_upload_sql, agent_label,
                                 directory_for, ev_cte, file_items_sql, file_rows_to_items, msg_ctes, prompt_caps)
 from .model_armor import armor_ctes, attribution_ctes, events_query
 from .notebooklm import audit_fields, nb_ctes
 from .. import caps_client
-from . import caps_usage
-from . import governance
+from . import caps_usage, credit_ledger
 
 LOG = logging.getLogger("controlplane.users")
 
@@ -32,9 +31,9 @@ MODEL_CALL_METHODS = r"(GenerateContent|StreamGenerateContent|Predict|RawPredict
 def long_ctes(ctx, start_param="start_ts", caps_api=False):
     """Builds CTEs and the long-format union.
 
-    Returns (ctes, parts, labels, agy_in_sql, available) where `available` is the set of metric
-    keys that have a source in this workspace. caps_api=True (Caps API configured): Antigravity requests and tokens and
-    Gemini Platform calls are not read here; the caller takes them from the Caps API."""
+    Returns (ctes, parts, labels, available) where `available` is the set of metric keys that have a source in this
+    workspace. Antigravity requests and tokens are never read here: they come from the Caps API (the caller). With
+    caps_api=True Gemini Platform calls also come from the Caps API; otherwise from the Cloud Audit Data Access logs."""
     ctes = []
     parts = []
     labels = []
@@ -44,9 +43,6 @@ def long_ctes(ctx, start_param="start_ts", caps_api=False):
     asrc = ctx.audit_source(GE_ACTIVITY)
     dsrc = ctx.audit_source(AUDIT_DATA_ACCESS)
     osrc = ctx.audit_source(ARMOR_OPS)
-    agy_src = None
-    if not caps_api and ctx.settings["governance"]["antigravity"].get("usage_source") in ("auto", "bigquery"):
-        agy_src = ctx.audit_source(AGY_SINK, optional=True)
     act_ok = False
     caps_m = caps_a = None
     if msrc:
@@ -107,19 +103,7 @@ def long_ctes(ctx, start_param="start_ts", caps_api=False):
                              "FROM ops o JOIN act_tok t ON t.token = o.token WHERE o.blocked")
             # Without the assist token column (no assist response logged yet) no block can be attributed: 0 per user.
             available.add("armorBlocks")
-    agy_in_sql = False
-    if agy_src is not None:
-        f = governance.agy_fields(agy_src)
-        if f["user"]:
-            ctes.append(agy_src.cte("agy_src", start=start_param))
-            ctes.append("agy AS (SELECT %s AS ts, LOWER(%s) AS email, IFNULL(%s, 0) AS total FROM agy_src t)"
-                        % (f["ts"], f["user"], f["total"] or "0"))
-            parts.append("SELECT email AS email, 'antigravityRequests' AS metric, 1 AS value, ts AS ts FROM agy")
-            parts.append("SELECT email AS email, 'antigravityTokens' AS metric, total AS value, ts AS ts FROM agy")
-            labels.append(agy_src.label)
-            agy_in_sql = True
-            available.update({"antigravityRequests", "antigravityTokens"})
-    return ctes, parts, labels, agy_in_sql, available
+    return ctes, parts, labels, available
 
 
 def pivot_sql(ctes, parts, email_filter=False, per_bucket=False):
@@ -160,7 +144,7 @@ def user_table(ctx, rng):
     "sourced": bool}. `sourced` is False when no contributing source could be read; the
     user list is then unknown (null in responses), never an empty list."""
     caps = caps_client.client_for(ctx) is not None
-    ctes, parts, labels, agy_in_sql, available = long_ctes(ctx, caps_api=caps)
+    ctes, parts, labels, available = long_ctes(ctx, caps_api=caps)
     users = {}
     sourced = False
     if parts:
@@ -169,7 +153,6 @@ def user_table(ctx, rng):
         except GcpError as err:
             ctx.warn_error(labels[0] if labels else "bigquery:%s" % ctx.audit_dataset, err, "User activity")
             available = set()
-            agy_in_sql = False
         else:
             sourced = True
             for lbl in labels:
@@ -189,21 +172,8 @@ def user_table(ctx, rng):
     if caps:
         _merge_caps_users(ctx, rng, users, available)
         sourced = sourced or bool(available & {"antigravityRequests", "agentPlatformCalls"})
-    elif not agy_in_sql and ctx.settings["modules"].get("antigravity", True):
-        usage = governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
-        if usage.ok:
-            sourced = True
-            available |= {"antigravityRequests", "antigravityTokens"}
-            for email, u in usage.users.items():
-                if not email or "@" not in email:
-                    continue
-                m = users.setdefault(email, {k: 0 for k in METRICS + ACTIVITY_METRICS})
-                m.setdefault("lastActive", None)
-                m["antigravityRequests"] += u["requests"]
-                m["antigravityTokens"] += u["tokens"]
-                last = u.get("last")
-                if last is not None and (m.get("lastActive") is None or last > m["lastActive"]):
-                    m["lastActive"] = last
+    elif ctx.settings["modules"].get("antigravity", True):
+        caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
     if not sourced and not parts and ctx.audit_dataset_ready() and not ctx.has_transient_warning():
         sourced = True
         ctx.add_source("bigquery:%s" % ctx.audit_dataset)
@@ -242,18 +212,38 @@ def _metric(m, key, available):
 
 
 def iam_context(ctx):
-    """Governance status (default policy) for IAM states. Returns (payload, internal) or (None, None)."""
-    if not ctx.settings["modules"].get("antigravity", True):
+    """Cap state of every person from the Caps API (the same status as the Antigravity page). Returns (payload,
+    internal), or (None, None) without the Caps API or with the Antigravity module off."""
+    if not ctx.settings["modules"].get("antigravity", True) or caps_client.client_for(ctx) is None:
         return None, None
     try:
-        if caps_client.client_for(ctx) is not None:
-            # Caps mode: the drawer's access state comes from the same Caps status as the Antigravity page.
-            from . import caps_governance
-            return ctx.memo("gov_default_status", "caps", lambda c: caps_governance.default_status(c), ttl=60)
-        return ctx.memo("gov_default_status", "default", lambda c: governance.default_status(c), ttl=60)
+        from . import caps_governance
+        return ctx.memo("gov_default_status", "caps", lambda c: caps_governance.default_status(c), ttl=60)
     except GcpError as err:
         ctx.warn_error("api:cloudresourcemanager.projects.getIamPolicy", err, "The project IAM policy")
         return None, None
+
+
+SERVICE_ACCOUNT_NOTE = ("Service accounts are capped and suspended by the Caps API too. Their Caps state is shown "
+                        "read-only here; change their caps or blocks in the Caps API.")
+
+
+def caps_access_state(email, internal):
+    """Access state of a person or service account outside the status population, from the Caps API rows
+    (/v1/caps/users: active / over_cap / suspended / blocked mapped onto the page's states; no row = allowed). When the
+    Caps API could not be read: UNKNOWN with reason CAPS_API_UNAVAILABLE. The project allow policy is not read."""
+    from . import caps_governance
+    if not (internal and internal.get("readable")):
+        out = {"state": "UNKNOWN", "reason": "CAPS_API_UNAVAILABLE"}
+    else:
+        row = (internal.get("capsRows") or {}).get(email) or (internal.get("capsServiceRows") or {}).get(email)
+        view = caps_governance.caps_row_view(row)
+        out = {"state": view["state"], "reason": None, "capsStatus": view["capsStatus"],
+               "restoreAt": view["restoreAt"], "blockedServices": view["blockedServices"],
+               "enforcementStatus": view["enforcementStatus"]}
+    if caps_governance.is_service_account(email):
+        out["serviceAccount"] = True
+    return out
 
 
 CAP_FIELDS = ("exception", "suspension", "restoreAt", "overCap", "overCapReasons", "capUsage", "estimatedCost",
@@ -265,30 +255,26 @@ def _blocked_map(ctx):
     return mgr.blocked_accounts() if mgr is not None else {}
 
 
-def _ai_block_status(ctx, email, internal, blocked_map, custom_cache):
+def _ai_block_status(email, blocked_map):
+    """The control plane's "block all AI access" record of one person. The Caps API blocks every AI surface with an IAM
+    deny policy, so no project role is left that still grants access (remainingRoles stays empty)."""
     rec = (blocked_map or {}).get(email)
     if not rec:
         return None
-    remaining = []
-    if internal and internal.get("readable"):
-        cfg = internal["cfg"]
-        remaining = [role for role, _ in internal["idx"].user_bindings(email)
-                     if governance.is_ai_service_role(ctx, role, cfg, custom_cache)]
     return {
-        "active": not remaining,
+        "active": True,
         "dashboardBlocked": True,
         "at": rec.get("at") or None,
         "by": rec.get("by") or None,
         "note": rec.get("note") or None,
         "removedRoles": list(rec.get("removedRoles") or []),
         "restoreRoles": list(rec.get("restoreRoles") or []),
-        "remainingRoles": remaining,
+        "remainingRoles": [],
     }
 
 
-def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, custom_cache=None):
-    ai_block = _ai_block_status(ctx, email, internal, blocked_map, custom_cache if custom_cache is not None else {}) \
-        if ctx is not None else None
+def iam_for(email, status_payload, internal, ctx=None, blocked_map=None):
+    ai_block = _ai_block_status(email, blocked_map) if ctx is not None else None
     if status_payload is None or internal is None:
         out = {"state": "UNKNOWN", "reason": None}
         if ai_block is not None:
@@ -301,27 +287,13 @@ def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, custom_
             if ai_block is not None:
                 out["aiBlocked"] = ai_block
             return out
-    state, reason = governance.classify(email, False, internal["idx"], internal["cfg"])
-    out = {"state": state, "reason": reason}
+    out = caps_access_state(email, internal)
     for row in status_payload.get("exceptions") or []:
         if row.get("email") == email:
             out["exception"] = {k: v for k, v in row.items() if k not in ("email", "uid", "state")}
     if ai_block is not None:
         out["aiBlocked"] = ai_block
     return out
-
-
-def _user_pricing(ctx):
-    """Best-effort Pricing for per-model cost estimates in Users views. Never raises."""
-    ag = (ctx.settings.get("governance") or {}).get("antigravity") or {}
-    cur = "USD" if governance.credit_mode(ag) else (ag.get("currency") or "")
-    table = None
-    if (ag.get("pricing_source") or "auto") == "auto":
-        try:
-            table = governance.price_table(ctx, cur)
-        except GcpError:
-            table = None
-    return governance.pricing_from(ag, table, currency=cur or None)
 
 
 def _agent_platform_models(ctx, rng, email=None):
@@ -347,36 +319,6 @@ def _agent_platform_models(ctx, rng, email=None):
     ctx.add_source(dsrc.label)
     return [{"email": r.get("email"), "model": r.get("model"), "requests": to_int(r.get("requests")),
              "lastUsed": iso(r.get("last_used"))} for r in rows if r.get("email") and r.get("model")]
-
-
-def _agy_model_entries(by_model_map, pricing, prefixes, email=None):
-    """Formats Antigravity byModel map into sorted public rows with cached/output tokens, cost, and cost share."""
-    out = []
-    ccy = pricing.currency if pricing is not None else "USD"
-    for model, agg in (by_model_map or {}).items():
-        if not model:
-            continue
-        prompt = to_int(agg.get("promptTokens"))
-        cand = to_int(agg.get("candidateTokens"))
-        cached = to_int(agg.get("cachedTokens"))
-        tokens = to_int(agg.get("tokens"))
-        output = max(tokens - prompt, cand, 0)
-        cost, partial = governance.estimate_cost({"tokens": tokens, "byModel": {model: agg}}, pricing) \
-            if pricing is not None else (None, False)
-        row = {"model": model, "surface": "antigravity", "requests": to_int(agg.get("requests")),
-               "tokens": tokens, "promptTokens": prompt, "candidateTokens": cand,
-               "cachedTokens": cached, "outputTokens": output,
-               "cost": cost, "costPartial": partial, "currency": ccy if cost is not None else None,
-               "credit": governance.credit_ledger.credit_eligible(model, prefixes), "lastUsed": None}
-        if email is not None:
-            row["uid"] = uid_for(email)
-            row["email"] = email
-        out.append(row)
-    total_cost = sum(r["cost"] for r in out if r["cost"] is not None)
-    for r in out:
-        r["costShare"] = round(r["cost"] / total_cost, 4) if (r["cost"] is not None and total_cost > 0) else None
-    out.sort(key=lambda r: (-(r["cost"] if r["cost"] is not None else -1.0), -r["tokens"], -r["requests"], r["model"]))
-    return out
 
 
 def _ap_model_entries(ap_rows, include_user=False):
@@ -421,10 +363,8 @@ def list_users(ctx):
         # user_table reads).
         tasks["caps"] = lambda: caps_usage.user_rows(ctx, rng)
     else:
+        # Without the Caps API: Gemini Platform model calls from the audit logs; no Antigravity usage or costs.
         tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng)
-        if ctx.settings["modules"].get("antigravity", True):
-            tasks["agy_models"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
-            tasks["pricing"] = lambda: _user_pricing(ctx)
     res = ctx.run_composite(tasks)
     ok, table = res["rows"]
     if not ok:
@@ -445,11 +385,9 @@ def list_users(ctx):
         return out
     available = set(table["available"])
     blocked_map = _blocked_map(ctx)
-    custom_cache = {}
     ag = (ctx.settings.get("governance") or {}).get("antigravity") or {}
-    prefixes = governance.credit_prefixes(ag)
-    pricing = res["pricing"][1] if ("pricing" in res and res["pricing"][0]) else None
-    ccy = pricing.currency if pricing is not None else None
+    prefixes = credit_ledger.credit_prefixes(ag)
+    ccy = None
     caps_rows = res["caps"][1] if ("caps" in res and res["caps"][0]) else None
     if caps_rows is not None:
         ccy = caps_rows.get("currency") or None
@@ -464,14 +402,6 @@ def list_users(ctx):
             entries = caps_usage.model_entries(crow, prefixes, ccy, email=email)
             if not ctx.settings["modules"].get("antigravity", True):
                 entries = [e for e in entries if e["surface"] != "antigravity"]
-            user_models.extend(entries)
-            models_by_email.setdefault(email, set()).update(e["model"] for e in entries)
-            entries_by_email.setdefault(email, []).extend(entries)
-    if "agy_models" in res and res["agy_models"][0] and res["agy_models"][1].ok:
-        for email, urec in res["agy_models"][1].users.items():
-            if not email or "@" not in email:
-                continue
-            entries = _agy_model_entries(urec.get("byModel"), pricing, prefixes, email=email)
             user_models.extend(entries)
             models_by_email.setdefault(email, set()).update(e["model"] for e in entries)
             entries_by_email.setdefault(email, []).extend(entries)
@@ -507,8 +437,7 @@ def list_users(ctx):
                "armorBlocks": _metric(m, "armorBlocks", available),
                "fileUploads": _metric(m, "fileUploads", available),
                "lastActive": iso(m.get("lastActive")),
-               "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map,
-                              custom_cache=custom_cache)}
+               "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map)}
         if caps:
             # Caps API costs are estimates at list (or contract) price, not billed amounts (FinOps shows those).
             row["costBasis"] = _cost_basis(u_models) if est_cost is not None else None
@@ -538,12 +467,6 @@ def find_email(ctx, uid, rng):
         for u in status_payload["users"] or []:
             if u["uid"] == uid:
                 return u["email"]
-    if internal and internal.get("readable"):
-        for binding in internal["idx"].bindings:
-            for member in binding.get("members") or []:
-                low = str(member).lower()
-                if low.startswith("user:") and uid_for(low[5:]) == uid:
-                    return low[5:]
     return None
 
 
@@ -585,7 +508,7 @@ def detail(ctx):
     msrc = asrc = osrc = None
     caps = caps_client.client_for(ctx) is not None
     if want_activity:
-        ctes, parts, labels, agy_in_sql, available = long_ctes(ctx, caps_api=caps)
+        ctes, parts, labels, available = long_ctes(ctx, caps_api=caps)
         from .gemini_enterprise import GE_ACTIVITY, GE_INFERENCE, GE_MESSAGE
         msrc = ctx.audit_source(GE_MESSAGE)
         asrc = ctx.audit_source(GE_ACTIVITY)
@@ -614,19 +537,17 @@ def detail(ctx):
         if osrc and attribution_ctes(asrc):
             tasks["armor"] = lambda: events_query(ctx, osrc, asrc, rng, verdict="blocked", limit=50, email=email)
     else:
-        parts, labels, agy_in_sql, available = [], [], False, set()
+        parts, labels, available = [], [], set()
     if caps:
         # The person's Antigravity and Gemini Platform usage (models, list-price costs) and, per Antigravity client,
         # hourly facts that give byClient and the request series in the workspace time zone.
         tasks["caps_user"] = lambda: caps_usage.user_rows(ctx, rng, email=email)
         tasks["caps_clients"] = lambda: caps_usage.client_facts(ctx, rng, email)
-    elif want_core or not agy_in_sql:
-        # Without the inference log table in the activity SQL, the activity part needs the Antigravity series too.
-        tasks["agy"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts(), email=email, rng=rng)
+    elif ctx.settings["modules"].get("antigravity", True):
+        caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
     if want_core:
         if not caps:
             tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng, email=email)
-            tasks["pricing"] = lambda: _user_pricing(ctx)
         tasks["iam"] = lambda: iam_context(ctx)
     if hinted and part is not None:
         # One part sees only some of a person's traces; the uid lookup (alongside, mostly from cached tables) sees the
@@ -662,30 +583,9 @@ def detail(ctx):
     if not sql_ok:
         available = set()
     ag = (ctx.settings.get("governance") or {}).get("antigravity") or {}
-    prefixes = governance.credit_prefixes(ag)
-    pricing = res["pricing"][1] if ("pricing" in res and res["pricing"][0]) else None
-    ok, usage = res["agy"] if "agy" in res else (False, None)
+    prefixes = credit_ledger.credit_prefixes(ag)
     by_model = by_client = None
     models_all = []
-    if ok and usage.ok:
-        if not agy_in_sql or not sql_ok:
-            u = usage.users.get(email) or {"requests": 0, "tokens": 0}
-            metrics["antigravityRequests"] = u["requests"]
-            metrics["antigravityTokens"] = u["tokens"]
-            series["antigravityRequests"] = [0] * len(rng.buckets())
-            for (mail, bucket), (req_count, _tok) in usage.daily.items():
-                idx = rng.bucket_index(bucket)
-                if mail == email and idx is not None:
-                    series["antigravityRequests"][idx] += req_count
-            last = u.get("last")
-            if last is not None and (last_active is None or last > last_active):
-                last_active = last
-        available |= {"antigravityRequests", "antigravityTokens"}
-        if want_core:
-            by_model = _agy_model_entries(usage.by_model, pricing, prefixes)
-            models_all.extend(by_model)
-            by_client = sorted(({"client": k, "requests": v["requests"], "tokens": v["tokens"]}
-                                for k, v in usage.by_client.items()), key=lambda x: -x["tokens"])
     if "ap_models" in res and res["ap_models"][0]:
         models_all.extend(_ap_model_entries(res["ap_models"][1], include_user=False))
     caps_ccy = None
@@ -720,7 +620,7 @@ def detail(ctx):
     model_totals = None
     if want_core:
         priced_models = [r["cost"] for r in models_all if r.get("cost") is not None]
-        total_ccy = caps_ccy if caps else (pricing.currency if pricing is not None else None)
+        total_ccy = caps_ccy
         model_totals = {
             "models": len(models_all),
             "cost": round(sum(priced_models), 6) if priced_models else None,
@@ -818,34 +718,31 @@ def _detail_iam(ctx, email, iam_result):
     ok, iam = iam_result if iam_result is not None else (False, None)
     status_payload, internal = iam if ok else (None, None)
     blocked_map = _blocked_map(ctx)
-    iam_state = iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map, custom_cache={})
+    iam_state = iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map)
     readable = bool(internal and internal.get("readable"))
-    bindings = None
-    direct_roles = set()
-    if readable:
-        raw_bindings = internal["idx"].user_bindings(email)
-        direct_roles = {role for role, _ in raw_bindings}
-        bindings = [{"role": role, "member": "user:%s" % email, "conditional": cond}
-                    for role, cond in raw_bindings]
+    # The Caps API denies with IAM deny policies, so the person's project role bindings are not read or changed here.
+    bindings = [] if readable else None
     state = iam_state["state"]
-    repairable = (readable and state == "NOT_ENFORCEABLE" and iam_state["reason"] == "CONFLICTING_BINDINGS" and
-                  governance._unconditional_marker_conflict(internal["idx"], email, internal["cfg"]))
-    enforceable = (state not in ("NOT_ENFORCEABLE", "UNKNOWN") or repairable) and readable
+    service_account = bool(iam_state.get("serviceAccount"))
+    enforceable = state != "UNKNOWN" and readable and not service_account
     ai_block = iam_state.get("aiBlocked")
     is_ai_blocked = bool(ai_block and ai_block.get("active"))
     self_or_admin = (email == ctx.identity.email or
                      is_admin_email(email, (ctx.settings.get("security") or {}).get("admins")))
-    project_priv = readable and bool(direct_roles & set(governance.PROJECT_WIDE_PRIVILEGED_ROLES))
     iam_out = {"state": state, "reason": iam_state["reason"], "bindings": bindings,
                "aiBlocked": ai_block,
                "actions": {
-                   "allow": enforceable and (state in ("BLOCKED_BY_ADMIN", "CAPPED_BY_TOOL", "NO_ACCESS") or repairable),
-                   "disallow": enforceable and (state in ("ENFORCEABLE_ALLOWED", "CAPPED_BY_TOOL") or repairable),
-                   "blockAll": readable and not self_or_admin and not project_priv and not is_ai_blocked,
-                   "unblockAll": readable and not self_or_admin and bool(ai_block),
+                   "allow": enforceable and state in ("BLOCKED_BY_ADMIN", "CAPPED_BY_TOOL", "NO_ACCESS"),
+                   "disallow": enforceable and state in ("ENFORCEABLE_ALLOWED", "CAPPED_BY_TOOL"),
+                   "blockAll": readable and not self_or_admin and not is_ai_blocked and not service_account,
+                   "unblockAll": readable and not self_or_admin and bool(ai_block) and not service_account,
                },
-               "remediation": governance.REMEDIATION.get(iam_state["reason"]) if (not enforceable and state != "UNKNOWN")
-               else None}
+               "remediation": None}
+    if service_account:
+        iam_out.update(serviceAccount=True, note=SERVICE_ACCOUNT_NOTE)
+    for key in ("capsStatus", "blockedServices", "enforcementStatus"):
+        if key in iam_state:
+            iam_out[key] = iam_state[key]
     iam_out.update({k: iam_state.get(k) for k in CAP_FIELDS})
     policy = (status_payload or {}).get("policy") or {}
     iam_out["currency"] = policy.get("currency")
@@ -869,7 +766,7 @@ def access_action(ctx):
         raise ApiError("bad_request", "Field 'uid' is invalid.")
     if uid is None and not isinstance(email, str):
         raise ApiError("bad_request", "Field 'uid' or 'email' is required.")
-    if caps_client.client_for(ctx) is not None:
-        from . import caps_governance
-        return caps_governance.access_action(ctx, action, uid=uid, email=email, note=ctx.body.get("note"))
-    return governance.set_user_ai_access(ctx, action, uid=uid, email=email, note=ctx.body.get("note"))
+    from . import caps_governance
+    if caps_client.client_for(ctx) is None:
+        raise caps_governance.not_configured_error()
+    return caps_governance.access_action(ctx, action, uid=uid, email=email, note=ctx.body.get("note"))

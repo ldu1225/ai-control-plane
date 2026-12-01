@@ -72,8 +72,9 @@ def bootstrap(ctx, handler):
         "persistence": {"backend": persistence["backend"], "durable": persistence["durable"]},
         "deployment": {"service": os.environ.get("K_SERVICE", ""), "revision": os.environ.get("K_REVISION", ""),
                        "region": ""},
-        # Caps mode: caps, rules and blocks are managed through the Caps API (the pages hide the allow-policy swap).
-        "capsApi": {"configured": _caps_mode(ctx)},
+        # Caps, rules, blocks and Antigravity usage come from the Caps API, which the control plane requires; the
+        # bootstrap reads only the last health probe (GET /api/v1/health probes it), never the network.
+        "capsApi": _caps_status(ctx, probe=False),
     }
     return data, [("Set-Cookie", cookie)]
 
@@ -81,6 +82,12 @@ def bootstrap(ctx, handler):
 def _caps_mode(ctx):
     from .. import caps_client  # local import: the client is only needed to read the feature flag
     return caps_client.client_for(ctx) is not None
+
+
+def _caps_status(ctx, probe=True):
+    from . import caps_governance
+    status = caps_governance.caps_api_status(ctx, probe=probe)
+    return {key: status.get(key) for key in ("configured", "reachable", "version", "timezone", "timezoneMismatch")}
 
 
 def auth_state(ctx, handler):
@@ -301,6 +308,21 @@ def run_health(ctx):
                 return "error", "The default model %s is not available in %s." % (model, s["ai_engine"]["location"])
             return "error", "The AI engine is temporarily unavailable."
 
+    def caps_api():
+        from . import caps_governance
+        status = caps_governance.caps_api_status(ctx)
+        if not status["configured"]:
+            return "error", ("Not configured: usage caps, blocks and Antigravity usage need the Caps API. Set "
+                             "CAPS_API_BASE_URL and the API key secret (CAPS_API_KEY).")
+        if not status["reachable"]:
+            return "error", "The Caps API is unreachable or refused the key (%s)." % (status.get("error") or "error")
+        if status.get("timezoneMismatch"):
+            return "warning", ("Caps API %s reachable; it counts usage days in %s and this workspace in %s, so daily "
+                               "totals can cover slightly different hours. Set the Caps API workspace time zone to "
+                               "%s." % (status.get("version") or "", status["timezone"], s["workspace"]["timezone"],
+                                        s["workspace"]["timezone"]))
+        return "ok", "Caps API %s reachable" % (status.get("version") or "")
+
     def store():
         p = ctx.app.settings.persistence()
         if ctx.app.settings.load_error:
@@ -320,6 +342,7 @@ def run_health(ctx):
               ("cloud_logging", "Cloud Logging", logging_check),
               ("iam_policy", "Project IAM policy", iam),
               ("ai_engine", "AI engine", ai_engine),
+              ("caps_api", "Caps API", caps_api),
               ("settings_store", "Settings store", store)]
     res = ctx.run({cid: (lambda c=(cid, label, fn): _check(*c)) for cid, label, fn in checks})
     out = []
@@ -327,7 +350,7 @@ def run_health(ctx):
         ok, value = res[cid]
         out.append(value if ok else {"id": cid, "label": label, "status": "error",
                                      "detail": "The check failed unexpectedly.", "latencyMs": 0})
-    return {"checks": out}
+    return {"checks": out, "capsApi": _caps_status(ctx)}
 
 
 def health(ctx):
@@ -434,18 +457,17 @@ def settings_reset(ctx):
 
 
 def _apply_policy_change(ctx, keys, out):
-    """Saved cap policy settings take effect at once in automatic mode (governance.after_policy_change), with the
-    settings just saved. The settings stay saved whatever happens here; `out["enforcement"]` reports the run."""
-    from . import governance  # local import: governance is a large module that the settings page rarely needs
+    """Saved cap policy settings take effect at once in automatic mode (caps_governance.after_policy_change: an
+    enforcement run of the Caps API), with the settings just saved. Without the Caps API nothing runs. The settings stay
+    saved whatever happens here; `out["enforcement"]` reports the run."""
+    if not _caps_mode(ctx):
+        return
+    from . import caps_governance
     from .base import Ctx
     settings, version = ctx.app.settings.snapshot()
     fresh = Ctx(ctx.app, settings, version, ctx.identity, params={}, body={})
     try:
-        if _caps_mode(ctx):
-            from . import caps_governance
-            result = caps_governance.after_policy_change(fresh, [str(k) for k in keys if isinstance(k, str)])
-        else:
-            result = governance.after_policy_change(fresh, [str(k) for k in keys if isinstance(k, str)])
+        result = caps_governance.after_policy_change(fresh, [str(k) for k in keys if isinstance(k, str)])
     except (ApiError, GcpError) as err:
         LOG.warning("policy change not applied at once: %s", getattr(err, "code", None) or getattr(err, "kind", "error"))
         result = {"via": None, "started": False, "error": "internal"}

@@ -14,10 +14,10 @@ The budgets are the aux document "budgets" (settings_store.AuxDocStore). A save 
 - monthlyPaidUsd: USD per calendar month of the chargeback report, 0 to 1e9. 0 allows no paid usage at all.
 - Unit budgets cover the unit and every unit below it. Actions:
   suspend  when the budget is used up, the people whose usage is attributed to the unit are stopped while nothing is
-           free for them, as with the personal paid budget (the enforcement cycle in services/governance.py decides);
+           free for them, as with the personal paid budget (caps_governance decides; the Caps API blocks them);
   review   when the budget is used up, those people go to the review queue;
   notify   threshold alerts only.
-  Project budgets: notify, or hard_cap (also a Google Cloud spend cap on the project, services/spend_caps.py, when
+  Project budgets: notify, or hard_cap (also a Caps API project hard cap, services/caps_budgets.py, when
   governance.antigravity.spend_caps is on; only for workspace projects, see workspace_projects).
 - thresholds: sorted unique whole percentages 1..100; each one is announced once per month (default 50, 80, 100).
 

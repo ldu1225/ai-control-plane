@@ -66,8 +66,7 @@ def summary(ctx):
             tasks["agy"] = lambda: caps_usage.usage_object(ctx, rng)
             tasks["agy_prev"] = lambda: caps_usage.usage_object(ctx, prev)
         else:
-            tasks["agy"] = lambda: governance.antigravity_usage(ctx, rng.start_ts(), rng.end_ts())
-            tasks["agy_prev"] = lambda: governance.antigravity_usage(ctx, prev.start_ts(), prev.end_ts())
+            caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
         tasks["actions"] = lambda: governance.audit_entries(ctx, 10)
     res = ctx.run_composite(tasks)
 

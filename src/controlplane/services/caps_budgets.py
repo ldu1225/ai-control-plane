@@ -1,6 +1,7 @@
-"""Budgets and project spend caps through the Caps API (S4).
+"""Budgets and project spend caps through the Caps API.
 
-Used only when the Caps API client is configured; budgets.py and spend_caps.py keep the local code path otherwise.
+The Caps API is required (the routes answer 503 caps_api_not_configured without it); budgets.py keeps the budget
+document storage and validation that these handlers build on.
 
 - Organization unit budgets (D4) stay in the control plane (HR tree rollup, thresholds, suspend / review / notify):
   they are stored in the aux document as before and measured on the Caps chargeback figures (chargeback.py in Caps
