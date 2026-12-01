@@ -374,6 +374,8 @@ const KO = {
   "Antigravity": "Antigravity",
   "Cloud Monitoring and Billing export": "Cloud Monitoring 및 결제 내보내기",
   "Usage logs (Caps API)": "사용량 로그(Caps API)",
+  "list-price estimate": "정가 기준 추정",
+  "Per-person cost is estimated from log tokens at list price; billed amounts are on the FinOps page.": "사용자별 비용은 로그 토큰에 정가를 적용한 추정치입니다. 실제 청구액은 FinOps 화면에서 확인하세요.",
   "Tracking enabled": "추적 활성",
   "Tracking disabled": "추적 비활성",
   "{p} of model spend": "모델 비용의 {p}",

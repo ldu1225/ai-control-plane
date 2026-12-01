@@ -16,6 +16,12 @@ import {
 } from './_shared.js';
 import { accessMembers } from './settings.js';
 
+/** D6: per-person costs from the Caps API are list-price (or contract-price) estimates, not billed amounts. */
+function costBasisTag(basis) {
+  if (!['list_price', 'contract_price', 'mixed'].includes(basis)) return null;
+  return h('span', { class: 'text-muted', style: 'margin-left:4px;font-weight:400;font-size:11px', title: t('Per-person cost is estimated from log tokens at list price; billed amounts are on the FinOps page.') }, t('list-price estimate'));
+}
+
 const SURFACES = [
   ['all', 'All surfaces'], ['gemini_enterprise', 'Gemini Enterprise'], ['notebooklm', 'Gemini Notebook'], ['antigravity', 'Antigravity'], ['agent_platform', 'Gemini Platform'],
 ];
@@ -133,7 +139,7 @@ function renderPage(ctx, body, d) {
             { key: 'cachedTokens', label: t('From cache'), align: 'num', format: fmt.compact, csv: (r) => (isNum(r.cachedTokens) ? r.cachedTokens : '') },
             { key: 'outputTokens', label: t('Output tokens'), align: 'num', format: fmt.compact, csv: (r) => (isNum(r.outputTokens) ? r.outputTokens : '') },
             { key: 'tokens', label: t('Total tokens'), align: 'num', render: (r) => (isNum(r.tokens) ? h('span', { class: 'fw-600' }, fmt.compact(r.tokens)) : h('span', { class: 'text-muted' }, DASH)), value: (r) => r.tokens, csv: (r) => (isNum(r.tokens) ? r.tokens : '') },
-            { key: 'cost', label: t('Estimated cost'), align: 'num', render: (r) => (isNum(r.cost) ? h('span', { class: 'fw-600', title: r.costPartial ? t('Some models have no unit price') : null }, fmt.currency(r.cost, r.currency || ccy, { precise: true }), r.costPartial ? ' *' : '') : h('span', { class: 'text-muted' }, DASH)), value: (r) => r.cost, csv: (r) => (isNum(r.cost) ? r.cost : '') },
+            { key: 'cost', label: t('Estimated cost'), align: 'num', render: (r) => (isNum(r.cost) ? h('span', { class: 'fw-600', title: r.costPartial ? t('Some models have no unit price') : null }, fmt.currency(r.cost, r.currency || ccy, { precise: true }), r.costPartial ? ' *' : '', costBasisTag(r.costBasis)) : h('span', { class: 'text-muted' }, DASH)), value: (r) => r.cost, csv: (r) => (isNum(r.cost) ? r.cost : '') },
             { key: 'costShare', label: t('Cost share'), align: 'num', render: (r) => costShareCell(r.costShare), value: (r) => r.costShare, csv: (r) => (isNum(r.costShare) ? r.costShare : '') },
           ],
           rows: mRows, pageSize: 15, exportName: 'users-by-model', initialSort: { key: 'cost', dir: 'desc' },
@@ -158,7 +164,7 @@ function renderPage(ctx, body, d) {
         {
           key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
           render: (u) => (isNum(u.estimatedCost)
-            ? h('span', { class: 'fw-600', title: u.costPartial ? t('Some models have no unit price') : null }, fmt.currency(u.estimatedCost, u.currency || ccy, { precise: true }), u.costPartial ? ' *' : '')
+            ? h('span', { class: 'fw-600', title: u.costPartial ? t('Some models have no unit price') : null }, fmt.currency(u.estimatedCost, u.currency || ccy, { precise: true }), u.costPartial ? ' *' : '', costBasisTag(u.costBasis))
             : h('span', { class: 'text-muted' }, DASH)),
           value: (u) => u.estimatedCost,
           csv: (u) => (isNum(u.estimatedCost) ? u.estimatedCost : ''),
