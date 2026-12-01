@@ -156,13 +156,14 @@ export const REMEDIATION = {
   POLICY_UNREADABLE: 'The project IAM policy could not be read. Grant the control plane identity resourcemanager.projects.getIamPolicy.',
   ANCESTOR_UNCHECKED: 'Folder or organization policies could not be verified. Grant the control plane identity read access to ancestor IAM policies.',
   WORKFORCE_IDENTITY: 'The user signs in through Workforce Identity Federation (an external identity provider). Usage and cost are counted, but per-user caps cannot act on workforce principals. Restrict access through the identity provider or the workforce pool bindings.',
+  CAPS_API_UNAVAILABLE: 'The Caps API could not be read, so the cap state of this person is unknown. Check the Caps API on the Health page.',
 };
 
 export function reasonLabel(reason) {
   const map = {
     PRIVILEGED_ROLE: 'Privileged role', OTHER_ACCESS_ROLE: 'Other access role', GROUP_GRANT_PRESENT: 'Group or domain grant',
     INHERITED_BINDING: 'Inherited binding', CONFLICTING_BINDINGS: 'Conflicting bindings', POLICY_UNREADABLE: 'Policy unreadable', ANCESTOR_UNCHECKED: 'Ancestors unchecked',
-    WORKFORCE_IDENTITY: 'Workforce identity',
+    WORKFORCE_IDENTITY: 'Workforce identity', CAPS_API_UNAVAILABLE: 'Caps API unavailable',
   };
   return reason ? t(map[reason] || reason) : null;
 }
@@ -881,7 +882,8 @@ function iamCard(drawer, d, onChanged) {
         !iam.credit && isNum(iam.estimatedCost) ? [t('Cost in this cap period'), fmt.currency(iam.estimatedCost, ccy, { precise: true })] : null,
         iam.restoreAt ? [t('Access returns'), `${fmt.dateTimeDay(iam.restoreAt)} (${fmt.relative(iam.restoreAt)})`] : null,
       ]),
-      remediation ? banner({ tone: 'info', title: t('Manual action required'), text: remediation }) : null),
+      remediation ? banner({ tone: 'info', title: t('Manual action required'), text: remediation }) : null,
+      iam.serviceAccount && iam.note ? banner({ tone: 'info', title: t('Service account (read-only)'), text: serverText(iam.note) }) : null),
   });
 }
 
