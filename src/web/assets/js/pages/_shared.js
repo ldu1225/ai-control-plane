@@ -699,6 +699,53 @@ export function capPeriodText(p) {
   return `${t('Rolling window since {time}', { time: fmt.dateTimeDay(start, tz) })}${suffix}`;
 }
 
+/* Audit log action ids (control plane and Caps API) shown as labels; unknown ids are shown as they are. */
+const ACTION_LABELS = {
+  enforce_run: 'Enforcement run',
+  exception_save: 'Exception rule saved',
+  exception_delete: 'Exception rule removed',
+  allow: 'Access allowed',
+  disallow: 'Access disallowed',
+  block_all: 'All AI access blocked',
+  unblock_all: 'All AI access restored',
+  review_suspend: 'Review: suspended',
+  review_allow: 'Review: allowed',
+  spend_caps_apply: 'Project hard caps applied',
+  spend_cap_lift: 'Project hard cap lifted',
+  caps_project_caps_sync: 'Project caps synced to the Caps API',
+  caps_policy_sync: 'Cap policy synced to the Caps API',
+  budgets_save: 'Budgets saved',
+  budget_alert: 'Budget alert',
+  chargeback_close: 'Chargeback month closed',
+  org_import: 'Organization imported',
+  ge_features_update: 'Gemini Enterprise features updated',
+  agent_playground_query: 'Agent playground query',
+  marker_release: 'Leftover marker roles released',
+  'caps.enforce': 'Caps API enforcement run',
+  'caps.enforce.job_triggered': 'Caps API enforcement job started',
+  'caps.enforce.principal_not_found': 'Caps API enforcement: account not found in IAM',
+  'caps.policy.updated': 'Caps API policy updated',
+  'caps.user.updated': 'Caps API user rule updated',
+  'caps.user.deleted': 'Caps API user rule removed',
+  'caps.project.updated': 'Caps API project cap updated',
+  'caps.project.deleted': 'Caps API project cap removed',
+  'caps.project.lifted': 'Caps API project cap lifted',
+  'caps.group.updated': 'Caps API group cap updated',
+  'caps.group.deleted': 'Caps API group cap removed',
+  'user.blocked': 'User blocked',
+  'user.unblocked': 'User unblocked',
+  'api_key.created': 'API key created',
+  'api_key.revoked': 'API key revoked',
+};
+
+/** Audit log action cell: a translated label with the raw id as the tooltip, or the raw id when unknown. */
+export function actionCell(action) {
+  const raw = action == null ? '' : String(action);
+  const label = Object.prototype.hasOwnProperty.call(ACTION_LABELS, raw) ? ACTION_LABELS[raw] : null;
+  if (!label) return h('span', { class: 'cell-mono', title: raw }, raw || DASH);
+  return h('span', { title: raw }, t(label));
+}
+
 /** What removing a rule does, in the confirmation and in the toast. */
 function ruleRemovalPlan({ email, rule, user, period }) {
   if (rule.type === 'block') {
@@ -708,10 +755,12 @@ function ruleRemovalPlan({ email, rule, user, period }) {
       confirmLabel: t('Remove'), tone: 'primary', doneTitle: t('Exception rule removed'), after: null,
     };
   }
+  const autoMode = ((period || {}).mode || (period || {}).enforcementMode) === 'auto';
+  const runNote = autoMode ? ` ${t('Automatic mode: removing the rule starts an enforcement run right away.')}` : '';
   if (rule.type === 'limit') {
     return {
       title: t('Remove individual cap'),
-      message: t('The individual cap of {email} is removed and the default cap applies again.', { email }),
+      message: `${t('The individual cap of {email} is removed and the default cap applies again.', { email })}${runNote}`,
       confirmLabel: t('Remove'), tone: 'danger', doneTitle: t('Exception rule removed'), after: null,
     };
   }
@@ -733,6 +782,7 @@ function ruleRemovalPlan({ email, rule, user, period }) {
       ? t('If {email} reaches the cap, Antigravity is suspended automatically.', { email })
       : t('If {email} reaches the cap, {email} moves to the review queue.', { email });
     after = usage ? `${t('Nothing changes now: usage is {usage} of the cap.', { usage })} ${later}` : `${t('Nothing changes now.')} ${later}`;
+    after += runNote;
   }
   return {
     title: rule.until ? t('Revoke the allow rule until {time}', { time: fmt.dateTimeDay(rule.until, tz) }) : t('Revoke the always-allow rule'),
@@ -942,10 +992,10 @@ async function userAction(drawer, d, action, onChanged) {
   const capped = d.iam && d.iam.state === 'CAPPED_BY_TOOL';
   const allowEnd = d.iam && d.iam.capPeriod ? d.iam.capPeriod.end : null;
   let message;
-  if (action === 'disallow') message = t('The access role will be replaced with the administrative block marker for {email}, and an always-block exception rule is recorded. Enforcement runs will not re-enable this user until the rule is removed.', { email });
+  if (action === 'disallow') message = t('{email} is added to the Caps API deny policy, and an always-block exception rule is recorded. Enforcement runs will not re-enable this user until the rule is removed.', { email });
   else if (capped && allowEnd) message = t('{email} gets Antigravity access back now and keeps it until {time}, even above the cap. An allow rule until then is recorded; you can revoke it earlier in the user details or under Review & access.', { email, time: fmt.dateTimeDay(allowEnd) });
   else if (capped) message = t('{email} gets Antigravity access back now and keeps it for the rest of the settlement period, even above the cap. An allowed-this-period exception rule is recorded.', { email });
-  else message = t('Marker roles will be removed and the access role will be granted to {email}.', { email });
+  else message = t('{email} is removed from the Caps API deny policy, so Antigravity access comes back. Project IAM roles are not changed.', { email });
   const ok = await confirmDialog({
     title: action === 'allow' ? (capped ? t('Restore Antigravity access') : t('Allow Antigravity access')) : t('Disallow Antigravity access'),
     message,

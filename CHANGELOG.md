@@ -2,6 +2,23 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.3.1 — 2026-12-02
+
+Fixes from the full end-to-end review after the Caps API migration. Use it with Caps API v1.4.12 or later (v1.4.11 keeps working).
+
+### Fixed
+
+- Chargeback and the Antigravity monthly report no longer show a wrong "set metered_surfaces to antigravity" warning for people whose only other usage is unpriced (for example Gemini Enterprise rows with zero tokens). The advice appears only when the Caps API actually prices other surfaces; the sentences are pluralized and translated.
+- A Cloud Scheduler call left by an older deployment to `POST /api/v1/governance/antigravity/enforce` now gets 410 Gone even when the Caps API is not configured (it got 503).
+- The monthly budgets warning no longer says that saving syncs caps that exist only in the Caps API.
+- `deploy.sh` explains a missing `CAPS_API_BASE_URL` on a machine without saved settings (pass `--caps-api-url` and `--caps-api-project`), in English and Korean.
+- Korean UI: Caps API error messages, health check details, dry-run gate details, audit action names (Overview and Antigravity audit tables now show labels, raw ids in a tooltip), the chart series "Other" and the About tagline are translated. Copy that still described the retired marker roles now describes the Caps API deny policy.
+
+### Changed
+
+- In automatic mode, the exception editor, the per-person budget editors and the rule-removal confirmation say that saving or removing starts an enforcement run right away.
+- README 16.2 lists `GET /api/v1/gemini-enterprise/dev-tools`.
+
 ## 2.3.0 — 2026-12-01
 
 AI Control Plane now always uses the Caps API ([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api)) for per-user usage, caps, blocks and enforcement. Install the Caps API first, then this release. See README section 8 and the upgrade recipe in README section 14.3.

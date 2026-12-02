@@ -29,6 +29,8 @@ const TEMPLATES = [
   [/^Billing export table not found in dataset (\S+)$/, 'Billing export table not found in dataset {a}'],
   [/^Dataset (\S+) is not a valid identifier\.$/, 'Dataset {a} is not a valid identifier.'],
   [/^Dataset (\S+) was not found in project (\S+)\.$/, 'Dataset {a} was not found in project {b}.'],
+  [/^Chargeback covers Antigravity only\. The Caps API also prices Gemini Platform or Gemini Enterprise usage of (\d+) person\(s\); that cost is left out here\. To make the Caps credit cover Antigravity only, set the Caps policy metered_surfaces to antigravity\.$/, 'Chargeback covers Antigravity only. The Caps API also prices Gemini Platform or Gemini Enterprise usage of {a} person(s); that cost is left out here. To make the Caps credit cover Antigravity only, set the Caps policy metered_surfaces to antigravity.'],
+  [/^Chargeback covers Antigravity only; Gemini Platform or Gemini Enterprise usage of (\d+) person\(s\) is not included\.$/, 'Chargeback covers Antigravity only; Gemini Platform or Gemini Enterprise usage of {a} person(s) is not included.'],
   // Data source health
   [/^Dataset (\S+) reachable \(0 tables yet; log sinks create tables on first event\)$/, 'Dataset {a} reachable (0 tables yet; log sinks create tables on first event)'],
   [/^(\d+) tables found \((\d+) core log tables\)$/, '{a} tables found ({b} core log tables)'],
@@ -134,6 +136,32 @@ const TEMPLATES = [
   // IAM policy API quota and accounts IAM does not find (governance._deny_warnings, governance._apply_deny)
   [/^(\d+) deny policy attachment points: every run reads each of them, and the IAM policy API allows (\d+) policy reads and (\d+) writes per minute per project by default\. Choose the folders or organization of the workspace scope as the deny policy attachment, or ask for a higher quota\.$/, '{a} deny policy attachment points: every run reads each of them, and the IAM policy API allows {b} policy reads and {c} writes per minute per project by default. Choose the folders or organization of the workspace scope as the deny policy attachment, or ask for a higher quota.'],
   [/^(\d+) account\(s\) could not be listed in the deny policy because IAM does not find them \(deleted, or not a Google account\)\.$/, '{a} account(s) could not be listed in the deny policy because IAM does not find them (deleted, or not a Google account).'],
+  // Caps API (BFF) notices, health details and the project-cap comparison of the monthly budgets
+  [/^(\d+) license configuration\(s\) found \((.+)\)$/, '{a} license configuration(s) found ({b})'],
+  [/^Caps API (\S*) ?reachable$/, 'Caps API {a} reachable'],
+  [/^Caps API (\S*) ?reachable; it counts usage days in (\S+) and this workspace in (\S+), so daily totals can cover slightly different hours\. Set the Caps API workspace time zone to (\S+)\.$/, 'Caps API {a} reachable; it counts usage days in {b} and this workspace in {c}, so daily totals can cover slightly different hours. Set the Caps API workspace time zone to {d}.'],
+  [/^The Caps API is unreachable or refused the key \((.+)\)\.$/, 'The Caps API is unreachable or refused the key ({a}).'],
+  [/^The Caps API is unavailable; showing its last answer from (\d+) minutes ago\.$/, 'The Caps API is unavailable; showing its last answer from {a} minutes ago.'],
+  [/^The Caps API could not read some of its log sources: (.+)\.$/, 'The Caps API could not read some of its log sources: {a}.'],
+  [/^Ranges longer than (\d+) days are read from the Caps API by UTC day, so daily values follow UTC days\.$/, 'Ranges longer than {a} days are read from the Caps API by UTC day, so daily values follow UTC days.'],
+  [/^The Caps API price table is in (\w*) without an exchange rate, so USD prices are not shown\.$/, 'The Caps API price table is in {a} without an exchange rate, so USD prices are not shown.'],
+  [/^The Caps API prices are in (\w*) without an exchange rate, so credit caps \(in USD\) cannot be measured\.$/, 'The Caps API prices are in {a} without an exchange rate, so credit caps (in USD) cannot be measured.'],
+  [/^The Caps API \((\S+)\) could not be read: (.+)$/, 'The Caps API ({a}) could not be read: {b}'],
+  [/^The Caps API could not be read: (.+)$/, 'The Caps API could not be read: {a}'],
+  [/^The deny policy (\S+) that this control plane wrote before the Caps API took over still exists at (\d+) attachment point\(s\); the people listed there stay denied until it is deleted \(scripts\/acp_freeze_enforcement\.sh --delete\)\.$/, 'The deny policy {a} that this control plane wrote before the Caps API took over still exists at {b} attachment point(s); the people listed there stay denied until it is deleted (scripts/acp_freeze_enforcement.sh --delete).'],
+  [/^The deny policy (\S+) that this control plane wrote before the Caps API took over could not be checked at (\d+) recorded attachment point\(s\) \(no permission to read deny policies or the IAM API is unavailable\); run scripts\/acp_freeze_enforcement\.sh to check and remove it\.$/, 'The deny policy {a} that this control plane wrote before the Caps API took over could not be checked at {b} recorded attachment point(s) (no permission to read deny policies or the IAM API is unavailable); run scripts/acp_freeze_enforcement.sh to check and remove it.'],
+  [/^(\d+) project budget\(s\) differ from the Caps API project caps and (\d+) project cap\(s\) exist only in the Caps API\. Saving the budgets syncs the differing ones; manage the caps that exist only in the Caps API there, or add a matching project budget here\.$/, '{a} project budget(s) differ from the Caps API project caps and {b} project cap(s) exist only in the Caps API. Saving the budgets syncs the differing ones; manage the caps that exist only in the Caps API there, or add a matching project budget here.'],
+  [/^Suspended until (.+)\.$/, 'Suspended until {a}.'],
+  // Safety gate details of the Caps API (usage_caps_api services/caps.py, evaluate gates G1-G7)
+  [/^Managed IAM Deny v2 policies read at (\d+) attachment point\(s\)\.$/, 'Managed IAM Deny v2 policies read at {a} attachment point(s).'],
+  [/^(\d+) usage log records in current window\.$/, '{a} usage log records in current window.'],
+  [/^(\d+) planned blocks\/suspensions within budget of (\d+) per run\.$/, '{a} planned blocks/suspensions within budget of {b} per run.'],
+  [/^(\d+) planned blocks\/suspensions exceed budget (\d+); (\d+) deferred to next run\.$/, '{a} planned blocks/suspensions exceed budget {b}; {c} deferred to next run.'],
+  [/^(\d+) suspension\(s\) held because attachment point would exceed (\d+) denied principals\.$/, '{a} suspension(s) held because attachment point would exceed {b} denied principals.'],
+  [/^(\d+) denied principals \(warning threshold (\d+), hard limit (\d+)\)\.$/, '{a} denied principals (warning threshold {b}, hard limit {c}).'],
+  [/^(\d+) denied principals per attachment point \(limit (\d+)\)\.$/, '{a} denied principals per attachment point (limit {b}).'],
+  [/^Surge guard held automatic suspensions \(>= (\d+) users and >= (\d+)% of population\)\.$/, 'Surge guard held automatic suspensions (>= {a} users and >= {b}% of population).'],
+  [/^Surge guard passed \(threshold: >= (\d+) users and >= (\d+)%\)\.$/, 'Surge guard passed (threshold: >= {a} users and >= {b}%).'],
 ];
 
 /*

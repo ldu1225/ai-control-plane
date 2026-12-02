@@ -404,7 +404,7 @@ export function fromTimeline(timeline, { names = {}, colors = {}, include = null
     granularity: timeline.granularity,
     series: series.map((sr, i) => ({
       key: sr.key,
-      name: names[sr.key] || sr.name || sr.key,
+      name: names[sr.key] || (sr.key === 'other' ? t('Other') : (sr.name || sr.key)),
       values: sr.values || [],
       color: colors[sr.key] || colorAt(i),
     })),

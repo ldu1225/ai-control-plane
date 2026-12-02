@@ -112,7 +112,8 @@ def get_budgets(ctx):
     if differ or extra:
         ctx.warn(caps_governance.caps_usage.source_label(PROJECTS_PATH), "partial_data",
                  "%d project budget(s) differ from the Caps API project caps and %d project cap(s) exist only in the "
-                 "Caps API. Save the budgets to sync them." % (len(differ), len(extra)))
+                 "Caps API. Saving the budgets syncs the differing ones; manage the caps that exist only in the Caps "
+                 "API there, or add a matching project budget here." % (len(differ), len(extra)))
     out["capsProjects"] = {"configured": len(configured), "differ": differ[:50], "onlyInCaps": extra[:50]}
     return out
 

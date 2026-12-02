@@ -2408,7 +2408,7 @@ function about(ctx, panel, data) {
   const p = data.persistence || {};
   panel.append(card({
     title: b.product.name,
-    subtitle: b.product.tagline,
+    subtitle: serverText(b.product.tagline),
     body: kv([
       [t('Version'), h('span', { class: 'mono' }, b.product.version || DASH)],
       [t('Licensed to'), b.branding.organizationName || DASH],

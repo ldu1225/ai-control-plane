@@ -120,6 +120,9 @@ def require(caps_fn):
     configured (the control plane has no local fallback for caps, usage and enforcement)."""
     def route(ctx, *args):
         if caps_client.client_for(ctx) is None:
+            # A Cloud Scheduler call left by an older deployment is retired (410) whether or not Caps is configured.
+            if caps_fn is enforce and getattr(getattr(ctx, "identity", None), "auth_mode", "") == "scheduler":
+                raise ApiError("gone", GONE_SCHEDULED)
             raise not_configured_error()
         return caps_fn(ctx, *args)
     route.__name__ = getattr(caps_fn, "__name__", "route")

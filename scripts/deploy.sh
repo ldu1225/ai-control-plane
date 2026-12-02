@@ -416,7 +416,7 @@ if [[ "$MAINTENANCE_SCHEDULE" != "off" ]]; then
   read -r -a _cron_fields <<<"$MAINTENANCE_SCHEDULE"
   [[ "${#_cron_fields[@]}" -eq 5 ]] || die "MAINTENANCE_SCHEDULE must be a 5-field cron expression (for example */15 * * * *) or off"
 fi
-[[ -n "$CAPS_API_BASE_URL" ]] || die "CAPS_API_BASE_URL is required: install the Caps API first (its deployment prints the URL), then pass --caps-api-url https://... or set CAPS_API_BASE_URL in ${WHERE_LABEL}. Usage, caps and enforcement run in the Caps API."
+[[ -n "$CAPS_API_BASE_URL" ]] || die "CAPS_API_BASE_URL is required: install the Caps API first (its deployment prints the URL), then pass --caps-api-url https://... and --caps-api-project <Caps API project> (saved settings for this project were not found on this machine: deploy.${PROJECT_ID}.env). Usage, caps and enforcement run in the Caps API. [한국어] Caps API 주소가 없습니다. Caps API를 먼저 설치한 뒤 --caps-api-url https://... --caps-api-project <Caps API 프로젝트>를 함께 넣어 다시 실행하세요(이 PC에는 이 프로젝트의 저장된 설정 deploy.${PROJECT_ID}.env가 없습니다)."
 valid_caps_api_url "$CAPS_API_BASE_URL" \
   || die "CAPS_API_BASE_URL '${CAPS_API_BASE_URL}' must be an https:// URL without credentials, query or fragment (for example https://gcp-ai-usage-caps-api-PROJECT_NUMBER.REGION.run.app)"
 [[ -z "$CAPS_API_PROJECT" ]] || validate_project_id "$CAPS_API_PROJECT" "${WHERE_LABEL} (CAPS_API_PROJECT)"
@@ -1709,8 +1709,8 @@ if [[ ${#CLEAN_LINKED[@]} -eq 0 && ",$DISABLED_MODULES," != *",gemini_enterprise
     if [[ -n "$(ge_locations "$PROJECT_ID" || true)" ]]; then HUB_GE_FOUND=1; else HUB_GE_FOUND=0; fi
   fi
   if [[ "$HUB_GE_FOUND" == "0" ]]; then
-    warn "No Gemini Enterprise app or seats found in ${PROJECT_ID}. If Gemini Enterprise runs in another project, install into that project (recommended: governance and marker roles act on the primary project's IAM) or re-run with --link-projects <GE project>."
-    warn "[한국어 안내] ${PROJECT_ID}에서 Gemini Enterprise 앱이나 라이선스 좌석을 찾지 못했습니다. Gemini Enterprise가 다른 프로젝트에서 운영 중이면 그 프로젝트에 설치하거나(권장: 거버넌스와 마커 역할은 대표 프로젝트의 IAM에 적용됩니다) --link-projects <GE 프로젝트>로 다시 실행하세요."
+    warn "No Gemini Enterprise app or seats found in ${PROJECT_ID}. If Gemini Enterprise runs in another project, install into that project (recommended: governance acts on the primary project) or re-run with --link-projects <GE project>."
+    warn "[한국어 안내] ${PROJECT_ID}에서 Gemini Enterprise 앱이나 라이선스 좌석을 찾지 못했습니다. Gemini Enterprise가 다른 프로젝트에서 운영 중이면 그 프로젝트에 설치하거나(권장: 거버넌스는 대표 프로젝트를 기준으로 적용됩니다) --link-projects <GE 프로젝트>로 다시 실행하세요."
   fi
 fi
 info "Caps API      : ${CAPS_API_BASE_URL} (usage, caps and enforcement; API key in Secret Manager ${CAPS_KEY_SECRET_NAME})"

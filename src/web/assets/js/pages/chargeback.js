@@ -468,7 +468,7 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
   return c;
 }
 
-/* Google spend caps of the project budgets set to Hard cap (services/spend_caps.py). */
+/* Google spend caps of the project budgets set to Hard cap (services/caps_budgets.py). */
 
 const SPEND_CAPS_PATH = '/api/v1/budgets/spend-caps';
 

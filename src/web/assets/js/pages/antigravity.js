@@ -1,6 +1,6 @@
 /**
  * Antigravity Controls: per-user caps on tokens, requests and estimated cost within a settlement
- * period, enforced through project IAM (agy-admin 6-state model, marker roles, safety gates G1-G5).
+ * period, enforced by the Caps API with IAM deny policies (agy-admin 6-state model, safety gates G1-G7).
  * Over-cap users are suspended until the period resets, automatically (scheduled enforcement runs)
  * or after administrator review; exception rules allow, block or individually limit specific users.
  */
@@ -19,6 +19,7 @@ import { proportionBar } from '../core/charts.js';
 import {
   IAM_STATE_COLORS, IAM_STATE_LABELS, REMEDIATION, reasonLabel, openUserDrawer, pageSkeleton, rangeText,
   modelCostCell, costShareCell, filteredCostSummary, capRuleText, capPeriodText, removeExceptionRule, ruleTag,
+  actionCell,
 } from './_shared.js';
 
 const GATE_TEXT = {
@@ -28,7 +29,7 @@ const GATE_TEXT = {
   G4_CHANGE_BUDGET: ['Change budget', 'At most this many people are suspended in one run (circuit breaker); the rest follow in the next runs. Restores are never limited.'],
   G5_NON_USER_GRANT_ABSENT: ['No group or domain grants', 'Access is not granted through groups or domains. Affected users require manual action.'],
   G6_DENY_CAPACITY: ['Deny policy capacity', 'An attachment point lists at most 2,500 people. A warning starts at 2,000, and new suspensions that would go over the limit wait.'],
-  G7_SURGE_GUARD: ['Surge guard', 'When one run would newly suspend at least the number and the share of people set in Settings, nobody is suspended and the run asks for a review.'],
+  G7_SURGE_GUARD: ['Surge guard', 'When one run would newly suspend at least the number and the share of people set in the Caps API, nobody is suspended and the run asks for a review.'],
   // G1 as the IAM deny policy method checks it (the gate id stays G1_POLICY_READABLE).
   G1_DENY_POLICY_READABLE: ['Deny policies readable', 'The deny policy can be read at every attachment point. Failure aborts the run.'],
 };
@@ -43,7 +44,7 @@ const TRIGGER_LABELS = { auto: 'Automatic', usage: 'Real-time usage', review: 'R
 const RULE_HINTS = {
   allow: 'The user is never suspended for exceeding a cap. A suspended user is restored now.',
   limit: 'The user is evaluated against these caps instead of the default policy. Empty fields keep the default cap.',
-  block: 'Antigravity access is removed now (administrator block marker) and stays removed until the rule is deleted.',
+  block: 'Antigravity access is removed now (Caps API deny policy) and stays removed until the rule is deleted.',
 };
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const SUSPENDED = 'CAPPED_BY_TOOL';
@@ -829,7 +830,7 @@ function renderStatus(ctx, body, s, hooks) {
 
     const segments = Object.keys(IAM_STATE_LABELS).map((st) => ({ label: t(IAM_STATE_LABELS[st]), value: (pop.byState || {})[st] || 0, color: IAM_STATE_COLORS[st] }));
     panels.operations.append(card({
-      title: t('Access state population'), subtitle: t('Users with usage in the window or a direct binding on the access or marker roles'),
+      title: t('Access state population'), subtitle: t('Users with usage in the window or a cap state in the Caps API'),
       body: pop.byState ? h('div', null, proportionBar(segments), h('div', { class: 'state-legend' }, segments.map((sg) => {
         const sw = h('span', { class: 'swatch round' });
         sw.style.setProperty('background', sg.color);
@@ -841,7 +842,7 @@ function renderStatus(ctx, body, s, hooks) {
     const auditHost = h('div');
     const auditCard = card({ title: t('Administrative audit log'), subtitle: t('Actions by this control plane and agy-admin'), flush: true, body: auditHost, source: 'logs/agy-admin%2Fadmin_actions' });
     auditCard.classList.add('span-8');
-    const prereqCard = card({ title: t('Enforcement prerequisites'), subtitle: t('Marker roles, permissions and telemetry'), body: prerequisites(ctx, s.prerequisites || {}) });
+    const prereqCard = card({ title: t('Enforcement prerequisites'), subtitle: t('Permissions, logging and telemetry'), body: prerequisites(ctx, s.prerequisites || {}) });
     prereqCard.classList.add('span-4');
     row3.append(auditCard, prereqCard);
     panels.operations.append(row3);
@@ -858,7 +859,7 @@ function renderStatus(ctx, body, s, hooks) {
           columns: [
             { key: 'time', label: t('Time'), render: (r) => fmt.dateTime(r.time, true), value: (r) => r.time },
             { key: 'actor', label: t('Actor'), render: (r) => h('span', { class: 'truncate' }, r.actor || DASH) },
-            { key: 'action', label: t('Action'), render: (r) => h('span', { class: 'cell-mono' }, r.action) },
+            { key: 'action', label: t('Action'), render: (r) => actionCell(r.action) },
             { key: 'target', label: t('Target'), render: (r) => h('span', { class: 'truncate' }, r.target || DASH) },
             { key: 'tool', label: t('Source'), render: (r) => badge(r.tool || DASH, r.tool === 'control-plane' ? 'accent' : 'neutral', { size: 'sm' }) },
             { key: 'result', label: t('Result'), render: (r) => statusBadge(r.result, { size: 'sm' }) },
@@ -1384,7 +1385,7 @@ function spendCapState(r) {
 }
 
 /**
- * Spend cap rows of the enforcement status: {items: [...]}, or the spend caps status of services/spend_caps.py
+ * Spend cap rows of the enforcement status: {items: [...]}, or the spend caps status of services/caps_budgets.py
  * ({desired: {project: amount}, caps: {project: cap}, currency}).
  */
 function spendCapItems(sc) {
@@ -1599,13 +1600,9 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
     : t('The user keeps Antigravity access until the settlement period ends, even above the cap. A suspended user is restored now.');
   if (suspend) {
     if (reset) {
-      message = backend === 'iam_deny'
-        ? t('Antigravity access is removed now (deny policy) and restored automatically at {time}.', { time: reset })
-        : t('Antigravity access is removed now (cap marker role) and restored automatically at {time}.', { time: reset });
+      message = t('Antigravity access is removed now (deny policy) and restored automatically at {time}.', { time: reset });
     } else {
-      message = backend === 'iam_deny'
-        ? t('Antigravity access is removed now (deny policy) and restored automatically when the settlement period resets.')
-        : t('Antigravity access is removed now (cap marker role) and restored automatically when the settlement period resets.');
+      message = t('Antigravity access is removed now (deny policy) and restored automatically when the settlement period resets.');
     }
   }
   const ok = await confirmDialog({
@@ -1748,6 +1745,12 @@ function numberOrNull(input, integer) {
   return n;
 }
 
+/** In automatic mode, saving an allow or limit rule starts an enforcement run right away; null in manual mode. */
+function autoRunNote(policy) {
+  if ((policy || {}).enforcementMode !== 'auto') return null;
+  return h('p', { class: 'muted' }, t('Automatic mode: saving starts an enforcement run right away.'));
+}
+
 async function editException(ctx, s, existing) {
   const policy = s.policy || {};
   const ccy = ccyOf(policy);
@@ -1781,11 +1784,13 @@ async function editException(ctx, s, existing) {
     ], state.scope, (v) => { state.scope = v; }),
   });
   const hint = h('p', { class: 'muted' });
+  const runNote = autoRunNote(policy);
   const err = h('div', { class: 'field-error' });
   const sync = () => {
     capsRow.hidden = state.type !== 'limit';
     scopeField.hidden = state.type === 'block';
     hint.textContent = t(RULE_HINTS[state.type]);
+    if (runNote) runNote.hidden = state.type === 'block';
   };
   const typeSel = selectInput([
     { value: 'allow', label: t('Always allow (never suspended)') },
@@ -1801,7 +1806,7 @@ async function editException(ctx, s, existing) {
       h('div', { class: 'field-row' }, field({ label: t('Rule'), control: typeSel }), scopeField),
       capsRow,
       field({ label: t('Note'), control: noteIn }),
-      hint, err]),
+      hint, runNote, err]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
   });
   sync();
@@ -2617,7 +2622,7 @@ async function editPersonBudget(ctx, s, user) {
     body: (el) => append(el, [
       rule && !isLimit ? banner({ tone: 'info', text: t('This person has an exception rule ({rule}). Saving an individual budget replaces it.', { rule: capRuleText(rule) }) }) : null,
       field({ label: t('Paid budget per month (USD)'), help: usage, control: h('div', { class: 'stack-sm' }, seg, amountIn) }),
-      err]),
+      autoRunNote(policy), err]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
   });
   save.addEventListener('click', async () => {
@@ -2684,7 +2689,7 @@ async function editPersonCap(ctx, s, user) {
     body: (el) => append(el, [
       rule && !isLimit ? banner({ tone: 'info', text: t('This person has an exception rule ({rule}). Saving an individual cost cap replaces it.', { rule: capRuleText(rule) }) }) : null,
       field({ label: t('Cost cap for this person'), help: usage, control: picker }),
-      err]),
+      autoRunNote(policy), err]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
   });
   save.addEventListener('click', async () => {

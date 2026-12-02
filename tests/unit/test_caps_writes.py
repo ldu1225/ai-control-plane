@@ -210,6 +210,15 @@ class DispatchTest(CapsWriteBase):
             self.assertEqual(err.exception.status, 410, path)
         self.assertEqual(self.state.writes, [])   # nothing was enforced
 
+    def test_scheduler_enforce_answers_410_without_the_client(self):
+        route = app_module.ROUTER.routes[("POST", app_module.ENFORCE_PATH)][0]
+        with self.assertRaises(ApiError) as err:
+            route(self.ctx(body={}, auth_mode="scheduler", caps=False))
+        self.assertEqual((err.exception.code, err.exception.status), ("gone", 410))
+        with self.assertRaises(ApiError) as err:
+            route(self.ctx(body={"dryRun": True}, caps=False))
+        self.assertEqual((err.exception.code, err.exception.status), ("caps_api_not_configured", 503))
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # Status adapter
@@ -815,6 +824,11 @@ class BudgetsTest(CapsWriteBase):
             self.assertIn(key, out)
         self.assertEqual(out["capsProjects"]["differ"], ["demo-project"])
         self.assertTrue(any(w["code"] == "partial_data" for w in ctx.warnings))
+        text = " ".join(str(w.get("message") or "") for w in ctx.warnings)
+        self.assertIn("1 project budget(s) differ from the Caps API project caps and 0 project cap(s) exist only in "
+                      "the Caps API. Saving the budgets syncs the differing ones; manage the caps that exist only in "
+                      "the Caps API there, or add a matching project budget here.", text)
+        self.assertNotIn("Save the budgets to sync them", text)
 
     def test_spend_caps_get_apply_lift(self):
         ctx = self.ctx(body={"nodes": self.nodes()})

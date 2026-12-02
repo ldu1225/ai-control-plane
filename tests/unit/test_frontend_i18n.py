@@ -82,7 +82,7 @@ class FrontendHygieneTest(unittest.TestCase):
         str_re = re.compile(r"(['\"])((?:\\.|(?!\1)[^\n])*)\1")
         maps = {
             "pages/antigravity.js": ("GATE_TEXT", "REASON_LABELS", "TRIGGER_LABELS", "RULE_HINTS", "PERIODS", "WEEKDAYS"),
-            "pages/_shared.js": ("CAP_REASON_LABELS",),
+            "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS"),
             "pages/gemini_features.js": ("GROUPS", "FEATURES", "MODEL_GROUPS", "STATE_LABELS", "MODEL_STATE_LABELS",
                                          "ROW_ACTIONS", "MODEL_ROW_ACTIONS", "RESULT_LABELS", "ERROR_HINTS"),
             "pages/gemini_devtools.js": ("SETTING_GROUPS", "FILE_POLICY_LABELS", "TERMINAL_POLICY_LABELS",
@@ -110,6 +110,51 @@ class FrontendHygieneTest(unittest.TestCase):
             if text not in keys:
                 missing.append(("core/messages.js", "CODES", text))
         self.assertEqual(missing, [], f"Missing Korean translations in ko.js: {missing[:15]}")
+
+    def test_caps_server_sentences_are_localized(self):
+        """Caps API gate details and Caps BFF notices reach the UI verbatim; each needs a ko.js entry or a
+        core/messages.js template whose target is in ko.js (the gate detail formats follow usage_caps_api
+        services/caps.py)."""
+        keys = set(_extract_ko_keys(KO_PATH.read_text(encoding="utf-8")))
+        messages = (JS_ROOT / "core" / "messages.js").read_text(encoding="utf-8")
+        templates = []
+        for m in re.finditer(r"^\s*\[/(.+)/, (['\"])((?:\\.|(?!\2)[^\n])*)\2\],\s*$", messages, re.MULTILINE):
+            templates.append((re.compile(m.group(1).replace("\\/", "/")), _unescape_js(m.group(3))))
+        samples = [
+            "11 license configuration(s) found (global, us, eu)",
+            "3 license configuration(s) found",
+            "Caps API 1.4.0 reachable",
+            "Caps API 1.4.0 reachable; it counts usage days in UTC and this workspace in Asia/Seoul, so daily totals "
+            "can cover slightly different hours. Set the Caps API workspace time zone to Asia/Seoul.",
+            "The Caps API is unreachable or refused the key (unauthenticated).",
+            "The Caps API is unavailable; showing its last answer from 4 minutes ago.",
+            "2 project budget(s) differ from the Caps API project caps and 1 project cap(s) exist only in the Caps "
+            "API. Saving the budgets syncs the differing ones; manage the caps that exist only in the Caps API "
+            "there, or add a matching project budget here.",
+            "Managed IAM Deny v2 policies read at 3 attachment point(s).",
+            "12 usage log records in current window.",
+            "0 planned blocks/suspensions within budget of 10 per run.",
+            "14 planned blocks/suspensions exceed budget 10; 4 deferred to next run.",
+            "3 suspension(s) held because attachment point would exceed 2500 denied principals.",
+            "2100 denied principals (warning threshold 2000, hard limit 2500).",
+            "0 denied principals per attachment point (limit 2500).",
+            "Surge guard held automatic suspensions (>= 10 users and >= 50% of population).",
+            "Surge guard passed (threshold: >= 10 users and >= 50%).",
+        ]
+        fixed = [
+            "Telemetry unavailable, empty, or truncated; usage-based restores are withheld (period resets still "
+            "restore).",
+            "Notify-only mode: no IAM policy read or written.",
+            "IAM Deny v2 blocks access granted via groups, domains, Workforce Identity, and inherited roles.",
+            "The Caps API is unavailable, so the change was not applied. Try again later.",
+            "Spend caps are off. A Caps API hard cap denies every identity in the project, so turn spend caps on in "
+            "Settings first.",
+            "Unified governance for Gemini Enterprise and Gemini Platform",
+        ]
+        unmatched = [s for s in samples
+                     if s not in keys and not any(rx.search(s) and key in keys for rx, key in templates)]
+        unmatched += [s for s in fixed if s not in keys]
+        self.assertEqual(unmatched, [], f"Caps server sentences without a Korean rendering: {unmatched}")
 
 
 if __name__ == "__main__":

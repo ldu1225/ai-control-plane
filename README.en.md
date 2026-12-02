@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.3.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.3.1-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -1138,7 +1138,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.3.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.3.1 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1493,6 +1493,7 @@ It scans the files Git would publish and fails on secrets (private keys, API key
 | `GET /api/v1/gemini-enterprise/summary`, `/licenses`, `/file-uploads` | Signed in | Gemini Enterprise |
 | `GET /api/v1/gemini-enterprise/features` (`?refresh=1` skips the cache) | Signed in | Feature switches of every Gemini Enterprise app |
 | `POST /api/v1/gemini-enterprise/features/apply` | Administrator | Bulk feature switch changes (`engines.patch`, `updateMask=features`) |
+| `GET /api/v1/gemini-enterprise/dev-tools` (`?refresh=1` skips the cache) | Signed in | AI developer tools (Antigravity) settings and observed models (read-only) |
 | `GET /api/v1/notebooklm/summary` | Signed in | Gemini Notebook |
 | `GET /api/v1/models/usage`, `/catalog` | Signed in | Models & Tokens |
 | `GET /api/v1/agent-platform/gateway`, `/registry`, `/deployments` | Signed in | AI API audit calls, Agent Registry, Deployments |

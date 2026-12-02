@@ -53,7 +53,7 @@ def billing_report(ctx, month, project=None):
     caps_governance._note(ctx, BILLING_PATH, reply)  # pylint: disable=protected-access
     data = reply.data if isinstance(reply.data, dict) else {}
     currency = str(data.get("currency") or "USD").upper()
-    rows, other_people = [], 0
+    rows, other_people, charged_elsewhere = [], 0, 0
     totals = {"requests": 0, "tokens": 0, "promptTokens": 0, "cachedTokens": 0, "outputTokens": 0, "cost": 0.0,
               "chargeable": 0.0}
     cost_known = charge_known = True
@@ -66,15 +66,19 @@ def billing_report(ctx, month, project=None):
         models = [m for m in item.get("by_model") or [] if isinstance(m, dict)]
         agy = [m for m in models if str(m.get("surface") or SURFACE) == SURFACE]
         other_models = [m for m in models if str(m.get("surface") or SURFACE) != SURFACE]
+        other_cost = sum(_num(m.get("estimated_cost")) or 0.0 for m in other_models)
         if not agy and (other_models or to_int(item.get("total_tokens")) == 0):
             other_people += 1
+            if other_cost > 0:
+                charged_elsewhere += 1
             continue
-        other_cost = sum(_num(m.get("estimated_cost")) or 0.0 for m in other_models)
         cost = _num(item.get("cost"))
         credit = _num(item.get("credit_applied"))
         chargeable = _num(item.get("chargeable"))
         if other_models:
             other_people += 1
+            if other_cost > 0:
+                charged_elsewhere += 1
             if other_cost > 0 and cost is not None:
                 cost = round(max(0.0, cost - other_cost), 2)
                 chargeable = round(max(0.0, cost - (credit or 0.0)), 2) if chargeable is not None else None
@@ -114,11 +118,16 @@ def billing_report(ctx, month, project=None):
             totals["chargeable"] += chargeable
     totals["cost"] = round(totals["cost"], 6) if cost_known else None
     totals["chargeable"] = round(totals["chargeable"], 6) if charge_known else None
-    if other_people:
+    if charged_elsewhere:
+        # Only priced usage on other surfaces makes the Caps credit / chargeable differ from this Antigravity view.
         ctx.warn(caps_usage.source_label(BILLING_PATH), "scope_filtered",
-                 "The Caps API also charges Gemini Platform or Gemini Enterprise usage for %d people; only their "
-                 "Antigravity cost is charged here. Set the Caps policy metered_surfaces to antigravity to match."
-                 % other_people)
+                 "Chargeback covers Antigravity only. The Caps API also prices Gemini Platform or Gemini Enterprise "
+                 "usage of %d person(s); that cost is left out here. To make the Caps credit cover Antigravity only, "
+                 "set the Caps policy metered_surfaces to antigravity." % charged_elsewhere)
+    elif other_people:
+        ctx.warn(caps_usage.source_label(BILLING_PATH), "scope_filtered",
+                 "Chargeback covers Antigravity only; Gemini Platform or Gemini Enterprise usage of %d person(s) is "
+                 "not included." % other_people)
     return {"month": data.get("month") or month, "complete": bool(data.get("complete")), "currency": currency,
             "usageSource": caps_governance.SOURCE, "allocationMode": data.get("allocation_mode"),
             "costBasis": "list_price", "users": rows, "totals": totals}

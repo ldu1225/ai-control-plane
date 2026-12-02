@@ -9,7 +9,7 @@ import { isModuleEnabled } from '../core/state.js';
 import { pageHeader, kpi, card, button, dataTable, statusBadge, userCell, emptyState, load } from '../core/components.js';
 import { serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, TONES, colorAt } from '../core/charts.js';
-import { pageFlow, fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer } from './_shared.js';
+import { pageFlow, fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer, actionCell } from './_shared.js';
 import { widgetBoard } from '../core/widgets.js';
 
 export default async function render(ctx) {
@@ -181,7 +181,7 @@ function renderOverview(ctx, body, d) {
       columns: [
         { key: 'time', label: t('Time'), render: (r) => fmt.dateTime(r.time), value: (r) => r.time },
         { key: 'actor', label: t('Actor'), render: (r) => h('span', { class: 'truncate', title: r.actor || '' }, r.actor || DASH) },
-        { key: 'action', label: t('Action'), render: (r) => h('span', { class: 'cell-mono' }, r.action) },
+        { key: 'action', label: t('Action'), render: (r) => actionCell(r.action) },
         { key: 'target', label: t('Target'), wrap: true },
         { key: 'result', label: t('Result'), render: (r) => statusBadge(r.result, { size: 'sm' }) },
       ],
