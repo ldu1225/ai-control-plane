@@ -203,6 +203,15 @@ elif [[ -f "$CONFIG" ]]; then
   source "$CONFIG"
 fi
 
+if [[ "$CONFIG_EXPLICIT" == "1" ]]; then
+  LOADED_CFG_LABEL="$(basename "$CONFIG")"
+elif [[ -n "$CLI_PROJECT" ]]; then
+  LOADED_CFG_LABEL="$(basename "$PER_PROJ_CFG")$([[ -f "$PER_PROJ_CFG" ]] || echo " not found")"
+elif [[ -f "$CONFIG" ]]; then
+  LOADED_CFG_LABEL="$(basename "$CONFIG")"
+else
+  LOADED_CFG_LABEL="no settings file"
+fi
 # Accept intuitive variable aliases so customers never hit naming mismatches.
 ADMIN_EMAILS="${ADMIN_EMAILS:-${INITIAL_ADMINS:-${ADMINS:-${ADMIN_EMAIL:-}}}}"
 ALLOWED_USERS="${ALLOWED_USERS:-${INITIAL_VIEWERS:-${VIEWERS:-${VIEWER_EMAILS:-}}}}"
@@ -416,7 +425,7 @@ if [[ "$MAINTENANCE_SCHEDULE" != "off" ]]; then
   read -r -a _cron_fields <<<"$MAINTENANCE_SCHEDULE"
   [[ "${#_cron_fields[@]}" -eq 5 ]] || die "MAINTENANCE_SCHEDULE must be a 5-field cron expression (for example */15 * * * *) or off"
 fi
-[[ -n "$CAPS_API_BASE_URL" ]] || die "CAPS_API_BASE_URL is required: install the Caps API first (its deployment prints the URL), then pass --caps-api-url https://... and --caps-api-project <Caps API project> (saved settings for this project were not found on this machine: deploy.${PROJECT_ID}.env). Usage, caps and enforcement run in the Caps API. [한국어] Caps API 주소가 없습니다. Caps API를 먼저 설치한 뒤 --caps-api-url https://... --caps-api-project <Caps API 프로젝트>를 함께 넣어 다시 실행하세요(이 PC에는 이 프로젝트의 저장된 설정 deploy.${PROJECT_ID}.env가 없습니다)."
+[[ -n "$CAPS_API_BASE_URL" ]] || die "CAPS_API_BASE_URL is required: install the Caps API first (its deployment prints the URL), then pass --caps-api-url https://... and --caps-api-project <Caps API project> (no saved CAPS_API_BASE_URL on this machine: ${LOADED_CFG_LABEL}). Usage, caps and enforcement run in the Caps API. [한국어] Caps API 주소가 없습니다. Caps API를 먼저 설치한 뒤 --caps-api-url https://... --caps-api-project <Caps API 프로젝트>를 함께 넣어 다시 실행하세요(이 PC에 저장된 CAPS_API_BASE_URL 없음: ${LOADED_CFG_LABEL})."
 valid_caps_api_url "$CAPS_API_BASE_URL" \
   || die "CAPS_API_BASE_URL '${CAPS_API_BASE_URL}' must be an https:// URL without credentials, query or fragment (for example https://gcp-ai-usage-caps-api-PROJECT_NUMBER.REGION.run.app)"
 [[ -z "$CAPS_API_PROJECT" ]] || validate_project_id "$CAPS_API_PROJECT" "${WHERE_LABEL} (CAPS_API_PROJECT)"
