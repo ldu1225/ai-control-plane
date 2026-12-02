@@ -12,14 +12,15 @@ import {
 import { proportionBar } from '../core/charts.js';
 import {
   pageFlow, fetchRange, rangeText, surfaceMatrix, surfaceLegend, iamBadge, openUserDrawer, IAM_STATE_COLORS, IAM_STATE_LABELS,
-  modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota,
+  modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, quotaMiniBar, policySourceBadges,
 } from './_shared.js';
 import { accessMembers } from './settings.js';
 
 /** Per-person costs from the Caps API: show Included quota / Included + Overage or list-price estimate. */
 function costBasisTag(basis) {
   if (!['list_price', 'contract_price'].includes(basis)) return null;
-  return h('span', { class: 'text-muted', style: 'margin-left:4px;font-weight:400;font-size:11px', title: t('Per-person cost is estimated from log tokens at list price; billed amounts are on the FinOps page.') }, t('list-price estimate'));
+  const tip = t('Per-person cost is estimated from log tokens at list price; billed amounts are on the FinOps page.');
+  return h('span', { class: ['quota-pill', 'mixed'], 'data-tip': tip }, t('list-price estimate'));
 }
 
 function userCostCell(row, ccy, costField) {
@@ -29,7 +30,9 @@ function userCostCell(row, ccy, costField) {
   }
   const val = row[costField];
   return isNum(val)
-    ? h('span', { class: 'fw-600', title: row.costPartial ? t('Some models have no unit price') : null }, fmt.currency(val, row.currency || ccy, { precise: true }), row.costPartial ? ' *' : '', costBasisTag(row.costBasis))
+    ? h('div', { class: 'quota-cost-top' },
+      h('span', { class: 'fw-600 quota-cost-amt', 'data-tip': row.costPartial ? t('Some models have no unit price') : null }, fmt.currency(val, row.currency || ccy, { precise: true }), row.costPartial ? ' *' : ''),
+      costBasisTag(row.costBasis))
     : h('span', { class: 'text-muted' }, DASH);
 }
 
@@ -87,8 +90,16 @@ function renderPage(ctx, body, d) {
   });
   let costKpiMeta = t('{n} model records', { n: fmt.int(userModels.length) });
   let costKpiTip = null;
+  let costKpiBar = null;
   if (incTok > 0) {
     const hasOv = ovTok > 0 || ovCost > 0;
+    costKpiBar = quotaMiniBar({
+      hasIncluded: true,
+      hasOverage: hasOv,
+      excludeIncludedQuota: anyWaived && !anyBilledReg,
+      includedTokens: incTok,
+      overageTokens: ovTok,
+    }, ccy, { kpi: true });
     if (anyWaived && !anyBilledReg) {
       const savedVal = incWaived > 0 ? incWaived : incVal;
       if (hasOv) {
@@ -132,7 +143,7 @@ function renderPage(ctx, body, d) {
     kpi({
       label: t('Estimated cost'),
       value: isNum(k.estimatedCost) ? fmt.currency(k.estimatedCost, ccy, { precise: true }) : DASH,
-      meta: h('span', null, costKpiMeta),
+      meta: h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costKpiMeta), costKpiBar),
       tip: costKpiTip,
       onClick: () => ctx.navigate('#/antigravity'),
     }),
@@ -247,7 +258,16 @@ function renderPage(ctx, body, d) {
         { key: 'agentCalls', label: t('Agent calls'), align: 'num', format: fmt.int },
         { key: 'antigravityTokens', label: t('AG tokens'), align: 'num', format: fmt.compact },
         { key: 'agentPlatformCalls', label: t('Gemini Platform calls'), align: 'num', format: fmt.int },
-        { key: 'iam', label: t('IAM / AI status'), render: (u) => iamBadge(u.iam, { surfaceContext: 'users' }), value: (u) => effectiveState(u), csv: (u) => effectiveState(u) },
+        {
+          key: 'iam', label: t('IAM / AI status'),
+          render: (u) => {
+            const ps = policySourceBadges(u.iam, { compact: true });
+            return ps
+              ? h('div', { class: 'status-cell' }, iamBadge(u.iam, { surfaceContext: 'users' }), ps)
+              : iamBadge(u.iam, { surfaceContext: 'users' });
+          },
+          value: (u) => effectiveState(u), csv: (u) => effectiveState(u),
+        },
         { key: 'lastActive', label: t('Last active'), render: (u) => (u.lastActive ? fmt.relative(u.lastActive) : DASH), value: (u) => u.lastActive },
       ],
       rows: d.users === null ? null : rows, pageSize: 15, exportName: 'users-access', initialSort: { key: 'estimatedCost', dir: 'desc' },

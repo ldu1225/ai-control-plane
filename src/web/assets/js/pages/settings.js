@@ -581,8 +581,13 @@ function workspace(ctx, panel, data, editable) {
       setBusy(testBtn, false);
     }
   });
-  panel.append(scopeCard(ctx, data, editable));
-  panel.append(scopeProjectsCard(ctx, data));
+  const scopeCardEl = scopeCard(ctx, data, editable);
+  panel.append(scopeCardEl);
+  panel.append(scopeProjectsCard(ctx, data, {
+    onLoaded: (projects) => {
+      if (scopeCardEl && typeof scopeCardEl.hydrateNames === 'function') scopeCardEl.hydrateNames(projects);
+    },
+  }));
   panel.append(sectionForm(ctx, {
     title: t('Google Cloud workspace'), subtitle: t('The project and datasets the control plane reads from.'), section: 'workspace', data, editable,
     extraActions: testBtn,
@@ -614,7 +619,9 @@ const SCOPE_KEYS = ['scope_type', 'scope_ids', 'projects', 'scan_all_projects', 
 const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,61}[a-z0-9]$/;
 const MAX_SCOPE_IDS = 20;
 const MAX_LINKED_PROJECTS = 500;
-const SOURCE_ORDER = { primary: 0, configured: 1, scope: 2, auto_discovered: 3 };
+const SOURCE_ORDER = {
+  hub: 0, primary: 0, pinned: 1, configured: 1, scope: 2, discovered: 3, auto_discovered: 3,
+};
 
 /** Project id as the settings accept it (domain-scoped ids such as example.com:project included). */
 function isProjectId(v) {
@@ -643,14 +650,15 @@ function scopeTypeName(type) {
 }
 
 function scopeTypeHelp(type) {
-  if (type === 'folder') return t('Every active project under the folders you choose, nested folders included, up to the maximum below. Projects created there later join automatically.');
-  if (type === 'organization') return t('Every active project in the organization you choose, up to the maximum below. Projects created later join automatically.');
-  return t('The primary project and the projects you link below. Turn on Scan all visible projects to also include other active projects that the service account can see.');
+  if (type === 'folder') return t('Automatically includes every active project under the selected folders (nested folders included).');
+  if (type === 'organization') return t('Automatically includes every active project in the selected organization.');
+  return t('Auto-discovers every active GCP project the service account can access, starting from the Hub project. Pin extra projects manually if needed.');
 }
 
 /**
- * The workspace scope the customer chooses: linked projects, or every project under folders or an organization, with
- * the Gemini Enterprise filter, the discovery limit and the central audit project. Saves section workspace.
+ * Hub-centric Workspace Scope: automatic permission-based discovery (Hub + auto-discovered projects,
+ * or Folder / Organization scope), with manual project pinning as a secondary action and the
+ * optional Central audit project override tucked inside a collapsed Advanced disclosure.
  */
 function scopeCard(ctx, data, editable) {
   const eff = getPath(data.effective, ['workspace']) || {};
@@ -676,7 +684,8 @@ function scopeCard(ctx, data, editable) {
   const names = new Map();
   const wsBoot = (store.boot && store.boot.workspace) || {};
   (Array.isArray(wsBoot.projectDetails) ? wsBoot.projectDetails : []).forEach((d) => {
-    if (d && d.id && d.name) names.set(String(d.id), String(d.name));
+    const disp = d && (d.displayName || d.name);
+    if (d && d.id && disp) names.set(String(d.id), String(disp));
   });
   const looked = new Set();
 
@@ -688,8 +697,13 @@ function scopeCard(ctx, data, editable) {
     { value: 'gemini_enterprise', label: t('Only projects with Gemini Enterprise (recommended)') },
     { value: 'none', label: t('Every active project') },
   ], state.filter, (v) => { state.filter = v; }, { disabled: !editable || null });
-  const scanSwitch = switchInput({ checked: state.scanAll, disabled: !editable, label: t('Scan all visible projects'), onChange: (v) => { state.scanAll = v; } });
-  const auditIn = textInput({ value: saved.audit, mono: true, attrs: { placeholder: t('Empty: every project has its own audit dataset'), maxlength: 100, spellcheck: 'false', autocomplete: 'off', disabled: !editable || null } });
+  const scanSwitch = switchInput({
+    checked: state.scanAll,
+    disabled: !editable,
+    label: t('Auto-discover all visible projects'),
+    onChange: (v) => { state.scanAll = v; renderBody(); },
+  });
+  const auditIn = textInput({ value: saved.audit, mono: true, attrs: { placeholder: t('Empty: use per-project or hub audit dataset'), maxlength: 100, spellcheck: 'false', autocomplete: 'off', disabled: !editable || null } });
   const auditPick = editable ? button({
     label: t('Choose'), icon: 'search', size: 'sm',
     onClick: () => openScopePicker({
@@ -712,8 +726,9 @@ function scopeCard(ctx, data, editable) {
       let found = false;
       items.forEach((it) => {
         const id = scopeNumber(it && it.id);
-        if (id && it.name && !names.has(id)) {
-          names.set(id, String(it.name));
+        const disp = it && (it.displayName || it.name);
+        if (id && disp && !names.has(id)) {
+          names.set(id, String(disp));
           found = true;
         }
       });
@@ -724,9 +739,9 @@ function scopeCard(ctx, data, editable) {
   const removeButton = (label, onClick) => (editable ? button({ icon: 'trash', variant: 'ghost', size: 'sm', title: label, onClick }) : null);
 
   const projectsBlock = () => {
-    const rows = state.projects.map((id) => ({ id, name: names.get(id) || '' }));
+    const rows = state.projects.map((id) => ({ id, displayName: names.get(id) || '' }));
     const add = editable ? button({
-      label: t('Add projects'), icon: 'plus', size: 'sm',
+      label: t('Pin project'), icon: 'plus', size: 'sm',
       onClick: () => openScopePicker({
         kind: 'project', taken: [primary, ...state.projects], max: MAX_LINKED_PROJECTS - state.projects.length,
         onDone: (items) => {
@@ -738,32 +753,54 @@ function scopeCard(ctx, data, editable) {
         },
       }),
     }) : null;
-    const table = dataTable({
+    const hubDisplay = primary ? names.get(primary) : '';
+    const autoStrip = h('div', { class: 'ws-scope-summary' },
+      h('div', { class: 'ws-scope-facts' },
+        h('div', { class: 'ws-scope-fact' },
+          h('span', { class: 'ws-scope-fact-label' }, t('Hub project')),
+          h('span', { class: 'ws-scope-fact-value' },
+            h('span', { class: 'cell-mono' }, primary || DASH),
+            hubDisplay && hubDisplay !== primary ? h('span', { class: 'cell-sub' }, hubDisplay) : null)),
+        h('div', { class: 'ws-scope-fact' },
+          h('span', { class: 'ws-scope-fact-label' }, t('Auto-discovery')),
+          h('span', { class: 'ws-scope-fact-value' },
+            state.scanAll
+              ? badge(t('Automatic (IAM permissions)'), 'success', { size: 'sm', dot: true })
+              : badge(t('Hub & pinned only'), 'neutral', { size: 'sm' })))),
+      h('div', { class: 'row' },
+        h('span', { class: 'cell-main' }, t('Auto-discover all visible projects')),
+        scanSwitch,
+        infoTip(t('When enabled, every active GCP project accessible to the service account is discovered automatically without manual configuration.'))));
+
+    const table = rows.length ? dataTable({
       columns: [
         { key: 'id', label: t('Project ID'), render: (r) => h('span', { class: 'cell-mono fw-600' }, r.id) },
-        { key: 'name', label: t('Display name'), render: (r) => (r.name && r.name !== r.id ? r.name : h('span', { class: 'text-muted' }, DASH)) },
+        {
+          key: 'displayName', label: t('Display name'),
+          render: (r) => (r.displayName ? h('span', null, r.displayName) : h('span', { class: 'text-muted' }, DASH)),
+        },
         {
           key: 'actions', label: '', actions: true, align: 'right',
-          render: (r) => removeButton(t('Remove {id}', { id: r.id }), () => {
+          render: (r) => removeButton(t('Unpin {id}', { id: r.id }), () => {
             state.projects = state.projects.filter((p) => p !== r.id);
             renderBody();
           }),
         },
       ],
       rows, pageSize: 8, searchable: rows.length > 8,
-      emptyText: primary ? t('No linked projects. The primary project {id} is always included.', { id: primary }) : t('No linked projects yet.'),
-    });
+    }) : null;
+
     return h('div', { class: 'stack' },
-      field({
-        label: t('Linked projects ({n})', { n: fmt.int(rows.length) }),
-        help: t('Scanned together with the primary project. The service account needs read access in each of them.'),
-        control: h('div', { class: 'stack-sm' }, table, add ? h('div', null, add) : null),
-      }),
-      field({
-        label: t('Scan all visible projects'),
-        help: t('Also include other active projects that the service account can see. They are listed as auto-discovered below.'),
-        control: h('div', { class: 'row' }, scanSwitch),
-      }));
+      autoStrip,
+      h('div', { class: 'stack-sm' },
+        h('div', { class: 'ws-scope-pin-head' },
+          h('div', { class: 'row' },
+            h('span', { class: 'field-label' }, t('Pinned projects ({n})', { n: fmt.int(rows.length) })),
+            infoTip(t('Optional manual pins always scanned alongside the Hub and auto-discovered projects. Useful for projects outside automatic discovery.'))),
+          add),
+        table || h('p', { class: 'cell-sub' }, state.scanAll
+          ? t('No manual pins. All visible projects are included automatically.')
+          : (primary ? t('No pinned projects. Only the Hub project {id} is scanned.', { id: primary }) : t('No pinned projects yet.')))));
   };
 
   const idsBlock = (kind) => {
@@ -897,22 +934,41 @@ function scopeCard(ctx, data, editable) {
       }
     });
   }
+  const hasCustomAudit = Boolean(saved.audit && saved.audit !== primary);
+  const auditDisclosure = h('details', { class: ['period-advanced', 'ws-scope-disclosure'], open: hasCustomAudit ? true : null },
+    h('summary', { class: 'period-advanced-summary' },
+      t('Advanced audit log override'),
+      hasCustomAudit ? ' ' : null,
+      hasCustomAudit ? badge(saved.audit, 'info', { size: 'sm' }) : null),
+    h('div', { class: 'period-advanced-body' },
+      field({
+        label: t('Central audit project'),
+        help: t('Only set this if an organization or folder aggregated log sink routes audit logs into a dedicated project different from the Hub.'),
+        control: h('div', { class: 'input-group' }, auditIn, auditPick),
+      })));
   const c = card({
     title: t('Workspace scope'),
-    subtitle: t('Choose the Google Cloud projects that the control plane covers. Every module, usage cap and report uses this scope.'),
+    subtitle: t('Automatic discovery of Google Cloud projects covered by governance, telemetry, and caps.'),
     bordered: true,
     body: h('div', { class: 'form-grid' },
       field({ label: t('Scope type'), help: typeHelp, control: typeControl }),
       bodyHost,
-      field({
-        label: t('Central audit project'),
-        help: t('Project whose audit log dataset is filled by an organization or folder aggregated log sink. Leave it empty when every project has its own audit dataset (per-project sinks).'),
-        control: h('div', { class: 'input-group' }, auditIn, auditPick),
-      }),
+      auditDisclosure,
       err),
   });
   c.bodyEl.classList.add('flush');
   c.append(h('div', { class: 'form-actions' }, h('span', { class: 'spacer' }), reset, save));
+  c.hydrateNames = (projects) => {
+    let changed = false;
+    (Array.isArray(projects) ? projects : []).forEach((p) => {
+      const disp = p && (p.displayName || p.name);
+      if (p && p.id && disp && names.get(String(p.id)) !== String(disp)) {
+        names.set(String(p.id), String(disp));
+        changed = true;
+      }
+    });
+    if (changed && state.type === 'projects') renderBody();
+  };
   renderBody();
   return c;
 }
@@ -1043,10 +1099,22 @@ function openScopePicker({ kind, single = false, taken = [], max = Infinity, onD
 }
 
 function scopeSourceBadge(s) {
-  if (s === 'primary') return badge(t('Primary'), 'info', { size: 'sm' });
-  if (s === 'configured') return badge(t('Explicitly linked'), 'accent', { size: 'sm' });
+  if (s === 'hub' || s === 'primary') return badge(t('Hub'), 'info', { size: 'sm' });
+  if (s === 'pinned' || s === 'configured') return badge(t('Pinned'), 'accent', { size: 'sm' });
   if (s === 'scope') return badge(t('In scope'), 'success', { size: 'sm' });
   return badge(t('Auto-discovered'), 'success', { size: 'sm' });
+}
+
+function capsManagedBadge(v) {
+  if (v === true) return badge(t('Tracked'), 'success', { size: 'sm', dot: true });
+  if (v === false) {
+    return badge(t('Not tracked'), 'warning', {
+      size: 'sm',
+      dot: true,
+      title: t('Not in Caps API SCAN_PROJECTS — usage in this project is excluded from multi-project caps.'),
+    });
+  }
+  return h('span', { class: 'text-muted' }, DASH);
 }
 
 function geBadge(ge) {
@@ -1067,51 +1135,91 @@ function scopeSummary(d) {
   const parts = [];
   if (type === 'folder') parts.push(t('Folders: {ids}', { ids: ids || DASH }));
   else if (type === 'organization') parts.push(t('Organization: {ids}', { ids: ids || DASH }));
-  else parts.push(t('Linked projects'));
+  else parts.push(d.scanAllProjects ? t('Hub + auto-discovery') : t('Hub & pinned projects'));
   if (type !== 'projects') {
     parts.push(d.filter === 'none' ? t('Every active project') : t('Gemini Enterprise projects only'));
     if (isNum(d.maxProjects)) parts.push(t('At most {n} projects', { n: fmt.int(d.maxProjects) }));
   }
-  if (d.auditProject) parts.push(t('Central audit project: {id}', { id: d.auditProject }));
+  if (d.auditProject) parts.push(t('Audit override: {id}', { id: d.auditProject }));
   return parts.join(' \u00b7 ');
 }
 
 /** The projects the saved scope covers now (GET /api/v1/scope/projects); the bootstrap list when that fails. */
-function scopeProjectsCard(ctx, data) {
+function scopeProjectsCard(ctx, data, { onLoaded } = {}) {
   const primary = getPath(data.effective, ['workspace', 'project_id']) || 'PROJECT_ID';
   const host = h('div', null, skeleton('table'));
   const c = card({
-    title: t('Scanned Google Cloud projects ({n})', { n: DASH }),
-    subtitle: t('Unified multi-project scanning across Agent Registry, Deployments, Gemini Enterprise, BigQuery audit sinks, Cloud Monitoring, Cloud Logging and FinOps.'),
+    title: t('Active workspace projects ({n})', { n: DASH }),
+    subtitle: t('Unified view of Hub, auto-discovered, and pinned GCP projects scanned across all modules.'),
     flush: true,
     body: host,
   });
   const titleEl = c.querySelector('.card-title');
   const show = (d, warnings, problem) => {
     const rows = (Array.isArray(d.projects) ? d.projects : []).filter((p) => p && p.id);
+    if (onLoaded) onLoaded(rows);
     const type = SCOPE_TYPES.includes(d.scopeType) ? d.scopeType : 'projects';
     const counts = d.counts || {};
     const geColumn = type !== 'projects' && d.filter !== 'none';
+    const hasCapsManaged = rows.some((r) => typeof r.capsManaged === 'boolean');
+    const capsCov = d.capsCoverage && typeof d.capsCoverage === 'object' ? d.capsCoverage : null;
     if (titleEl) {
-      titleEl.textContent = t('Scanned Google Cloud projects ({n})', { n: fmt.int(rows.length) });
+      titleEl.textContent = t('Active workspace projects ({n})', { n: fmt.int(rows.length) });
       titleEl.title = titleEl.textContent;
     }
     const truncatedNotice = warnings.some((w) => w && w.code === 'truncated');
     const geCount = isNum(counts.ge) ? counts.ge : rows.filter((r) => r.ge === true).length;
+    const capsPill = capsCov && capsCov.known
+      ? badge(
+        t('{managed}/{total} tracked by Caps API', {
+          managed: fmt.int(capsCov.managedCount || 0),
+          total: fmt.int(capsCov.totalProjects || rows.length),
+        }),
+        (capsCov.unmanagedCount || 0) > 0 ? 'warning' : 'success',
+        { size: 'sm', dot: true },
+      )
+      : null;
+    const unmanagedList = capsCov && capsCov.known && Array.isArray(capsCov.unmanagedProjects) ? capsCov.unmanagedProjects : [];
+    const unmanagedAlert = capsCov && capsCov.known && (capsCov.unmanagedCount || 0) > 0
+      ? banner({
+        tone: 'warning',
+        title: t('{n} project(s) not tracked by Caps API', { n: fmt.int(capsCov.unmanagedCount) }),
+        text: unmanagedList.length
+          ? t('Add {projects} to Caps API SCAN_PROJECTS so usage caps cover every active workspace project.', { projects: unmanagedList.join(', ') })
+          : t('Add untracked projects to Caps API SCAN_PROJECTS so usage caps cover every active workspace project.'),
+      })
+      : null;
     mount(host,
       h('div', { class: 'card-body stack-sm' },
-        h('div', { class: 'row wrap' },
-          geColumn ? badge(t('Gemini Enterprise: {n}', { n: fmt.int(geCount) }), 'success', { size: 'sm' }) : null,
-          geColumn && counts.geUnknown ? badge(t('Subscription unknown: {n}', { n: fmt.int(counts.geUnknown) }), 'warning', { size: 'sm' }) : null,
-          h('span', { class: 'muted' }, scopeSummary(d))),
+        h('div', { class: 'ws-scope-summary' },
+          h('span', { class: 'cell-sub' }, scopeSummary(d)),
+          h('div', { class: 'ws-scope-pills' },
+            capsPill,
+            geColumn ? badge(t('Gemini Enterprise: {n}', { n: fmt.int(geCount) }), 'success', { size: 'sm' }) : null,
+            geColumn && counts.geUnknown ? badge(t('Subscription unknown: {n}', { n: fmt.int(counts.geUnknown) }), 'warning', { size: 'sm' }) : null)),
+        unmanagedAlert,
         problem ? banner({ tone: 'warning', title: t('The project list could not be refreshed'), text: `${errorText(problem)} ${t('The last known list is shown.')}` }) : null,
         d.truncated && !truncatedNotice ? banner({ tone: 'warning', title: t('Not every project in the scope is listed'), text: t('Discovery stopped at {n} projects. Raise the maximum or narrow the scope.', { n: fmt.int(d.maxProjects) }) }) : null,
         warningsNotice(warnings)),
       dataTable({
         columns: [
           { key: 'id', label: t('Project ID'), render: (r) => h('span', { class: 'cell-mono fw-600' }, r.id) },
-          { key: 'name', label: t('Display name'), render: (r) => r.name || r.id },
-          { key: 'source', label: t('Grouping criteria'), render: (r) => scopeSourceBadge(r.source), value: (r) => (r.source in SOURCE_ORDER ? SOURCE_ORDER[r.source] : 9), csv: (r) => r.source || '' },
+          {
+            key: 'displayName', label: t('Display name'),
+            render: (r) => {
+              const disp = r.displayName || r.name;
+              return disp ? h('span', null, disp) : h('span', { class: 'text-muted' }, DASH);
+            },
+            value: (r) => r.displayName || r.name || '',
+            csv: (r) => r.displayName || r.name || '',
+          },
+          { key: 'source', label: t('Source'), render: (r) => scopeSourceBadge(r.source), value: (r) => (r.source in SOURCE_ORDER ? SOURCE_ORDER[r.source] : 9), csv: (r) => r.source || '' },
+          hasCapsManaged ? {
+            key: 'capsManaged', label: t('Caps API'),
+            render: (r) => capsManagedBadge(r.capsManaged),
+            value: (r) => (r.capsManaged === true ? 0 : (r.capsManaged === false ? 1 : 2)),
+            csv: (r) => (typeof r.capsManaged === 'boolean' ? String(r.capsManaged) : ''),
+          } : null,
           geColumn ? {
             key: 'ge', label: t('Gemini Enterprise'), render: (r) => geBadge(r.ge),
             value: (r) => (r.ge === true ? 0 : (r.ge === false ? 2 : 1)),
@@ -1136,7 +1244,7 @@ function scopeProjectsCard(ctx, data) {
         emptyText: t('No project is in the scope yet.'),
       }),
       h('div', { class: 'form-actions' },
-        h('span', { class: 'muted' }, t('Order: 1) the primary project, 2) linked projects, 3) projects found in the folder or organization scope, or auto-discovered projects. The service account needs read access in every project: grant it once on the folder or organization, or run scripts/deploy.sh --project {id} --link-projects projA,projB.', { id: primary }))));
+        h('span', { class: 'muted' }, t('Order: Hub → Pinned → In scope / Auto-discovered. Grant the service account read access on the folder, org, or each project.'))));
   };
   api.get('/api/v1/scope/projects', null, { signal: ctx.signal }).then((res) => {
     if (!ctx.signal.aborted) show(res.data || {}, (res.meta && res.meta.warnings) || []);
@@ -1145,7 +1253,7 @@ function scopeProjectsCard(ctx, data) {
     const ws = (store.boot && store.boot.workspace) || {};
     const details = Array.isArray(ws.projectDetails) && ws.projectDetails.length
       ? ws.projectDetails
-      : (ws.projects || []).map((p) => ({ id: p, name: p, parent: null, source: p === primary ? 'primary' : 'configured' }));
+      : (ws.projects || []).map((p) => ({ id: p, name: p, displayName: p, parent: null, source: p === primary ? 'hub' : 'pinned' }));
     if (!details.length) {
       mount(host, h('div', { class: 'card-body' }, errorState(e, { compact: true, onRetry: () => ctx.rerender() })));
       return;

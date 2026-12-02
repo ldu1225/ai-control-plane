@@ -1918,12 +1918,49 @@ button.fm-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 
 /* ---------- Regular vs. Overage Quota, Eligible Users, Priority Groups & Bulk Bar ---------- */
 .text-accent { color: var(--accent-text); }
 
-.quota-cost-cell { align-items: flex-end; gap: 2px; }
-.quota-cost-top { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
-.model-cost-right { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.quota-cost-cell { align-items: flex-end; gap: 3px; min-width: 112px; }
+.quota-cost-top {
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px;
+  flex-wrap: nowrap; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.quota-cost-amt { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.quota-cost-sub {
+  font-size: 11px; line-height: 1.3; color: var(--text-3);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.quota-pill {
+  display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 550; line-height: 1;
+  white-space: nowrap; flex-shrink: 0; border: 1px solid var(--border);
+  color: var(--text-2); background: var(--surface-2);
+}
+.quota-pill.waived { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
+.quota-pill.overage { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
+.quota-pill.regular { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+.quota-pill.mixed { color: var(--text-2); background: var(--neutral-bg); border-color: var(--neutral-border); }
+
+.quota-mini-bar {
+  display: flex; align-items: stretch; width: 100%; min-width: 72px; max-width: 148px;
+  height: 4px; border-radius: 999px; overflow: hidden; background: var(--surface-3); gap: 1px;
+}
+.quota-mini-bar.kpi-bar { max-width: none; height: 5px; margin-top: 4px; }
+.quota-mini-seg { flex-basis: 0; min-width: 3px; border-radius: 999px; }
+.quota-mini-seg.reg-waived { background: var(--success-solid); }
+.quota-mini-seg.reg-billed { background: var(--info); }
+.quota-mini-seg.overage { background: var(--warning); }
+
+.model-cost-right { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
+.model-cost-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+  background: var(--border-strong);
+}
+.model-cost-dot.included { background: var(--success-solid); }
+.model-cost-dot.overage { background: var(--warning); }
+.model-cost-dot.regular { background: var(--info); }
+.model-cost-dot.surface { background: var(--violet); }
 .quota-mini-tag {
-  display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border-radius: 4px;
-  font-size: 10px; font-weight: 600; letter-spacing: .01em; white-space: nowrap;
+  display: inline-flex; align-items: center; height: 16px; padding: 0 5px; border-radius: 999px;
+  font-size: 10px; font-weight: 550; letter-spacing: .01em; white-space: nowrap;
 }
 .quota-mini-tag.included { color: var(--success); background: var(--success-bg); border: 1px solid var(--success-border); }
 .quota-mini-tag.mixed { color: var(--warning); background: var(--warning-bg); border: 1px solid var(--warning-border); }
@@ -1932,6 +1969,87 @@ button.fm-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 
 .quota-toggle-note { font-size: var(--text-xs); color: var(--text-3); line-height: 1.45; }
 .dt-overage-cell { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .dt-overage-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* ---------- Effective policy source chain, delta pills & User 360 cards ---------- */
+.policy-chain {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 8px 12px; border-radius: var(--radius);
+  background: var(--surface-2); border: 1px solid var(--border);
+  font-size: var(--text-xs);
+}
+.policy-chain-sep { color: var(--text-4); font-weight: 600; }
+.policy-chain-step {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+  border-radius: 999px; border: 1px solid transparent;
+  color: var(--text-3); background: transparent; font-weight: 500; white-space: nowrap;
+}
+.policy-chain-step.active {
+  border-color: var(--border-strong); background: var(--surface); color: var(--text); font-weight: 650;
+  box-shadow: var(--shadow-xs);
+}
+.policy-chain-step.active.src-user { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent-ring); }
+.policy-chain-step.active.src-group { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+.policy-chain-step.active.src-policy { color: var(--text); background: var(--surface); border-color: var(--border-strong); }
+
+.policy-source-inline { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.delta-pill {
+  display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  border: 1px solid var(--neutral-border); background: var(--neutral-bg); color: var(--text-2);
+}
+.delta-pill.raised { color: var(--success); background: var(--success-bg); border-color: var(--success-border); }
+.delta-pill.lowered { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
+.delta-pill.exempt { color: var(--violet); background: var(--violet-bg); border-color: var(--violet-border); }
+.delta-pill.blocked { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-border); }
+.delta-pill.mixed { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+.delta-pill.same { color: var(--text-3); background: var(--neutral-bg); border-color: var(--neutral-border); }
+
+/* ---------- Hub-centric Auto-Discovery Workspace Scope ---------- */
+.ws-scope-summary {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+  padding: 12px 16px; border-radius: var(--radius-md);
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.ws-scope-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; min-width: 0; }
+.ws-scope-fact { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ws-scope-fact-label { font-size: 11px; color: var(--text-3); font-weight: 500; }
+.ws-scope-fact-value { font-size: 13px; color: var(--text); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+.ws-scope-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ws-scope-disclosure { margin-top: 4px; }
+.ws-scope-pin-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+
+/* ---------- Multi-project cap overrides & IAM group picker ---------- */
+.agy-proj-cap-rows { display: grid; gap: 6px; }
+.agy-proj-cap-row {
+  display: grid; grid-template-columns: minmax(140px, 1.4fr) repeat(3, minmax(84px, 1fr)) 32px;
+  gap: 6px; align-items: center;
+}
+.agy-proj-cap-head { font-size: 11px; font-weight: 600; color: var(--text-3); padding: 0 2px; }
+@media (max-width: 720px) {
+  .agy-proj-cap-row { grid-template-columns: 1fr 1fr; }
+  .agy-proj-cap-head { display: none; }
+}
+.iam-group-picker-list {
+  display: grid; gap: 6px; max-height: 360px; overflow: auto;
+}
+.iam-group-picker-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface);
+}
+.iam-group-picker-row:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.iam-group-picker-main { display: grid; gap: 3px; min-width: 0; flex: 1 1 240px; }
+.iam-group-picker-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3); }
+
+/* ---------- Chargeback project budget metadata pills ---------- */
+.budget-meta-pills { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 2px; }
+.budget-meta-pill {
+  display: inline-flex; align-items: center; height: 17px; padding: 0 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 500; color: var(--text-3);
+  background: var(--surface-2); border: 1px solid var(--border); white-space: nowrap;
+}
 
 .agy-user-cell { display: grid; gap: 4px; min-width: 0; }
 .agy-user-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }

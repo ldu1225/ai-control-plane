@@ -275,9 +275,9 @@ function openProjectMenu(anchor, ws, projects) {
     const sel = selectedProjectOf(projects);
     const choose = (p) => { close(); if (p !== sel) selectProject(p, projects); };
     const detailMap = new Map(((ws && ws.projectDetails) || []).map((d) => [d.id, d]));
-    const item = ({ value, lead, name, tag, sub }) => h('button', {
+    const item = ({ value, lead, name, tag, sub, label }) => h('button', {
       type: 'button', class: 'ws-item', role: 'menuitemradio', 'aria-checked': sel === value ? 'true' : 'false',
-      dataset: { project: value }, onclick: () => choose(value),
+      dataset: { project: value, label: label || name || '' }, onclick: () => choose(value),
     }, lead,
     h('span', { class: 'ws-item-body' },
       h('span', { class: 'ws-item-name' }, h('span', null, name), tag || null),
@@ -286,17 +286,23 @@ function openProjectMenu(anchor, ws, projects) {
 
     const rows = projects.map((p) => {
       const detail = detailMap.get(p);
+      const disp = detail && (detail.displayName || detail.name);
       const sub = [];
-      if (detail && detail.name && detail.name !== p) sub.push(detail.name);
-      if (detail && detail.source === 'scope') sub.push(t('In scope'));
-      else if (detail && detail.source === 'discovered') sub.push(t('Auto-discovered'));
+      if (disp && disp !== p) sub.push(disp);
+      const src = detail && detail.source;
+      if (src === 'scope') sub.push(t('In scope'));
+      else if (src === 'discovered' || src === 'auto_discovered') sub.push(t('Auto-discovered'));
+      else if (src === 'pinned' || src === 'configured') sub.push(t('Pinned'));
+      if (detail && detail.capsManaged === false) sub.push(t('Not tracked by Caps API'));
+      const isHub = p === ws.projectId || src === 'hub' || src === 'primary';
       const lead = h('span', { class: 'ws-avatar', 'aria-hidden': 'true' }, p.slice(0, 1).toUpperCase());
       lead.style.setProperty('--ws-hue', projectHue(p));
       return item({
         value: p,
         lead,
         name: p,
-        tag: p === ws.projectId ? badge(t('Primary'), 'neutral', { size: 'sm' }) : null,
+        label: disp || p,
+        tag: isHub ? badge(t('Hub'), 'neutral', { size: 'sm' }) : null,
         sub: sub.join(' \u00b7 ') || null,
       });
     });
@@ -311,7 +317,7 @@ function openProjectMenu(anchor, ws, projects) {
         const q = input.value.trim().toLowerCase();
         let shown = 0;
         rows.forEach((row) => {
-          const hit = !q || row.dataset.project.toLowerCase().includes(q);
+          const hit = !q || row.dataset.project.toLowerCase().includes(q) || (row.dataset.label || '').toLowerCase().includes(q);
           row.hidden = !hit;
           if (hit) shown += 1;
         });

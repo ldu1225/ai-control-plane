@@ -15,7 +15,7 @@ import { errorText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, proportionBar, fromTimeline, colorAt, TONES } from '../core/charts.js';
 import {
   pageFlow, fetchRange, rangeText, chartCard, mountCharts, buildPeriodGroups, openUserDrawer, surfaceMatrix, surfaceLegend,
-  extractQuota, quotaBadge, quotaCostCell, costBasisBadge,
+  extractQuota, quotaBadge, quotaCostCell, costBasisBadge, quotaMiniBar, quotaDetailTip,
 } from './_shared.js';
 
 const SOURCE_LABELS = { billing: 'Billing', monitoring: 'Monitoring', antigravity: 'Antigravity', logs: 'Usage logs (Caps API)' };
@@ -116,12 +116,14 @@ function modelCostDisplay(m, ccy, maxCost) {
   const sub = modelQuotaSubtext(q, ccy);
   const amountText = isNum(m.cost) ? fmt.currency(m.cost, ccy) : DASH;
   const barVal = isNum(m.cost) && maxCost > 0 ? m.cost / maxCost : 0;
-  return h('div', { class: 'cell-stack quota-cost-cell' },
+  const tip = q && q.hasSplit ? quotaDetailTip(q, ccy, { rawCost: m.cost, costPartial: m.costPartial }) : null;
+  return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': tip },
     h('div', { class: 'quota-cost-top' },
-      isNum(m.cost) ? progress(Math.min(1, Math.max(0, barVal))) : null,
-      h('span', { class: (q && q.isWaivedOnly) || !isNum(m.cost) ? 'fw-600 text-muted tabular' : 'fw-600 tabular' }, amountText),
+      isNum(m.cost) && !(q && q.hasSplit) ? progress(Math.min(1, Math.max(0, barVal))) : null,
+      h('span', { class: (q && q.isWaivedOnly) || !isNum(m.cost) ? 'fw-600 text-muted quota-cost-amt' : 'fw-600 quota-cost-amt' }, amountText),
       basisEl),
-    sub ? h('span', { class: 'cell-sub' }, sub) : null);
+    q && q.hasSplit ? quotaMiniBar(q, ccy, { tip }) : null,
+    sub ? h('span', { class: 'quota-cost-sub' }, sub) : null);
 }
 
 function renderPage(ctx, body, d) {
@@ -162,26 +164,35 @@ function renderPage(ctx, body, d) {
     spendMeta = h('span', null, t('Plus {v} in product charges', { v: fmt.currency(totals.productCost, ccy, { compact: true }) }));
   } else if (mIncTok > 0) {
     const mHasOv = mOvTok > 0 || mOvCost > 0;
+    const mBar = quotaMiniBar({
+      hasIncluded: true,
+      hasOverage: mHasOv,
+      excludeIncludedQuota: mAnyWaived && !mAnyBilledReg,
+      includedTokens: mIncTok,
+      overageTokens: mOvTok,
+    }, ccy, { kpi: true });
+    let spendLine;
     if (mAnyWaived && !mAnyBilledReg) {
       const saved = mIncWaived > 0 ? mIncWaived : mIncVal;
       if (mHasOv) {
-        spendMeta = h('span', null, saved > 0
+        spendLine = saved > 0
           ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), saved: fmt.currency(saved, ccy, { precise: true }), ov: fmt.currency(mOvCost, ccy, { precise: true }) })
-          : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), ov: fmt.currency(mOvCost, ccy, { precise: true }) }));
+          : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), ov: fmt.currency(mOvCost, ccy, { precise: true }) });
       } else {
-        spendMeta = h('span', null, saved > 0
+        spendLine = saved > 0
           ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(mIncTok), v: fmt.currency(saved, ccy, { precise: true }) })
-          : t('Regular {tok} ($0)', { tok: fmt.compact(mIncTok) }));
+          : t('Regular {tok} ($0)', { tok: fmt.compact(mIncTok) });
       }
     } else if (mHasOv) {
-      spendMeta = h('span', null, mHasIncBilled
+      spendLine = mHasIncBilled
         ? t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', { tok: fmt.compact(mIncTok), inc: fmt.currency(mIncBilled, ccy, { precise: true }), ovTok: fmt.compact(mOvTok), ov: fmt.currency(mOvCost, ccy, { precise: true }) })
-        : t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(mIncTok), ovTok: fmt.compact(mOvTok) }));
+        : t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(mIncTok), ovTok: fmt.compact(mOvTok) });
     } else {
-      spendMeta = h('span', null, mHasIncBilled
+      spendLine = mHasIncBilled
         ? t('Regular {tok} ({v})', { tok: fmt.compact(mIncTok), v: fmt.currency(mIncBilled, ccy, { precise: true }) })
-        : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(mIncTok) }));
+        : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(mIncTok) });
     }
+    spendMeta = h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, spendLine), mBar);
   } else if (d.costSource === 'token_estimate') {
     spendMeta = h('span', null, t('Token-estimated ({ccy})', { ccy }));
   }

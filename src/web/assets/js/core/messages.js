@@ -162,6 +162,8 @@ const TEMPLATES = [
   [/^(\d+) denied principals per attachment point \(limit (\d+)\)\.$/, '{a} denied principals per attachment point (limit {b}).'],
   [/^Surge guard held automatic suspensions \(>= (\d+) users and >= (\d+)% of population\)\.$/, 'Surge guard held automatic suspensions (>= {a} users and >= {b}% of population).'],
   [/^Surge guard passed \(threshold: >= (\d+) users and >= (\d+)%\)\.$/, 'Surge guard passed (threshold: >= {a} users and >= {b}%).'],
+  [/^Vertex request logging enabled \((.+)\)$/, 'Vertex request logging enabled ({a})'],
+  [/^Vertex request logging is (.+)\.$/, 'Vertex request logging is {a}.'],
 ];
 
 /*

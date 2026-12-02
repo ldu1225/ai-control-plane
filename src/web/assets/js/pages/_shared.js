@@ -280,58 +280,117 @@ export function extractQuota(obj) {
   };
 }
 
+/** Renders a sleek 2-color horizontal proportion bar for Regular Quota vs Overage usage. */
+export function quotaMiniBar(q, ccy = 'USD', { kpi: isKpi = false, tip = null } = {}) {
+  if (!q || !q.hasIncluded) return null;
+  const useTok = (q.includedTokens || 0) + (q.overageTokens || 0) > 0;
+  const regVal = useTok ? (q.includedTokens || 0) : (q.includedRequests || 0);
+  const ovVal = q.hasOverage ? (useTok ? (q.overageTokens || 0) : (q.overageRequests || 0)) : 0;
+  const total = regVal + ovVal;
+  if (total <= 0) return null;
+  const regPct = Math.max(0, Math.min(100, (regVal / total) * 100));
+  const ovPct = Math.max(0, 100 - regPct);
+  const regSeg = h('span', { class: ['quota-mini-seg', q.excludeIncludedQuota ? 'reg-waived' : 'reg-billed'] });
+  regSeg.style.setProperty('flex-grow', String(regVal));
+  const ovSeg = ovVal > 0 ? h('span', { class: ['quota-mini-seg', 'overage'] }) : null;
+  if (ovSeg) ovSeg.style.setProperty('flex-grow', String(ovVal));
+  const barTip = tip || t('Regular {rp}% · Overage {op}%', { rp: Math.round(regPct), op: Math.round(ovPct) });
+  return h('div', {
+    class: ['quota-mini-bar', isKpi ? 'kpi-bar' : ''],
+    'data-tip': barTip,
+    role: 'img',
+    'aria-label': barTip,
+  }, regSeg, ovSeg);
+}
+
+/** Builds a detailed hover breakdown tooltip for Regular Quota vs Overage and surface spend. */
+export function quotaDetailTip(q, ccy = 'USD', { rawCost = null, costPartial = false, surface = null } = {}) {
+  const parts = [];
+  if (surface && surface !== 'antigravity') {
+    parts.push(SURFACE_LABELS[surface] || surface);
+  }
+  if (q && q.hasIncluded) {
+    parts.push(q.excludeIncludedQuota
+      ? t('Overage-only mode: Regular Quota waived ($0)')
+      : t('Bill-all mode: Regular Quota & Overage billed'));
+    const savedVal = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
+    const regCost = isNum(q.includedBilledCost) ? q.includedBilledCost : q.includedListValue;
+    if (q.excludeIncludedQuota) {
+      parts.push(isNum(savedVal) && savedVal > 0
+        ? t('Regular quota: {tok} tokens ({reqs} reqs) · $0 waived (~{v} list value)', {
+          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests), v: _formatModelMoney(savedVal, ccy),
+        })
+        : t('Regular quota: {tok} tokens ({reqs} reqs) · $0 waived', {
+          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests),
+        }));
+    } else {
+      parts.push(isNum(regCost)
+        ? t('Regular quota: {tok} tokens ({reqs} reqs) · {v}', {
+          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests), v: _formatModelMoney(regCost, ccy),
+        })
+        : t('Regular quota: {tok} tokens ({reqs} reqs)', {
+          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests),
+        }));
+    }
+    if (q.hasOverage) {
+      parts.push(t('Overage: {tok} tokens ({reqs} reqs) · {v}', {
+        tok: fmt.compact(q.overageTokens),
+        reqs: fmt.int(q.overageRequests),
+        v: isNum(q.overageCost) ? _formatModelMoney(q.overageCost, ccy) : DASH,
+      }));
+    }
+    if (isNum(rawCost) && isNum(q.totalBilledCost) && rawCost - q.totalBilledCost > 0.00005) {
+      parts.push(t('Other AI surfaces: {v}', { v: _formatModelMoney(rawCost - q.totalBilledCost, ccy) }));
+    }
+  }
+  if (costPartial) parts.push(t('Some models have no unit price'));
+  return parts.length ? parts.join(' \u00b7 ') : null;
+}
+
 /** Crisp badge for a model/user costBasis (`billing_export`, `list_price`, `contract_price`, `included_quota`, `mixed`, `unpriced`). */
 export function costBasisBadge(basis, qb = null) {
   const q = qb || null;
   if (q && q.hasSplit) return quotaBadge(basis || q.costBasis, q);
   switch (basis) {
     case 'billing_export':
-      return badge(t('Billing export'), 'success', { size: 'sm', title: t('Actual billed amount from Google Cloud Billing export.') });
+      return h('span', { class: ['quota-pill', 'waived'], 'data-tip': t('Actual billed amount from Google Cloud Billing export.') }, t('Billing export'));
     case 'contract_price':
       return badge(t('Contract price'), 'accent', { size: 'sm', title: t('Calculated from configured contract or override token prices.') });
     case 'list_price':
-      return badge(t('List price'), 'info', { size: 'sm', title: t('Estimated from observed token usage at official Google Cloud list prices.') });
+      return h('span', { class: ['quota-pill', 'regular'], 'data-tip': t('Estimated from observed token usage at official Google Cloud list prices.') }, t('List price'));
     case 'included_quota':
       if (q && !q.hasIncluded) return null;
-      return badge(t('Included quota'), 'success', { size: 'sm', title: t('Covered by Google included regular quota ($0 billed). Only overage usage beyond included quota counts toward cost caps.') });
+      return h('span', { class: ['quota-pill', 'waived'], 'data-tip': t('Covered by Google included regular quota ($0 billed). Only overage usage beyond included quota counts toward cost caps.') }, t('Included quota'));
     case 'mixed':
-      return badge(t('Mixed pricing'), 'neutral', { size: 'sm', title: t('Combines multiple pricing sources (for example list, contract, or billing export prices).') });
+      return h('span', { class: ['quota-pill', 'mixed'], 'data-tip': t('Combines multiple pricing sources (for example list, contract, or billing export prices).') }, t('Mixed pricing'));
     case 'unpriced':
-      return badge(t('Unpriced'), 'warning', { size: 'sm', title: t('No unit price is configured for this model yet.') });
+      return h('span', { class: ['quota-pill', 'overage'], 'data-tip': t('No unit price is configured for this model yet.') }, t('Unpriced'));
     default:
       return null;
   }
 }
 
-/** Compact badge explaining Regular Quota vs Overage handling in both `overage_only` ($0 waived) and `bill_all` (billed) modes. */
+/** Compact quiet pill explaining Regular Quota vs Overage handling in both `overage_only` ($0 waived) and `bill_all` (billed) modes. */
 export function quotaBadge(basis, qb = null) {
   const q = qb || (basis === 'included_quota'
     ? { costBasis: basis, excludeIncludedQuota: true, isWaivedOnly: true, isWaivedMixed: false, isIncludedOnly: true, isMixed: false, hasIncluded: true, hasOverage: false }
     : null);
   if (!q || !q.hasIncluded) return null;
   if (q.isWaivedOnly) {
-    return badge(t('Included quota'), 'success', {
-      size: 'sm',
-      title: t('Covered by Google included regular quota ($0 billed). Only overage usage beyond included quota counts toward cost caps.'),
-    });
+    const tip = t('Covered by Google included regular quota ($0 billed). Only overage usage beyond included quota counts toward cost caps.');
+    return h('span', { class: ['quota-pill', 'waived'], 'data-tip': tip, title: tip }, t('Included quota'));
   }
   if (q.isWaivedMixed) {
-    return badge(t('Included + Overage'), 'warning', {
-      size: 'sm',
-      title: t('Includes both $0 regular seat quota and billable overage tokens. Only overage cost counts toward cost caps.'),
-    });
+    const tip = t('Includes both $0 regular seat quota and billable overage tokens. Only overage cost counts toward cost caps.');
+    return h('span', { class: ['quota-pill', 'overage'], 'data-tip': tip, title: tip }, t('Included + Overage'));
   }
   if (!q.excludeIncludedQuota && q.hasIncluded) {
     if (q.hasOverage) {
-      return badge(t('Regular + Overage'), 'info', {
-        size: 'sm',
-        title: t('Includes both regular seat quota and overage tokens; both are billed at list price (Bill-all mode).'),
-      });
+      const tip = t('Includes both regular seat quota and overage tokens; both are billed at list price (Bill-all mode).');
+      return h('span', { class: ['quota-pill', 'regular'], 'data-tip': tip, title: tip }, t('Regular + Overage'));
     }
-    return badge(t('Regular quota'), 'info', {
-      size: 'sm',
-      title: t('Regular seat quota usage billed at list price (Bill-all mode). Turn on included-quota exemption in Edit policy to waive Regular Quota to $0.'),
-    });
+    const tip = t('Regular seat quota usage billed at list price (Bill-all mode). Turn on included-quota exemption in Edit policy to waive Regular Quota to $0.');
+    return h('span', { class: ['quota-pill', 'regular'], 'data-tip': tip, title: tip }, t('Regular quota'));
   }
   return null;
 }
@@ -340,59 +399,55 @@ export function quotaBadge(basis, qb = null) {
  * Renders estimated cost with full Regular Quota vs Overage visibility in BOTH `bill_all` (default: both billed)
  * and `overage_only` (Regular Quota = $0 waived with list value saved; Overage billed) modes.
  */
-export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = null } = {}) {
+export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = null, showBar = true } = {}) {
   if (!row || typeof row !== 'object') return h('span', { class: 'text-muted' }, DASH);
   const resolvedCcy = row.currency || ccy || 'USD';
   const rawCost = costField ? row[costField] : (isNum(row.estimatedCost) ? row.estimatedCost : row.cost);
   const q = extractQuota(row);
   if (!isNum(rawCost)) {
     if (q && q.isWaivedOnly) {
-      return h('div', { class: 'cell-stack quota-cost-cell' },
-        h('div', { class: 'quota-cost-top' }, h('span', { class: 'fw-600 text-muted tabular' }, _formatModelMoney(0, resolvedCcy)), quotaBadge(q.costBasis, q)),
-        showSub ? h('span', { class: 'cell-sub' }, t('Regular {tok}', { tok: fmt.compact(q.includedTokens) })) : null);
+      const tip = quotaDetailTip(q, resolvedCcy, { rawCost: 0, costPartial: row.costPartial, surface: row.surface });
+      return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': tip },
+        h('div', { class: 'quota-cost-top' },
+          h('span', { class: 'fw-600 text-muted quota-cost-amt' }, _formatModelMoney(0, resolvedCcy)),
+          quotaBadge(q.costBasis, q)),
+        showBar ? quotaMiniBar(q, resolvedCcy, { tip }) : null,
+        showSub ? h('span', { class: 'quota-cost-sub' }, t('Regular {tok}', { tok: fmt.compact(q.includedTokens) })) : null);
     }
     return h('span', { class: 'text-muted' }, DASH);
   }
   const hasUsage = row.hasUsage !== false && ((row.requests || 0) > 0 || (row.tokens || 0) > 0 || rawCost > 0);
   const partialMark = row.costPartial ? ' *' : '';
   const amtText = `${_formatModelMoney(rawCost, resolvedCcy)}${partialMark}`;
+  const richTip = quotaDetailTip(q, resolvedCcy, { rawCost, costPartial: row.costPartial, surface: row.surface });
+
   if (q && q.isWaivedOnly) {
     const savedVal = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
     const savedStr = isNum(savedVal) && savedVal > 0
       ? t('Regular {tok} \u00b7 ~{v} saved', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(savedVal, resolvedCcy) })
       : t('Regular {tok} \u00b7 $0 billed', { tok: fmt.compact(q.includedTokens) });
-    const tipParts = [
-      t('All {tok} tokens used Google included regular quota ($0 billed). Only billable overage counts toward cost caps.', { tok: fmt.compact(q.includedTokens) }),
-      isNum(savedVal) && savedVal > 0 ? t('List value saved: ~{v}', { v: _formatModelMoney(savedVal, resolvedCcy) }) : null,
-    ].filter(Boolean);
-    return h('div', { class: 'cell-stack quota-cost-cell', title: tipParts.join(' \u00b7 ') },
+    return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
       h('div', { class: 'quota-cost-top' },
-        h('span', { class: 'fw-600 text-muted tabular' }, amtText),
+        h('span', { class: 'fw-600 text-muted quota-cost-amt' }, amtText),
         quotaBadge(q.costBasis, q)),
-      showSub ? h('span', { class: 'cell-sub' }, savedStr) : null);
+      showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
+      showSub ? h('span', { class: 'quota-cost-sub' }, savedStr) : null);
   }
   if (q && q.isWaivedMixed) {
-    const savedVal = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
     const ovDisp = isNum(q.overageCost) ? _formatModelMoney(q.overageCost, resolvedCcy) : amtText;
     const subParts = [];
     if (q.includedTokens > 0 || q.includedRequests > 0) {
-      subParts.push(isNum(savedVal) && savedVal > 0
-        ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(savedVal, resolvedCcy) })
-        : t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) }));
+      subParts.push(t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) }));
     }
     if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(q.overageCost) && q.overageCost > 0)) {
-      subParts.push(t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: ovDisp }));
+      subParts.push(t('Overage {v}', { v: ovDisp }));
     }
-    const tipParts = [
-      t('Regular quota ($0): {tok} tokens', { tok: fmt.compact(q.includedTokens) }),
-      isNum(savedVal) && savedVal > 0 ? t('List value saved: ~{v}', { v: _formatModelMoney(savedVal, resolvedCcy) }) : null,
-      t('Billable overage: {tok} tokens ({v})', { tok: fmt.compact(q.overageTokens), v: ovDisp }),
-    ].filter(Boolean);
-    return h('div', { class: 'cell-stack quota-cost-cell', title: tipParts.join(' \u00b7 ') },
+    return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
       h('div', { class: 'quota-cost-top' },
-        h('span', { class: 'fw-600 tabular' }, amtText),
+        h('span', { class: 'fw-600 quota-cost-amt' }, amtText),
         quotaBadge(q.costBasis, q)),
-      showSub && subParts.length ? h('span', { class: 'cell-sub' }, subParts.join(' \u00b7 ')) : null);
+      showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
+      showSub && subParts.length ? h('span', { class: 'quota-cost-sub' }, subParts.join(' \u00b7 ')) : null);
   }
   if (q && !q.excludeIncludedQuota && q.hasIncluded) {
     const regCost = isNum(q.includedBilledCost) ? q.includedBilledCost : (q.hasOverage ? q.includedListValue : rawCost);
@@ -401,48 +456,41 @@ export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = nu
       const subParts = [];
       if (q.includedTokens > 0 || q.includedRequests > 0) {
         subParts.push(isNum(regCost)
-          ? t('Regular {tok} ({v})', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(regCost, resolvedCcy) })
+          ? t('Regular {v}', { v: _formatModelMoney(regCost, resolvedCcy) })
           : t('Regular {tok}', { tok: fmt.compact(q.includedTokens) }));
       }
       if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(ovCost) && ovCost > 0)) {
         subParts.push(isNum(ovCost)
-          ? t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: _formatModelMoney(ovCost, resolvedCcy) })
+          ? t('Overage {v}', { v: _formatModelMoney(ovCost, resolvedCcy) })
           : t('Overage {tok}', { tok: fmt.compact(q.overageTokens) }));
       }
-      const tipParts = [
-        t('Bill-all mode: Regular Quota and Overage are both billed at list price.'),
-        t('Regular quota (billed): {tok} tokens ({v})', { tok: fmt.compact(q.includedTokens), v: isNum(regCost) ? _formatModelMoney(regCost, resolvedCcy) : DASH }),
-        t('Overage (billed): {tok} tokens ({v})', { tok: fmt.compact(q.overageTokens), v: isNum(ovCost) ? _formatModelMoney(ovCost, resolvedCcy) : DASH }),
-      ];
-      return h('div', { class: 'cell-stack quota-cost-cell', title: tipParts.join(' \u00b7 ') },
+      return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
         h('div', { class: 'quota-cost-top' },
-          h('span', { class: 'fw-600 tabular' }, amtText),
+          h('span', { class: 'fw-600 quota-cost-amt' }, amtText),
           quotaBadge(q.costBasis, q)),
-        showSub && subParts.length ? h('span', { class: 'cell-sub' }, subParts.join(' \u00b7 ')) : null);
+        showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
+        showSub && subParts.length ? h('span', { class: 'quota-cost-sub' }, subParts.join(' \u00b7 ')) : null);
     }
     const subText = isNum(q.includedListValue) && q.includedListValue > 0
       ? t('Regular {tok} \u00b7 list {v}', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(q.includedListValue, resolvedCcy) })
       : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(q.includedTokens) });
-    const tipParts = [
-      t('Regular quota (billed): {tok} tokens ({v})', { tok: fmt.compact(q.includedTokens), v: amtText }),
-      isNum(q.includedListValue) && q.includedListValue > 0 ? t('List value: {v}', { v: _formatModelMoney(q.includedListValue, resolvedCcy) }) : null,
-      t('Bill-all mode: Regular Quota is billed and counted toward cost caps.'),
-    ].filter(Boolean);
-    return h('div', { class: 'cell-stack quota-cost-cell', title: tipParts.join(' \u00b7 ') },
+    return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
       h('div', { class: 'quota-cost-top' },
-        h('span', { class: 'fw-600 tabular' }, amtText),
+        h('span', { class: 'fw-600 quota-cost-amt' }, amtText),
         quotaBadge(q.costBasis, q)),
-      showSub ? h('span', { class: 'cell-sub' }, subText) : null);
+      showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
+      showSub ? h('span', { class: 'quota-cost-sub' }, subText) : null);
   }
   return h('span', {
-    class: hasUsage ? 'fw-600 tabular' : 'text-muted tabular',
-    title: row.costPartial ? t('Some models have no unit price') : null,
+    class: hasUsage ? 'fw-600 quota-cost-amt' : 'text-muted quota-cost-amt',
+    'data-tip': richTip,
   }, amtText);
 }
 
 /**
  * Compact inline breakdown of a user's models with each model's estimated cost (or call count when
- * token cost is not available). Models beyond maxVisible sit inside a native <details> disclosure.
+ * token cost is not available). Uses quiet indicator dots + floating hover breakdown instead of
+ * noisy per-row chips. Models beyond maxVisible sit inside a native <details> disclosure.
  */
 export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 3 } = {}) {
   const list = Array.isArray(byModel) ? byModel.filter((m) => m && m.model) : [];
@@ -455,6 +503,7 @@ export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 3 } = {}) {
       ? `${_formatModelMoney(m.cost, rowCcy)}${m.costPartial ? ' *' : ''}`
       : (isNum(m.requests) ? t('{n} calls', { n: fmt.int(m.requests) }) : DASH);
     const tipParts = [m.model];
+    if (m.surface) tipParts.push(SURFACE_LABELS[m.surface] || m.surface);
     if (isNum(m.requests)) tipParts.push(t('{n} requests', { n: fmt.int(m.requests) }));
     if (isNum(m.tokens)) tipParts.push(t('{n} tokens', { n: fmt.compact(m.tokens) }));
     if (q && q.isWaivedOnly) {
@@ -464,7 +513,7 @@ export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 3 } = {}) {
         tipParts.push(t('~{v} list value saved', { v: _formatModelMoney(savedVal, rowCcy) }));
       }
     } else if (q && q.isWaivedMixed) {
-      tipParts.push(t('Regular {reg} · Overage {ov}', { reg: fmt.compact(q.includedTokens), ov: fmt.compact(q.overageTokens) }));
+      tipParts.push(t('Regular {reg} ($0) · Overage {ov}', { reg: fmt.compact(q.includedTokens), ov: fmt.compact(q.overageTokens) }));
       if (hasCost) tipParts.push(t('Overage {v}', { v: _formatModelMoney(m.cost, rowCcy) }));
     } else if (q && !q.excludeIncludedQuota && q.hasIncluded) {
       if (q.hasOverage) {
@@ -476,16 +525,21 @@ export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 3 } = {}) {
     } else if (hasCost) {
       tipParts.push(_formatModelMoney(m.cost, rowCcy));
     }
-    let tag = null;
-    if (q && q.isWaivedOnly) tag = h('span', { class: ['quota-mini-tag', 'included'] }, t('Included'));
-    else if (q && q.isWaivedMixed) tag = h('span', { class: ['quota-mini-tag', 'mixed'] }, t('Overage'));
-    else if (q && !q.excludeIncludedQuota && q.hasIncluded) {
-      tag = h('span', { class: ['quota-mini-tag', 'regular'] }, q.hasOverage ? t('Reg + Ov') : t('Regular'));
+    let indicator = null;
+    if (q && q.isWaivedOnly) {
+      indicator = h('span', { class: ['quota-mini-tag', 'included'] }, t('Included'));
+    } else if (q && q.isWaivedMixed) {
+      indicator = h('span', { class: ['model-cost-dot', 'overage'], 'aria-hidden': 'true' });
+    } else if (q && !q.excludeIncludedQuota && q.hasIncluded) {
+      indicator = h('span', { class: ['model-cost-dot', q.hasOverage ? 'overage' : 'regular'], 'aria-hidden': 'true' });
+    } else if (m.surface && m.surface !== 'antigravity') {
+      indicator = h('span', { class: ['model-cost-dot', 'surface'], 'aria-hidden': 'true' });
     }
-    return h('div', { class: 'model-cost-row', title: tipParts.join(' \u00b7 ') },
+    const tipText = tipParts.join(' \u00b7 ');
+    return h('div', { class: 'model-cost-row', 'data-tip': tipText },
       h('span', { class: 'model-cost-name' }, m.model),
       h('span', { class: 'model-cost-right' },
-        tag,
+        indicator,
         h('span', { class: ['model-cost-amt', (!hasCost || (q && q.isWaivedOnly)) ? 'muted' : ''] }, amountText)));
   };
   const head = list.slice(0, maxVisible).map(renderRow);
@@ -496,6 +550,83 @@ export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 3 } = {}) {
     h('details', { class: 'model-cost-more' },
       h('summary', null, t('+{n} more models', { n: fmt.int(rest.length) })),
       h('div', { class: 'model-cost-more-list' }, ...rest.map(renderRow))));
+}
+
+const COMPARED_TO_DEFAULT_LABELS = {
+  raised: 'Raised',
+  lowered: 'Lowered',
+  exempt: 'Exempt',
+  blocked: 'Blocked',
+  mixed: 'Mixed',
+  same: 'Default',
+};
+
+/** Compact effective policy source + raised/lowered delta pill (degrades to null on legacy v1.4.12). */
+export function policySourceBadges(info, { compact = false, showDefault = false } = {}) {
+  if (!info || typeof info !== 'object') return null;
+  const src = info.effectiveSource || null;
+  const cmp = info.comparedToDefault || null;
+  const gName = info.matchedGroupName || null;
+  const gPrio = isNum(info.matchedGroupPriority) ? info.matchedGroupPriority : null;
+  if (!src && !cmp) return null;
+
+  const nodes = [];
+  if (src === 'user') {
+    const tip = t('Individual user exception overrides group and default policies.');
+    nodes.push(h('span', { class: ['quota-pill', 'regular'], 'data-tip': tip }, compact ? t('Override') : t('User override')));
+  } else if (src === 'group') {
+    const lbl = gName
+      ? (isNum(gPrio) ? `#${gPrio} ${gName}` : gName)
+      : (isNum(gPrio) ? t('Group #{p}', { p: gPrio }) : t('Group'));
+    const tip = gName
+      ? t('Effective cap inherited from priority group {g}.', { g: lbl })
+      : t('Effective cap inherited from a priority group.');
+    nodes.push(h('span', { class: ['quota-pill', 'regular'], 'data-tip': tip }, lbl));
+  } else if (src === 'policy' && showDefault) {
+    nodes.push(h('span', { class: ['quota-pill', 'mixed'] }, t('Default policy')));
+  }
+
+  if (cmp && Object.prototype.hasOwnProperty.call(COMPARED_TO_DEFAULT_LABELS, cmp) && (cmp !== 'same' || showDefault)) {
+    const cmpTip = {
+      raised: t('Higher limit than the default cap policy.'),
+      lowered: t('Stricter limit than the default cap policy.'),
+      exempt: t('Exempt from automatic cap enforcement.'),
+      blocked: t('Blocked by an active user or group rule.'),
+      mixed: t('Some limits are higher and some are lower than default.'),
+      same: t('Matches the default cap policy.'),
+    }[cmp];
+    nodes.push(h('span', { class: ['delta-pill', cmp], 'data-tip': cmpTip }, t(COMPARED_TO_DEFAULT_LABELS[cmp])));
+  }
+
+  return nodes.length ? h('span', { class: 'policy-source-inline' }, ...nodes) : null;
+}
+
+/** Visual precedence chain for User 360 Drawer: User override > Group (#N Name) > Default policy. */
+export function policyChain(groupsInfo, iam) {
+  const gi = groupsInfo || {};
+  const src = gi.effectiveSource || (iam && iam.effectiveSource) || null;
+  const gName = gi.matchedGroupName || (iam && iam.matchedGroupName) || null;
+  const gPrio = isNum(gi.matchedGroupPriority) ? gi.matchedGroupPriority
+    : (iam && isNum(iam.matchedGroupPriority) ? iam.matchedGroupPriority : null);
+  const cmp = gi.comparedToDefault || (iam && iam.comparedToDefault) || null;
+  if (!src && !cmp) return null;
+
+  const groupLabel = gName
+    ? t('Group ({g})', { g: isNum(gPrio) ? `#${gPrio} ${gName}` : gName })
+    : t('Priority group');
+  const step = (id, label) => h('span', {
+    class: ['policy-chain-step', `src-${id}`, src === id ? 'active' : ''],
+  }, label);
+
+  return h('div', { class: 'policy-chain' },
+    step('user', t('User override')),
+    h('span', { class: 'policy-chain-sep', 'aria-hidden': 'true' }, '\u203a'),
+    step('group', groupLabel),
+    h('span', { class: 'policy-chain-sep', 'aria-hidden': 'true' }, '\u203a'),
+    step('policy', t('Default policy')),
+    cmp && Object.prototype.hasOwnProperty.call(COMPARED_TO_DEFAULT_LABELS, cmp)
+      ? h('span', { class: ['delta-pill', cmp] }, t(COMPARED_TO_DEFAULT_LABELS[cmp]))
+      : null);
 }
 
 /** Progress bar + percentage cell for one model's share of a user's cost. */
@@ -615,6 +746,8 @@ function mergeUserDetail(core, activity) {
     files: a.files || null,
     armorEvents: a.armorEvents || null,
     iam: c.iam || null,
+    projectsBreakdown: c.projectsBreakdown || null,
+    groupsInfo: c.groupsInfo || null,
   };
 }
 
@@ -912,7 +1045,8 @@ function userDetailView(drawer, onChanged, retry, periodCtrl) {
       mount(hosts.notice, warningsNotice(warnings));
       mount(headBadges,
         surfaceChips(d.user && d.user.surfaces),
-        d.iam ? iamBadge(d.iam, { surfaceContext: 'users' }) : null);
+        d.iam ? iamBadge(d.iam, { surfaceContext: 'users' }) : null,
+        policySourceBadges(d.groupsInfo || d.iam, { compact: true }));
       mount(hosts.stats, detailStats(d, pending));
       const core = stateOf('core', pending, errors);
       if (shown.core !== core) {
@@ -928,7 +1062,13 @@ function userDetailView(drawer, onChanged, retry, periodCtrl) {
         } else {
           mount(hosts.models, modelsSection(d, rng));
           mount(hosts.agy, agySection(d));
-          mount(hosts.access, d.iam ? [iamCard(drawer, d, onChanged), workspaceAccessCard(drawer, d, onChanged)] : null);
+          const accessCards = [
+            d.iam ? iamCard(drawer, d, onChanged) : null,
+            userGroupsCard(d),
+            userProjectsCard(d),
+            d.iam ? workspaceAccessCard(drawer, d, onChanged) : null,
+          ].filter(Boolean);
+          mount(hosts.access, accessCards.length ? accessCards : null);
         }
       }
       const act = stateOf('activity', pending, errors);
@@ -1485,15 +1625,21 @@ function iamCard(drawer, d, onChanged) {
     const tone = typeof g === 'object' && g.blocked ? 'danger' : (typeof g === 'object' && g.hasRule ? 'accent' : 'neutral');
     return badge(label, tone, { size: 'sm' });
   })) : null;
+  const appliedRuleNode = iam.ruleSource
+    ? h('div', { class: 'row wrap' },
+      badge(ruleSourceLabel(iam.ruleSource, groupsList), iam.ruleSource === 'user' ? 'accent' : (String(iam.ruleSource).startsWith('group:') ? 'info' : 'neutral'), { size: 'sm' }),
+      policySourceBadges(d.groupsInfo || iam, { compact: true }))
+    : policySourceBadges(d.groupsInfo || iam, { showDefault: true });
   return card({
     title: t('Antigravity access (IAM)'),
     subtitle: t('Stops or restores Antigravity coding IDE permissions (businessaicode.*) while keeping Gemini Enterprise web chat enabled.'),
     actions: actions.length ? h('div', { class: 'row' }, actions) : null,
     body: h('div', { class: 'stack' },
+      qb && qb.hasSplit ? quotaMiniBar(qb, ccy, { kpi: true }) : null,
       kv([
         [t('State'), iamBadge(iam)],
         iam.reason ? [t('Reason'), reasonLabel(iam.reason)] : null,
-        iam.ruleSource ? [t('Applied rule'), badge(ruleSourceLabel(iam.ruleSource, groupsList), iam.ruleSource === 'user' ? 'accent' : (String(iam.ruleSource).startsWith('group:') ? 'info' : 'neutral'), { size: 'sm' })] : null,
+        appliedRuleNode ? [t('Applied rule'), appliedRuleNode] : null,
         groupChips ? [t('Groups'), groupChips] : null,
         ruleCell ? [t('Exception rule'), ruleCell] : null,
         period ? [t('Cap period'), period] : null,
@@ -1526,6 +1672,175 @@ function iamCard(drawer, d, onChanged) {
       ]),
       remediation ? banner({ tone: 'info', title: t('Manual action required'), text: remediation }) : null,
       iam.serviceAccount && iam.note ? banner({ tone: 'info', title: t('Service account (read-only)'), text: serverText(iam.note) }) : null),
+  });
+}
+
+function formatProjectCapLimit(limit, ccy) {
+  if (!limit || typeof limit !== 'object') return DASH;
+  const limCcy = limit.currency || ccy || 'USD';
+  const parts = [];
+  if (isNum(limit.costCap)) parts.push(_formatModelMoney(limit.costCap, limCcy));
+  if (isNum(limit.tokenCap)) parts.push(t('{n} tok', { n: fmt.compact(limit.tokenCap) }));
+  if (isNum(limit.requestCap)) parts.push(t('{n} req', { n: fmt.int(limit.requestCap) }));
+  return parts.length ? parts.join(' \u00b7 ') : DASH;
+}
+
+/** User 360 card: per-project usage, Regular/Overage split, cap limit, utilization and enforcement status. */
+function userProjectsCard(d) {
+  const pb = d && d.projectsBreakdown;
+  if (!pb || !Array.isArray(pb.projects) || !pb.projects.length) return null;
+  const ccy = pb.currency || (d.iam && d.iam.currency) || 'USD';
+  const rows = pb.projects.map((p) => {
+    const cap = p.cap && typeof p.cap === 'object' ? p.cap : {};
+    const limit = p.limit || cap.limit || null;
+    const utilPct = isNum(p.utilizationPct) ? p.utilizationPct : (isNum(cap.utilizationPct) ? cap.utilizationPct : null);
+    const overCap = Boolean(p.overCap || cap.overCap);
+    const reasons = p.overCapReasons || cap.overCapReasons || [];
+    const enfStatus = p.enforcementStatus || cap.enforcementStatus || p.status || cap.status || null;
+    const blockedServices = p.blockedServices || cap.blockedServices || [];
+    return {
+      ...p,
+      limit,
+      utilPct,
+      overCap,
+      overCapReasons: reasons,
+      enforcementStatus: enfStatus,
+      blockedServices,
+    };
+  });
+  return card({
+    title: t('Usage & caps by project'),
+    subtitle: pb.multiProject
+      ? t('{n} projects · per-project Regular/Overage spend and cap utilization', { n: fmt.int(rows.length) })
+      : t('Per-project Regular/Overage spend and cap utilization'),
+    flush: true,
+    body: dataTable({
+      columns: [
+        {
+          key: 'project', label: t('Project'),
+          render: (p) => h('div', { class: 'cell-stack' },
+            h('div', { class: 'row' },
+              h('span', { class: 'cell-mono cell-main' }, p.project || DASH),
+              typeof p.managed === 'boolean'
+                ? h('span', { class: ['quota-pill', p.managed ? 'waived' : 'mixed'] }, p.managed ? t('Managed') : t('External'))
+                : null)),
+          value: (p) => p.project || '',
+        },
+        { key: 'requests', label: t('Requests'), align: 'num', format: fmt.int },
+        { key: 'tokens', label: t('Tokens'), align: 'num', format: fmt.compact },
+        {
+          key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
+          render: (p) => quotaCostCell(p, ccy, { showSub: true }),
+          value: (p) => (isNum(p.estimatedCost) ? p.estimatedCost : -1),
+        },
+        {
+          key: 'limit', label: t('Cap limit'), align: 'num', sortable: false,
+          render: (p) => h('div', { class: 'cell-stack', style: 'align-items:flex-end' },
+            h('span', { class: 'tabular' }, formatProjectCapLimit(p.limit, ccy)),
+            p.limit && p.limit.source ? h('span', { class: 'cell-sub' }, ruleSourceLabel(p.limit.source)) : null),
+        },
+        {
+          key: 'utilPct', label: t('Utilization'), align: 'num',
+          render: (p) => {
+            if (!isNum(p.utilPct)) return h('span', { class: 'text-muted' }, DASH);
+            const ratio = Math.max(0, p.utilPct / 100);
+            const tone = ratio >= 1 ? 'danger' : (ratio >= 0.8 ? 'warning' : 'success');
+            return h('div', { class: 'share-cell' }, progress(Math.min(1, ratio), tone), h('span', { class: 'tabular' }, `${Math.round(p.utilPct)}%`));
+          },
+          value: (p) => (isNum(p.utilPct) ? p.utilPct : -1),
+        },
+        {
+          key: 'enforcementStatus', label: t('Status'), sortable: false,
+          render: (p) => {
+            const blocked = Array.isArray(p.blockedServices) && p.blockedServices.length;
+            const reasonsText = (p.overCapReasons || []).map((r) => t(CAP_REASON_LABELS[r] || r)).join(', ');
+            let pill;
+            if (blocked) {
+              pill = badge(t('Blocked'), 'danger', { size: 'sm', dot: true, title: p.blockedServices.join(', ') });
+            } else if (p.overCap) {
+              pill = badge(t('Over cap'), 'warning', { size: 'sm', dot: true, title: reasonsText || null });
+            } else if (p.enforcementStatus) {
+              pill = statusBadge(p.enforcementStatus, { size: 'sm' });
+            } else {
+              pill = badge(t('Within cap'), 'success', { size: 'sm', dot: true });
+            }
+            return h('div', { class: 'cell-stack' },
+              pill,
+              blocked ? h('span', { class: 'cell-sub cell-mono' }, p.blockedServices.join(', ')) : null);
+          },
+        },
+      ],
+      rows,
+      searchable: false,
+      pageSize: 8,
+      initialSort: { key: 'estimatedCost', dir: 'desc' },
+    }),
+  });
+}
+
+/** User 360 card: Effective Policy Source precedence chain, priority groups, exclusions & shared pools. */
+function userGroupsCard(d) {
+  const gi = d && d.groupsInfo;
+  if (!gi || typeof gi !== 'object') return null;
+  const groups = Array.isArray(gi.groups) ? gi.groups : [];
+  const excluded = Array.isArray(gi.excludedFrom) ? gi.excludedFrom : [];
+  const pools = Array.isArray(gi.sharedPools) ? gi.sharedPools : [];
+  const hasMeta = Boolean(gi.effectiveSource || gi.comparedToDefault || groups.length || excluded.length || pools.length);
+  if (!hasMeta) return null;
+
+  const chainEl = policyChain(gi, d.iam);
+  const ruleLabel = (g) => {
+    if (g.blocked) return badge(t('Blocked'), 'danger', { size: 'sm', dot: true });
+    if (g.ruleType === 'exempt' || g.ruleType === 'allow') return badge(t('Exempt'), 'accent', { size: 'sm' });
+    if (g.hasRule) return badge(g.ruleType === 'per_project' ? t('Per-project cap') : t('Group cap'), 'info', { size: 'sm' });
+    return badge(t('No rule'), 'neutral', { size: 'sm' });
+  };
+
+  return card({
+    title: t('Effective policy & priority groups'),
+    subtitle: t('Precedence: individual override > highest-priority matching group > workspace default'),
+    body: h('div', { class: 'stack' },
+      chainEl,
+      groups.length ? dataTable({
+        columns: [
+          {
+            key: 'priority', label: t('Priority'), align: 'num',
+            render: (g) => {
+              const p = isNum(g.priority) ? g.priority : 100;
+              const cls = p <= 10 ? 'prio-high' : (p <= 50 ? 'prio-mid' : 'prio-low');
+              return h('span', { class: ['agy-prio-badge', cls] }, `#${p}`);
+            },
+            value: (g) => (isNum(g.priority) ? g.priority : 999),
+          },
+          {
+            key: 'name', label: t('Group'),
+            render: (g) => h('div', { class: 'row wrap' },
+              h('span', { class: 'cell-main' }, g.name || g.id || DASH),
+              gi.matchedGroupId && g.id === gi.matchedGroupId ? badge(t('Active rule'), 'success', { size: 'sm', dot: true }) : null),
+            value: (g) => g.name || g.id || '',
+          },
+          { key: 'ruleType', label: t('Rule'), sortable: false, render: ruleLabel },
+          {
+            key: 'pool', label: t('Shared pool'), sortable: false,
+            render: (g) => {
+              if (!g.pool) return h('span', { class: 'text-muted' }, DASH);
+              if (g.pool === 'shared') return badge(t('Shared pool'), 'info', { size: 'sm' });
+              if (g.pool === 'per_member') return badge(t('Per member'), 'neutral', { size: 'sm' });
+              return badge(String(g.pool), 'info', { size: 'sm' });
+            },
+          },
+        ],
+        rows: groups,
+        searchable: false,
+        pageSize: 6,
+        initialSort: { key: 'priority', dir: 'asc' },
+      }) : null,
+      (excluded.length || pools.length || gi.effectiveCapRuleSource || gi.effectiveBlockSource) ? kv([
+        gi.effectiveCapRuleSource ? [t('Effective cap source'), ruleSourceLabel(gi.effectiveCapRuleSource, groups)] : null,
+        gi.effectiveBlockSource ? [t('Effective block source'), ruleSourceLabel(gi.effectiveBlockSource, groups)] : null,
+        excluded.length ? [t('Excluded from groups'), h('div', { class: 'chips' }, excluded.map((x) => h('span', { class: 'chip' }, x)))] : null,
+        pools.length ? [t('Shared pools'), h('div', { class: 'chips' }, pools.map((x) => h('span', { class: 'chip' }, x)))] : null,
+      ]) : null),
   });
 }
 

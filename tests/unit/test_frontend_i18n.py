@@ -82,7 +82,7 @@ class FrontendHygieneTest(unittest.TestCase):
         str_re = re.compile(r"(['\"])((?:\\.|(?!\1)[^\n])*)\1")
         maps = {
             "pages/antigravity.js": ("GATE_TEXT", "REASON_LABELS", "TRIGGER_LABELS", "RULE_HINTS", "PRICE_SOURCE_LABELS", "PERIODS", "WEEKDAYS"),
-            "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS"),
+            "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS", "COMPARED_TO_DEFAULT_LABELS"),
             "pages/gemini_features.js": ("GROUPS", "FEATURES", "MODEL_GROUPS", "STATE_LABELS", "MODEL_STATE_LABELS",
                                          "ROW_ACTIONS", "MODEL_ROW_ACTIONS", "RESULT_LABELS", "ERROR_HINTS"),
             "pages/gemini_devtools.js": ("SETTING_GROUPS", "FILE_POLICY_LABELS", "TERMINAL_POLICY_LABELS",
@@ -224,6 +224,59 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertNotIn("excludeIncludedQuota && (basis === 'mixed'", extract_fn)
         self.assertIn("if (!q || !q.hasIncluded) return null;", shared)
         self.assertIn("Mixed pricing", shared)
+
+    def test_phase3_commercial_ux_and_phase2_schema_contracts(self):
+        css = (WEB_ROOT / "assets" / "css" / "app.css").read_text(encoding="utf-8")
+        shared = (JS_ROOT / "pages" / "_shared.js").read_text(encoding="utf-8")
+        users = (JS_ROOT / "pages" / "users.js").read_text(encoding="utf-8")
+        models = (JS_ROOT / "pages" / "models.js").read_text(encoding="utf-8")
+        agy = (JS_ROOT / "pages" / "antigravity.js").read_text(encoding="utf-8")
+        settings = (JS_ROOT / "pages" / "settings.js").read_text(encoding="utf-8")
+        main_js = (JS_ROOT / "main.js").read_text(encoding="utf-8")
+        chargeback = (JS_ROOT / "pages" / "chargeback.js").read_text(encoding="utf-8")
+
+        # Screenshot 1: nowrap tabular cost cells, 2-color quota mini bar, quiet model dots (no repeated orange chips).
+        self.assertIn("flex-wrap: nowrap;", css)
+        self.assertIn(".quota-mini-bar", css)
+        self.assertIn(".model-cost-dot", css)
+        self.assertIn("export function quotaMiniBar(", shared)
+        self.assertIn("export function policySourceBadges(", shared)
+        self.assertIn("export function policyChain(", shared)
+        self.assertNotIn("['quota-mini-tag', 'mixed']", shared)
+        self.assertIn("quotaMiniBar", users)
+        self.assertIn("policySourceBadges", users)
+        self.assertIn("quotaMiniBar", models)
+
+        # User 360 Drawer Phase 2 wiring (mergeUserDetail + projectsBreakdown + groupsInfo).
+        merge_fn = shared.split("function mergeUserDetail(", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("projectsBreakdown: c.projectsBreakdown || null", merge_fn)
+        self.assertIn("groupsInfo: c.groupsInfo || null", merge_fn)
+        self.assertIn("function userProjectsCard(", shared)
+        self.assertIn("function userGroupsCard(", shared)
+
+        # Antigravity Controls Phase 2 wiring: IAM Groups import, multi-project caps, reconciliation, vertexLogging.
+        self.assertIn("/api/v1/governance/antigravity/iam-groups", agy)
+        self.assertIn("openImportIamGroupModal", agy)
+        self.assertIn("reconciliationNote", agy)
+        self.assertIn("projectCapsEditor", agy)
+        self.assertIn("memberDetails", agy)
+        self.assertIn("vertexLogging", agy)
+        self.assertIn("policySourceBadges", agy)
+
+        # Screenshot 2 & #47 finding: Hub/Pinned/Discovered/Scope + legacy aliases, real displayName, capsCoverage, collapsed audit override.
+        for src in ("hub:", "primary:", "pinned:", "configured:", "scope:", "discovered:", "auto_discovered:"):
+            self.assertIn(src, settings, f"Missing SOURCE_ORDER entry {src!r} in settings.js")
+        self.assertIn("r.displayName || r.name", settings)
+        self.assertIn("capsCoverage", settings)
+        self.assertIn("capsManaged", settings)
+        self.assertIn("Advanced audit log override", settings)
+        self.assertIn("displayName", main_js)
+        self.assertIn("capsManaged", main_js)
+
+        # Chargeback project budgets preserve & display services/exceptions metadata.
+        self.assertIn("budgetMetaPills", chargeback)
+        self.assertIn("item.services", chargeback)
+        self.assertIn("item.exceptions", chargeback)
 
 
 if __name__ == "__main__":

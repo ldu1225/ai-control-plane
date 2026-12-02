@@ -15,10 +15,10 @@ import { isAdmin, today, monthRange, store } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, badge, button, banner, chip, segmented, selectInput, dropdownSelect, stat, kv, listCell, userCell,
   principalCell, emptyState, load, warningsNotice, confirmDialog, toast, setBusy, requireAdmin,
-  tabs, progress, textInput, errorState, skeleton, openModal,
+  tabs, progress, textInput, errorState, skeleton, openModal, infoTip,
 } from '../core/components.js';
 import { errorText, noticeText, serverText } from '../core/messages.js';
-import { pageFlow, openUserDrawer, modelCostCell, costShareCell, filteredCostSummary } from './_shared.js';
+import { pageFlow, openUserDrawer, modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota } from './_shared.js';
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const UNASSIGNED = 'u_unassigned';
@@ -271,6 +271,15 @@ function thresholdsText(list, fallback) {
   return (Array.isArray(fallback) && fallback.length ? fallback : HARD_CAP_THRESHOLDS).join(', ');
 }
 
+function budgetMetaPills(services, exceptions) {
+  const svcs = Array.isArray(services) ? services.filter(Boolean) : [];
+  const excs = Array.isArray(exceptions) ? exceptions.filter(Boolean) : [];
+  if (!svcs.length && !excs.length) return null;
+  return h('div', { class: 'budget-meta-pills' },
+    svcs.length ? h('span', { class: 'budget-meta-pill', 'data-tip': `${t('Services')}: ${svcs.join(', ')}` }, t('{n} services', { n: fmt.int(svcs.length) })) : null,
+    excs.length ? h('span', { class: 'budget-meta-pill', 'data-tip': `${t('Exceptions')}: ${excs.join(', ')}` }, t('{n} exceptions', { n: fmt.int(excs.length) })) : null);
+}
+
 /** Unit and project budget rows; administrators save them with POST /api/v1/budgets, viewers read them. */
 function budgetEditor(ctx, doc, units, unitById, admin) {
   const nodes = Array.isArray(doc.nodes) ? doc.nodes.filter((n) => n && typeof n === 'object') : [];
@@ -339,7 +348,11 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
     return r;
   };
   const addProjectRow = (node = {}) => {
-    const r = { action: node.action || 'notify' };
+    const r = {
+      action: node.action || 'notify',
+      services: Array.isArray(node.services) ? node.services.filter(Boolean) : [],
+      exceptions: Array.isArray(node.exceptions) ? node.exceptions.filter(Boolean) : [],
+    };
     r.project = textInput({ value: node.project || '', mono: true, attrs: { list: listId, placeholder: t('Project ID'), maxlength: 100, spellcheck: 'false', autocomplete: 'off', 'aria-label': t('Project'), disabled: !admin || null } });
     r.amount = amountInput(node);
     r.thresholds = thresholdInput(node);
@@ -351,7 +364,9 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
     };
     r.actionSel = selectInput(actionOptions(projectActions, r.action), r.action, (v) => { r.action = v; syncCap(); }, { disabled: !admin || null, 'aria-label': t('Action') });
     syncCap();
-    r.el = h('div', { class: 'price-row' }, r.project, r.amount, r.actionSel, r.thresholds, removeButton(projectRows, r));
+    const metaPills = budgetMetaPills(r.services, r.exceptions);
+    const projectCol = metaPills ? h('div', { class: 'cell-stack' }, r.project, metaPills) : r.project;
+    r.el = h('div', { class: 'price-row' }, projectCol, r.amount, r.actionSel, r.thresholds, removeButton(projectRows, r));
     [r.project, r.amount, r.thresholds].forEach((x) => x.addEventListener('input', () => r.el.classList.remove('invalid')));
     projectRows.push(r);
     projectList.append(r.el);
@@ -399,7 +414,10 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
       if (amount === null) return fail(r, t('Project budget {n}: enter an amount in USD of 0 or more.', { n }), r.amount);
       const thresholds = r.action === 'hard_cap' ? [...HARD_CAP_THRESHOLDS] : parseThresholds(r.thresholds.value);
       if (!thresholds) return fail(r, t('Project budget {n}: enter alert thresholds from 1 to 100, for example 50, 80, 100.', { n }), r.thresholds);
-      out.push({ scope: 'project', project, monthlyPaidUsd: amount, action: r.action, thresholds });
+      const item = { scope: 'project', project, monthlyPaidUsd: amount, action: r.action, thresholds };
+      if (r.services && r.services.length) item.services = [...r.services];
+      if (r.exceptions && r.exceptions.length) item.exceptions = [...r.exceptions];
+      out.push(item);
     }
     return out.concat(others);
   };
@@ -436,24 +454,22 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
 
   const c = card({
     title: t('Budgets by organization unit and project'),
-    subtitle: t('Amounts are USD of paid usage per calendar month: what people use beyond their free credit.'),
+    subtitle: t('Monthly USD limits on paid usage; alerts fire at each threshold and reset on the 1st.'),
     body: h('div', { class: 'stack' },
       h('div', { class: 'stack-sm' },
-        h('div', { class: 'row between wrap' }, h('strong', null, t('Organization unit budgets')), addUnit),
-        h('ul', { class: 'muted stack-sm' },
-          h('li', null, t('A unit budget covers the paid usage of everyone in the unit and its sub-units.')),
-          h('li', null, t('Suspend people: when the budget is used up, the people of the unit are suspended while nothing is free for them, until the 1st of the next month. With weekly free credit, the credit that returns each week can still be used.')),
-          h('li', null, t('Send to review: the people of the unit wait in the review queue for an administrator decision.')),
-          h('li', null, t('Notify only: alerts at the thresholds; nobody is suspended.'))),
+        h('div', { class: 'row between wrap' },
+          h('div', { class: 'row' },
+            h('strong', null, t('Organization unit budgets')),
+            infoTip(t('Covers the unit and sub-units. Suspend people pauses paid usage until next month; Send to review queues users for admin approval; Notify only alerts at thresholds.'))),
+          addUnit),
         h('div', { class: 'price-editor' }, unitHead, unitList, unitEmpty)),
       h('div', { class: 'divider' }),
       h('div', { class: 'stack-sm' },
-        h('div', { class: 'row between wrap' }, h('strong', null, t('Project budgets')), addProject),
-        h('ul', { class: 'muted stack-sm' },
-          h('li', null, t('A project budget covers the paid usage recorded in one project.')),
-          h('li', null, t('Notify only: alerts at the thresholds.')),
-          h('li', null, t('Hard cap: a Google Cloud spend cap stops the Gemini Platform usage of the project when the budget is spent. It covers one project and the Gemini Platform service, counts list prices before credits and is not instant, so usage can go a little over. Google sends its alerts at 50, 80 and 100%.')),
-          h('li', null, t('Hard caps apply only when Google spend caps are turned on in Settings > Governance policy > Enforcement.'))),
+        h('div', { class: 'row between wrap' },
+          h('div', { class: 'row' },
+            h('strong', null, t('Project budgets')),
+            infoTip(t('Covers paid usage in one project. Hard cap uses a Google Cloud spend cap (50/80/100% alerts) when Google spend caps are enabled in Settings > Governance policy > Enforcement.'))),
+          addProject),
         doc.spendCaps === false && projectRows.some((r) => r.action === 'hard_cap') ? banner({
           tone: 'warning',
           title: t('Google spend caps are off'),
@@ -536,6 +552,8 @@ function spendCapRows(sc) {
       reconciling: c.reconciling === true,
       op: p ? p.op : null,
       blocked: p ? p.blocked : null,
+      services: Array.isArray((p && p.services) || c.services) ? ((p && p.services) || c.services) : [],
+      exceptions: Array.isArray((p && p.exceptions) || c.exceptions) ? ((p && p.exceptions) || c.exceptions) : [],
     });
   };
   (Array.isArray(sc.plan) ? sc.plan : []).forEach((p) => { if (p && typeof p === 'object') add(p.project, p); });
@@ -591,7 +609,14 @@ function renderSpendCaps(ctx, host, sc, admin, liftCap) {
   }
   const paused = rows.filter((r) => r.state === 'ENFORCED').length;
   const columns = [
-    { key: 'project', label: t('Project'), render: (r) => projectCell(r.project), value: (r) => r.project },
+    {
+      key: 'project', label: t('Project'),
+      render: (r) => {
+        const meta = budgetMetaPills(r.services, r.exceptions);
+        return meta ? h('div', { class: 'cell-stack' }, projectCell(r.project), meta) : projectCell(r.project);
+      },
+      value: (r) => r.project,
+    },
     { key: 'wanted', label: t('Monthly budget'), align: 'num', render: (r) => moneyText(r.wanted, 'USD'), value: (r) => r.wanted },
     { key: 'current', label: t('Spend cap'), align: 'num', render: (r) => moneyText(r.current, r.currency || 'USD'), value: (r) => r.current },
     { key: 'state', label: t('Google state'), render: (r) => capStateBadge(r.state, r.reconciling), value: (r) => r.state || '' },
@@ -1222,6 +1247,16 @@ function breakdownCard(ctx, d, orgEmpty) {
             tokens: m.tokens,
             cost: m.cost,
             costPartial: m.costPartial,
+            costBasis: m.costBasis,
+            quotaBreakdown: m.quotaBreakdown,
+            includedTokens: m.includedTokens,
+            includedRequests: m.includedRequests,
+            includedListValue: m.includedListValue,
+            overageTokens: m.overageTokens,
+            overageRequests: m.overageRequests,
+            overageCost: m.overageCost,
+            excludeIncludedQuota: m.excludeIncludedQuota,
+            surface: m.surface,
             costShare: share,
           });
         });
@@ -1255,7 +1290,15 @@ function breakdownCard(ctx, d, orgEmpty) {
             { key: 'cachedTokens', label: t('From cache'), align: 'num', format: fmt.compact, csv: (r) => r.cachedTokens },
             { key: 'outputTokens', label: t('Output tokens'), align: 'num', format: fmt.compact, csv: (r) => r.outputTokens },
             { key: 'tokens', label: t('Total tokens'), align: 'num', render: (r) => h('span', { class: 'fw-600' }, fmt.compact(r.tokens)), value: (r) => r.tokens, csv: (r) => r.tokens },
-            moneyCol('cost', t('Usage cost'), (r) => r.cost, ccy, { strong: true, title: t('List cost at unit prices') }),
+            {
+              key: 'cost', label: t('Usage cost'), align: 'num', title: t('List cost at unit prices'),
+              render: (r) => {
+                const q = extractQuota(r);
+                return q && q.hasSplit ? quotaCostCell(r, ccy, { showSub: true, costField: 'cost' }) : moneyCell(r.cost, ccy, true);
+              },
+              value: (r) => r.cost,
+              csv: (r) => r.cost,
+            },
             { key: 'costShare', label: t('Cost share'), align: 'num', render: (r) => costShareCell(r.costShare), value: (r) => r.costShare, csv: (r) => (isNum(r.costShare) ? r.costShare : '') },
           ],
           rows: filtered,
