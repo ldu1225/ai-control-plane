@@ -26,7 +26,7 @@ from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
 from ..security import is_admin_email, uid_for
 from ..settings_store import StoreError, aux_docs
-from . import caps_governance, governance
+from . import caps_governance, caps_usage, governance
 from .base import iso, to_int
 
 LOG = logging.getLogger("controlplane.caps_groups")
@@ -191,6 +191,37 @@ def _clean_projects(raw):
     return out or None
 
 
+def _clean_project_caps(raw):
+    """Validates optional per-project group caps {project_id: {costCap?, tokenCap?, requestCap?}} -> snake_case."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ApiError("bad_request", "Field 'projectCaps' must be an object keyed by project ID.")
+    if len(raw) > 100:
+        raise ApiError("bad_request", "Field 'projectCaps' may contain at most 100 projects.")
+    out = {}
+    for pid_raw, entry in raw.items():
+        pid = str(pid_raw or "").strip()
+        if not config.valid_project(pid):
+            raise ApiError("bad_request", "Invalid project ID '%s' in 'projectCaps'." % pid[:64])
+        if not isinstance(entry, dict):
+            raise ApiError("bad_request", "Project cap for '%s' must be an object." % pid)
+        triplet = {}
+        cc = governance._optional_cap(entry, "costCap" if "costCap" in entry else "cost_cap", False, 1e9)
+        tc = governance._optional_cap(entry, "tokenCap" if "tokenCap" in entry else "token_cap", True, 10 ** 12)
+        rc = governance._optional_cap(entry, "requestCap" if "requestCap" in entry else "request_cap", True, 10 ** 9)
+        if cc is not None:
+            triplet["cost_cap"] = cc
+        if tc is not None:
+            triplet["token_cap"] = tc
+        if rc is not None:
+            triplet["request_cap"] = rc
+        if not triplet:
+            raise ApiError("bad_request", "Set at least one limit for project '%s' in 'projectCaps'." % pid)
+        out[pid] = triplet
+    return out or None
+
+
 def _clean_cap_rule(raw):
     """Validates a UI capRule object and returns a Caps API OpenAPI GroupCapRule dict."""
     if not isinstance(raw, dict):
@@ -228,19 +259,25 @@ def _clean_cap_rule(raw):
         body["projects"] = projects
     if until is not None:
         body["until"] = until
+    if "reconcile" in raw and isinstance(raw.get("reconcile"), bool):
+        body["reconcile"] = raw["reconcile"]
 
     if kind == "limit":
         cost_cap = governance._optional_cap(raw, "costCap", False, 1e9)
         token_cap = governance._optional_cap(raw, "tokenCap", True, 10 ** 12)
         request_cap = governance._optional_cap(raw, "requestCap", True, 10 ** 9)
-        if cost_cap is None and token_cap is None and request_cap is None:
-            raise ApiError("bad_request", "Set at least one limit (cost cap, token cap or request cap) for the group.")
+        pcaps_raw = raw.get("projectCaps") if "projectCaps" in raw else raw.get("project_caps")
+        project_caps = _clean_project_caps(pcaps_raw)
+        if cost_cap is None and token_cap is None and request_cap is None and not project_caps:
+            raise ApiError("bad_request", "Set at least one limit (cost cap, token cap, request cap or project caps) for the group.")
         if cost_cap is not None:
             body["cost_cap"] = cost_cap
         if token_cap is not None:
             body["token_cap"] = token_cap
         if request_cap is not None:
             body["request_cap"] = request_cap
+        if project_caps:
+            body["project_caps"] = project_caps
     return body
 
 
@@ -293,6 +330,21 @@ def compare_rule_to_policy(cap_rule, policy):
     return {"overall": overall, **dims}
 
 
+def _public_project_caps(raw):
+    if not isinstance(raw, dict) or not raw:
+        return None
+    out = {}
+    for pid, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        out[str(pid)] = {
+            "costCap": entry.get("cost_cap") if "cost_cap" in entry else entry.get("costCap"),
+            "tokenCap": entry.get("token_cap") if "token_cap" in entry else entry.get("tokenCap"),
+            "requestCap": entry.get("request_cap") if "request_cap" in entry else entry.get("requestCap"),
+        }
+    return out or None
+
+
 def _public_cap_rule(raw):
     if not isinstance(raw, dict):
         return None
@@ -303,11 +355,59 @@ def _public_cap_rule(raw):
         "tokenCap": raw.get("token_cap"),
         "requestCap": raw.get("request_cap"),
         "scope": raw.get("scope"),
+        "projectCaps": _public_project_caps(raw.get("project_caps")),
         "services": list(raw.get("services") or []),
         "projects": list(raw.get("projects") or []) if raw.get("projects") is not None else None,
         "until": raw.get("until"),
         "note": raw.get("note") or "",
     }
+
+
+def _public_group_members(gcap, gid, cap_rule_raw=None, policy=None):
+    """Normalizes GroupCap.members[] from Caps API v1.5.0 (with legacy fallback derivation)."""
+    raw_members = (gcap or {}).get("members")
+    if not isinstance(raw_members, list):
+        return []
+    cmp_overall = (compare_rule_to_policy(cap_rule_raw, policy) or {}).get("overall")
+    cmp_map = {"higher": "raised", "lower": "lowered", "equal": "same", "mixed": "mixed"}
+    out = []
+    for item in raw_members:
+        if not isinstance(item, dict) or not item.get("email"):
+            continue
+        email = str(item["email"]).strip().lower()
+        rs = str(item.get("rule_source") or "").strip()
+        eff_src = item.get("effective_source")
+        if eff_src not in ("user", "group", "policy"):
+            if rs == "user":
+                eff_src = "user"
+            elif rs.startswith("group:"):
+                eff_src = "group"
+            else:
+                eff_src = "policy"
+        cmp_def = item.get("compared_to_default")
+        if cmp_def not in ("raised", "lowered", "same", "exempt", "blocked", "mixed"):
+            if item.get("status") == "blocked":
+                cmp_def = "blocked"
+            elif eff_src == "group" and rs == ("group:%s" % gid):
+                if isinstance(cap_rule_raw, dict) and cap_rule_raw.get("type") == "allow":
+                    cmp_def = "exempt"
+                elif isinstance(cap_rule_raw, dict) and cap_rule_raw.get("type") == "block":
+                    cmp_def = "blocked"
+                else:
+                    cmp_def = cmp_map.get(cmp_overall, "same")
+            else:
+                cmp_def = "same"
+        out.append({
+            "email": email,
+            "uid": uid_for(email),
+            "status": item.get("status") or "active",
+            "ruleSource": rs or eff_src,
+            "effectiveSource": eff_src,
+            "comparedToDefault": cmp_def,
+            "utilizationPct": item.get("utilization_pct"),
+            "estimatedCost": item.get("estimated_cost"),
+        })
+    return out
 
 
 def _public_group(g, gcap=None, policy=None, mode="caps_api"):
@@ -328,6 +428,7 @@ def _public_group(g, gcap=None, policy=None, mode="caps_api"):
     )
     usage = (gcap or {}).get("usage") if isinstance((gcap or {}).get("usage"), dict) else {}
     ms = (gcap or {}).get("member_status") if isinstance((gcap or {}).get("member_status"), dict) else {}
+    qb = caps_usage.normalize_caps_quota_breakdown((gcap or {}).get("quota_breakdown"))
     return {
         "id": gid,
         "name": g.get("name") or gid,
@@ -351,6 +452,7 @@ def _public_group(g, gcap=None, policy=None, mode="caps_api"):
             "tokens": to_int(usage.get("total_tokens")),
             "estimatedCost": usage.get("estimated_cost"),
         } if usage else None,
+        "quotaBreakdown": qb,
         "utilizationPct": (gcap or {}).get("utilization_pct"),
         "overCap": (gcap or {}).get("over_cap"),
         "overProjects": list((gcap or {}).get("over_projects") or []),
@@ -360,6 +462,7 @@ def _public_group(g, gcap=None, policy=None, mode="caps_api"):
             "suspended": to_int(ms.get("suspended")),
             "blocked": to_int(ms.get("blocked")),
         } if ms else None,
+        "memberDetails": _public_group_members(gcap, gid, cap_rule_raw=cap_rule_raw, policy=policy),
         "updatedAt": g.get("updated_at") or None,
         "updatedBy": g.get("updated_by") or None,
         "source": mode,
@@ -567,6 +670,121 @@ def _fw_call(fw, method, template, group_id=None, body=None, ok_statuses=()):
     return data if isinstance(data, dict) else {}
 
 
+def _put_group_cap_compat(fw, gid, rule):
+    """PUT /v1/caps/groups/{gid}, stripping v1.5.0-only 'reconcile' cleanly if a legacy Caps API returns 400."""
+    try:
+        return _fw_call(fw, "PUT", CAPS_GROUP_PATH, gid, rule)
+    except CapsApiError as err:
+        if err.status == 400 and isinstance(rule, dict) and "reconcile" in rule:
+            fallback = {k: v for k, v in rule.items() if k != "reconcile"}
+            return _fw_call(fw, "PUT", CAPS_GROUP_PATH, gid, fallback)
+        raise
+
+
+def _reconcile_summary(res):
+    """Extracts immediate reconciliation outcome from a Caps API v1.5.0 group write response, or None on legacy."""
+    if not isinstance(res, dict):
+        return None
+    for key in ("reconciliation", "reconcile", "limit_reconciliation"):
+        val = res.get(key)
+        if isinstance(val, dict):
+            return val
+    keys = ("reconciled", "suspended", "restored", "blocked", "unblocked", "affected", "deferred")
+    found = {k: res[k] for k in keys if k in res}
+    return found or None
+
+
+MAX_IAM_GROUP_SCAN_PROJECTS = 300
+
+
+def _read_project_iam(ctx, project):
+    """Reads project IAM policy for group discovery; isolates per-project 403/404/network errors."""
+    gcp = getattr(getattr(ctx, "app", None), "gcp", None)
+    if gcp is None or not hasattr(gcp, "request"):
+        return False, None
+    url = "https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy" % project
+    try:
+        data, _ = gcp.request("POST", url, json_body={"options": {"requestedPolicyVersion": 3}},
+                              quota_project=getattr(ctx, "quota_project", None))
+        if isinstance(data, dict):
+            return True, data
+        return False, None
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("iam group discovery skipped project=%s: %s", project, type(err).__name__)
+        return False, None
+
+
+def discover_iam_groups(ctx):
+    """GET /api/v1/governance/antigravity/iam-groups: scans workspace projects' IAM policies for `group:<email>`
+    bindings (isolating per-project 403/errors) and cross-checks them against already-managed Caps groups."""
+    ws_projects = list(getattr(ctx, "projects", None) or getattr(ctx, "all_projects", None) or [ctx.project])
+    ws_projects = [p for p in dict.fromkeys(ws_projects) if isinstance(p, str) and p][:MAX_IAM_GROUP_SCAN_PROJECTS]
+
+    managed_by_gg = {}
+    try:
+        snap = groups_snapshot(ctx)
+        for g in snap.get("groups") or ():
+            gg = str(g.get("googleGroup") or "").strip().lower()
+            if gg:
+                managed_by_gg.setdefault(gg, g.get("id"))
+    except ApiError:
+        raise
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("iam group discovery managed-group lookup skipped: %s", type(err).__name__)
+
+    tasks = {proj: (lambda p=proj: _read_project_iam(ctx, p)) for proj in ws_projects}
+    res = ctx.run(tasks) if (tasks and hasattr(ctx, "run")) else {p: (True, fn()) for p, fn in tasks.items()}
+
+    discovered = {}
+    scanned = 0
+    unreadable = []
+    for proj in ws_projects:
+        ok, outcome = res.get(proj, (False, None))
+        if not ok or not isinstance(outcome, tuple):
+            unreadable.append(proj)
+            continue
+        read_ok, policy = outcome
+        if not read_ok or not isinstance(policy, dict):
+            unreadable.append(proj)
+            continue
+        scanned += 1
+        for binding in policy.get("bindings") or ():
+            if not isinstance(binding, dict):
+                continue
+            role = str(binding.get("role") or "").strip()
+            for member in binding.get("members") or ():
+                if not isinstance(member, str):
+                    continue
+                low = member.strip().lower()
+                if not low.startswith("group:"):
+                    continue
+                gaddr = low[6:]
+                if "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
+                    continue
+                rec = discovered.setdefault(gaddr, {"projects": set(), "roles": set()})
+                rec["projects"].add(proj)
+                if role:
+                    rec["roles"].add(role)
+
+    groups = []
+    for email in sorted(discovered):
+        rec = discovered[email]
+        gid = managed_by_gg.get(email)
+        groups.append({
+            "email": email,
+            "projects": sorted(rec["projects"]),
+            "roles": sorted(rec["roles"]),
+            "alreadyManaged": gid is not None,
+            "groupId": gid,
+        })
+    return {
+        "groups": groups,
+        "scannedProjects": scanned,
+        "totalProjects": len(ws_projects),
+        "unreadableProjects": unreadable,
+    }
+
+
 def _is_caps_groups_supported(ctx, client):
     try:
         client.get(GROUPS_PATH, {"limit": 1})
@@ -666,15 +884,19 @@ def save_group(ctx):
     if has_gg:
         group_payload["google_group"] = google_group
 
+    reconciliation = None
     try:
         if is_update:
             saved = _fw_call(fw, "PATCH", GROUP_PATH, gid, group_payload)
+            reconciliation = _reconcile_summary(saved)
         else:
             saved = _fw_call(fw, "POST", GROUPS_PATH, body=group_payload)
         if cap_rule is not None:
-            _fw_call(fw, "PUT", CAPS_GROUP_PATH, gid, cap_rule)
+            cap_res = _put_group_cap_compat(fw, gid, cap_rule)
+            reconciliation = _reconcile_summary(cap_res) or reconciliation
         elif remove_rule:
-            _fw_call(fw, "DELETE", CAPS_GROUP_PATH, gid, ok_statuses=(404,))
+            del_res = _fw_call(fw, "DELETE", CAPS_GROUP_PATH, gid, ok_statuses=(404,))
+            reconciliation = _reconcile_summary(del_res) or reconciliation
         # Re-read the merged group view from Caps API so cap_rule + synced_members are exact.
         refreshed = client.get(GROUP_PATH.replace("{group_id}", CapsClient.quote(gid)), fresh=True).data
         if isinstance(refreshed, dict):
@@ -692,7 +914,7 @@ def save_group(ctx):
     except CapsApiError:
         pol = {}
     return {"group": _public_group(saved, policy=pol, mode="caps_api"), "mode": "caps_api",
-            "run": run, "auditLogged": audited}
+            "reconciliation": reconciliation, "run": run, "auditLogged": audited}
 
 
 def delete_group(ctx):
@@ -725,14 +947,16 @@ def delete_group(ctx):
         return {"id": gid, "deleted": True, "mode": "local_fanout", "auditLogged": audited}
 
     try:
-        _fw_call(fw, "DELETE", GROUP_PATH, gid)
+        del_res = _fw_call(fw, "DELETE", GROUP_PATH, gid)
     except CapsApiError as err:
         raise fw.fail("group_delete", gid, err)
+    reconciliation = _reconcile_summary(del_res)
     caps_governance.after_write(ctx)
     run = caps_governance.request_enforcement(ctx) if caps_governance._auto_mode(ctx) else None
     audited = fw.audit("group_delete", {"result": "success", "target": gid, "mode": "caps_api",
                                         "run": (run or {}).get("via")})
-    return {"id": gid, "deleted": True, "mode": "caps_api", "run": run, "auditLogged": audited}
+    return {"id": gid, "deleted": True, "mode": "caps_api", "reconciliation": reconciliation,
+            "run": run, "auditLogged": audited}
 
 
 def update_members(ctx):
@@ -862,17 +1086,18 @@ def save_group_cap(ctx):
 
     try:
         if remove:
-            _fw_call(fw, "DELETE", CAPS_GROUP_PATH, gid, ok_statuses=(404,))
+            cap_res = _fw_call(fw, "DELETE", CAPS_GROUP_PATH, gid, ok_statuses=(404,))
         else:
-            _fw_call(fw, "PUT", CAPS_GROUP_PATH, gid, rule)
+            cap_res = _put_group_cap_compat(fw, gid, rule)
     except CapsApiError as err:
         raise fw.fail(action, gid, err)
+    reconciliation = _reconcile_summary(cap_res)
     caps_governance.after_write(ctx)
     run = caps_governance.request_enforcement(ctx) if caps_governance._auto_mode(ctx) else None
     audited = fw.audit(action, {"result": "success", "target": gid, "mode": "caps_api",
                                 "rule": rule, "run": (run or {}).get("via")})
     return {"id": gid, "capRule": _public_cap_rule(rule), "removed": remove, "mode": "caps_api",
-            "run": run, "auditLogged": audited}
+            "reconciliation": reconciliation, "run": run, "auditLogged": audited}
 
 
 def group_action(ctx):

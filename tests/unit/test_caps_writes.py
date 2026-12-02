@@ -381,7 +381,7 @@ class ExceptionWritesTest(CapsWriteBase):
         self.assertEqual(err.exception.code, "not_found")
 
     def test_caps_unavailable_fails_closed_and_audits_the_failure(self):
-        self.state.fail(503, times=1, path_prefix="/v1/caps/users/")
+        self.state.fail(503, times=1, path_prefix="/v1/caps/users/", method="PUT")
         with self.assertRaises(ApiError) as err:
             caps_governance.exception_save(self.ctx(body={"email": BOB, "type": "allow"}))
         self.assertEqual(err.exception.status, 503)
@@ -390,7 +390,7 @@ class ExceptionWritesTest(CapsWriteBase):
         self.assertEqual(entry["capsCalls"][0]["status"], 503)
 
     def test_caller_mistakes_keep_their_meaning(self):
-        self.state.fail(400, times=1, path_prefix="/v1/caps/users/")
+        self.state.fail(400, times=1, path_prefix="/v1/caps/users/", method="PUT")
         with self.assertRaises(ApiError) as err:
             caps_governance.exception_save(self.ctx(body={"email": BOB, "type": "allow"}))
         self.assertEqual(err.exception.code, "bad_request")

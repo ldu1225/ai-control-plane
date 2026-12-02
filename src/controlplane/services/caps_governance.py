@@ -62,12 +62,13 @@ ENFORCE_PATH = "/v1/caps/enforce"
 AUDIT_PATH = "/v1/audit-logs"
 USAGE_USERS_PATH = caps_usage.USERS_PATH
 CAPABILITIES_PATH = "/v1/projects/{project_id}/capabilities"
+VERTEX_LOGGING_PATH = "/v1/projects/{project_id}/vertex-logging"
 
 # Every Caps API operation this module uses (checked against the Caps OpenAPI document by test_caps_contract.py).
-ENDPOINTS = (("GET", POLICY_PATH), ("PUT", POLICY_PATH), ("GET", USERS_PATH), ("PUT", USER_RULE_PATH),
-             ("DELETE", USER_RULE_PATH), ("POST", BLOCK_PATH), ("POST", UNBLOCK_PATH), ("POST", ENFORCE_PATH),
-             ("GET", AUDIT_PATH), ("GET", USAGE_USERS_PATH), ("GET", caps_usage.PRICING_PATH),
-             ("GET", "/v1/health"), ("GET", CAPABILITIES_PATH))
+ENDPOINTS = (("GET", POLICY_PATH), ("PUT", POLICY_PATH), ("GET", USERS_PATH), ("GET", USER_RULE_PATH),
+             ("PUT", USER_RULE_PATH), ("DELETE", USER_RULE_PATH), ("POST", BLOCK_PATH), ("POST", UNBLOCK_PATH),
+             ("POST", ENFORCE_PATH), ("GET", AUDIT_PATH), ("GET", USAGE_USERS_PATH), ("GET", caps_usage.PRICING_PATH),
+             ("GET", "/v1/health"), ("GET", CAPABILITIES_PATH), ("GET", VERTEX_LOGGING_PATH))
 
 USERS_PAGE = 500            # Caps maximum page size of /v1/caps/users
 USERS_MAX_PAGES = 20        # 10,000 people
@@ -143,11 +144,12 @@ def _require_client(ctx):
 
 
 def caps_api_status(ctx, probe=True):
-    """{"configured", "reachable", "version", "error"} of the Caps API for /api/v1/health and the bootstrap. The public
-    GET /v1/health is probed at most every HEALTH_TTL seconds (probe=False reads only the last probe). Never raises."""
+    """{"configured", "reachable", "version", "error", "managedProjects", "scanAllProjects"} of the Caps API for
+    /api/v1/health, /api/v1/scope/projects and bootstrap. The GET /v1/health probe is cached for HEALTH_TTL seconds
+    (probe=False reads only the last probe). Never raises."""
     client = caps_client.client_for(ctx)
     out = {"configured": client is not None, "reachable": None, "version": None, "error": None,
-           "timezone": None, "timezoneMismatch": False}
+           "timezone": None, "timezoneMismatch": False, "managedProjects": None, "scanAllProjects": None}
     if client is None:
         out["error"] = "caps_api_not_configured"
         return out
@@ -163,12 +165,18 @@ def caps_api_status(ctx, probe=True):
         try:
             reply = client.get(HEALTH_PATH, fresh=True)
         except CapsApiError as err:
-            return {"reachable": False, "version": None, "error": err.code or "caps_api_unavailable"}
+            return {"reachable": False, "version": None, "error": err.code or "caps_api_unavailable",
+                    "managedProjects": None, "scanAllProjects": None}
         data = reply.data if isinstance(reply.data, dict) else {}
         version = data.get("version")
         ok = str(data.get("status") or "ok").lower() in ("ok", "healthy", "pass") and not reply.stale
+        raw_mp = data.get("managed_projects")
+        managed = [str(p).strip().lower() for p in raw_mp if isinstance(p, str) and p.strip()] \
+            if isinstance(raw_mp, list) else None
+        scan_all = bool(data["scan_all_projects"]) if isinstance(data.get("scan_all_projects"), bool) else None
         return {"reachable": ok, "version": version if isinstance(version, str) else None,
-                "error": None if ok else "caps_api_unavailable"}
+                "error": None if ok else "caps_api_unavailable",
+                "managedProjects": managed, "scanAllProjects": scan_all}
     if cache is None:
         got = load() if probe else None
     elif probe:
@@ -809,9 +817,32 @@ def eligible_users(ctx, cfg=None):
     return got
 
 
+def vertex_logging_status(ctx, project_id, client=None):
+    """Reads GET /v1/projects/{project_id}/vertex-logging (uses usage:read scope).
+    Gracefully returns None on HTTP 403/404 or upstream errors (legacy v1.4.12 / unmanaged project)."""
+    client = client or caps_client.client_for(ctx)
+    if client is None or not project_id:
+        return None
+    path = VERTEX_LOGGING_PATH.replace("{project_id}", CapsClient.quote(str(project_id)))
+    try:
+        reply = client.get(path)
+    except CapsApiError:
+        return None
+    _note(ctx, VERTEX_LOGGING_PATH, reply)
+    d = reply.data if isinstance(reply.data, dict) else {}
+    return {
+        "project": str(d.get("project") or project_id),
+        "enabled": d.get("enabled") if isinstance(d.get("enabled"), bool) else None,
+        "state": d.get("state") if isinstance(d.get("state"), str) else None,
+        "readable": bool(d.get("readable")),
+        "error": d.get("error") if isinstance(d.get("error"), str) else None,
+        "note": str(d.get("note") or ""),
+    }
+
+
 def project_coverage(ctx, client=None, policy=None):
     """Cross-checks workspace projects scanned by AI Control Plane against the projects managed by the Caps API via
-    GET /v1/projects/{project_id}/capabilities. Cached by CapsClient TTL cache."""
+    GET /v1/projects/{project_id}/capabilities and GET /v1/projects/{project_id}/vertex-logging. Cached by CapsClient."""
     client = client or _require_client(ctx)
     ws_projects = list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
     ws_projects = [p for p in dict.fromkeys(ws_projects) if isinstance(p, str) and p][:MAX_COVERAGE_PROJECTS]
@@ -820,15 +851,21 @@ def project_coverage(ctx, client=None, policy=None):
         return {"capScope": cap_scope, "workspaceProjects": [], "covered": [], "uncovered": [], "unknown": [],
                 "coveredCount": 0, "uncoveredCount": 0, "unknownCount": 0, "totalProjects": 0, "allCovered": True}
 
-    def probe(pid):
+    def probe_cap(pid):
         path = CAPABILITIES_PATH.replace("{project_id}", CapsClient.quote(pid))
         return client.get(path)
 
-    res = client.run_parallel({pid: (lambda p=pid: probe(p)) for pid in ws_projects})
+    tasks = {}
+    for pid in ws_projects:
+        tasks[("cap", pid)] = lambda p=pid: probe_cap(p)
+        tasks[("vl", pid)] = lambda p=pid: vertex_logging_status(ctx, p, client=client)
+    res = client.run_parallel(tasks)
     covered, uncovered, unknown = [], [], []
     any_ok = False
     for pid in ws_projects:
-        ok, val = res[pid]
+        ok, val = res[("cap", pid)]
+        vl_ok, vl_val = res[("vl", pid)]
+        vl_info = vl_val if (vl_ok and isinstance(vl_val, dict)) else None
         if ok:
             any_ok = True
             _note(ctx, CAPABILITIES_PATH, val)
@@ -842,6 +879,7 @@ def project_coverage(ctx, client=None, policy=None):
                 "inferenceLogsRecent": agy.get("inference_logs_recent"),
                 "denyWritable": d.get("deny_writable"),
                 "reason": agy.get("reason"),
+                "vertexLogging": vl_info,
             })
         elif isinstance(val, CapsApiError) and val.status in (403, 404):
             uncovered.append(pid)
@@ -858,6 +896,105 @@ def project_coverage(ctx, client=None, policy=None):
         "unknownCount": len(unknown),
         "totalProjects": len(ws_projects),
         "allCovered": bool(ws_projects) and not uncovered and not unknown and any_ok,
+    }
+
+
+def _compare_caps_to_default(cap_limits, policy, credit=False):
+    """Compares effective (costCap, tokenCap, requestCap) against global default policy."""
+    if not isinstance(cap_limits, dict):
+        return "same"
+    pol = policy or {}
+    pairs = [
+        (cap_limits.get("tokenCap"), to_int(pol.get("token_cap"))),
+        (cap_limits.get("requestCap"), to_int(pol.get("request_cap"))),
+    ]
+    if not credit:
+        pairs.append((cap_limits.get("costCap"), float(pol.get("cost_cap") or 0.0)))
+    raised = lowered = False
+    for eff_raw, def_raw in pairs:
+        if eff_raw is None:
+            continue
+        eff = float(eff_raw)
+        df = float(def_raw or 0.0)
+        if df <= 0 and eff <= 0:
+            continue
+        if df <= 0 and eff > 0:
+            lowered = True
+        elif df > 0 and eff <= 0:
+            raised = True
+        elif eff > df + 1e-9:
+            raised = True
+        elif eff < df - 1e-9:
+            lowered = True
+    if raised and lowered:
+        return "mixed"
+    if raised:
+        return "raised"
+    if lowered:
+        return "lowered"
+    return "same"
+
+
+def derive_policy_source_meta(row, groups_by_id=None, policy=None, exc=None, state=None,
+                              rule_source=None, block_source=None, cap_limits=None, credit=False):
+    """Returns normalized Phase 2 policy source metadata (`effectiveSource`, `matchedGroupId`, `matchedGroupName`,
+    `matchedGroupPriority`, `comparedToDefault`), preferring Caps API v1.5.0 fields and deriving cleanly on legacy
+    Caps API v1.4.12 or zero-usage users."""
+    row = row if isinstance(row, dict) else {}
+    groups_by_id = groups_by_id or {}
+    rs = str(rule_source or row.get("rule_source") or "").strip()
+    bs = str(block_source if block_source is not None else (row.get("block_source") or "")).strip()
+
+    eff_src = row.get("effective_source")
+    if eff_src not in ("user", "group", "policy"):
+        if exc is not None or rs == "user" or bs in ("manual", "rule"):
+            eff_src = "user"
+        elif rs.startswith("group:") or bs.startswith("group:"):
+            eff_src = "group"
+        else:
+            eff_src = "policy"
+
+    mg_id = row.get("matched_group_id")
+    mg_name = row.get("matched_group_name")
+    mg_prio = row.get("matched_group_priority")
+    if eff_src == "group":
+        if not mg_id:
+            if bs.startswith("group:"):
+                mg_id = bs.split(":", 1)[1]
+            elif rs.startswith("group:"):
+                mg_id = rs.split(":", 1)[1]
+        if mg_id:
+            ginfo = groups_by_id.get(mg_id) if isinstance(groups_by_id, dict) else None
+            if not mg_name:
+                mg_name = (ginfo or {}).get("name") or mg_id
+            if mg_prio is None and ginfo is not None and ginfo.get("priority") is not None:
+                mg_prio = to_int(ginfo.get("priority"))
+    else:
+        mg_id = mg_id if isinstance(mg_id, str) and mg_id else None
+        mg_name = mg_name if isinstance(mg_name, str) and mg_name else None
+        mg_prio = to_int(mg_prio) if mg_prio is not None else None
+
+    cmp_def = row.get("compared_to_default")
+    if cmp_def not in ("raised", "lowered", "same", "exempt", "blocked", "mixed"):
+        ginfo = groups_by_id.get(mg_id) if (mg_id and isinstance(groups_by_id, dict)) else None
+        grule_type = ((ginfo or {}).get("capRule") or {}).get("type")
+        if state == BLOCKED or (exc and exc.get("type") == "block") or (eff_src == "group" and (
+            bs.startswith("group:") or grule_type == "block" or (ginfo or {}).get("blocked")
+        )):
+            cmp_def = "blocked"
+        elif (exc and exc.get("type") == "allow") or (eff_src == "group" and grule_type == "allow"):
+            cmp_def = "exempt"
+        elif eff_src == "policy":
+            cmp_def = "same"
+        else:
+            cmp_def = _compare_caps_to_default(cap_limits, policy, credit=credit)
+
+    return {
+        "effectiveSource": eff_src,
+        "matchedGroupId": mg_id,
+        "matchedGroupName": mg_name,
+        "matchedGroupPriority": to_int(mg_prio) if mg_prio is not None else None,
+        "comparedToDefault": cmp_def,
     }
 
 
@@ -1135,10 +1272,20 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                                    {str(pr.get("project")) for pr in row_projects if pr.get("project")})
         multi_project = bool((row or {}).get("multi_project")) or len(w_projects) > 1 or len(row_projects) > 1
 
+        cap_limits = {"tokenCap": tcap, "requestCap": rcap, "costCap": ccap}
+        policy_meta = derive_policy_source_meta(
+            row, groups_by_id=groups_by_id, policy=p, exc=exc, state=state,
+            rule_source=rule_source, block_source=block_source, cap_limits=cap_limits, credit=credit,
+        )
         out = {"uid": uid_for(email), "email": email, "state": state, "reason": None, "plannedAction": "none",
                "exception": governance.public_exception(exc), "suspension": susp,
-               "caps": {"tokenCap": tcap, "requestCap": rcap, "costCap": ccap}, "costBasis": "list_price",
+               "caps": cap_limits, "costBasis": "list_price",
                "ruleSource": rule_source, "blockSource": block_source,
+               "effectiveSource": policy_meta["effectiveSource"],
+               "matchedGroupId": policy_meta["matchedGroupId"],
+               "matchedGroupName": policy_meta["matchedGroupName"],
+               "matchedGroupPriority": policy_meta["matchedGroupPriority"],
+               "comparedToDefault": policy_meta["comparedToDefault"],
                "groups": u_groups, "groupPools": group_pools,
                "capScope": (row or {}).get("cap_scope") or policy_cap_scope,
                "multiProject": multi_project, "projects": row_projects,
@@ -1645,6 +1792,202 @@ def _require_status(ctx, fresh=True, mode=None):
     return payload, internal
 
 
+def single_user_cap_row(ctx, email, client=None, fresh=False):
+    """Reads GET /v1/caps/users/{email}. Returns (row_dict, True) on HTTP 200, (None, False) on HTTP 404 (legacy
+    Caps API without single-user endpoint), and raises CapsApiError on upstream/auth failures."""
+    client = client or _require_client(ctx)
+    norm = str(email or "").strip().lower()
+    path = USER_RULE_PATH.replace("{email}", CapsClient.quote(norm))
+    try:
+        reply = client.get(path, {"fresh": True} if fresh else None, fresh=fresh)
+    except CapsApiError as err:
+        if err.status == 404:
+            return None, False
+        raise
+    _note(ctx, USER_RULE_PATH, reply)
+    return (reply.data if isinstance(reply.data, dict) else {}), True
+
+
+def _require_single_user_state(ctx, email, fresh=True):
+    """Fast single-user state lookup for exception_save / exception_delete / user_action when `email` is known:
+    uses GET /v1/caps/policy + GET /v1/caps/users/{email} instead of scanning all 20k rows in /v1/caps/users.
+    Falls back cleanly to _require_status(ctx) if GET /v1/caps/users/{email} returns 404 (legacy Caps API)."""
+    client = _require_client(ctx)
+    ag = ctx.settings["governance"]["antigravity"]
+    now = governance.utcnow()
+    res = client.run_parallel({
+        "policy": lambda: client.get(POLICY_PATH, fresh=fresh),
+        "user": lambda: single_user_cap_row(ctx, email, client=client, fresh=fresh),
+    })
+    ok_p, p_reply = res["policy"]
+    ok_u, u_val = res["user"]
+    if not ok_u:
+        if isinstance(u_val, CapsApiError) and not u_val.unavailable:
+            raise caps_client.api_error_for(u_val)
+        raise ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
+    cap_row, supported = u_val
+    if not supported:
+        payload, internal = _require_status(ctx, fresh=fresh)
+        row = (internal.get("capsRows") or {}).get(email)
+        return {"row": row, "state": _state_of(payload, internal, email), "now": internal["now"],
+                "periodEnd": _period_end(ctx, internal), "mode": internal["mode"], "backend": internal["backend"],
+                "policy": internal.get("capsPolicy") or {}, "fallback": True}
+    p = {}
+    if ok_p:
+        _note(ctx, POLICY_PATH, p_reply)
+        p = p_reply.data if isinstance(p_reply.data, dict) else {}
+    else:
+        _warn(ctx, POLICY_PATH, p_reply)
+    credit = governance.credit_mode(ag)
+    cw, _, _ = _window(p, credit, ctx.settings, now)
+    period_end = parse_rfc3339(cw.get("end")) or parse_rfc3339(cw.get("next_reset")) or governance.current_period_end(ctx)
+    mode = p.get("enforcement_mode") or ag.get("enforcement_mode") or "manual"
+    backend = p.get("enforcement_backend") or "iam_deny"
+    return {"row": cap_row, "state": caps_state(cap_row), "now": now, "periodEnd": period_end,
+            "mode": mode, "backend": backend, "policy": p, "fallback": False}
+
+
+def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, price_map=None):
+    """Single-user IAM & cap state for GET /api/v1/users/detail via GET /v1/caps/users/{email} + GET /v1/caps/policy
+    (ZERO calls to list-all /v1/caps/users or /v1/usage/users).
+    Returns None when credit mode is active or when the connected Caps API returns 404 (so caller falls back cleanly
+    to iam_context). Otherwise returns {"iamState", "policy", "readable", "traced", "capRow"}."""
+    if not ctx.settings["modules"].get("antigravity", True) or caps_client.client_for(ctx) is None:
+        return None
+    ag = ctx.settings["governance"]["antigravity"]
+    if governance.credit_mode(ag):
+        return None
+    client = _require_client(ctx)
+    now = governance.utcnow()
+    fresh = _fresh(client) if fresh is None else bool(fresh)
+    anchors = governance.period_anchor(ctx.settings)
+    res = client.run_parallel({
+        "policy": lambda: client.get(POLICY_PATH, fresh=fresh),
+        "user": lambda: single_user_cap_row(ctx, email, client=client, fresh=fresh),
+    })
+    ok_u, u_val = res["user"]
+    if ok_u:
+        row, supported = u_val
+        if not supported:
+            return None  # legacy Caps API without GET /v1/caps/users/{email} -> fall back cleanly
+        readable = True
+    else:
+        _warn(ctx, USER_RULE_PATH, u_val)
+        row, readable = None, False
+    ok_p, p_reply = res["policy"]
+    p = {}
+    if ok_p:
+        _note(ctx, POLICY_PATH, p_reply)
+        p = p_reply.data if isinstance(p_reply.data, dict) else {}
+    else:
+        _warn(ctx, POLICY_PATH, p_reply)
+
+    cw, _, _ = _window(p, False, ctx.settings, now)
+    mode = p.get("enforcement_mode") or ag.get("enforcement_mode") or "manual"
+    policy_out = _policy_view(ctx, p, ag, False, cw, 0, None, mode, anchors)
+    if not readable:
+        out_state = {"state": "UNKNOWN", "reason": "CAPS_API_UNAVAILABLE"}
+        if is_service_account(email):
+            out_state["serviceAccount"] = True
+        return {"iamState": out_state, "policy": policy_out, "readable": False, "traced": False, "capRow": None}
+
+    row = row if isinstance(row, dict) else {}
+    mirror = _mirror(ctx, now)
+    exc = exception_of(email, row, mirror)
+    state = caps_state(row)
+    limit = row.get("limit") if isinstance(row.get("limit"), dict) else {}
+    tcap = to_int(limit.get("token_cap")) if limit.get("token_cap") is not None else to_int(p.get("token_cap"))
+    rcap = to_int(limit.get("request_cap")) if limit.get("request_cap") is not None else to_int(p.get("request_cap"))
+    ccap = float(limit.get("cost_cap")) if limit.get("cost_cap") is not None else float(p.get("cost_cap") or 0.0)
+    cap_limits = {"tokenCap": tcap, "requestCap": rcap, "costCap": ccap}
+    rule_source = str(row.get("rule_source") or "").strip() or ("user" if exc else "policy")
+    block_source = row.get("block_source")
+
+    g_list = []
+    if isinstance(groups_info, dict) and isinstance(groups_info.get("groups"), list):
+        g_list = list(groups_info["groups"])
+    else:
+        for gid in row.get("groups") or ():
+            if isinstance(gid, str) and gid.strip():
+                g_list.append({"id": gid.strip(), "name": gid.strip(), "priority": 100, "hasRule": False,
+                               "ruleType": None, "pool": None, "blocked": False})
+    groups_by_id = {g["id"]: g for g in g_list if isinstance(g, dict) and g.get("id")}
+    policy_meta = derive_policy_source_meta(
+        row, groups_by_id=groups_by_id, policy=p, exc=exc, state=state,
+        rule_source=rule_source, block_source=block_source, cap_limits=cap_limits, credit=False,
+    )
+    if isinstance(groups_info, dict):
+        for k in ("effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault"):
+            if groups_info.get(k) is not None and policy_meta.get(k) is None:
+                policy_meta[k] = groups_info[k]
+
+    u = _row_usage(row)
+    util = row.get("utilization_pct")
+    cap_usage = round(float(util) / 100.0, 4) if isinstance(util, (int, float)) else None
+    reasons = [r for r in (row.get("over_cap_reasons") or ()) if isinstance(r, str)]
+    susp = None
+    if state == CAPPED:
+        susp = {"since": None, "until": row.get("restore_at"),
+                "trigger": "auto" if row.get("status") == "suspended" else "admin", "by": None,
+                "reasons": list(reasons), "tokens": None, "requests": None, "cost": None}
+    row_projects = [pr for pr in (row.get("projects") or ()) if isinstance(pr, dict)]
+    assigned = sorted({str(pr.get("project")) for pr in row_projects if pr.get("project")})
+    caps_exclude_inc = p["exclude_included_quota"] if isinstance(p.get("exclude_included_quota"), bool) else None
+    raw_qb = row.get("quota_breakdown") if isinstance(row.get("quota_breakdown"), dict) else None
+    qb = caps_usage.normalize_caps_quota_breakdown(raw_qb) if raw_qb is not None else None
+    if qb is None and isinstance(usage_row, dict) and usage_row:
+        prefixes = governance.credit_prefixes(ag)
+        ccy = str(p.get("currency") or "USD").upper()
+        m_entries = [m for m in caps_usage.model_entries(usage_row, prefixes, ccy, price_map=price_map,
+                                                         exclude_included_quota=caps_exclude_inc)
+                     if m.get("surface") == SURFACE]
+        qb = caps_usage.summarize_quota(m_entries, fallback_cost=u["estimatedCost"],
+                                        exclude_included_quota=caps_exclude_inc)
+
+    view = caps_row_view(row)
+    iam_state = {
+        "state": state,
+        "reason": None,
+        "capsStatus": view["capsStatus"],
+        "restoreAt": row.get("restore_at") if state == CAPPED else view["restoreAt"],
+        "blockedServices": view["blockedServices"],
+        "enforcementStatus": view["enforcementStatus"],
+        "exception": governance.public_exception(exc),
+        "suspension": susp,
+        "overCap": row.get("over_cap"),
+        "overCapReasons": reasons,
+        "capUsage": cap_usage,
+        "estimatedCost": u["estimatedCost"],
+        "caps": cap_limits,
+        "credit": None,
+        "ruleSource": rule_source,
+        "blockSource": block_source,
+        "effectiveSource": policy_meta["effectiveSource"],
+        "matchedGroupId": policy_meta["matchedGroupId"],
+        "matchedGroupName": policy_meta["matchedGroupName"],
+        "matchedGroupPriority": policy_meta["matchedGroupPriority"],
+        "comparedToDefault": policy_meta["comparedToDefault"],
+        "groups": g_list,
+        "groupPools": [str(gp) for gp in (row.get("group_pools") or ()) if isinstance(gp, str)],
+        "capScope": row.get("cap_scope") or policy_out["capScope"],
+        "multiProject": bool(row.get("multi_project")) or len(row_projects) > 1,
+        "projects": row_projects,
+        "quotaBreakdown": qb,
+        "licensed": False,
+        "tier": None,
+        "assignedProjects": assigned,
+    }
+    if is_service_account(email):
+        iam_state["serviceAccount"] = True
+    # Only treat as a real user trace if the person has usage, an explicit rule/block/suspension, or group membership.
+    traced = bool(
+        u["requests"] > 0 or u["tokens"] > 0 or exc is not None or isinstance(row.get("rule"), dict)
+        or row.get("status") in ("blocked", "suspended", "over_cap")
+        or bool(block_source) or bool(g_list) or bool(row.get("groups")) or bool(row_projects)
+    )
+    return {"iamState": iam_state, "policy": policy_out, "readable": True, "traced": traced, "capRow": row}
+
+
 def _mirror_put(ctx, item, required=False):
     """Keeps the control plane's copy of a rule (credit terms, the administrator who made it, a rollback copy)."""
     def apply(state):
@@ -1825,19 +2168,53 @@ def after_policy_change(ctx, keys):
 # Exception rules
 # ---------------------------------------------------------------------------------------------------------------
 
-def _rule_body(kind, until, note, caps=None):
+def _clean_user_project_caps(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ApiError("bad_request", "Field 'projectCaps' must be an object mapping project IDs to cap objects.")
+    from .. import config as _cfg
+    out = {}
+    for pid, vals in raw.items():
+        if not isinstance(pid, str) or not _cfg.valid_project(pid.strip()):
+            raise ApiError("bad_request", "Invalid project ID in 'projectCaps': %s" % str(pid)[:64])
+        if not isinstance(vals, dict):
+            raise ApiError("bad_request", "Each entry in 'projectCaps' must be an object.")
+        tcap = governance._optional_cap(vals, "tokenCap" if "tokenCap" in vals else "token_cap", True, 10 ** 12)
+        rcap = governance._optional_cap(vals, "requestCap" if "requestCap" in vals else "request_cap", True, 10 ** 9)
+        ccap = governance._optional_cap(vals, "costCap" if "costCap" in vals else "cost_cap", False, 1e9)
+        entry = {}
+        if ccap is not None:
+            entry["cost_cap"] = ccap
+        if tcap is not None:
+            entry["token_cap"] = tcap
+        if rcap is not None:
+            entry["request_cap"] = rcap
+        if entry:
+            out[pid.strip()] = entry
+    return out or None
+
+
+def _rule_body(kind, until, note, caps=None, cap_scope=None, project_caps=None, projects=None):
     body = {"type": kind, "note": note or ""}
     if until is not None:
         body["until"] = until
+    if cap_scope in ("total", "per_project"):
+        body["scope"] = cap_scope
     if kind == "limit":
         for ours, theirs in (("tokenCap", "token_cap"), ("requestCap", "request_cap"), ("costCap", "cost_cap")):
             if (caps or {}).get(ours) is not None:
                 body[theirs] = caps[ours]
+        if project_caps:
+            body["project_caps"] = project_caps
+    elif kind == "block" and projects:
+        body["projects"] = list(projects)
     return body
 
 
 def exception_save(ctx):
     """POST .../exceptions in Caps mode (see the module docstring for the mapping)."""
+    from .. import config as _cfg
     body = ctx.body
     kind = body.get("type")
     if kind not in governance.EXCEPTION_TYPES:
@@ -1848,6 +2225,28 @@ def exception_save(ctx):
     if kind == "block":
         scope = "permanent"
     note = governance._note(body.get("note"))
+    cap_scope = body.get("capScope")
+    if cap_scope is not None and cap_scope != "":
+        cap_scope = str(cap_scope).strip().lower()
+        if cap_scope not in ("total", "per_project"):
+            raise ApiError("bad_request", "Field 'capScope' must be 'total' or 'per_project'.")
+    else:
+        cap_scope = None
+    project_caps = _clean_user_project_caps(body.get("projectCaps")) if kind == "limit" else None
+    block_projects = None
+    if kind == "block" and body.get("projects") is not None:
+        if not isinstance(body.get("projects"), list):
+            raise ApiError("bad_request", "Field 'projects' must be a list of project IDs.")
+        block_projects = []
+        for item in body["projects"]:
+            p = str(item or "").strip()
+            if not p:
+                continue
+            if not _cfg.valid_project(p):
+                raise ApiError("bad_request", "Invalid project ID '%s'." % p[:64])
+            if p not in block_projects:
+                block_projects.append(p)
+        block_projects = block_projects or None
     caps = {}
     if kind == "limit":
         caps = {"tokenCap": governance._optional_cap(body, "tokenCap", True, 10 ** 12),
@@ -1855,25 +2254,34 @@ def exception_save(ctx):
                 "costCap": governance._optional_cap(body, "costCap", False, 1e9),
                 "paidBudget": governance._optional_cap(body, "paidBudget", False, 1e9),
                 "creditMonth": governance._optional_cap(body, "creditMonth", False, 1e6)}
-        if all(v is None for v in caps.values()):
+        if all(v is None for v in caps.values()) and not project_caps:
             raise ApiError("bad_request", "Set at least one individual cap.")
     email, uid = governance._target_email(ctx)
-    payload, internal = _require_status(ctx)
-    if not email:
+    if email:
+        single = _require_single_user_state(ctx, email)
+        previous = single["state"]
+        until = _until_text(single["periodEnd"]) if scope == "period" else None
+        auto_mode = single["mode"] == "auto"
+    else:
+        payload, internal = _require_status(ctx)
         user = _find_user(payload, internal, uid=uid)
         if user is None:
             raise ApiError("not_found", "User not found.")
         email = user["email"]
-    previous = _state_of(payload, internal, email)
-    until = _until_text(_period_end(ctx, internal)) if scope == "period" else None
+        previous = _state_of(payload, internal, email)
+        until = _until_text(_period_end(ctx, internal)) if scope == "period" else None
+        auto_mode = _auto_mode(ctx, internal)
     item = governance._exception_item(ctx, email, kind, None, note, caps)
     item["until"] = until
     action, new_state = None, previous
     fw = Forwarder(ctx)
     try:
         if kind == "block":
-            fw.call("PUT", USER_RULE_PATH, email, _rule_body("block", None, note))
-            fw.call("POST", BLOCK_PATH, email, {"reason": note or "Disallowed by an administrator."})
+            fw.call("PUT", USER_RULE_PATH, email, _rule_body("block", None, note, projects=block_projects))
+            block_payload = {"reason": note or "Disallowed by an administrator."}
+            if block_projects:
+                block_payload["projects"] = block_projects
+            fw.call("POST", BLOCK_PATH, email, block_payload)
             if previous in (EA, CAPPED):
                 action, new_state = "disallow", BLOCKED
         elif kind == "allow":
@@ -1881,14 +2289,15 @@ def exception_save(ctx):
             if previous in (CAPPED, BLOCKED):
                 fw.call("POST", UNBLOCK_PATH, email, {"reason": note or "Allowed by an administrator."})
                 action, new_state = ("restore" if previous == CAPPED else "allow"), EA
-        elif any(caps.get(k) is not None for k in ("tokenCap", "requestCap", "costCap")):
-            fw.call("PUT", USER_RULE_PATH, email, _rule_body("limit", until, note, caps))
+        elif any(caps.get(k) is not None for k in ("tokenCap", "requestCap", "costCap")) or project_caps:
+            fw.call("PUT", USER_RULE_PATH, email,
+                    _rule_body("limit", until, note, caps, cap_scope=cap_scope, project_caps=project_caps))
     except CapsApiError as err:
         raise fw.fail("exception_save", email, err, {"type": kind})
     _mirror_put(ctx, item, required=kind == "limit" and (caps.get("paidBudget") is not None or
                                                          caps.get("creditMonth") is not None))
     after_write(ctx)
-    run = request_enforcement(ctx) if (action is None and kind == "limit" and _auto_mode(ctx, internal)) else None
+    run = request_enforcement(ctx) if (action is None and kind == "limit" and auto_mode) else None
     audit_logged = fw.audit("exception_save", {
         "result": "success", "target": email, "type": kind, "scope": scope, "until": until, "caps": caps or None,
         "iamAction": action, "previousState": previous, "newState": new_state, "run": (run or {}).get("via")})
@@ -1908,22 +2317,23 @@ def exception_delete(ctx):
     restore_access = ctx.body.get("restoreAccess", True)
     if not isinstance(restore_access, bool):
         raise ApiError("bad_request", "Field 'restoreAccess' must be true or false.")
-    payload, internal = _require_status(ctx)
-    now = internal["now"]
-    current = exception_of(email, (internal.get("capsRows") or {}).get(email), _mirror(ctx, now))
+    single = _require_single_user_state(ctx, email)
+    now = single["now"]
+    cap_row = single["row"]
+    current = exception_of(email, cap_row, _mirror(ctx, now))
     if current is None:
         raise ApiError("not_found", "No exception rule exists for this user.")
-    previous = _state_of(payload, internal, email)
+    previous = single["state"]
     change = None
     fw = Forwarder(ctx)
-    caps_rule = isinstance(((internal.get("capsRows") or {}).get(email) or {}).get("rule"), dict)
+    caps_rule = isinstance((cap_row or {}).get("rule"), dict)
     try:
         if current["type"] == "block" and restore_access:
             fw.call("POST", UNBLOCK_PATH, email, {"reason": "Block rule removed by an administrator."})
             if previous in (BLOCKED, CAPPED):
                 change = {"action": "allow", "previousState": previous, "newState": EA}
         elif current["type"] == "block":
-            until = _until_text(_period_end(ctx, internal))
+            until = _until_text(single["periodEnd"])
             if caps_rule:
                 fw.call("DELETE", USER_RULE_PATH, email, ok_statuses=(404,))
             fw.call("POST", BLOCK_PATH, email, {"until": until, "reason": "Block rule removed; blocked until the "
@@ -1934,7 +2344,7 @@ def exception_delete(ctx):
         raise fw.fail("exception_delete", email, err, {"type": current["type"]})
     _mirror_remove(ctx, email)
     after_write(ctx)
-    run = request_enforcement(ctx) if (current["type"] in ("allow", "limit") and _auto_mode(ctx, internal)) else None
+    run = request_enforcement(ctx) if (current["type"] in ("allow", "limit") and single["mode"] == "auto") else None
     audit_logged = fw.audit("exception_delete", {"result": "success", "target": email, "type": current["type"],
                                                  "iamAction": change["action"] if change else None,
                                                  "run": (run or {}).get("via")})
@@ -1954,13 +2364,27 @@ def user_action(ctx):
         raise ApiError("bad_request", "Field 'action' must be 'allow' or 'disallow'.")
     if not isinstance(uid, str) or len(uid) != 16 or any(c not in "0123456789abcdef" for c in uid):
         raise ApiError("bad_request", "Field 'uid' is invalid.")
-    payload, internal = _require_status(ctx)
-    if internal["backend"] == "notify_only":
-        raise ApiError("conflict", governance.NOTIFY_ONLY_REFUSED)
-    user = _find_user(payload, internal, uid=uid)
-    if user is None:
-        raise ApiError("not_found", "User not found.")
-    email, state = user["email"], user["state"]
+    raw_email = ctx.body.get("email")
+    hint_email = None
+    if isinstance(raw_email, str) and raw_email.strip():
+        cand = raw_email.strip().lower()
+        if identity.is_person_key(cand) and uid_for(cand) == uid:
+            hint_email = cand
+    if hint_email:
+        single = _require_single_user_state(ctx, hint_email)
+        if single["backend"] == "notify_only":
+            raise ApiError("conflict", governance.NOTIFY_ONLY_REFUSED)
+        email, state = hint_email, single["state"]
+        period_end = single["periodEnd"]
+    else:
+        payload, internal = _require_status(ctx)
+        if internal["backend"] == "notify_only":
+            raise ApiError("conflict", governance.NOTIFY_ONLY_REFUSED)
+        user = _find_user(payload, internal, uid=uid)
+        if user is None:
+            raise ApiError("not_found", "User not found.")
+        email, state = user["email"], user["state"]
+        period_end = _period_end(ctx, internal)
     try:
         governance.check_transition(state, action)
     except ValueError:
@@ -1977,7 +2401,7 @@ def user_action(ctx):
             fw.call("POST", BLOCK_PATH, email, {"reason": note})
             exception = governance._exception_item(ctx, email, "block", None, note)
         elif state == CAPPED:
-            until = _until_text(_period_end(ctx, internal))
+            until = _until_text(period_end)
             note = "Restored early by an administrator."
             fw.call("PUT", USER_RULE_PATH, email, _rule_body("allow", until, note))
             fw.call("POST", UNBLOCK_PATH, email, {"reason": note})

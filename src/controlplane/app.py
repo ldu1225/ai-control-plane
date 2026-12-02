@@ -175,6 +175,8 @@ _route("POST", "/api/v1/governance/antigravity/exceptions", _CAPS(caps_governanc
 _route("POST", "/api/v1/governance/antigravity/exceptions/delete", _CAPS(caps_governance.exception_delete),
        module="antigravity", admin=True, rate="governance")
 # Priority-based group governance (Caps API v1.4.9+ native groups with local fallback) and bulk user actions.
+_route("GET", "/api/v1/governance/antigravity/iam-groups", _CAPS(caps_groups.discover_iam_groups), module="antigravity",
+       cache=True, ttl=120)
 _route("GET", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.list_groups), module="antigravity",
        cache=True, ttl=60)
 _route("POST", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.save_group), module="antigravity",

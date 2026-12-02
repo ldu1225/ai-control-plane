@@ -30,10 +30,23 @@ def session_object(ctx, handler):
 
 
 def bootstrap(ctx, handler):
+    from . import scope
     s = ctx.settings
     session, cookie = session_object(ctx, handler)
     ws = s["workspace"]
     persistence = ctx.app.settings.persistence()
+    managed_set = scope.caps_managed_projects(ctx, probe=False)
+    raw_details = list(getattr(ctx, "project_details", None) or [])
+    project_details = []
+    for d in raw_details:
+        if not isinstance(d, dict):
+            continue
+        item = dict(d)
+        pid = item.get("id")
+        if "displayName" not in item:
+            item["displayName"] = item.get("name") or pid
+        item["capsManaged"] = (pid.lower() in managed_set) if (managed_set is not None and isinstance(pid, str)) else None
+        project_details.append(item)
     data = {
         "product": {"name": s["product"]["name"], "tagline": s["product"]["tagline"], "version": __version__},
         "branding": {"organizationName": s["branding"]["organization_name"], "logoUrl": s["branding"]["logo_url"],
@@ -41,16 +54,17 @@ def bootstrap(ctx, handler):
                      "defaultTheme": s["branding"]["default_theme"]},
         "workspace": {"configured": config.workspace_configured(s), "projectId": ws["project_id"],
                       "projects": list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ws["project_id"]]),
-                      "projectDetails": list(getattr(ctx, "project_details", None) or []),
+                      "projectDetails": project_details,
                       "scanAllProjects": bool(ws.get("scan_all_projects", True)),
+                      "scopeMaxProjects": scope.max_projects(ctx),
                       "groupingCriteria": {
                           "mode": "%s_scope" % ws.get("scope_type")
                           if ws.get("scope_type") in ("folder", "organization") and ws.get("scope_ids") else
                           "primary_configured_and_crm_discovery" if ws.get("scan_all_projects", True)
                           else "primary_and_configured_only",
-                          "tiers": ["primary", "configured", "scope"]
+                          "tiers": ["hub", "pinned", "scope"]
                           if ws.get("scope_type") in ("folder", "organization") and ws.get("scope_ids") else
-                          ["primary", "configured", "auto_discovered"],
+                          ["hub", "pinned", "discovered"],
                       },
                       "auditProject": ws.get("audit_project") or "",
                       "auditDataset": ws["audit_dataset"],
@@ -329,6 +343,24 @@ def run_health(ctx):
                                         s["workspace"]["timezone"]))
         return "ok", "Caps API %s reachable" % (status.get("version") or "")
 
+    vl_result = {"value": None}
+
+    def vertex_logging_check():
+        if not configured:
+            return unconfigured
+        if not _caps_mode(ctx):
+            return "unconfigured", "Caps API not configured."
+        from . import caps_governance
+        vl = caps_governance.vertex_logging_status(ctx, ctx.project)
+        vl_result["value"] = vl
+        if vl is None:
+            return "unconfigured", "Vertex logging status unavailable on this Caps API version or project."
+        if vl.get("enabled") is True:
+            return "ok", vl.get("note") or ("Vertex request logging enabled (%s)" % (vl.get("state") or "ENABLED"))
+        if vl.get("enabled") is False:
+            return "warning", vl.get("note") or ("Vertex request logging is %s." % (vl.get("state") or "DISABLED"))
+        return "warning", vl.get("error") or vl.get("note") or "Vertex request logging state could not be read."
+
     def store():
         p = ctx.app.settings.persistence()
         if ctx.app.settings.load_error:
@@ -349,6 +381,7 @@ def run_health(ctx):
               ("iam_policy", "Project IAM policy", iam),
               ("ai_engine", "AI engine", ai_engine),
               ("caps_api", "Caps API", caps_api),
+              ("vertex_logging", "Vertex AI request logging", vertex_logging_check),
               ("settings_store", "Settings store", store)]
     res = ctx.run({cid: (lambda c=(cid, label, fn): _check(*c)) for cid, label, fn in checks})
     out = []
@@ -356,7 +389,7 @@ def run_health(ctx):
         ok, value = res[cid]
         out.append(value if ok else {"id": cid, "label": label, "status": "error",
                                      "detail": "The check failed unexpectedly.", "latencyMs": 0})
-    return {"checks": out, "capsApi": _caps_status(ctx)}
+    return {"checks": out, "capsApi": _caps_status(ctx), "vertexLogging": vl_result["value"]}
 
 
 def health(ctx):

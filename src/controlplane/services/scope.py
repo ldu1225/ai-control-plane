@@ -1,9 +1,9 @@
 """Workspace scope: the projects a folder or organization scope covers, their labels and GET /api/v1/scope/projects.
 
 workspace.scope_type selects how the workspace finds its projects (services/base.py Ctx.all_projects):
-- projects (default): the primary project, workspace.projects and, with scan_all_projects, up to 25 projects that
-  projects:search returns.
-- folder / organization: the primary project, workspace.projects and every active project under workspace.scope_ids
+- projects (default): the hub project, pinned workspace.projects and, with scan_all_projects, all active projects that
+  projects:search returns (paginated up to workspace.scope_max_projects, default 300).
+- folder / organization: the hub project, pinned workspace.projects and every active project under workspace.scope_ids
   (nested folders included), found here with a breadth-first walk of Cloud Resource Manager v3 (projects.list and
   folders.list by parent), up to workspace.scope_max_projects. With scope_filter gemini_enterprise only projects that
   have a Gemini Enterprise subscription distributed to them (license configurations in a discovery_engine_locations
@@ -376,8 +376,44 @@ def _api_absent(err):
 
 
 # ---------------------------------------------------------------------------
-# Project labels
+# Project metadata (displayName, parent, labels)
 # ---------------------------------------------------------------------------
+
+def project_metadata(ctx, projects=None):
+    """{project id: {"name", "displayName", "parent", "labels"}} for requested projects (or ctx.all_projects).
+
+    A folder or organization scope takes discovered projects' metadata from discovery; other projects (hub, pinned,
+    etc.) are read once with projects.get in parallel and cached per project (30 minutes; 5 minutes on failure).
+    Returns {} without any call outside a configured workspace with the real Google Cloud client."""
+    if not _live(ctx):
+        return {}
+    explicit = projects is not None
+    raw_list = projects if explicit else (ctx.all_projects or ())
+    pids = list(dict.fromkeys(pid for pid in raw_list if isinstance(pid, str) and config.valid_project(pid)))
+    if not pids:
+        return {}
+    meta = {}
+    if not explicit and scope_spec(ctx) is not None:
+        by_id = {item.get("id"): item for item in (discover(ctx) or {}).get("projects") or ()
+                 if isinstance(item, dict)}
+        for pid in pids:
+            if pid in by_id:
+                item = by_id[pid]
+                dname = str(item.get("name") or pid)[:120]
+                meta[pid] = {
+                    "name": dname,
+                    "displayName": dname,
+                    "parent": item.get("parent"),
+                    "labels": dict(item.get("labels") or {}),
+                }
+    missing = [pid for pid in pids if pid not in meta]
+    if missing:
+        meta.update(_read_project_meta(ctx, missing))
+    return {
+        pid: dict(meta.get(pid) or {"name": pid, "displayName": pid, "parent": None, "labels": {}})
+        for pid in pids
+    }
+
 
 def project_labels(ctx):
     """{project id: {label: value}} for every project of ctx.all_projects ({} when a project's labels cannot be read).
@@ -385,40 +421,73 @@ def project_labels(ctx):
     A folder or organization scope takes discovered projects' labels from the discovery; other projects are read with
     projects.get in parallel (cached for 30 minutes). Returns {} without any call outside a configured workspace with
     the real Google Cloud client (the guards of Ctx._crm_discovered)."""
-    if not _live(ctx):
-        return {}
-    projects = list(dict.fromkeys(pid for pid in ctx.all_projects or ()
-                                  if isinstance(pid, str) and config.valid_project(pid)))
-    labels = {}
-    if scope_spec(ctx) is not None:
-        by_id = {item.get("id"): item for item in (discover(ctx) or {}).get("projects") or ()
-                 if isinstance(item, dict)}
-        for pid in projects:
-            if pid in by_id:
-                labels[pid] = dict(by_id[pid].get("labels") or {})
-    missing = [pid for pid in projects if pid not in labels]
-    if missing:
-        labels.update(_read_labels(ctx, missing))
-    return {pid: dict(labels.get(pid) or {}) for pid in projects}
+    meta = project_metadata(ctx)
+    return {pid: dict(info.get("labels") or {}) for pid, info in meta.items()}
 
 
-def _read_labels(ctx, projects):
-    """{project id: labels} read with projects.get; a failed read gives {} and is retried after 5 minutes."""
+def _read_project_meta(ctx, projects):
+    """{project id: {name, displayName, parent, labels}} read with projects.get; cached per project."""
+    cache = ctx.app.cache
+    out = {}
+    uncached = []
+    for pid in projects:
+        hit, val = cache.get(("scope_project_meta_item", pid))
+        if hit and isinstance(val, dict):
+            out[pid] = val
+        else:
+            uncached.append(pid)
+    if not uncached:
+        return out
+
     def compute():
-        res = ctx.run({pid: (lambda p=pid: _get_labels(ctx, p)) for pid in projects})
-        out, failed = {}, False
-        for pid in projects:
+        res = ctx.run({pid: (lambda p=pid: _get_project_meta(ctx, p)) for pid in uncached})
+        fetched, failed = {}, False
+        for pid in uncached:
             ok, value = res.get(pid, (False, None))
-            out[pid] = value if ok and isinstance(value, dict) else {}
-            failed = failed or not ok
-        return out, LABELS_RETRY_TTL if failed else LABELS_TTL
-    return _shared(ctx.app.cache, ("scope_project_labels", tuple(projects)), compute) or {}
+            if ok and isinstance(value, dict):
+                fetched[pid] = value
+                cache.set(("scope_project_meta_item", pid), value, LABELS_TTL)
+            else:
+                fallback = {"name": pid, "displayName": pid, "parent": None, "labels": {}}
+                fetched[pid] = fallback
+                cache.set(("scope_project_meta_item", pid), fallback, LABELS_RETRY_TTL)
+                failed = True
+        return fetched, LABELS_RETRY_TTL if failed else LABELS_TTL
+
+    got = _shared(cache, ("scope_project_meta", tuple(uncached)), compute) or {}
+    out.update(got)
+    return out
+
+
+def _get_project_meta(ctx, project):
+    payload, _ = ctx.gcp.request("GET", "%s/projects/%s" % (CRM, project), quota_project=ctx.quota_project,
+                                 timeout=10)
+    if not isinstance(payload, dict):
+        return {"name": project, "displayName": project, "parent": None, "labels": {}}
+    dname = str(payload.get("displayName") or project)[:120]
+    parent = str(payload.get("parent") or "")[:120] or None
+    return {"name": dname, "displayName": dname, "parent": parent, "labels": _labels(payload.get("labels"))}
 
 
 def _get_labels(ctx, project):
-    payload, _ = ctx.gcp.request("GET", "%s/projects/%s" % (CRM, project), quota_project=ctx.quota_project,
-                                 timeout=10)
-    return _labels(payload.get("labels") if isinstance(payload, dict) else None)
+    return _get_project_meta(ctx, project)["labels"]
+
+
+def caps_managed_projects(ctx, probe=True):
+    """Returns frozenset of lowercase project IDs managed by the connected Caps API (from GET /v1/health
+    managed_projects on Caps API v1.5.0+), or None when Caps API is unconfigured, unreachable, or legacy v1.4.12."""
+    from .. import caps_client
+    if caps_client.client_for(ctx) is None:
+        return None
+    from . import caps_governance
+    try:
+        status = caps_governance.caps_api_status(ctx, probe=probe)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    managed = status.get("managedProjects") if isinstance(status, dict) else None
+    if not isinstance(managed, list):
+        return None
+    return frozenset(str(p).strip().lower() for p in managed if isinstance(p, str) and p.strip())
 
 
 # ---------------------------------------------------------------------------
@@ -426,34 +495,59 @@ def _get_labels(ctx, project):
 # ---------------------------------------------------------------------------
 
 def scope_projects(ctx):
-    """The projects the workspace covers: how each was linked (source: primary, configured, auto_discovered or scope),
-    its labels and whether a Gemini Enterprise subscription is distributed to it (ge: true, or null when unknown)."""
+    """The projects the workspace covers: how each was linked (source: hub, pinned, discovered or scope),
+    its real GCP displayName, labels, Caps API coverage (capsManaged / capsCoverage), and whether a Gemini
+    Enterprise subscription is distributed to it (ge: true, or null when unknown)."""
     ws = ctx.ws
     spec = scope_spec(ctx)
     found = discover(ctx) if spec is not None else None
     discovered = {item.get("id"): item for item in (found or {}).get("projects") or () if isinstance(item, dict)}
-    labels = project_labels(ctx)
+    meta = project_metadata(ctx)
+    managed_set = caps_managed_projects(ctx, probe=True)
     projects = []
     for detail in ctx.project_details or ():
         pid = detail.get("id")
-        projects.append({"id": pid, "name": detail.get("name") or pid, "parent": detail.get("parent"),
-                         "labels": labels.get(pid) or {}, "ge": (discovered.get(pid) or {}).get("ge"),
-                         "source": detail.get("source")})
+        m = meta.get(pid) or {}
+        raw_dname = detail.get("displayName") or detail.get("name")
+        dname = raw_dname if (raw_dname and raw_dname != pid) else (m.get("displayName") or m.get("name") or pid)
+        parent = detail.get("parent") or m.get("parent")
+        caps_managed = (pid.lower() in managed_set) if (managed_set is not None and isinstance(pid, str)) else None
+        projects.append({
+            "id": pid,
+            "name": dname,
+            "displayName": dname,
+            "parent": parent,
+            "sameOrg": detail.get("sameOrg"),
+            "labels": dict(m.get("labels") or {}),
+            "ge": (discovered.get(pid) or {}).get("ge"),
+            "source": detail.get("source"),
+            "capsManaged": caps_managed,
+        })
     if _live(ctx):
         ctx.add_source(SOURCE)
     if spec is not None:
         _scope_notices(ctx, found, spec)
     scope_type = ws.get("scope_type")
+    truncated = bool((found or {}).get("truncated")) if spec is not None else bool(getattr(ctx, "_crm_truncated", False))
+    caps_coverage = {
+        "known": managed_set is not None,
+        "managedCount": sum(1 for p in projects if p["capsManaged"] is True) if managed_set is not None else None,
+        "unmanagedCount": sum(1 for p in projects if p["capsManaged"] is False) if managed_set is not None else None,
+        "totalProjects": len(projects),
+        "unmanagedProjects": [p["id"] for p in projects if p["capsManaged"] is False] if managed_set is not None else [],
+    }
     return {
         "scopeType": scope_type if scope_type in SCOPE_TYPES else "projects",
         "scopeIds": list(scope_ids(ctx)),
         "filter": scope_filter(ctx),
+        "scanAllProjects": bool(ws.get("scan_all_projects", True)),
         "maxProjects": max_projects(ctx),
-        "truncated": bool((found or {}).get("truncated")),
+        "truncated": truncated,
         "auditProject": _central_project(ctx) or None,
         "projects": projects,
         "counts": {"total": len(projects), "ge": sum(1 for p in projects if p["ge"] is True),
                    "geUnknown": sum(1 for p in projects if p["ge"] is None)},
+        "capsCoverage": caps_coverage,
     }
 
 

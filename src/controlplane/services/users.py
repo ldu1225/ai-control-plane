@@ -247,7 +247,9 @@ def caps_access_state(email, internal):
 
 
 CAP_FIELDS = ("exception", "suspension", "restoreAt", "overCap", "overCapReasons", "capUsage", "estimatedCost",
-              "caps", "credit", "ruleSource", "blockSource", "groups", "groupPools", "capScope", "multiProject",
+              "caps", "credit", "ruleSource", "blockSource",
+              "effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault",
+              "groups", "groupPools", "capScope", "multiProject",
               "projects", "quotaBreakdown", "licensed", "tier", "assignedProjects")
 
 
@@ -524,14 +526,14 @@ def detail(ctx):
             tasks["buckets"] = lambda: ctx.query(pivot_sql(ctes, parts, email_filter=True, per_bucket=True), params,
                                                  "users")
         if asrc:
-            a_ctes, caps = act_ctes(asrc, "start_ts")
-            if caps["agent"]:
+            a_ctes, act_caps = act_ctes(asrc, "start_ts")
+            if act_caps["agent"]:
                 sql = ("WITH %s,\n%s\nSELECT c.agent_id, ANY_VALUE(n.agent_name) AS agent_name, COUNT(*) AS calls, "
                        "MAX(c.ts) AS last_used FROM act c LEFT JOIN act_names n ON n.agent_ref = c.agent_id "
                        "WHERE c.email = @email AND c.agent_id IS NOT NULL GROUP BY c.agent_id ORDER BY calls DESC "
                        "LIMIT 50" % (",\n".join(a_ctes), AGENT_NAMES_CTE))
                 tasks["agents"] = lambda: ctx.query(sql, params, "users")
-            no_agent_column = caps["method"] and not caps["agent"]
+            no_agent_column = act_caps["method"] and not act_caps["agent"]
         if msrc:
             fsql = file_items_sql(msrc, asrc, email_filter=True, limit=200)
             if fsql:
@@ -545,22 +547,22 @@ def detail(ctx):
     else:
         parts, labels, available = [], [], set()
     if caps:
-        # The person's Antigravity and Gemini Platform usage (models, list-price costs) and, per Antigravity client,
-        # hourly facts that give byClient and the request series in the workspace time zone.
-        tasks["caps_user"] = lambda: caps_usage.user_rows(ctx, rng, email=email)
+        # Single-user Caps API endpoints (ZERO 20k-row full scans on /v1/usage/users or /v1/caps/users).
+        # Each falls back cleanly on legacy Caps API v1.4.12 (HTTP 404 or unknown query params).
+        tasks["caps_user"] = lambda: caps_usage.user_detail_row(ctx, rng, email)
         tasks["caps_clients"] = lambda: caps_usage.client_facts(ctx, rng, email)
         if want_core:
             tasks["caps_pricing"] = lambda: caps_usage.price_map(ctx)
+            tasks["caps_projects"] = lambda: caps_usage.user_projects(ctx, rng, email)
+            tasks["caps_groups"] = lambda: caps_usage.user_groups(ctx, email)
+            if ctx.settings["modules"].get("antigravity", True):
+                from . import caps_governance
+                tasks["single_iam"] = lambda: caps_governance.single_user_iam(ctx, email)
     elif ctx.settings["modules"].get("antigravity", True):
         caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
-    if want_core:
-        if not caps:
-            tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng, email=email)
+    if want_core and not caps:
+        tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng, email=email)
         tasks["iam"] = lambda: iam_context(ctx)
-    if hinted and part is not None:
-        # One part sees only some of a person's traces; the uid lookup (alongside, mostly from cached tables) sees the
-        # rest, so a part request cannot be used to probe an arbitrary address (see the trace check below).
-        tasks["known"] = lambda: find_email(ctx, uid, rng)
     res = ctx.run_composite(tasks)
     metrics = {k: 0 for k in METRICS}
     activity_totals = {k: 0 for k in ACTIVITY_METRICS}
@@ -598,12 +600,19 @@ def detail(ctx):
         models_all.extend(_ap_model_entries(res["ap_models"][1], include_user=False))
     caps_ccy = None
     caps_row_detail = {}
+    pmap = {}
+    caps_projects_val = None
+    caps_groups_val = None
     if caps:
         pmap = res["caps_pricing"][1] if ("caps_pricing" in res and res["caps_pricing"][0] and isinstance(res["caps_pricing"][1], dict)) else {}
+        if "caps_projects" in res and res["caps_projects"][0] and isinstance(res["caps_projects"][1], dict):
+            caps_projects_val = res["caps_projects"][1]
+        if "caps_groups" in res and res["caps_groups"][0] and isinstance(res["caps_groups"][1], dict):
+            caps_groups_val = res["caps_groups"][1]
         ok, got = res.get("caps_user") or (False, None)
         if ok and got is not None:
             caps_ccy = got.get("currency") or None
-            row = got["rows"].get(email) or {}
+            row = got.get("row") if isinstance(got.get("row"), dict) else {}
             caps_row_detail = row
             with_agy = ctx.settings["modules"].get("antigravity", True)
             agy = caps_usage.surface_counts(row, "antigravity")
@@ -682,8 +691,25 @@ def detail(ctx):
         else:
             ctx.warn_error(osrc.label, value, "Model Armor logs")
     iam_out = status_payload = blocked_map = bindings = None
+    single_traced = False
+    projects_breakdown = None
+    groups_info = None
     if want_core:
-        iam_out, status_payload, blocked_map, bindings = _detail_iam(ctx, email, res.get("iam"))
+        if "single_iam" in res:
+            ok_si, si_val = res["single_iam"]
+            if ok_si and isinstance(si_val, dict):
+                iam_out, blocked_map, bindings, single_traced = _detail_iam_from_single(
+                    ctx, email, si_val, groups_info=caps_groups_val, models_all=models_all,
+                    caps_row_detail=caps_row_detail,
+                )
+            else:
+                # Legacy Caps API v1.4.12 (404 on GET /v1/caps/users/{email}) or credit mode: fall back cleanly.
+                iam_out, status_payload, blocked_map, bindings = _detail_iam(ctx, email, (True, iam_context(ctx)))
+        else:
+            iam_out, status_payload, blocked_map, bindings = _detail_iam(ctx, email, res.get("iam"))
+        if caps:
+            projects_breakdown = _projects_breakdown(caps_projects_val, iam_out, pmap, caps_ccy)
+            groups_info = _groups_info(caps_groups_val, iam_out)
     combined = dict(metrics, **activity_totals)
     out_metrics = {k: (metrics[k] if k in available else None) for k in METRICS}
     series_names = (("gePrompts", "Gemini Enterprise prompts"), ("agentCalls", "Agent calls"),
@@ -692,16 +718,19 @@ def detail(ctx):
                        if want_activity else [])
     if hinted:
         # Same answer as find_email: an address with no activity, usage, rule, IAM binding or block record is unknown.
-        # A single part sees only some traces, so it also accepts the uid lookup that ran alongside ("known").
-        listed = status_payload is not None and (
+        # Only fall back to find_email lazily when the requested part itself produced no trace (avoids 20k-row scans
+        # on normal User Drawer loads).
+        listed = single_traced or (status_payload is not None and (
             any(u.get("email") == email for u in status_payload.get("users") or []) or
-            any(r.get("email") == email for r in status_payload.get("exceptions") or []))
+            any(r.get("email") == email for r in status_payload.get("exceptions") or [])))
         traced = (listed or email in (blocked_map or {}) or bool(bindings) or last_active is not None or
                   any(metrics.get(k) for k in METRICS) or any(activity_totals.values()) or bool(models_all) or
-                  bool(agents) or bool(files) or bool(armor))
+                  bool(agents) or bool(files) or bool(armor) or
+                  bool(projects_breakdown and projects_breakdown.get("projects")) or
+                  bool(groups_info and groups_info.get("groups")))
         if not traced and part is not None:
-            ok, found = res.get("known") or (False, None)
-            traced = bool(ok and found == email)
+            found = find_email(ctx, uid, rng)
+            traced = bool(found == email)
         if not traced:
             raise ApiError("not_found", "User not found.")
     out = {"user": {"uid": uid, "email": email, "lastActive": iso(last_active), "surfaces": surfaces_of(combined)},
@@ -710,6 +739,8 @@ def detail(ctx):
            "antigravity": {"byModel": by_model, "byClient": by_client} if want_core else None,
            "models": models_all if want_core else None,
            "modelTotals": model_totals,
+           "projectsBreakdown": projects_breakdown,
+           "groupsInfo": groups_info,
            "agents": agents, "files": files, "armorEvents": armor,
            "iam": iam_out}
     if part:
@@ -727,13 +758,8 @@ def detail_viewer_view(data):
     return dict(data, iam=dict(iam, actions=None))
 
 
-def _detail_iam(ctx, email, iam_result):
-    """Access state and actions of one person for the drawer. Returns (iam, status_payload, blocked_map, bindings)."""
-    ok, iam = iam_result if iam_result is not None else (False, None)
-    status_payload, internal = iam if ok else (None, None)
-    blocked_map = _blocked_map(ctx)
-    iam_state = iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map)
-    readable = bool(internal and internal.get("readable"))
+def _build_detail_iam(ctx, email, iam_state, readable, policy, blocked_map):
+    """Formats the drawer's iam object identically for both single-user and full-status paths."""
     # The Caps API denies with IAM deny policies, so the person's project role bindings are not read or changed here.
     bindings = [] if readable else None
     state = iam_state["state"]
@@ -743,7 +769,7 @@ def _detail_iam(ctx, email, iam_result):
     is_ai_blocked = bool(ai_block and ai_block.get("active"))
     self_or_admin = (email == ctx.identity.email or
                      is_admin_email(email, (ctx.settings.get("security") or {}).get("admins")))
-    iam_out = {"state": state, "reason": iam_state["reason"], "bindings": bindings,
+    iam_out = {"state": state, "reason": iam_state.get("reason"), "bindings": bindings,
                "aiBlocked": ai_block,
                "actions": {
                    "allow": enforceable and state in ("BLOCKED_BY_ADMIN", "CAPPED_BY_TOOL", "NO_ACCESS"),
@@ -758,7 +784,7 @@ def _detail_iam(ctx, email, iam_result):
         if key in iam_state:
             iam_out[key] = iam_state[key]
     iam_out.update({k: iam_state.get(k) for k in CAP_FIELDS})
-    policy = (status_payload or {}).get("policy") or {}
+    policy = policy or {}
     iam_out["currency"] = policy.get("currency")
     # The current cap period with explicit dates (an "allow until" rule ends at `end`) and what happens to someone over
     # the cap once a rule is revoked (manual review queue or automatic suspension).
@@ -766,7 +792,138 @@ def _detail_iam(ctx, email, iam_result):
                             "nextReset": policy.get("nextReset"), "period": policy.get("period"),
                             "window": policy.get("window"), "timezone": policy.get("resetTimezone"),
                             "mode": policy.get("enforcementMode")} if policy else None
+    return iam_out, blocked_map, bindings
+
+
+def _detail_iam(ctx, email, iam_result):
+    """Access state and actions of one person for the drawer. Returns (iam, status_payload, blocked_map, bindings)."""
+    ok, iam = iam_result if iam_result is not None else (False, None)
+    status_payload, internal = iam if ok else (None, None)
+    blocked_map = _blocked_map(ctx)
+    iam_state = iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map)
+    readable = bool(internal and internal.get("readable"))
+    policy = (status_payload or {}).get("policy") or {}
+    iam_out, blocked_map, bindings = _build_detail_iam(ctx, email, iam_state, readable, policy, blocked_map)
     return iam_out, status_payload, blocked_map, bindings
+
+
+def _detail_iam_from_single(ctx, email, single, groups_info=None, models_all=None, caps_row_detail=None):
+    """Formats the drawer's iam object from caps_governance.single_user_iam without scanning all users."""
+    blocked_map = _blocked_map(ctx)
+    iam_state = dict(single.get("iamState") or {"state": "UNKNOWN", "reason": None})
+    ai_block = _ai_block_status(email, blocked_map)
+    if ai_block is not None:
+        iam_state["aiBlocked"] = ai_block
+    if isinstance(groups_info, dict):
+        if groups_info.get("groups"):
+            iam_state["groups"] = list(groups_info["groups"])
+        if groups_info.get("sharedPools") and not iam_state.get("groupPools"):
+            iam_state["groupPools"] = list(groups_info["sharedPools"])
+        for k in ("effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault"):
+            if groups_info.get(k) is not None and iam_state.get(k) is None:
+                iam_state[k] = groups_info[k]
+    if iam_state.get("quotaBreakdown") is None and models_all:
+        agy_models = [m for m in models_all if m.get("surface") == "antigravity"]
+        if agy_models or (isinstance(caps_row_detail, dict) and caps_row_detail.get("quota_breakdown")):
+            iam_state["quotaBreakdown"] = caps_usage.summarize_quota(
+                agy_models,
+                fallback_cost=iam_state.get("estimatedCost"),
+                caps_qb=(caps_row_detail or {}).get("quota_breakdown") if isinstance(caps_row_detail, dict) else None,
+            )
+    readable = bool(single.get("readable"))
+    policy = single.get("policy") or {}
+    iam_out, blocked_map, bindings = _build_detail_iam(ctx, email, iam_state, readable, policy, blocked_map)
+    return iam_out, blocked_map, bindings, bool(single.get("traced"))
+
+
+def _projects_breakdown(caps_projects, iam_out, price_map, currency):
+    """Normalizes per-project breakdown for User Drawer, falling back to iam.projects on legacy Caps API v1.4.12."""
+    if isinstance(caps_projects, dict):
+        out = dict(caps_projects)
+        out["source"] = "caps_api"
+        if price_map and isinstance(out.get("projects"), list):
+            enriched = []
+            for entry in out["projects"]:
+                if isinstance(entry, dict) and entry.get("quotaBreakdown") is None and entry.get("models"):
+                    m_entries = caps_usage.model_entries(
+                        {"by_model": entry["models"]}, (), out.get("currency") or currency, price_map=price_map,
+                    )
+                    if m_entries:
+                        entry = dict(entry, quotaBreakdown=caps_usage.summarize_quota(
+                            m_entries, fallback_cost=entry.get("estimatedCost"),
+                        ))
+                enriched.append(entry)
+            out["projects"] = enriched
+            if out.get("quotaBreakdown") is None:
+                qbs = [e["quotaBreakdown"] for e in enriched if isinstance(e, dict) and isinstance(e.get("quotaBreakdown"), dict)]
+                if qbs:
+                    out["quotaBreakdown"] = caps_usage.merge_quota_breakdowns(qbs)
+        return out
+    # Legacy Caps API v1.4.12 fallback (GET /v1/users/{email}/projects returned 404).
+    raw_projects = (iam_out or {}).get("projects") if isinstance(iam_out, dict) else None
+    ccy = currency or (iam_out or {}).get("currency")
+    entries = []
+    for pr in raw_projects or ():
+        if not isinstance(pr, dict) or not pr.get("project"):
+            continue
+        usage = pr.get("usage") if isinstance(pr.get("usage"), dict) else {}
+        cap = caps_usage._normalize_project_cap_entry(pr)
+        req = to_int(usage.get("requests"))
+        tok = to_int(usage.get("total_tokens"))
+        est = usage.get("estimated_cost")
+        est = float(est) if isinstance(est, (int, float)) and not isinstance(est, bool) else None
+        qb = caps_usage.normalize_caps_quota_breakdown(pr.get("quota_breakdown"))
+        entries.append({
+            "project": str(pr["project"]),
+            "managed": True,
+            "used": bool(req or tok),
+            "requests": req,
+            "tokens": tok,
+            "estimatedCost": est,
+            "quotaBreakdown": qb,
+            "models": [],
+            "cap": cap,
+            "limit": (cap or {}).get("limit"),
+            "status": (cap or {}).get("status") or "active",
+            "overCap": bool((cap or {}).get("overCap")),
+            "overCapReasons": list((cap or {}).get("overCapReasons") or []),
+            "utilizationPct": (cap or {}).get("utilizationPct"),
+            "enforcementStatus": (cap or {}).get("enforcementStatus") or "none",
+            "blockedServices": list((cap or {}).get("blockedServices") or []),
+        })
+    return {
+        "multiProject": bool((iam_out or {}).get("multiProject")) or len(entries) > 1,
+        "currency": ccy,
+        "quotaBreakdown": (iam_out or {}).get("quotaBreakdown") if isinstance(iam_out, dict) else None,
+        "projects": entries,
+        "source": "fallback",
+    }
+
+
+def _groups_info(caps_groups, iam_out):
+    """Normalizes group membership and effective policy source for User Drawer, with v1.4.12 fallback."""
+    if isinstance(caps_groups, dict):
+        out = dict(caps_groups)
+        out["source"] = "caps_api"
+        if isinstance(iam_out, dict):
+            for k in ("effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault"):
+                if out.get(k) is None and iam_out.get(k) is not None:
+                    out[k] = iam_out[k]
+        return out
+    iam_out = iam_out if isinstance(iam_out, dict) else {}
+    return {
+        "groups": list(iam_out.get("groups") or []),
+        "excludedFrom": [],
+        "sharedPools": list(iam_out.get("groupPools") or []),
+        "effectiveCapRuleSource": iam_out.get("ruleSource"),
+        "effectiveBlockSource": iam_out.get("blockSource"),
+        "effectiveSource": iam_out.get("effectiveSource") or "policy",
+        "matchedGroupId": iam_out.get("matchedGroupId"),
+        "matchedGroupName": iam_out.get("matchedGroupName"),
+        "matchedGroupPriority": iam_out.get("matchedGroupPriority"),
+        "comparedToDefault": iam_out.get("comparedToDefault") or "same",
+        "source": "fallback",
+    }
 
 
 def access_action(ctx):

@@ -22,19 +22,29 @@ import datetime as dt
 import logging
 
 from .. import caps_client
-from ..caps_client import CapsApiError
+from ..caps_client import CapsApiError, CapsClient
 from ..security import uid_for
 from .base import parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.caps_usage")
 
-# Every Caps API operation this module (and services that call it) uses: checked against the Caps OpenAPI document by
-# tests/unit/test_caps_contract.py.
-ENDPOINTS = (("GET", "/v1/usage/users"), ("GET", "/v1/usage/facts"), ("GET", "/v1/pricing"))
-
 USERS_PATH = "/v1/usage/users"
+USER_USAGE_PATH = "/v1/usage/users/{email}"
+USER_PROJECTS_PATH = "/v1/users/{email}/projects"
+USER_GROUPS_PATH = "/v1/users/{email}/groups"
 FACTS_PATH = "/v1/usage/facts"
 PRICING_PATH = "/v1/pricing"
+
+# Every Caps API operation this module (and services that call it) uses: checked against the Caps OpenAPI document by
+# tests/unit/test_caps_contract.py.
+ENDPOINTS = (
+    ("GET", USERS_PATH),
+    ("GET", USER_USAGE_PATH),
+    ("GET", USER_PROJECTS_PATH),
+    ("GET", USER_GROUPS_PATH),
+    ("GET", FACTS_PATH),
+    ("GET", PRICING_PATH),
+)
 # Caps surface id -> the surface id of the control plane's pages (users.js filters on agent_platform).
 SURFACES = {"antigravity": "antigravity", "gemini_platform": "agent_platform", "vertex_ai": "agent_platform"}
 USERS_PAGE = 1000
@@ -137,6 +147,213 @@ def user_rows(ctx, rng, email=None):
         if mail and (email is None or mail == email):
             rows[mail] = row
     return {"rows": rows, "currency": data.get("currency"), "timezone": caps_tz or None}
+
+
+def user_detail_row(ctx, rng, email, surface=None):
+    """Single-user usage via GET /v1/usage/users/{email} (eliminates 20k-row full scans).
+    Falls back cleanly to GET /v1/usage/users?email=... if a legacy Caps API returns 404, and strips `surface`
+    on HTTP 400 if a legacy v1.4.12 Caps API rejects the query parameter."""
+    client = caps_client.client_for(ctx)
+    if client is None or not email:
+        return None
+    norm = str(email).strip().lower()
+    path = USER_USAGE_PATH.replace("{email}", CapsClient.quote(norm))
+    params = {"start": rng.start.isoformat(), "end": rng.end.isoformat()}
+    if ctx.selected_project != "all":
+        params["project"] = ctx.selected_project
+    if surface and surface != "all":
+        params["surface"] = surface
+    try:
+        reply = client.get(path, params)
+    except CapsApiError as err:
+        if err.status == 400 and "surface" in params:
+            params.pop("surface", None)
+            try:
+                reply = client.get(path, params)
+            except CapsApiError as err2:
+                err = err2
+                reply = None
+        else:
+            reply = None
+        if reply is None:
+            if err.status == 404:
+                fb = user_rows(ctx, rng, email=norm)
+                if fb is None:
+                    return None
+                return {
+                    "row": fb["rows"].get(norm) or {},
+                    "currentCap": None,
+                    "timeseries": None,
+                    "currency": fb.get("currency"),
+                    "timezone": fb.get("timezone"),
+                    "source": "list_fallback",
+                }
+            _failed(ctx, USER_USAGE_PATH, err)
+            return None
+    _note(ctx, USER_USAGE_PATH, reply)
+    data = reply.data if isinstance(reply.data, dict) else {}
+    user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+    caps_tz = ((data.get("range") or {}).get("timezone") or "").strip()
+    note_timezone(client, caps_tz)
+    currency = user_obj.get("currency") or data.get("currency")
+    return {
+        "row": user_obj,
+        "currentCap": data.get("current_cap") if isinstance(data.get("current_cap"), dict) else None,
+        "timeseries": data.get("timeseries") if isinstance(data.get("timeseries"), list) else None,
+        "currency": currency,
+        "timezone": caps_tz or None,
+        "source": "single_user",
+    }
+
+
+def _normalize_project_cap_entry(raw_cap):
+    if not isinstance(raw_cap, dict):
+        return None
+    limit_raw = raw_cap.get("limit") if isinstance(raw_cap.get("limit"), dict) else None
+    limit = None
+    if limit_raw is not None:
+        limit = {
+            "costCap": _num_or_none(limit_raw.get("cost_cap")),
+            "tokenCap": to_int(limit_raw.get("token_cap")) if limit_raw.get("token_cap") is not None else None,
+            "requestCap": to_int(limit_raw.get("request_cap")) if limit_raw.get("request_cap") is not None else None,
+            "currency": limit_raw.get("currency"),
+            "source": limit_raw.get("source"),
+        }
+    return {
+        "status": raw_cap.get("status") or "active",
+        "overCap": bool(raw_cap.get("over_cap")),
+        "overCapReasons": [str(r) for r in (raw_cap.get("over_cap_reasons") or ()) if isinstance(r, str)],
+        "utilizationPct": _num_or_none(raw_cap.get("utilization_pct")),
+        "enforcementStatus": raw_cap.get("enforcement_status") or "none",
+        "blockedServices": [str(s) for s in (raw_cap.get("blocked_services") or ()) if isinstance(s, str)],
+        "limit": limit,
+    }
+
+
+def user_projects(ctx, rng, email, price_map=None):
+    """Per-project breakdown for one user via GET /v1/users/{email}/projects.
+    Returns None silently on HTTP 404/403 (legacy Caps API v1.4.12 or unsupported) so callers fall back cleanly."""
+    client = caps_client.client_for(ctx)
+    if client is None or not email:
+        return None
+    norm = str(email).strip().lower()
+    path = USER_PROJECTS_PATH.replace("{email}", CapsClient.quote(norm))
+    params = {"start": rng.start.isoformat(), "end": rng.end.isoformat()}
+    selected = ctx.selected_project if ctx.selected_project != "all" else None
+    if selected:
+        params["project"] = selected
+    try:
+        reply = client.get(path, params)
+    except CapsApiError as err:
+        if err.status == 400 and "project" in params:
+            params.pop("project", None)
+            try:
+                reply = client.get(path, params)
+            except CapsApiError:
+                return None
+        else:
+            return None
+    _note(ctx, USER_PROJECTS_PATH, reply)
+    data = reply.data if isinstance(reply.data, dict) else {}
+    currency = data.get("currency")
+    entries = []
+    for item in data.get("data") or ():
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("project") or "").strip()
+        if not pid:
+            continue
+        if selected and pid != selected:
+            continue
+        raw_models = [m for m in (item.get("models") or ()) if isinstance(m, dict)]
+        item_qb = normalize_caps_quota_breakdown(item.get("quota_breakdown"))
+        if item_qb is None and raw_models:
+            # Legacy v1.4.12 fallback: derive quota breakdown from model traffic buckets if present.
+            m_entries = model_entries({"by_model": raw_models}, (), currency, price_map=price_map)
+            if m_entries:
+                item_qb = summarize_quota(m_entries, fallback_cost=_num_or_none(item.get("estimated_cost")))
+        cap = _normalize_project_cap_entry(item.get("cap"))
+        entries.append({
+            "project": pid,
+            "managed": item.get("managed"),
+            "used": bool(item.get("used")),
+            "requests": to_int(item.get("requests")),
+            "tokens": to_int(item.get("total_tokens")),
+            "estimatedCost": _num_or_none(item.get("estimated_cost")),
+            "quotaBreakdown": item_qb,
+            "models": raw_models,
+            "cap": cap,
+            "limit": cap.get("limit") if cap else None,
+            "status": (cap or {}).get("status") or "active",
+            "overCap": bool((cap or {}).get("overCap")),
+            "overCapReasons": list((cap or {}).get("overCapReasons") or []),
+            "utilizationPct": (cap or {}).get("utilizationPct"),
+            "enforcementStatus": (cap or {}).get("enforcementStatus") or "none",
+            "blockedServices": list((cap or {}).get("blockedServices") or []),
+        })
+    top_qb = normalize_caps_quota_breakdown(data.get("quota_breakdown"))
+    if top_qb is None:
+        item_qbs = [e["quotaBreakdown"] for e in entries if isinstance(e.get("quotaBreakdown"), dict)]
+        if item_qbs:
+            top_qb = merge_quota_breakdowns(item_qbs)
+    return {
+        "multiProject": bool(data.get("multi_project")) or len(entries) > 1,
+        "currency": currency,
+        "quotaBreakdown": top_qb,
+        "projects": entries,
+    }
+
+
+def user_groups(ctx, email):
+    """Group membership and policy source metadata for one user via GET /v1/users/{email}/groups.
+    Returns None silently on HTTP 404/403 or upstream errors (legacy v1.4.12 compatibility)."""
+    client = caps_client.client_for(ctx)
+    if client is None or not email:
+        return None
+    norm = str(email).strip().lower()
+    path = USER_GROUPS_PATH.replace("{email}", CapsClient.quote(norm))
+    try:
+        reply = client.get(path)
+    except CapsApiError:
+        return None
+    _note(ctx, USER_GROUPS_PATH, reply)
+    data = reply.data if isinstance(reply.data, dict) else {}
+    groups = []
+    for item in data.get("groups") or ():
+        if isinstance(item, dict) and item.get("id"):
+            cap_rule = item.get("cap_rule") if isinstance(item.get("cap_rule"), dict) else None
+            groups.append({
+                "id": str(item["id"]),
+                "name": str(item.get("name") or item["id"]),
+                "priority": to_int(item.get("priority")) if item.get("priority") is not None else 100,
+                "hasRule": bool(cap_rule) or bool(item.get("has_rule")),
+                "ruleType": (cap_rule or {}).get("type") or item.get("rule_type"),
+                "pool": (cap_rule or {}).get("pool") or item.get("pool"),
+                "blocked": bool(item.get("block") or item.get("blocked") or (cap_rule or {}).get("type") == "block"),
+            })
+        elif isinstance(item, str) and item.strip():
+            gid = item.strip()
+            groups.append({"id": gid, "name": gid, "priority": 100, "hasRule": False,
+                           "ruleType": None, "pool": None, "blocked": False})
+    groups.sort(key=lambda g: (g.get("priority", 100), g["id"]))
+    eff_src = data.get("effective_source")
+    if eff_src not in ("user", "group", "policy"):
+        eff_src = None
+    cmp_def = data.get("compared_to_default")
+    if cmp_def not in ("raised", "lowered", "same", "exempt", "blocked", "mixed"):
+        cmp_def = None
+    return {
+        "groups": groups,
+        "excludedFrom": [str(g) for g in (data.get("excluded_from") or ()) if isinstance(g, str) and g],
+        "sharedPools": [str(g) for g in (data.get("shared_pools") or ()) if isinstance(g, str) and g],
+        "effectiveCapRuleSource": data.get("effective_cap_rule_source"),
+        "effectiveBlockSource": data.get("effective_block_source"),
+        "effectiveSource": eff_src,
+        "matchedGroupId": data.get("matched_group_id"),
+        "matchedGroupName": data.get("matched_group_name"),
+        "matchedGroupPriority": to_int(data.get("matched_group_priority")) if data.get("matched_group_priority") is not None else None,
+        "comparedToDefault": cmp_def,
+    }
 
 
 def surface_counts(row, surface):

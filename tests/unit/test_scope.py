@@ -256,11 +256,11 @@ class DiscoveryWalkTest(ScopeTestCase):
         self.assertEqual(ctx.all_projects, ["acme-prod", "acme-dev-01", "p-beta-002", "p-alpha-001", "p-delta-004",
                                             "p-eps-005", "p-zeta-006"])
         details = {d["id"]: d for d in ctx.project_details}
-        self.assertEqual(details["acme-prod"]["source"], "primary")
-        self.assertEqual(details["p-beta-002"]["source"], "configured")
+        self.assertEqual(details["acme-prod"]["source"], "hub")
+        self.assertEqual(details["p-beta-002"]["source"], "pinned")
         self.assertEqual(details["p-beta-002"]["parent"], "folders/100")
-        self.assertEqual(details["p-alpha-001"], {"id": "p-alpha-001", "name": "Alpha", "parent": "folders/100",
-                                                  "sameOrg": None, "source": "scope"})
+        self.assertEqual(details["p-alpha-001"], {"id": "p-alpha-001", "name": "Alpha", "displayName": "Alpha",
+                                                  "parent": "folders/100", "sameOrg": None, "source": "scope"})
         self.assertEqual(scope.discover(ctx)["projects"][0]["id"], "p-alpha-001")
         self.assertEqual(ctx.projects, ctx.all_projects)
         self.assertEqual(self.make_ctx(cloud, app=ctx.app, params={"project": "p-eps-005"}).projects, ["p-eps-005"])
@@ -376,13 +376,17 @@ class ScopeProjectsEndpointTest(ScopeTestCase):
                             scope_filter="gemini_enterprise")
         data = scope.scope_projects(ctx)
         self.assertEqual(data, {
-            "scopeType": "projects", "scopeIds": ["100"], "filter": "gemini_enterprise", "maxProjects": 300,
-            "truncated": False, "auditProject": None,
-            "projects": [{"id": "acme-prod", "name": "acme-prod", "parent": None, "labels": {"env": "prod"},
-                          "ge": None, "source": "primary"},
-                         {"id": "acme-dev-01", "name": "acme-dev-01", "parent": None, "labels": {}, "ge": None,
-                          "source": "configured"}],
-            "counts": {"total": 2, "ge": 0, "geUnknown": 2}})
+            "scopeType": "projects", "scopeIds": ["100"], "filter": "gemini_enterprise", "scanAllProjects": False,
+            "maxProjects": 300, "truncated": False, "auditProject": None,
+            "projects": [{"id": "acme-prod", "name": "acme-prod", "displayName": "acme-prod", "parent": None,
+                          "sameOrg": None, "labels": {"env": "prod"}, "ge": None, "source": "hub",
+                          "capsManaged": None},
+                         {"id": "acme-dev-01", "name": "acme-dev-01", "displayName": "acme-dev-01", "parent": None,
+                          "sameOrg": None, "labels": {}, "ge": None, "source": "pinned",
+                          "capsManaged": None}],
+            "counts": {"total": 2, "ge": 0, "geUnknown": 2},
+            "capsCoverage": {"known": False, "managedCount": None, "unmanagedCount": None,
+                             "totalProjects": 2, "unmanagedProjects": []}})
         self.assertEqual(ctx.warnings, [])
         self.assertEqual(cloud.listed("projects"), [])
 
@@ -398,7 +402,7 @@ class ScopeProjectsEndpointTest(ScopeTestCase):
         self.assertEqual(data["auditProject"], "central-logs")
         self.assertTrue(data["truncated"])
         self.assertEqual([(p["id"], p["ge"], p["source"]) for p in data["projects"]],
-                         [("acme-prod", None, "primary"), ("ge-yes-001", True, "scope"),
+                         [("acme-prod", None, "hub"), ("ge-yes-001", True, "scope"),
                           ("ge-deny-004", None, "scope"), ("ge-us-005", True, "scope")])
         self.assertEqual(data["counts"], {"total": 4, "ge": 2, "geUnknown": 2})
         codes = {w["code"] for w in ctx.warnings}

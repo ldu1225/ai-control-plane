@@ -253,9 +253,9 @@ class ScopedProjectListTest(unittest.TestCase):
             self.assertEqual(ctx.known_projects, ids)
             details = ctx.project_details
         self.assertEqual(calls, [True, False, True])  # known_projects reads the cached discovery only
-        self.assertEqual([d["source"] for d in details[:3]], ["primary", "configured", "scope"])
-        self.assertEqual(details[2], {"id": "scope-proj-000", "name": "Scope 0", "parent": "folders/100",
-                                      "sameOrg": True, "source": "scope"})
+        self.assertEqual([d["source"] for d in details[:3]], ["hub", "pinned", "scope"])
+        self.assertEqual(details[2], {"id": "scope-proj-000", "name": "Scope 0", "displayName": "Scope 0",
+                                      "parent": "folders/100", "sameOrg": True, "source": "scope"})
         self.assertEqual(details[0]["parent"], "folders/100")
         self.assertEqual(len(details), 42)
 
@@ -276,23 +276,27 @@ class ScopedProjectListTest(unittest.TestCase):
             ctx = self.folder_ctx(scope_ids=[])
             self.assertEqual(ctx.all_projects, ["acme-prod", "acme-dev-01"])
             self.assertEqual(ctx.known_projects, ["acme-prod", "acme-dev-01"])
-            self.assertEqual([d["source"] for d in ctx.project_details], ["primary", "configured"])
+            self.assertEqual([d["source"] for d in ctx.project_details], ["hub", "pinned"])
 
     def test_fake_application_makes_no_calls(self):
         ctx = self.folder_ctx()  # support.FakeApp: no Gcp client at all
         self.assertEqual(ctx.all_projects, ["acme-prod", "acme-dev-01"])
         self.assertEqual(ctx.known_projects, ["acme-prod", "acme-dev-01"])
-        self.assertEqual([d["source"] for d in ctx.project_details], ["primary", "configured"])
+        self.assertEqual([d["source"] for d in ctx.project_details], ["hub", "pinned"])
 
-    def test_projects_scope_keeps_the_25_cap(self):
-        crm = [{"id": "crm-proj-%03d" % i, "name": "p", "parent": "organizations/1"} for i in range(40)]
+    def test_projects_scope_removes_25_cap_and_respects_scope_max_projects(self):
+        crm = [{"id": "crm-proj-%03d" % i, "name": "CRM %d" % i, "displayName": "CRM %d" % i,
+                "parent": "organizations/1"} for i in range(40)]
         with mock.patch.object(scope, "discover", side_effect=AssertionError("no scope discovery")), \
                 mock.patch.object(base.Ctx, "_crm_discovered", return_value=crm):
             ctx = make_ctx(audit_project="")
-            self.assertEqual(len(ctx.all_projects), 25)
+            self.assertEqual(len(ctx.all_projects), 42)
             self.assertEqual(ctx.all_projects[:3], ["acme-prod", "acme-dev-01", "crm-proj-000"])
-            self.assertEqual(len(ctx.known_projects), 25)
-            self.assertEqual(ctx.project_details[2]["source"], "auto_discovered")
+            self.assertEqual(len(ctx.known_projects), 42)
+            self.assertEqual(ctx.project_details[2]["source"], "discovered")
+            self.assertEqual(ctx.project_details[2]["displayName"], "CRM 0")
+            bounded = make_ctx(audit_project="", scope_max_projects=10)
+            self.assertEqual(len(bounded.all_projects), 12)
 
 
 if __name__ == "__main__":

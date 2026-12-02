@@ -225,50 +225,71 @@ class Ctx:
         return "all"
 
     def _crm_discovered(self, blocking=True):
-        """Returns cached or freshly discovered [{id, name, parent}] from Cloud Resource Manager."""
+        """Returns cached or freshly discovered [{id, name, displayName, parent}] from Cloud Resource Manager
+        (paginated projects:search up to workspace.scope_max_projects, default 300; no 25-project cap)."""
         if not (self.project and config.valid_project(self.project)
                 and self.project not in ("demo-project", "my-project")
                 and (config.workspace_configured(self.settings) or os.environ.get("K_SERVICE"))
                 and self.ws.get("scan_all_projects", True)
                 and hasattr(self.app, "cache")):
             return []
-        cache_key = ("crm_project_meta", self.project)
+        from . import scope
+        limit = scope.max_projects(self)
+        cache_key = ("crm_project_meta", self.project, limit)
         if not blocking:
             hit, cached = self.app.cache.get(cache_key)
-            return cached or [] if hit else []
+            if not hit:
+                return []
+            if isinstance(cached, dict):
+                self._crm_truncated = bool(cached.get("truncated"))
+                return cached.get("projects") or []
+            return cached or []
         if not (hasattr(self.app, "gcp") and type(self.gcp).__name__ == "Gcp"):
             return []
 
         def discover():
             try:
-                payload, _ = self.gcp.request(
-                    "GET",
-                    "https://cloudresourcemanager.googleapis.com/v3/projects:search?pageSize=50",
+                max_pages = max(1, (limit + 99) // 100 + 1)
+                raw_items, more = self.gcp.paginate(
+                    "https://cloudresourcemanager.googleapis.com/v3/projects:search",
                     quota_project=self.quota_project,
-                    timeout=10,
+                    items_key="projects",
+                    page_size=100,
+                    max_pages=max_pages,
                 )
                 found = []
-                for item in (payload or {}).get("projects") or []:
+                seen = set()
+                truncated = bool(more)
+                for item in raw_items or ():
                     if not isinstance(item, dict) or item.get("state") != "ACTIVE":
                         continue
                     pid = (item.get("projectId") or "").strip().lower()
-                    if not config.valid_project(pid) or pid.startswith("ai-control-plane-auth-"):
+                    if not config.valid_project(pid) or pid.startswith("ai-control-plane-auth-") or pid in seen:
                         continue
+                    if len(found) >= limit:
+                        truncated = True
+                        break
+                    seen.add(pid)
+                    dname = str(item.get("displayName") or pid)[:120]
                     found.append({
                         "id": pid,
-                        "name": str(item.get("displayName") or pid)[:120],
+                        "name": dname,
+                        "displayName": dname,
                         "parent": str(item.get("parent") or "")[:120] or None,
                     })
-                return found
+                return {"projects": found, "truncated": truncated}
             except Exception:  # pylint: disable=broad-except
-                return []
+                return {"projects": [], "truncated": False}
 
         discovered, _ = self.app.cache.get_or_compute(cache_key, 300, discover)
+        if isinstance(discovered, dict):
+            self._crm_truncated = bool(discovered.get("truncated"))
+            return discovered.get("projects") or []
         return discovered or []
 
     def _scope_discovered(self, blocking=True):
         """Projects found under workspace.scope_ids ([{id, name, parent, ...}], see scope.discover) for a folder or
-        organization scope, else None (projects scope: primary, configured and projects:search discovery).
+        organization scope, else None (projects scope: hub, pinned and projects:search discovery).
 
         [] when the scope could not be discovered (yet): outside a configured workspace with the real Google Cloud
         client (unit tests make no calls), and with blocking=False until a discovery is cached."""
@@ -281,7 +302,7 @@ class Ctx:
         return [item for item in found.get("projects") or [] if isinstance(item, dict) and item.get("id")]
 
     def _scoped_project_ids(self, discovered):
-        """Primary project first, then workspace.projects, then up to scope_max_projects discovered scope projects."""
+        """Hub project first, then pinned workspace.projects, then up to scope_max_projects discovered projects."""
         from . import scope
         out = []
         if self.project and config.valid_project(self.project):
@@ -292,8 +313,8 @@ class Ctx:
                 seen.add(p)
                 out.append(p)
         added, limit = 0, scope.max_projects(self)
-        for item in discovered:
-            pid = item.get("id")
+        for item in discovered or ():
+            pid = item.get("id") if isinstance(item, dict) else item
             if added >= limit:
                 break
             if isinstance(pid, str) and config.valid_project(pid) and pid not in seen:
@@ -304,41 +325,51 @@ class Ctx:
 
     @property
     def known_projects(self):
-        """Projects known without making a blocking network call (configured + cached discovery)."""
+        """Projects known without making a blocking network call (hub + pinned + cached discovery)."""
         scoped = self._scope_discovered(blocking=False)
         if scoped is not None:
             return self._scoped_project_ids(scoped) or ([self.project] if self.project else [])
-        out = []
-        if self.project and config.valid_project(self.project):
-            out.append(self.project)
-        for p in self.ws.get("projects") or []:
-            if config.valid_project(p) and p not in out:
-                out.append(p)
-        for item in self._crm_discovered(blocking=False):
-            pid = item.get("id") if isinstance(item, dict) else item
-            if isinstance(pid, str) and config.valid_project(pid) and pid not in out and len(out) < 25:
-                out.append(pid)
-        return out or ([self.project] if self.project else [])
+        return self._scoped_project_ids(self._crm_discovered(blocking=False)) or ([self.project] if self.project else [])
 
     @property
     def all_projects(self):
-        """Ordered list of all GCP project IDs in the workspace (primary + configured + auto-discovered).
-
-        Folder / organization scope: primary, configured, then the discovered scope projects (no 25-project cap)."""
+        """Ordered list of all GCP project IDs in the workspace (hub + pinned + discovered up to scope_max_projects)."""
         scoped = self._scope_discovered(blocking=True)
         if scoped is not None:
             return self._scoped_project_ids(scoped) or [self.project]
-        out = []
-        if self.project and config.valid_project(self.project):
-            out.append(self.project)
-        for p in self.ws.get("projects") or []:
-            if config.valid_project(p) and p not in out:
-                out.append(p)
-        for item in self._crm_discovered(blocking=True):
-            pid = item.get("id") if isinstance(item, dict) else item
-            if isinstance(pid, str) and config.valid_project(pid) and pid not in out and len(out) < 25:
-                out.append(pid)
-        return out or [self.project]
+        return self._scoped_project_ids(self._crm_discovered(blocking=True)) or [self.project]
+
+    def _build_project_details(self, pids, meta_map, discovered_source):
+        """Builds project_details entries with real GCP displayName & parent (fetching missing hub/pinned via CRM)."""
+        from . import scope
+        missing = [pid for pid in pids if pid not in meta_map]
+        if missing and scope._live(self):
+            fetched = scope.project_metadata(self, projects=missing)
+            if fetched:
+                meta_map = dict(meta_map)
+                meta_map.update(fetched)
+        primary_parent = (meta_map.get(self.project) or {}).get("parent")
+        configured_set = {p for p in (self.ws.get("projects") or []) if config.valid_project(p)}
+        details = []
+        for pid in pids:
+            meta = meta_map.get(pid) or {}
+            parent = meta.get("parent")
+            if pid == self.project:
+                source = "hub"
+            elif pid in configured_set:
+                source = "pinned"
+            else:
+                source = discovered_source
+            dname = meta.get("displayName") or meta.get("name") or pid
+            details.append({
+                "id": pid,
+                "name": dname,
+                "displayName": dname,
+                "parent": parent,
+                "sameOrg": (parent == primary_parent) if (parent and primary_parent) else None,
+                "source": source,
+            })
+        return details
 
     @property
     def project_details(self):
@@ -346,53 +377,17 @@ class Ctx:
         scoped = self._scope_discovered(blocking=True)
         if scoped is not None:
             return self._scoped_project_details(scoped)
-        crm_map = {item["id"]: item for item in self._crm_discovered(blocking=True)
-                   if isinstance(item, dict) and item.get("id")}
-        primary_parent = (crm_map.get(self.project) or {}).get("parent")
-        configured_set = {p for p in (self.ws.get("projects") or []) if config.valid_project(p)}
-        details = []
-        for pid in self.all_projects:
-            meta = crm_map.get(pid) or {}
-            parent = meta.get("parent")
-            if pid == self.project:
-                source = "primary"
-            elif pid in configured_set:
-                source = "configured"
-            else:
-                source = "auto_discovered"
-            details.append({
-                "id": pid,
-                "name": meta.get("name") or pid,
-                "parent": parent,
-                "sameOrg": bool(primary_parent and parent == primary_parent) if parent else None,
-                "source": source,
-            })
-        return details
+        crm_list = self._crm_discovered(blocking=True)
+        crm_map = {item["id"]: item for item in crm_list if isinstance(item, dict) and item.get("id")}
+        pids = self._scoped_project_ids(crm_list) or [self.project]
+        return self._build_project_details(pids, crm_map, "discovered")
 
     def _scoped_project_details(self, discovered):
         """project_details of a folder / organization scope: discovered projects have source "scope"; sameOrg is None
-        unless both parents are known (the primary project may lie outside the scope)."""
+        unless both parents are known (the hub project may lie outside the scope)."""
         scope_map = {item["id"]: item for item in discovered}
-        primary_parent = (scope_map.get(self.project) or {}).get("parent")
-        configured_set = {p for p in (self.ws.get("projects") or []) if config.valid_project(p)}
-        details = []
-        for pid in self._scoped_project_ids(discovered) or [self.project]:
-            meta = scope_map.get(pid) or {}
-            parent = meta.get("parent")
-            if pid == self.project:
-                source = "primary"
-            elif pid in configured_set:
-                source = "configured"
-            else:
-                source = "scope"
-            details.append({
-                "id": pid,
-                "name": meta.get("name") or pid,
-                "parent": parent,
-                "sameOrg": parent == primary_parent if (parent and primary_parent) else None,
-                "source": source,
-            })
-        return details
+        pids = self._scoped_project_ids(discovered) or [self.project]
+        return self._build_project_details(pids, scope_map, "scope")
 
     @property
     def projects(self):

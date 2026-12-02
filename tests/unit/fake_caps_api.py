@@ -97,6 +97,9 @@ class FakeCapsState:
         self.project_caps = {}
         self.managed_projects = {"demo-project"}
         self.hub_project = "demo-project"
+        self.scan_all_projects = True
+        self.single_user_enabled = not self.legacy_v1412
+        self.vertex_logging = {}
         # Groups state (v1.4.9+)
         self.groups_enabled = True
         self.groups = {}
@@ -108,16 +111,17 @@ class FakeCapsState:
         self.credit_per_user_month = 10.0
         self.billing_month = None   # month of /v1/billing/users rows (None: any atom)
 
-    def fail(self, status, times=1, retry_after=None, path_prefix="", body=None):
+    def fail(self, status, times=1, retry_after=None, path_prefix="", body=None, method=None):
         with self.lock:
             for _ in range(times):
                 self.faults.append({"status": status, "retry_after": retry_after, "prefix": path_prefix,
-                                    "body": body})
+                                    "body": body, "method": method.upper() if method else None})
 
-    def take_fault(self, path):
+    def take_fault(self, path, method=None):
+        m = method.upper() if method else None
         with self.lock:
             for i, f in enumerate(self.faults):
-                if path.startswith(f["prefix"]):
+                if path.startswith(f["prefix"]) and (f.get("method") is None or f["method"] == m):
                     return self.faults.pop(i)
         return None
 
@@ -302,16 +306,49 @@ class FakeCapsState:
                 reasons.append("cost")
         return reasons, max(ratios)
 
-    def group_cap_rows(self):
+    def _compare_to_default(self, c, t, r, status, rule, winning_grule):
+        if status == "blocked":
+            return "blocked"
+        eff_rule = rule or winning_grule
+        if isinstance(eff_rule, dict) and eff_rule.get("type") == "allow":
+            return "exempt"
+        if isinstance(eff_rule, dict) and eff_rule.get("type") == "block":
+            return "blocked"
+        raised = lowered = False
+        for eff_v, def_v in ((c, self.policy["cost_cap"]), (t, self.policy["token_cap"]), (r, self.policy["request_cap"])):
+            eff = float(eff_v or 0.0)
+            df = float(def_v or 0.0)
+            if df <= 0 and eff <= 0:
+                continue
+            if df <= 0 and eff > 0:
+                lowered = True
+            elif df > 0 and eff <= 0:
+                raised = True
+            elif eff > df + 1e-9:
+                raised = True
+            elif eff < df - 1e-9:
+                lowered = True
+        if raised and lowered:
+            return "mixed"
+        if raised:
+            return "raised"
+        if lowered:
+            return "lowered"
+        return "same"
+
+    def group_cap_rows(self, include_members=True):
         metered = set(self.policy.get("metered_surfaces") or ["antigravity"])
         atoms = [a for a in self.window_atoms(self.window[0], self.window[1]) if a["surface"] in metered]
         usage = {u["email"]: u for u in self.user_rows(atoms)}
+        cap_by_email = {r["email"]: r for r in self.cap_rows(_from_group_caps=True)} if include_members else {}
         out = []
         for g in self.ordered_groups():
             gid = g["id"]
             rule = self.group_caps.get(gid)
             blk = self.group_blocks.get(gid)
             eff = g["effective_members"]
+            eff_set = set(eff)
+            g_atoms = [a for a in atoms if a["email"] in eff_set]
             pooled = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
                       "total_tokens": 0, "estimated_cost": 0.0}
             for e in eff:
@@ -332,7 +369,23 @@ class FakeCapsState:
                     reasons, ratio = self._eval_triplet(pooled, c or 0, t or 0, r or 0)
                     over_cap = bool(reasons)
                     util = round(ratio * 100.0, 2)
-            out.append({
+            members_out = []
+            if include_members:
+                for e in eff:
+                    cr = cap_by_email.get(e)
+                    if cr:
+                        m_entry = {
+                            "email": e,
+                            "status": cr["status"],
+                            "rule_source": cr["rule_source"],
+                            "utilization_pct": cr["utilization_pct"],
+                            "estimated_cost": (cr.get("usage") or {}).get("estimated_cost"),
+                        }
+                        if not self.legacy_v1412:
+                            m_entry["effective_source"] = cr.get("effective_source", "policy")
+                            m_entry["compared_to_default"] = cr.get("compared_to_default", "same")
+                        members_out.append(m_entry)
+            row = {
                 "object": "group_cap",
                 "group": gid,
                 "name": g["name"],
@@ -348,9 +401,12 @@ class FakeCapsState:
                 "utilization_pct": util,
                 "over_cap": over_cap,
                 "over_projects": [],
-                "members": [],
+                "members": members_out,
                 "period": {"start": self.window[0], "end": self.window[1]},
-            })
+            }
+            if not self.legacy_v1412:
+                row["quota_breakdown"] = self.quota_breakdown(g_atoms)
+            out.append(row)
         return out
 
     # -- caps state ----------------------------------------------------------------------------------------------
@@ -358,18 +414,20 @@ class FakeCapsState:
         return dict(self.policy, object="cap_policy",
                     current_window={"start": self.window[0], "end": self.window[1], "next_reset": self.window[1]})
 
-    def cap_rows(self):
+    def cap_rows(self, _from_group_caps=False, extra_emails=()):
         metered = set(self.policy.get("metered_surfaces") or ["antigravity"])
         atoms = [a for a in self.window_atoms(self.window[0], self.window[1]) if a["surface"] in metered]
         usage = {u["email"]: u for u in self.user_rows(atoms)}
         ordered = self.ordered_groups()
-        gcap_map = {gc["group"]: gc for gc in self.group_cap_rows()}
+        groups_by_id = {g["id"]: g for g in ordered}
+        gcap_map = {} if _from_group_caps else {gc["group"]: gc for gc in self.group_cap_rows(include_members=False)}
         member_groups = {}
         for g in ordered:
             for e in g["effective_members"]:
                 member_groups.setdefault(e, []).append(g)
         grp_blocked_members = {e for g in ordered if g["id"] in self.group_blocks for e in g["effective_members"]}
-        people = sorted(set(usage) | set(self.rules) | set(self.blocks) | set(self.suspensions) | grp_blocked_members)
+        people = sorted(set(usage) | set(self.rules) | set(self.blocks) | set(self.suspensions)
+                        | grp_blocked_members | set(extra_emails))
         cap_scope = self.policy.get("cap_scope") or "total"
         rows = []
         for email in people:
@@ -398,24 +456,35 @@ class FakeCapsState:
             t = limit_rule.get("token_cap") if limit_rule.get("token_cap") is not None else self.policy["token_cap"]
             r = limit_rule.get("request_cap") if limit_rule.get("request_cap") is not None else self.policy["request_cap"]
             eff_scope = (effective_rule or {}).get("scope") or cap_scope
+            rule_pcaps = (limit_rule.get("project_caps") if isinstance(limit_rule.get("project_caps"), dict) else {})
 
             proj_statuses = []
             over_projects = []
-            if eff_scope == "per_project" and u.get("by_project"):
+            if (eff_scope == "per_project" or rule_pcaps) and u.get("by_project"):
                 reasons = []
                 max_ratio = 0.0
                 for pr in u["by_project"]:
-                    preas, prat = self._eval_triplet(pr, c, t, r)
+                    pid = pr["project"]
+                    pc = rule_pcaps.get(pid) if isinstance(rule_pcaps.get(pid), dict) else None
+                    pc_c = pc.get("cost_cap") if (pc and pc.get("cost_cap") is not None) else c
+                    pc_t = pc.get("token_cap") if (pc and pc.get("token_cap") is not None) else t
+                    pc_r = pc.get("request_cap") if (pc and pc.get("request_cap") is not None) else r
+                    preas, prat = self._eval_triplet(pr, pc_c, pc_t, pc_r)
                     max_ratio = max(max_ratio, prat)
                     if preas:
-                        over_projects.append(pr["project"])
+                        over_projects.append(pid)
                         for x in preas:
                             if x not in reasons:
                                 reasons.append(x)
+                    lim_src = ("user_project_cap" if (pc and rule) else
+                               ("group_project_cap" if (pc and winning_group) else "per_project_scope"))
                     proj_statuses.append({
-                        "project": pr["project"], "status": "over_cap" if preas else "active",
+                        "project": pid, "status": "over_cap" if preas else "active",
                         "over_cap": bool(preas), "over_cap_reasons": preas,
-                        "utilization_pct": round(prat * 100.0, 2), "limit": None, "usage": pr,
+                        "utilization_pct": round(prat * 100.0, 2),
+                        "limit": {"cost_cap": pc_c or None, "token_cap": pc_t or None, "request_cap": pc_r or None,
+                                  "currency": self.currency, "source": lim_src},
+                        "usage": pr,
                         "remaining": None, "blocked_services": [], "enforcement_status": "none",
                     })
                 ratio = max_ratio
@@ -478,9 +547,101 @@ class FakeCapsState:
                        list(self.policy["default_block_services"]) if status in ("blocked", "suspended") else [],
                        "enforcement_status": "enforced" if status in ("blocked", "suspended") else "none"}
             if not self.legacy_v1412:
+                eff_src = "user" if (rule or source in ("manual", "rule")) else (
+                    "group" if (winning_group or (source and source.startswith("group:"))) else "policy"
+                )
+                mg_id = (source.split(":", 1)[1] if (source and source.startswith("group:")) else winning_group) if eff_src == "group" else None
+                mg = groups_by_id.get(mg_id) if mg_id else None
+                row_out["effective_source"] = eff_src
+                row_out["matched_group_id"] = mg_id
+                row_out["matched_group_name"] = mg["name"] if mg else None
+                row_out["matched_group_priority"] = mg["priority"] if mg else None
+                row_out["compared_to_default"] = self._compare_to_default(c, t, r, status, rule, winning_grule)
                 row_out["quota_breakdown"] = u.get("quota_breakdown") or self.quota_breakdown([])
             rows.append(row_out)
         return rows
+
+    def single_cap_row(self, email):
+        norm = str(email or "").strip().lower()
+        for r in self.cap_rows(extra_emails=(norm,)):
+            if r["email"] == norm:
+                return r
+        return None
+
+    def user_projects_view(self, email, start=None, end=None, project=None):
+        norm = str(email or "").strip().lower()
+        lo = "%sT00:00:00Z" % start if start else None
+        hi = (dt.date.fromisoformat(end) + dt.timedelta(days=1)).isoformat() + "T00:00:00Z" if end else None
+        atoms = self.window_atoms(lo, hi, email=norm)
+        if project and project != "all":
+            atoms = [a for a in atoms if a.get("project") == project]
+        cap_row = self.single_cap_row(norm) or {}
+        cap_by_proj = {p["project"]: p for p in (cap_row.get("projects") or ()) if isinstance(p, dict)}
+        by_proj_atoms = {}
+        for a in atoms:
+            pid = a.get("project") or "demo-project"
+            by_proj_atoms.setdefault(pid, []).append(a)
+        pids = sorted(set(by_proj_atoms) | set(cap_by_proj))
+        if project and project != "all":
+            pids = [p for p in pids if p == project]
+        entries = []
+        for pid in pids:
+            patoms = by_proj_atoms.get(pid, [])
+            urows = self.user_rows(patoms)
+            urow = urows[0] if urows else {"requests": 0, "total_tokens": 0, "estimated_cost": 0.0, "by_model": []}
+            cp = cap_by_proj.get(pid)
+            entry = {
+                "project": pid,
+                "managed": pid in self.managed_projects,
+                "used": bool(patoms),
+                "requests": urow["requests"],
+                "total_tokens": urow["total_tokens"],
+                "estimated_cost": urow["estimated_cost"],
+                "models": urow.get("by_model") or [],
+                "cap": cp,
+            }
+            if not self.legacy_v1412:
+                entry["quota_breakdown"] = self.quota_breakdown(patoms)
+            entries.append(entry)
+        out = {
+            "object": "user_projects",
+            "email": norm,
+            "uid": "caps-uid-not-acp",
+            "multi_project": len(entries) > 1,
+            "currency": self.currency,
+            "range": {"start": start, "end": end, "granularity": "day", "timezone": self.timezone},
+            "data": entries,
+            "telemetry": {"token_sources": dict(self.token_sources), "degraded_sources": []},
+        }
+        if not self.legacy_v1412:
+            out["quota_breakdown"] = self.quota_breakdown(atoms)
+        return out
+
+    def user_groups_view(self, email):
+        norm = str(email or "").strip().lower()
+        ordered = self.ordered_groups()
+        cap_row = self.single_cap_row(norm) or {}
+        member_of = [g for g in ordered if norm in g["effective_members"]]
+        excluded_from = [g["id"] for g in ordered if norm in g["excluded"]]
+        shared_pools = [g["id"] for g in member_of
+                        if isinstance(self.group_caps.get(g["id"]), dict)
+                        and self.group_caps[g["id"]].get("pool") == "shared"]
+        out = {
+            "object": "user_groups",
+            "email": norm,
+            "groups": member_of,
+            "excluded_from": excluded_from,
+            "effective_cap_rule_source": cap_row.get("rule_source") or "policy",
+            "effective_block_source": cap_row.get("block_source"),
+            "shared_pools": shared_pools,
+        }
+        if not self.legacy_v1412:
+            out["effective_source"] = cap_row.get("effective_source") or "policy"
+            out["matched_group_id"] = cap_row.get("matched_group_id")
+            out["matched_group_name"] = cap_row.get("matched_group_name")
+            out["matched_group_priority"] = cap_row.get("matched_group_priority")
+            out["compared_to_default"] = cap_row.get("compared_to_default") or "same"
+        return out
 
     def billing_rows(self, month=None, surface=None, project=None):
         atoms = [a for a in self.atoms if a["email"] and (not month or a["bucket_start"][:7] == month)]
@@ -621,7 +782,7 @@ def start_fake_caps(state=None):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return None
-            fault = state.take_fault(parsed.path)
+            fault = state.take_fault(parsed.path, method)
             if fault is not None:
                 headers = {"Retry-After": str(fault["retry_after"])} if fault["retry_after"] is not None else None
                 if fault["body"] is not None:
@@ -644,8 +805,13 @@ def start_fake_caps(state=None):
             path, query = begun
             q = {k: v[0] for k, v in query.items()}
             if path == "/v1/health":
-                self._send(200, {"status": "ok", "service": "gcp-ai-usage-caps-api",
-                                 "version": "1.4.12" if state.legacy_v1412 else "1.5.0"})
+                payload = {"status": "ok", "service": "gcp-ai-usage-caps-api",
+                           "version": "1.4.12" if state.legacy_v1412 else "1.5.0"}
+                if not state.legacy_v1412:
+                    payload["workspace_configured"] = True
+                    payload["scan_all_projects"] = bool(state.scan_all_projects)
+                    payload["managed_projects"] = sorted(state.managed_projects)
+                self._send(200, payload)
             elif path == "/v1/usage/users":
                 start = q.get("start")
                 end = q.get("end")
@@ -670,6 +836,45 @@ def start_fake_caps(state=None):
                                            "timezone": state.timezone},
                                  "summary": summary,
                                  "telemetry": {"token_sources": dict(state.token_sources), "degraded_sources": []}})
+            elif path.startswith("/v1/usage/users/") and len(path.split("/")) == 5:
+                if not state.single_user_enabled:
+                    self._error(404, "not_found", "Single-user usage endpoint not supported.")
+                    return
+                if state.legacy_reject_surface and q.get("surface"):
+                    self._error(400, "bad_request", "Unknown query parameter: surface")
+                    return
+                email = path.split("/")[4].strip().lower()
+                start = q.get("start")
+                end = q.get("end")
+                lo = "%sT00:00:00Z" % start if start else None
+                hi = (dt.date.fromisoformat(end) + dt.timedelta(days=1)).isoformat() + "T00:00:00Z" if end else None
+                atoms = state.window_atoms(lo, hi, email=email, surface=q.get("surface"))
+                if q.get("project") and q.get("project") != "all":
+                    atoms = [a for a in atoms if a.get("project") == q["project"]]
+                rows = state.user_rows(atoms)
+                urow = rows[0] if rows else {
+                    "email": email, "uid": "caps-uid-not-acp", "principal_type": "user",
+                    "by_model": [], "by_surface": {}, "by_project": [], "projects": [], "surfaces": [],
+                    "last_active": None, "estimated_cost": 0.0, "cost_partial": False, "currency": state.currency,
+                    "multi_project": False, **{k: 0 for k in COUNTERS},
+                }
+                if not state.legacy_v1412 and "quota_breakdown" not in urow:
+                    urow["quota_breakdown"] = state.quota_breakdown(atoms)
+                by_day = {}
+                for a in atoms:
+                    day = a["bucket_start"][:10]
+                    rec = by_day.setdefault(day, {"date": day, "requests": 0, "total_tokens": 0})
+                    rec["requests"] += a["requests"]
+                    rec["total_tokens"] += a["total_tokens"]
+                self._send(200, {
+                    "object": "user_usage",
+                    "range": {"start": start, "end": end, "granularity": q.get("granularity") or "day",
+                              "timezone": state.timezone},
+                    "user": urow,
+                    "timeseries": [by_day[d] for d in sorted(by_day)],
+                    "current_cap": state.single_cap_row(email),
+                    "telemetry": {"token_sources": dict(state.token_sources), "degraded_sources": []},
+                })
             elif path == "/v1/usage/facts":
                 gran = q.get("granularity") or "day"
                 group_by = [g for g in (q.get("group_by") or "user,surface,project,model").split(",") if g]
@@ -702,6 +907,27 @@ def start_fake_caps(state=None):
                 self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
                                  "total": len(chunk), "period": {"start": state.window[0], "end": state.window[1]},
                                  "summary": {"total": len(rows)}})
+            elif path.startswith("/v1/caps/users/") and len(path.split("/")) == 5:
+                if not state.single_user_enabled:
+                    self._error(404, "not_found", "Single-user cap endpoint not supported.")
+                else:
+                    email = path.split("/")[4].strip().lower()
+                    self._send(200, state.single_cap_row(email))
+            elif path.startswith("/v1/users/") and path.endswith("/projects") and len(path.split("/")) == 5:
+                if not state.single_user_enabled:
+                    self._error(404, "not_found", "User projects endpoint not supported.")
+                elif state.legacy_reject_surface and q.get("project"):
+                    self._error(400, "bad_request", "Unknown query parameter: project")
+                else:
+                    email = path.split("/")[3].strip().lower()
+                    self._send(200, state.user_projects_view(email, start=q.get("start"), end=q.get("end"),
+                                                             project=q.get("project")))
+            elif path.startswith("/v1/users/") and path.endswith("/groups") and len(path.split("/")) == 5:
+                if not state.groups_enabled or not state.single_user_enabled:
+                    self._error(404, "not_found", "User groups endpoint not supported.")
+                else:
+                    email = path.split("/")[3].strip().lower()
+                    self._send(200, state.user_groups_view(email))
             elif path == "/v1/audit-logs":
                 items = list(reversed(state.audit))
                 if q.get("action"):
@@ -744,6 +970,20 @@ def start_fake_caps(state=None):
                 self._send(200, {"object": "list", "data": rows, "enforcement_mode": "log_iam_deny",
                                  "billing_account_configured": False, "billing_currency": None,
                                  "spend_caps_enabled": False, "sync_error": None, "total": len(rows)})
+            elif path.startswith("/v1/projects/") and path.endswith("/vertex-logging"):
+                parts = path.split("/")
+                project = parts[3] if len(parts) >= 5 else ""
+                if state.legacy_v1412:
+                    self._error(404, "not_found", "Vertex logging endpoint not supported.")
+                elif project not in state.managed_projects:
+                    self._error(403, "forbidden", "Project '%s' is not managed by this control plane." % project)
+                else:
+                    rec = state.vertex_logging.get(project) or {
+                        "object": "vertex_logging_status", "project": project,
+                        "enabled": True, "state": "ENABLED", "readable": True,
+                        "action": "none", "error": None, "note": "Request-response logging enabled",
+                    }
+                    self._send(200, rec)
             elif path.startswith("/v1/projects/") and path.endswith("/capabilities"):
                 parts = path.split("/")
                 project = parts[3] if len(parts) >= 5 else ""
@@ -987,16 +1227,28 @@ def start_fake_caps(state=None):
                 if not state.groups_enabled or gid not in state.groups:
                     self._error(404, "not_found", "Group not found.")
                 elif method == "PUT":
-                    rule = dict(body, type=body.get("type") or "limit", pool=body.get("pool") or "per_member")
+                    if state.legacy_v1412 and "reconcile" in body:
+                        self._error(400, "bad_request", "Unknown field: reconcile")
+                        return
+                    reconcile_flag = body.get("reconcile", True)
+                    rule = {k: v for k, v in body.items() if k not in ("reconcile", "apply")}
+                    rule["type"] = rule.get("type") or "limit"
+                    rule["pool"] = rule.get("pool") or "per_member"
                     state.group_caps[gid] = rule
                     self._audit("caps.group.updated", gid, {"type": rule["type"], "pool": rule["pool"]})
-                    self._send(200, {"object": "group_cap_rule", "group": gid, "rule": rule})
+                    resp = {"object": "group_cap_rule", "group": gid, "rule": rule}
+                    if not state.legacy_v1412:
+                        resp["reconciliation"] = {"reconciled": bool(reconcile_flag), "suspended": [], "restored": []}
+                    self._send(200, resp)
                 elif gid not in state.group_caps:
                     self._error(404, "not_found", "No group cap rule configured.")
                 else:
                     state.group_caps.pop(gid, None)
                     self._audit("caps.group.deleted", gid)
-                    self._send(200, {"group": gid, "deleted": True})
+                    resp = {"group": gid, "deleted": True}
+                    if not state.legacy_v1412:
+                        resp["reconciliation"] = {"reconciled": True, "suspended": [], "restored": []}
+                    self._send(200, resp)
             elif path.startswith("/v1/caps/projects/") and path.endswith("/lift") and method == "POST":
                 project = parts[4]
                 if project not in state.project_caps:

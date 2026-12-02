@@ -70,9 +70,10 @@ DEFAULTS = {
         "discovery_engine_locations": ["global"],
         "agent_engine_regions": ["us-central1"],
         "telemetry_datasets": [],
-        # Which projects the workspace covers. projects: the primary project, workspace.projects and (with
-        # scan_all_projects) up to 25 projects the service identity can see. folder / organization: every active
-        # project under scope_ids (nested folders included), up to scope_max_projects.
+        # Which projects the workspace covers. projects: the primary (hub) project, pinned workspace.projects and
+        # (with scan_all_projects) all active projects the service identity can see via projects:search (up to
+        # scope_max_projects). folder / organization: every active project under scope_ids (nested folders included),
+        # up to scope_max_projects.
         "scope_type": "projects",
         "scope_ids": [],
         "scope_max_projects": 300,

@@ -95,6 +95,9 @@ class CapsContractTest(unittest.TestCase):
             ctx.range = rng
             caps_usage.user_rows(ctx, rng)
             caps_usage.user_rows(ctx, rng, email="alice@example.com")
+            caps_usage.user_detail_row(ctx, rng, "alice@example.com", surface="antigravity")
+            caps_usage.user_projects(ctx, rng, "alice@example.com")
+            caps_usage.user_groups(ctx, "alice@example.com")
             caps_usage.usage_object(ctx, rng)
             caps_usage.client_facts(ctx, rng, "alice@example.com")
             caps_usage.model_facts(ctx, rng)
@@ -167,7 +170,10 @@ class CapsWriteContractTest(unittest.TestCase):
             caps_groups.update_members(ctx(body={"id": "vip-eng", "target": "exclusions", "add": [tw.CAROL]}))
             caps_groups.sync_group(ctx(body={"id": "vip-eng"}))
             caps_groups.save_group_cap(ctx(body={"id": "vip-eng",
-                                                 "capRule": {"type": "limit", "pool": "shared", "costCap": 500}}))
+                                                 "capRule": {"type": "limit", "pool": "shared", "costCap": 500,
+                                                             "scope": "per_project",
+                                                             "projectCaps": {"demo-project": {"costCap": 250}},
+                                                             "reconcile": True}}))
             caps_groups.group_action(ctx(body={"id": "vip-eng", "action": "block", "reason": "audit"}))
             caps_groups.group_action(ctx(body={"id": "vip-eng", "action": "unblock", "reason": "clear"}))
             caps_groups.save_group_cap(ctx(body={"id": "vip-eng", "remove": True}))

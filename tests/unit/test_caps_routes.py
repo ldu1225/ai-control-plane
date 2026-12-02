@@ -241,8 +241,8 @@ class UserDetailTest(CapsRouteBase):
         return p
 
     def test_every_part_has_the_page_keys(self):
-        keys = {"user", "metrics", "activity", "antigravity", "models", "modelTotals", "agents", "files",
-                "armorEvents", "iam"}
+        keys = {"user", "metrics", "activity", "antigravity", "models", "modelTotals", "projectsBreakdown",
+                "groupsInfo", "agents", "files", "armorEvents", "iam"}
         for part in (None, "core", "activity"):
             caps = run_caps(users.detail, self.ctx(params=self.params(part)))
             self.assertEqual(set(caps) - {"part"}, keys, part)

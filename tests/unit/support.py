@@ -114,8 +114,8 @@ class FakeCtx:
 
     @property
     def project_details(self):
-        return [{"id": p, "name": p, "parent": None, "sameOrg": None,
-                 "source": "primary" if p == self.project else "configured"} for p in self.all_projects]
+        return [{"id": p, "name": p, "displayName": p, "parent": None, "sameOrg": None,
+                 "source": "hub" if p == self.project else "pinned"} for p in self.all_projects]
 
     @property
     def quota_project(self):
