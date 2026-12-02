@@ -240,6 +240,10 @@ DEFAULTS = {
             # Create a Caps API project hard cap (PUT /v1/caps/projects/{id} action hard_cap) for every project
             # budget node marked as a hard cap; off = project budgets only notify.
             "spend_caps": False,
+            # Multi-project cap evaluation scope (synced to Caps API PUT /v1/caps/policy):
+            # total = one combined cap per person across all managed projects;
+            # per_project = default cap applies separately within each managed project.
+            "cap_scope": "total",
         },
     },
     # Internal chargeback: usage allocated to people, projects and the organization tree (services/chargeback.py).
@@ -943,6 +947,7 @@ VALIDATORS = {
     "governance.antigravity.surge_guard_min": _int(1, 100000),
     "governance.antigravity.surge_guard_ratio": _float(0.01, 1.0),
     "governance.antigravity.spend_caps": _bool,
+    "governance.antigravity.cap_scope": _enum("total", "per_project"),
     "caps_api.base_url": _pred(valid_caps_base_url, "https base URL (http only for a loopback host in tests)"),
     "caps_api.read_timeout_seconds": _int(1, 120),
     "caps_api.write_timeout_seconds": _int(1, 300),

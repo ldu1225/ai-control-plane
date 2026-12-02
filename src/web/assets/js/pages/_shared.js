@@ -193,6 +193,108 @@ function _formatModelMoney(amount, ccy) {
   return fmt.currency(amount, ccy || 'USD', { precise: true });
 }
 
+/** Normalizes quota breakdown fields from a user row, totals object, or per-model row. */
+export function extractQuota(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const qb = obj.quotaBreakdown && typeof obj.quotaBreakdown === 'object' ? obj.quotaBreakdown : obj;
+  const incReqs = isNum(qb.includedRequests) ? qb.includedRequests : 0;
+  const incTok = isNum(qb.includedTokens) ? qb.includedTokens : 0;
+  const incVal = isNum(qb.includedListValue) ? qb.includedListValue : null;
+  const ovReqs = isNum(qb.overageRequests) ? qb.overageRequests : 0;
+  const ovTok = isNum(qb.overageTokens) ? qb.overageTokens : 0;
+  const ovCost = isNum(qb.overageCost) ? qb.overageCost : (isNum(obj.estimatedCost) ? obj.estimatedCost : (isNum(obj.cost) ? obj.cost : null));
+  const basis = obj.costBasis || qb.costBasis || null;
+  const isIncludedOnly = (basis === 'included_quota') || (incTok > 0 && ovTok === 0 && !(isNum(ovCost) && ovCost > 0));
+  const isMixed = (basis === 'mixed') || (incTok > 0 && (ovTok > 0 || (isNum(ovCost) && ovCost > 0)));
+  return {
+    includedRequests: incReqs,
+    includedTokens: incTok,
+    includedListValue: incVal,
+    includedListPartial: Boolean(qb.includedListPartial),
+    overageRequests: ovReqs,
+    overageTokens: ovTok,
+    overageCost: ovCost,
+    costBasis: basis,
+    isIncludedOnly,
+    isMixed,
+    hasSplit: incTok > 0,
+  };
+}
+
+/** Compact badge explaining why a cost is $0 (Google included regular quota) or partially included + overage. */
+export function quotaBadge(basis, qb = null) {
+  const q = qb || (basis ? { costBasis: basis, isIncludedOnly: basis === 'included_quota', isMixed: basis === 'mixed' } : null);
+  if (!q) return null;
+  if (q.isIncludedOnly) {
+    return badge(t('Included quota'), 'success', {
+      size: 'sm',
+      title: t('Covered by Google included regular quota ($0 billed). Only overage usage beyond included quota counts toward cost caps.'),
+    });
+  }
+  if (q.isMixed) {
+    return badge(t('Included + Overage'), 'warning', {
+      size: 'sm',
+      title: t('Includes both $0 regular seat quota and billable overage tokens. Only overage cost counts toward cost caps.'),
+    });
+  }
+  return null;
+}
+
+/**
+ * Renders estimated cost with full regular-quota ($0) vs billable-overage visibility so users never wonder why
+ * high token usage displays $0.00.
+ */
+export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = null } = {}) {
+  if (!row || typeof row !== 'object') return h('span', { class: 'text-muted' }, DASH);
+  const resolvedCcy = row.currency || ccy || 'USD';
+  const rawCost = costField ? row[costField] : (isNum(row.estimatedCost) ? row.estimatedCost : row.cost);
+  const q = extractQuota(row);
+  if (!isNum(rawCost)) {
+    if (q && q.isIncludedOnly) {
+      return h('div', { class: 'cell-stack quota-cost-cell' },
+        h('div', { class: 'quota-cost-top' }, h('span', { class: 'fw-600 text-muted' }, _formatModelMoney(0, resolvedCcy)), quotaBadge(q.costBasis, q)),
+        showSub ? h('span', { class: 'cell-sub' }, t('Regular {tok}', { tok: fmt.compact(q.includedTokens) })) : null);
+    }
+    return h('span', { class: 'text-muted' }, DASH);
+  }
+  const hasUsage = row.hasUsage !== false && ((row.requests || 0) > 0 || (row.tokens || 0) > 0 || rawCost > 0);
+  const partialMark = row.costPartial ? ' *' : '';
+  const amtText = `${_formatModelMoney(rawCost, resolvedCcy)}${partialMark}`;
+  if (q && q.isIncludedOnly) {
+    const savedStr = isNum(q.includedListValue) && q.includedListValue > 0
+      ? t('Regular {tok} \u00b7 ~{v} saved', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(q.includedListValue, resolvedCcy) })
+      : t('Regular {tok} \u00b7 $0 billed', { tok: fmt.compact(q.includedTokens) });
+    return h('div', {
+      class: 'cell-stack quota-cost-cell',
+      title: t('All {tok} tokens used Google included regular quota ($0 billed). Only billable overage counts toward cost caps.', { tok: fmt.compact(q.includedTokens) }),
+    },
+      h('div', { class: 'quota-cost-top' },
+        h('span', { class: 'fw-600 text-muted tabular' }, amtText),
+        quotaBadge(q.costBasis, q)),
+      showSub ? h('span', { class: 'cell-sub' }, savedStr) : null);
+  }
+  if (q && q.isMixed) {
+    const subParts = [
+      t('Regular {tok}', { tok: fmt.compact(q.includedTokens) }),
+      t('Overage {tok}', { tok: fmt.compact(q.overageTokens) }),
+    ];
+    const tipParts = [
+      t('Regular quota ($0): {tok} tokens', { tok: fmt.compact(q.includedTokens) }),
+      isNum(q.includedListValue) && q.includedListValue > 0 ? t('List value saved: ~{v}', { v: _formatModelMoney(q.includedListValue, resolvedCcy) }) : null,
+      t('Billable overage: {tok} tokens ({v})', { tok: fmt.compact(q.overageTokens), v: amtText }),
+    ].filter(Boolean);
+    return h('div', { class: 'cell-stack quota-cost-cell', title: tipParts.join(' \u00b7 ') },
+      h('div', { class: 'quota-cost-top' },
+        h('span', { class: 'fw-600 tabular' }, amtText),
+        quotaBadge(q.costBasis, q)),
+      showSub ? h('span', { class: 'cell-sub' }, subParts.join(' \u00b7 ')) : null);
+  }
+  return h('span', {
+    class: hasUsage ? 'fw-600 tabular' : 'text-muted tabular',
+    title: row.costPartial ? t('Some models have no unit price') : null,
+  }, amtText);
+}
+
 /**
  * Compact inline breakdown of a user's models with each model's estimated cost (or call count when
  * token cost is not available). Models beyond maxVisible sit inside a native <details> disclosure.
@@ -203,16 +305,32 @@ export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 3 } = {}) {
   const renderRow = (m) => {
     const rowCcy = m.currency || ccy || 'USD';
     const hasCost = isNum(m.cost);
+    const q = extractQuota(m);
     const amountText = hasCost
       ? `${_formatModelMoney(m.cost, rowCcy)}${m.costPartial ? ' *' : ''}`
       : (isNum(m.requests) ? t('{n} calls', { n: fmt.int(m.requests) }) : DASH);
     const tipParts = [m.model];
     if (isNum(m.requests)) tipParts.push(t('{n} requests', { n: fmt.int(m.requests) }));
     if (isNum(m.tokens)) tipParts.push(t('{n} tokens', { n: fmt.compact(m.tokens) }));
-    if (hasCost) tipParts.push(_formatModelMoney(m.cost, rowCcy));
+    if (q && q.isIncludedOnly) {
+      tipParts.push(t('Included regular quota ($0 billed)'));
+      if (isNum(q.includedListValue) && q.includedListValue > 0) {
+        tipParts.push(t('~{v} list value saved', { v: _formatModelMoney(q.includedListValue, rowCcy) }));
+      }
+    } else if (q && q.isMixed) {
+      tipParts.push(t('Regular {reg} · Overage {ov}', { reg: fmt.compact(q.includedTokens), ov: fmt.compact(q.overageTokens) }));
+      if (hasCost) tipParts.push(t('Overage {v}', { v: _formatModelMoney(m.cost, rowCcy) }));
+    } else if (hasCost) {
+      tipParts.push(_formatModelMoney(m.cost, rowCcy));
+    }
+    const tag = q && q.isIncludedOnly
+      ? h('span', { class: ['quota-mini-tag', 'included'] }, t('Included'))
+      : (q && q.isMixed ? h('span', { class: ['quota-mini-tag', 'mixed'] }, t('Overage')) : null);
     return h('div', { class: 'model-cost-row', title: tipParts.join(' \u00b7 ') },
       h('span', { class: 'model-cost-name' }, m.model),
-      h('span', { class: ['model-cost-amt', hasCost ? '' : 'muted'] }, amountText));
+      h('span', { class: 'model-cost-right' },
+        tag,
+        h('span', { class: ['model-cost-amt', (!hasCost || (q && q.isIncludedOnly)) ? 'muted' : ''] }, amountText)));
   };
   const head = list.slice(0, maxVisible).map(renderRow);
   const rest = list.slice(maxVisible);
@@ -240,6 +358,11 @@ export function filteredCostSummary(rows, ccy = 'USD', { showUserCount = true } 
   let hasTok = false;
   let costSum = 0;
   let hasCost = false;
+  let incTok = 0;
+  let incVal = 0;
+  let hasIncVal = false;
+  let ovTok = 0;
+  let ovCost = 0;
   let resolvedCcy = ccy;
   list.forEach((r) => {
     if (isNum(r.tokens)) { tokSum += r.tokens; hasTok = true; }
@@ -247,6 +370,13 @@ export function filteredCostSummary(rows, ccy = 'USD', { showUserCount = true } 
       costSum += r.cost;
       hasCost = true;
       if (r.currency) resolvedCcy = r.currency;
+    }
+    const q = extractQuota(r);
+    if (q) {
+      incTok += q.includedTokens;
+      ovTok += q.overageTokens;
+      if (isNum(q.includedListValue)) { incVal += q.includedListValue; hasIncVal = true; }
+      if (isNum(q.overageCost)) ovCost += q.overageCost;
     }
   });
   const item = (label, value, emphasis = false) => h('div', { class: 'model-summary-item' },
@@ -257,7 +387,16 @@ export function filteredCostSummary(rows, ccy = 'USD', { showUserCount = true } 
     item(t('Models'), fmt.int(models)),
     item(t('Requests'), fmt.int(reqs)),
     hasTok ? item(t('Total tokens'), fmt.compact(tokSum)) : null,
-    item(t('Estimated cost'), hasCost ? _formatModelMoney(costSum, resolvedCcy) : DASH, hasCost));
+    incTok > 0 ? item(
+      t('Included quota ($0)'),
+      hasIncVal && incVal > 0 ? `${fmt.compact(incTok)} (~${_formatModelMoney(incVal, resolvedCcy)})` : fmt.compact(incTok),
+    ) : null,
+    incTok > 0 ? item(
+      t('Billable overage'),
+      `${fmt.compact(ovTok)} \u00b7 ${_formatModelMoney(ovCost, resolvedCcy)}`,
+      ovCost > 0,
+    ) : null,
+    item(t('Estimated cost'), hasCost ? _formatModelMoney(costSum, resolvedCcy) : DASH, hasCost && !(incTok > 0 && costSum === 0)));
 }
 
 /* ------------------------------------------------------------------ user 360 drawer */
@@ -661,9 +800,16 @@ function detailStats(d, pending) {
   const m = d.metrics || {};
   const rows = modelRowsOf(d);
   const { total, ccy } = costOf(d, rows);
+  const qb = extractQuota(d.modelTotals || (d.iam && d.iam.quotaBreakdown) || null);
+  let costSub = !pending.core && rows.length ? t('{n} models', { n: fmt.int(rows.length) }) : null;
+  if (!pending.core && qb && qb.hasSplit) {
+    costSub = qb.isIncludedOnly
+      ? t('Included quota ($0) \u00b7 {tok} tokens', { tok: fmt.compact(qb.includedTokens) })
+      : t('Regular {reg} \u00b7 Overage {ov}', { reg: fmt.compact(qb.includedTokens), ov: fmt.compact(qb.overageTokens) });
+  }
   const show = (loading, text) => (loading ? h('span', { class: ['skeleton', 'skeleton-line', 'stat-skeleton'] }) : text);
   return h('div', { class: 'stat-row' },
-    stat(t('Estimated cost'), show(pending.core, isNum(total) ? _formatModelMoney(total, ccy) : DASH), !pending.core && rows.length ? t('{n} models', { n: fmt.int(rows.length) }) : null),
+    stat(t('Estimated cost'), show(pending.core, isNum(total) ? _formatModelMoney(total, ccy) : DASH), costSub),
     stat(t('Antigravity tokens'), show(pending.core, fmt.compact(m.antigravityTokens)), pending.core ? null : t('{n} requests', { n: fmt.int(m.antigravityRequests) })),
     stat(t('Gemini Enterprise prompts'), show(pending.activity, fmt.int(m.gePrompts))),
     stat(t('Agent calls'), show(pending.activity, fmt.int(m.agentCalls))),
@@ -716,9 +862,7 @@ function modelsSection(d, range = null) {
             key: 'cost',
             label: t('Estimated cost'),
             align: 'num',
-            render: (r) => (isNum(r.cost)
-              ? h('span', { class: 'fw-600', title: r.costPartial ? t('Some models have no unit price') : null }, _formatModelMoney(r.cost, r.currency || costCcy), r.costPartial ? ' *' : '')
-              : h('span', { class: 'text-muted' }, DASH)),
+            render: (r) => quotaCostCell(r, r.currency || costCcy, { showSub: true, costField: 'cost' }),
             value: (r) => r.cost,
             csv: (r) => (isNum(r.cost) ? r.cost : ''),
           },
@@ -890,6 +1034,16 @@ const ACTION_LABELS = {
   enforce_run: 'Enforcement run',
   exception_save: 'Exception rule saved',
   exception_delete: 'Exception rule removed',
+  group_create: 'Group created',
+  group_update: 'Group updated',
+  group_delete: 'Group deleted',
+  group_members: 'Group members updated',
+  group_sync: 'Google Group synced',
+  group_cap_save: 'Group cap rule saved',
+  group_cap_delete: 'Group cap rule removed',
+  group_block: 'Group blocked',
+  group_unblock: 'Group unblocked',
+  bulk_user_action: 'Bulk user action',
   allow: 'Access allowed',
   disallow: 'Access disallowed',
   block_all: 'All AI access blocked',
@@ -918,11 +1072,31 @@ const ACTION_LABELS = {
   'caps.project.lifted': 'Caps API project cap lifted',
   'caps.group.updated': 'Caps API group cap updated',
   'caps.group.deleted': 'Caps API group cap removed',
+  'group.created': 'Caps API group created',
+  'group.updated': 'Caps API group updated',
+  'group.deleted': 'Caps API group deleted',
+  'group.blocked': 'Caps API group blocked',
+  'group.unblocked': 'Caps API group unblocked',
+  'group.membership_changed': 'Caps API group members changed',
   'user.blocked': 'User blocked',
   'user.unblocked': 'User unblocked',
   'api_key.created': 'API key created',
   'api_key.revoked': 'API key revoked',
 };
+
+/** Human-readable label for a user's effective cap rule source (`user`, `group:<id>`, `policy`). */
+export function ruleSourceLabel(ruleSource, groups = []) {
+  const rs = String(ruleSource || '').trim();
+  if (rs === 'user') return t('Individual');
+  if (rs.startsWith('group:')) {
+    const gid = rs.slice(6);
+    const match = (groups || []).find((g) => (typeof g === 'string' ? g === gid : g && g.id === gid));
+    const name = match && typeof match === 'object' ? (match.name || gid) : gid;
+    const prio = match && typeof match === 'object' && isNum(match.priority) ? ` (#${match.priority})` : '';
+    return t('Group: {name}', { name: `${name}${prio}` });
+  }
+  return t('Default');
+}
 
 /** Audit log action cell: a translated label with the raw id as the tooltip, or the raw id when unknown. */
 export function actionCell(action) {
@@ -1090,6 +1264,7 @@ function iamCard(drawer, d, onChanged) {
   const reasons = (iam.overCapReasons || []).map((r) => t(CAP_REASON_LABELS[r] || r)).join(', ');
   const period = capPeriodText(iam.capPeriod);
   const rule = iam.exception;
+  const groupsList = Array.isArray(iam.groups) ? iam.groups : [];
   const ruleCell = rule ? h('div', { class: 'status-cell-row' },
     ruleTag(rule, {
       email: d.user.email,
@@ -1103,6 +1278,20 @@ function iamCard(drawer, d, onChanged) {
       },
     }),
     rule.until ? h('span', { class: 'cell-sub' }, fmt.relative(rule.until)) : null) : null;
+  const qb = extractQuota(iam);
+  const scopeLabel = iam.capScope === 'per_project'
+    ? t('Per project separately')
+    : t('Total across all managed projects');
+  const projList = Array.isArray(iam.projects) && iam.projects.length
+    ? iam.projects.map((p) => (typeof p === 'string' ? p : p && p.project)).filter(Boolean)
+    : (Array.isArray(iam.assignedProjects) ? iam.assignedProjects : []);
+  const groupChips = groupsList.length ? h('div', { class: 'chips' }, groupsList.map((g) => {
+    const label = typeof g === 'string'
+      ? g
+      : `${g.name || g.id}${isNum(g.priority) ? ` (#${g.priority})` : ''}`;
+    const tone = typeof g === 'object' && g.blocked ? 'danger' : (typeof g === 'object' && g.hasRule ? 'accent' : 'neutral');
+    return badge(label, tone, { size: 'sm' });
+  })) : null;
   return card({
     title: t('Antigravity access (IAM)'),
     subtitle: t('Stops or restores Antigravity coding IDE permissions (businessaicode.*) while keeping Gemini Enterprise web chat enabled.'),
@@ -1111,12 +1300,19 @@ function iamCard(drawer, d, onChanged) {
       kv([
         [t('State'), iamBadge(iam)],
         iam.reason ? [t('Reason'), reasonLabel(iam.reason)] : null,
+        iam.ruleSource ? [t('Applied rule'), badge(ruleSourceLabel(iam.ruleSource, groupsList), iam.ruleSource === 'user' ? 'accent' : (String(iam.ruleSource).startsWith('group:') ? 'info' : 'neutral'), { size: 'sm' })] : null,
+        groupChips ? [t('Groups'), groupChips] : null,
         ruleCell ? [t('Exception rule'), ruleCell] : null,
         period ? [t('Cap period'), period] : null,
+        iam.capScope ? [t('Multi-project scope'), h('span', null, scopeLabel, projList.length > 1 ? ` (${t('{n} projects', { n: fmt.int(projList.length) })})` : '')] : null,
         iam.credit ? [t('Free credit this week'), `${usdText(iam.credit.freeUsedWeek)} / ${usdText(iam.credit.creditWeek)}`] : null,
         iam.credit ? [t('Paid this month'), `${usdText(iam.credit.paidMonth)} / ${budgetLabel(iam.credit.budget)}${reasons ? ` \u00b7 ${reasons}` : ''}`] : null,
         !iam.credit && isNum(iam.capUsage) ? [t('Cap usage'), `${fmt.pct(iam.capUsage, 0)}${reasons ? ` \u00b7 ${t('cap reached: {r}', { r: reasons })}` : ''}`] : null,
-        !iam.credit && isNum(iam.estimatedCost) ? [t('Cost in this cap period'), fmt.currency(iam.estimatedCost, ccy, { precise: true })] : null,
+        !iam.credit && qb && qb.hasSplit ? [t('Included quota ($0)'), isNum(qb.includedListValue) && qb.includedListValue > 0
+          ? t('{tok} tokens ({reqs} requests) \u00b7 ~{v} list value saved', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests), v: _formatModelMoney(qb.includedListValue, ccy) })
+          : t('{tok} tokens ({reqs} requests)', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests) })] : null,
+        !iam.credit && qb && qb.hasSplit ? [t('Billable overage'), t('{tok} tokens ({reqs} requests) \u00b7 {v}', { tok: fmt.compact(qb.overageTokens), reqs: fmt.int(qb.overageRequests), v: _formatModelMoney(qb.overageCost || 0, ccy) })] : null,
+        !iam.credit && !(qb && qb.hasSplit) && isNum(iam.estimatedCost) ? [t('Cost in this cap period'), fmt.currency(iam.estimatedCost, ccy, { precise: true })] : null,
         iam.restoreAt ? [t('Access returns'), `${fmt.dateTimeDay(iam.restoreAt)} (${fmt.relative(iam.restoreAt)})`] : null,
       ]),
       remediation ? banner({ tone: 'info', title: t('Manual action required'), text: remediation }) : null,

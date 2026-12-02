@@ -61,18 +61,22 @@ UNBLOCK_PATH = "/v1/users/{email}/unblock"
 ENFORCE_PATH = "/v1/caps/enforce"
 AUDIT_PATH = "/v1/audit-logs"
 USAGE_USERS_PATH = caps_usage.USERS_PATH
+CAPABILITIES_PATH = "/v1/projects/{project_id}/capabilities"
 
 # Every Caps API operation this module uses (checked against the Caps OpenAPI document by test_caps_contract.py).
 ENDPOINTS = (("GET", POLICY_PATH), ("PUT", POLICY_PATH), ("GET", USERS_PATH), ("PUT", USER_RULE_PATH),
              ("DELETE", USER_RULE_PATH), ("POST", BLOCK_PATH), ("POST", UNBLOCK_PATH), ("POST", ENFORCE_PATH),
              ("GET", AUDIT_PATH), ("GET", USAGE_USERS_PATH), ("GET", caps_usage.PRICING_PATH),
-             ("GET", "/v1/health"))
+             ("GET", "/v1/health"), ("GET", CAPABILITIES_PATH))
 
 USERS_PAGE = 500            # Caps maximum page size of /v1/caps/users
 USERS_MAX_PAGES = 20        # 10,000 people
 USAGE_PAGE = 1000
 USAGE_MAX_PAGES = 10
 FRESH_AFTER_WRITE = 60      # seconds: status reads after a write pass fresh=true
+ELIGIBLE_USERS_TTL = 300    # seconds: cache discovered licensed + IAM eligible users
+MAX_ELIGIBLE_PROJECTS = 12
+MAX_COVERAGE_PROJECTS = 20
 MAX_AUDIT_CALLS = 120
 MAX_BYMODEL_DAYS = 92
 TELEMETRY_LOOKBACK_DAYS = 30
@@ -489,6 +493,9 @@ def _local_dates(a, b, zone, today):
 
 def _policy_view(ctx, p, ag, credit, cw, budget_n, pricing_public, mode, anchors):
     tz = p.get("reset_timezone") or anchors["tz"]
+    cap_scope = p.get("cap_scope") if p.get("cap_scope") in ("total", "per_project") else (
+        ag.get("cap_scope") if ag.get("cap_scope") in ("total", "per_project") else "total"
+    )
     out = {"tokenCap": to_int(p.get("token_cap")), "requestCap": to_int(p.get("request_cap")),
            "costCap": 0.0 if credit else float(p.get("cost_cap") or 0.0),
            "currency": str(p.get("currency") or ag.get("currency") or "USD").upper(),
@@ -506,6 +513,7 @@ def _policy_view(ctx, p, ag, credit, cw, budget_n, pricing_public, mode, anchors
                str(p.get("cycle_start") or anchors["cycle_start"] or "")).isoformat(),
            "creditPerUserMonth": float(ag.get("credit_per_user_month") or 0), "changeBudget": budget_n,
            "enforcementMode": mode, "capModel": governance.CREDIT_MODEL if credit else governance.PERIOD_MODEL,
+           "capScope": cap_scope, "projectDefaults": dict(p.get("project_defaults") or {}),
            "pricing": pricing_public, "enforcementBackend": p.get("enforcement_backend") or "iam_deny",
            "source": SOURCE}
     return out
@@ -550,14 +558,18 @@ def _row_usage(row):
             "costPartial": bool(u.get("cost_partial"))}
 
 
-def _window_usage(window_row, prefixes, currency):
+def _window_usage(window_row, prefixes, currency, price_map=None):
     """_row_usage's shape for a person without a Caps cap row, from their Antigravity usage row of the window."""
+    if not window_row:
+        return {"requests": 0, "tokens": 0, "promptTokens": 0, "candidateTokens": 0, "cachedTokens": 0,
+                "estimatedCost": 0.0, "costPartial": False}
     sc = caps_usage.surface_counts(window_row, SURFACE)
-    models = [m for m in caps_usage.model_entries(window_row or {}, prefixes, currency) if m.get("surface") == SURFACE]
+    models = [m for m in caps_usage.model_entries(window_row or {}, prefixes, currency, price_map=price_map)
+              if m.get("surface") == SURFACE]
     priced = [m["cost"] for m in models if m.get("cost") is not None]
     return {"requests": sc["requests"], "tokens": sc["tokens"], "promptTokens": sc["promptTokens"],
             "candidateTokens": sc["outputTokens"], "cachedTokens": sc["cachedTokens"],
-            "estimatedCost": round(sum(priced), 6) if priced else None,
+            "estimatedCost": round(sum(priced), 6) if priced else (0.0 if sc["tokens"] == 0 else None),
             "costPartial": any(bool(m.get("costPartial")) for m in models)}
 
 
@@ -591,7 +603,7 @@ def _sum_usage(rows_by_seg, email, segs, pick):
 
 
 def _merged_models(rows):
-    """Caps usage rows of several segments merged into one row (by_model summed per model)."""
+    """Caps usage rows of several segments merged into one row (by_model and by_traffic summed per model)."""
     models = {}
     for r in rows:
         for m in _agy_models(r):
@@ -599,16 +611,221 @@ def _merged_models(rows):
             cur = models.setdefault(key, {"model": key, "surface": SURFACE, "requests": 0, "input_tokens": 0,
                                           "output_tokens": 0, "cached_tokens": 0, "total_tokens": 0,
                                           "estimated_cost": 0.0, "cost_partial": False,
-                                          "cost_basis": m.get("cost_basis")})
+                                          "cost_basis": m.get("cost_basis"), "by_traffic": {}})
             for k in ("requests", "input_tokens", "output_tokens", "cached_tokens", "total_tokens"):
                 cur[k] += to_int(m.get(k))
+            for tkey, tval in (m.get("by_traffic") or {}).items():
+                if not isinstance(tval, dict):
+                    continue
+                tb = cur["by_traffic"].setdefault(tkey, {"requests": 0, "input_tokens": 0, "output_tokens": 0,
+                                                         "cached_tokens": 0, "cache_write_tokens": 0, "total_tokens": 0})
+                for k in ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "total_tokens"):
+                    tb[k] += to_int(tval.get(k))
             cost = m.get("estimated_cost")
             if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cur["estimated_cost"] is not None:
                 cur["estimated_cost"] = round(cur["estimated_cost"] + float(cost), 6)
             elif to_int(m.get("total_tokens")) > 0:
                 cur["estimated_cost"] = None
             cur["cost_partial"] = cur["cost_partial"] or bool(m.get("cost_partial"))
+            if m.get("cost_basis") and cur.get("cost_basis") and m.get("cost_basis") != cur.get("cost_basis"):
+                cur["cost_basis"] = "mixed"
     return {"by_model": list(models.values())}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Eligible unused user discovery (licenses + direct IAM bindings) and multi-project coverage
+# ---------------------------------------------------------------------------------------------------------------
+
+def _gcp_eligible_ready(ctx):
+    """True when the real Google Cloud client (or an explicit test stub opting in) is attached."""
+    gcp = getattr(getattr(ctx, "app", None), "gcp", None)
+    if gcp is None:
+        return False
+    return type(gcp).__name__ == "Gcp" or bool(getattr(gcp, "eligible_discovery_enabled", False))
+
+
+def _iam_policy_direct(ctx, project):
+    """Reads project IAM policy via app.gcp directly (never raises; returns None if unreadable)."""
+    gcp = getattr(getattr(ctx, "app", None), "gcp", None)
+    if gcp is None or not hasattr(gcp, "request"):
+        return None
+    url = "https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy" % project
+    try:
+        data, _ = gcp.request("POST", url, json_body={"options": {"requestedPolicyVersion": 3}},
+                              quota_project=getattr(ctx, "quota_project", None))
+        return data if isinstance(data, dict) else None
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("eligible iam policy read skipped project=%s: %s", project, type(err).__name__)
+        return None
+
+
+def eligible_users(ctx, cfg=None):
+    """Discovers licensed and IAM-authorized Antigravity/GE users across workspace projects so zero-usage users appear
+    in Antigravity Controls and can be pre-grouped or pre-capped. Also extracts IAM Google Groups granted access roles.
+    Never raises and never emits page warnings when optional APIs are not available."""
+    from . import gemini_enterprise, org_model
+    cfg = cfg or governance.gov_config(ctx.settings)
+    ws_projects = list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
+    ws_projects = [p for p in ws_projects if isinstance(p, str) and p][:MAX_ELIGIBLE_PROJECTS]
+    live = _gcp_eligible_ready(ctx)
+
+    def compute():
+        people = {}
+        iam_groups = set()
+        sources_checked = {"license": False, "iam": False, "org": False}
+
+        def touch(email):
+            return people.setdefault(email, {"licensed": False, "tiers": set(), "projects": set(), "sources": set()})
+
+        if live:
+            try:
+                lic = gemini_enterprise.license_index(ctx, projects=ws_projects)
+                sources_checked["license"] = bool(lic.ok)
+                for email, assigns in (lic.people or {}).items():
+                    if not identity.is_person_key(email):
+                        continue
+                    rec = touch(email)
+                    rec["licensed"] = True
+                    rec["sources"].add("license")
+                    for a in assigns or ():
+                        if a.get("tier"):
+                            rec["tiers"].add(str(a["tier"]))
+                        if a.get("project"):
+                            rec["projects"].add(str(a["project"]))
+            except Exception as err:  # pylint: disable=broad-except
+                LOG.debug("eligible license discovery skipped: %s", type(err).__name__)
+
+            access_roles = set(cfg.replaceable_roles) | set(governance.EQUIVALENT_ACCESS_ROLES) | \
+                set(governance.SUBSET_ACCESS_ROLES) | set(cfg.all_extra_access_roles)
+            iam_tasks = {p: (lambda proj=p: _iam_policy_direct(ctx, proj)) for p in ws_projects}
+            iam_res = ctx.run(iam_tasks) if iam_tasks else {}
+            for proj, (ok, policy) in iam_res.items():
+                if not ok or not isinstance(policy, dict):
+                    continue
+                sources_checked["iam"] = True
+                for b in policy.get("bindings") or ():
+                    if not isinstance(b, dict) or b.get("role") not in access_roles:
+                        continue
+                    for member in b.get("members") or ():
+                        if not isinstance(member, str):
+                            continue
+                        low = member.strip().lower()
+                        if low.startswith("user:"):
+                            addr = low[5:]
+                            if identity.is_person_key(addr):
+                                rec = touch(addr)
+                                rec["sources"].add("iam")
+                                rec["projects"].add(proj)
+                        elif low.startswith("group:"):
+                            gaddr = low[6:]
+                            if "@" in gaddr:
+                                iam_groups.add(gaddr)
+
+        org_units = {}
+        try:
+            tree = org_model.load(ctx)
+            if tree and tree.members:
+                sources_checked["org"] = True
+                for email, unit_id in tree.members.items():
+                    unit = tree.units.get(unit_id) if hasattr(tree, "units") else None
+                    org_units[email] = {
+                        "id": unit_id,
+                        "name": getattr(unit, "name", None) or (unit.get("name") if isinstance(unit, dict) else unit_id),
+                    }
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.debug("eligible org lookup skipped: %s", type(err).__name__)
+
+        final_people = {
+            email: {
+                "licensed": rec["licensed"],
+                "tiers": sorted(rec["tiers"]),
+                "projects": sorted(rec["projects"]),
+                "sources": sorted(rec["sources"]),
+            }
+            for email, rec in people.items()
+        }
+        return {
+            "people": final_people,
+            "iamGroups": sorted(iam_groups),
+            "orgUnits": org_units,
+            "sourcesChecked": sources_checked,
+        }
+
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is None or not hasattr(cache, "get_or_compute") or not live:
+        return compute()
+    key = ("agy_eligible_users", tuple(ws_projects), cfg.access_role)
+    got, _ = cache.get_or_compute(key, ELIGIBLE_USERS_TTL, compute)
+    return got
+
+
+def project_coverage(ctx, client=None, policy=None):
+    """Cross-checks workspace projects scanned by AI Control Plane against the projects managed by the Caps API via
+    GET /v1/projects/{project_id}/capabilities. Cached by CapsClient TTL cache."""
+    client = client or _require_client(ctx)
+    ws_projects = list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
+    ws_projects = [p for p in dict.fromkeys(ws_projects) if isinstance(p, str) and p][:MAX_COVERAGE_PROJECTS]
+    cap_scope = (policy or {}).get("cap_scope") or ctx.settings["governance"]["antigravity"].get("cap_scope") or "total"
+    if not ws_projects:
+        return {"capScope": cap_scope, "workspaceProjects": [], "covered": [], "uncovered": [], "unknown": [],
+                "coveredCount": 0, "uncoveredCount": 0, "unknownCount": 0, "totalProjects": 0, "allCovered": True}
+
+    def probe(pid):
+        path = CAPABILITIES_PATH.replace("{project_id}", CapsClient.quote(pid))
+        return client.get(path)
+
+    res = client.run_parallel({pid: (lambda p=pid: probe(p)) for pid in ws_projects})
+    covered, uncovered, unknown = [], [], []
+    any_ok = False
+    for pid in ws_projects:
+        ok, val = res[pid]
+        if ok:
+            any_ok = True
+            _note(ctx, CAPABILITIES_PATH, val)
+            d = val.data if isinstance(val.data, dict) else {}
+            agy = d.get("antigravity") if isinstance(d.get("antigravity"), dict) else {}
+            covered.append({
+                "project": pid,
+                "role": d.get("role") or "managed",
+                "antigravityAvailable": agy.get("available"),
+                "antigravityLocations": list(agy.get("locations") or []),
+                "inferenceLogsRecent": agy.get("inference_logs_recent"),
+                "denyWritable": d.get("deny_writable"),
+                "reason": agy.get("reason"),
+            })
+        elif isinstance(val, CapsApiError) and val.status in (403, 404):
+            uncovered.append(pid)
+        else:
+            unknown.append(pid)
+    return {
+        "capScope": cap_scope,
+        "workspaceProjects": ws_projects,
+        "covered": covered,
+        "uncovered": uncovered,
+        "unknown": unknown,
+        "coveredCount": len(covered),
+        "uncoveredCount": len(uncovered),
+        "unknownCount": len(unknown),
+        "totalProjects": len(ws_projects),
+        "allCovered": bool(ws_projects) and not uncovered and not unknown and any_ok,
+    }
+
+
+def _effective_group_caps(member_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit):
+    """Resolves the highest-priority group cap rule (lowest priority integer, then id) for a user without a Caps cap row."""
+    for mg in member_groups or ():
+        g = groups_by_id.get(mg["id"])
+        rule = (g or {}).get("capRule")
+        if not isinstance(rule, dict):
+            continue
+        if rule.get("type") == "limit" and rule.get("pool") != "shared":
+            tcap = to_int(rule["tokenCap"]) if rule.get("tokenCap") is not None else base_tcap
+            rcap = to_int(rule["requestCap"]) if rule.get("requestCap") is not None else base_rcap
+            ccap = 0.0 if credit else (float(rule["costCap"]) if rule.get("costCap") is not None else base_ccap)
+            return tcap, rcap, ccap, "group:%s" % mg["id"]
+        if rule.get("type") in ("allow", "block"):
+            return base_tcap, base_rcap, base_ccap, "group:%s" % mg["id"]
+    return base_tcap, base_rcap, base_ccap, "policy"
 
 
 def compute_status(ctx, mode=None, now=None, fresh=None):
@@ -621,6 +838,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     on the Caps chargeback figures (services/budgets.py). The plan and gates are the control plane's own evaluation of
     those rows (governance.evaluate). When the Caps API cannot be read, users / reviewQueue / manualActions are null
     (unknown) with a warning; otherwise lists are always lists ([] when empty)."""
+    from . import caps_groups
     client = _require_client(ctx)
     ag = ctx.settings["governance"]["antigravity"]
     settings = ctx.settings
@@ -678,6 +896,23 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     policy_today = now.astimezone(policy_zone).date()
     cw, segs, (month_start, month_end) = _window(p, credit, settings, now)
 
+    # Groups, eligible unused users and multi-project coverage (only when primary Caps read succeeded).
+    groups_snap = {"mode": "caps_api", "groups": [], "byId": {}, "memberGroups": {}, "readable": False}
+    elig = {"people": {}, "iamGroups": [], "orgUnits": {}, "sourcesChecked": {}}
+    coverage = None
+    if readable:
+        aux = client.run_parallel({
+            "groups": lambda: caps_groups.groups_snapshot(ctx, client=client, fresh=fresh, policy=p),
+            "eligible": lambda: eligible_users(ctx, cfg),
+            "coverage": lambda: project_coverage(ctx, client=client, policy=p),
+        })
+        if aux["groups"][0] and isinstance(aux["groups"][1], dict):
+            groups_snap = aux["groups"][1]
+        if aux["eligible"][0] and isinstance(aux["eligible"][1], dict):
+            elig = aux["eligible"][1]
+        if aux["coverage"][0] and isinstance(aux["coverage"][1], dict):
+            coverage = aux["coverage"][1]
+
     # Usage reads: the window's model rows (period caps), or the month per weekly cycle (credit caps).
     usage_ok = readable
     seg_rows, window_rows = [], {}
@@ -719,6 +954,12 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                  % str(pricing.get("currency") or "")[:3])
     prefixes = governance.credit_prefixes(ag)
     caps_currency = str(p.get("currency") or pricing.get("currency") or "USD").upper()
+    price_map = caps_usage.price_index(pricing)
+
+    elig_people = elig.get("people") or {}
+    org_units = elig.get("orgUnits") or {}
+    member_groups = groups_snap.get("memberGroups") or {}
+    groups_by_id = groups_snap.get("byId") or {}
 
     population = set(rows)
     if credit:
@@ -729,6 +970,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         population |= {e for e, r in window_rows.items()
                        if caps_usage.surface_counts(r, SURFACE)["requests"] or caps_usage.surface_counts(
                            r, SURFACE)["tokens"]}
+    if readable:
+        # Include all licensed, IAM-authorized and grouped users (including 0-usage users) so admins can group & cap them.
+        population |= set(elig_people) | set(member_groups)
     population = {e for e in population if identity.is_person_key(e)}
 
     # Credit ledgers (D1).
@@ -757,22 +1001,56 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     # Organization unit budgets (D4), measured on the Caps chargeback figures (services/chargeback.py in Caps mode).
     unit_flags, budget_status = {}, None
     if usage_ok:
-        unit_flags, budget_status = governance._unit_budgets( 
+        unit_flags, budget_status = governance._unit_budgets(
             ctx, False, {}, None, None, sorted(population))
     month_reset = timeutil.governance_next_reset("monthly", "calendar", now=now, **dict(anchors, day=1))
     next_reset = parse_rfc3339(cw.get("next_reset"))
+    policy_cap_scope = p.get("cap_scope") if p.get("cap_scope") in ("total", "per_project") else (
+        ag.get("cap_scope") if ag.get("cap_scope") in ("total", "per_project") else "total"
+    )
 
     users = []
     for email in sorted(population):
         row = rows.get(email)
         state = caps_state(row)
         exc = exception_of(email, row, mirror)
+        u_groups = list(member_groups.get(email) or [])
+        seen_gids = {g["id"] for g in u_groups}
+        for raw_gid in (row or {}).get("groups") or ():
+            gid = str(raw_gid or "").strip()
+            if gid and gid not in seen_gids:
+                ginfo = groups_by_id.get(gid)
+                u_groups.append({
+                    "id": gid,
+                    "name": (ginfo or {}).get("name") or gid,
+                    "priority": (ginfo or {}).get("priority") if ginfo else 100,
+                    "hasRule": bool((ginfo or {}).get("capRule")),
+                    "ruleType": ((ginfo or {}).get("capRule") or {}).get("type"),
+                    "pool": (ginfo or {}).get("pool"),
+                    "blocked": bool((ginfo or {}).get("blocked")),
+                })
+                seen_gids.add(gid)
+        u_groups.sort(key=lambda g: (g.get("priority", 100), g["id"]))
+
         limit = (row or {}).get("limit") if isinstance((row or {}).get("limit"), dict) else {}
-        tcap = to_int(limit.get("token_cap")) if row else to_int(p.get("token_cap"))
-        rcap = to_int(limit.get("request_cap")) if row else to_int(p.get("request_cap"))
-        ccap = float(limit.get("cost_cap") or 0.0) if row else float(p.get("cost_cap") or 0.0)
-        if credit:
-            ccap = 0.0
+        base_tcap = to_int(p.get("token_cap"))
+        base_rcap = to_int(p.get("request_cap"))
+        base_ccap = 0.0 if credit else float(p.get("cost_cap") or 0.0)
+        if row:
+            tcap = to_int(limit.get("token_cap"))
+            rcap = to_int(limit.get("request_cap"))
+            ccap = 0.0 if credit else float(limit.get("cost_cap") or 0.0)
+            rule_source = str(row.get("rule_source") or "").strip() or ("user" if exc else "policy")
+        else:
+            tcap, rcap, ccap, rule_source = _effective_group_caps(
+                u_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit
+            )
+            if exc:
+                rule_source = "user"
+        group_pools = [str(gp) for gp in ((row or {}).get("group_pools") or ()) if isinstance(gp, str)]
+        if not group_pools:
+            group_pools = [g["id"] for g in u_groups if g.get("pool") == "shared"]
+
         flags = unit_flags.get(email) or {}
         unit_suspend, unit_review = bool(flags.get("suspend")), bool(flags.get("review"))
         susp = None
@@ -781,9 +1059,33 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                     "trigger": "auto" if (row or {}).get("status") == "suspended" else "admin", "by": None,
                     "reasons": list((row or {}).get("over_cap_reasons") or []), "tokens": None, "requests": None,
                     "cost": None}
+
+        block_source = (row or {}).get("block_source")
+        if row is None and not (exc and exc.get("type") == "allow"):
+            blocked_grp = next((g for g in u_groups if g.get("blocked") or g.get("ruleType") == "block"), None)
+            if blocked_grp:
+                state = BLOCKED
+                block_source = "group:%s" % blocked_grp["id"]
+
+        elig_info = elig_people.get(email) or {}
+        row_projects = [pr for pr in ((row or {}).get("projects") or ()) if isinstance(pr, dict)]
+        w_projects = [str(pr) for pr in ((window_rows.get(email) or {}).get("projects") or ()) if isinstance(pr, str)]
+        assigned_projects = sorted(set(elig_info.get("projects") or ()) | set(w_projects) |
+                                   {str(pr.get("project")) for pr in row_projects if pr.get("project")})
+        multi_project = bool((row or {}).get("multi_project")) or len(w_projects) > 1 or len(row_projects) > 1
+
         out = {"uid": uid_for(email), "email": email, "state": state, "reason": None, "plannedAction": "none",
                "exception": governance.public_exception(exc), "suspension": susp,
-               "caps": {"tokenCap": tcap, "requestCap": rcap, "costCap": ccap}, "costBasis": "list_price"}
+               "caps": {"tokenCap": tcap, "requestCap": rcap, "costCap": ccap}, "costBasis": "list_price",
+               "ruleSource": rule_source, "blockSource": block_source,
+               "groups": u_groups, "groupPools": group_pools,
+               "capScope": (row or {}).get("cap_scope") or policy_cap_scope,
+               "multiProject": multi_project, "projects": row_projects,
+               "overScope": (row or {}).get("over_scope"),
+               "assignedProjects": assigned_projects,
+               "licensed": bool(elig_info.get("licensed")),
+               "tier": (elig_info.get("tiers") or [None])[0],
+               "orgUnit": org_units.get(email)}
         if _temporary_block(row):
             out["hold"] = True     # a manual block lifts at its end (Caps), never on a usage-based restore
         reset_at = next_reset
@@ -812,11 +1114,13 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                 times.append(next_reset)
             reset_at = None if (not times or None in times) else max(times)
             merged = _merged_models([r.get(email) for r, s in zip(seg_rows, segs) if s.in_month])
-            by_model = caps_usage.model_entries(merged, prefixes, caps_currency)
+            by_model = caps_usage.model_entries(merged, prefixes, caps_currency, price_map=price_map)
+            qb = caps_usage.summarize_quota(by_model, fallback_cost=round(week_cost, 6) if known else None)
             out.update({"requests": u["requests"], "tokens": u["tokens"], "promptTokens": u["promptTokens"],
                         "candidateTokens": u["candidateTokens"], "clients": [],
                         "models": sorted({m["model"] for m in by_model}), "byModel": by_model,
                         "estimatedCost": round(week_cost, 6) if known else None, "costPartial": partial,
+                        "quotaBreakdown": qb, "costBasis": qb["costBasis"],
                         "overCap": over,
                         "capUsage": round(max(ratio_t or 0.0, governance._credit_ratio(led, budget)), 4)
                         if known else ratio_t,
@@ -824,7 +1128,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                         "credit": dict(governance._credit_row(led, budget, known, org_or_unit),
                                        **(terms.get(email) or {}))})
         elif readable:
-            u = _row_usage(row) if row else _window_usage(window_rows.get(email), prefixes, caps_currency)
+            u = _row_usage(row) if row else _window_usage(window_rows.get(email), prefixes, caps_currency, price_map=price_map)
             over = (row or {}).get("over_cap") if row else False
             util = (row or {}).get("utilization_pct")
             cap_usage = round(float(util) / 100.0, 4) if isinstance(util, (int, float)) else (0.0 if not row else None)
@@ -834,20 +1138,35 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                 over, reasons = True, reasons + ["unit_budget"]
                 if month_reset is not None:
                     reset_at = max(reset_at, month_reset) if reset_at is not None else month_reset
-            by_model = caps_usage.model_entries(window_rows.get(email) or {}, prefixes, caps_currency) \
-                if window_rows else []
+            by_model = caps_usage.model_entries(window_rows.get(email) or {}, prefixes, caps_currency,
+                                                price_map=price_map) if window_rows else []
             by_model = [m for m in by_model if m.get("surface") == SURFACE]
+            qb = caps_usage.summarize_quota(by_model, fallback_cost=u["estimatedCost"])
             out.update({"requests": u["requests"], "tokens": u["tokens"], "promptTokens": u["promptTokens"],
                         "candidateTokens": u["candidateTokens"], "clients": [],
                         "models": sorted({m["model"] for m in by_model}), "byModel": by_model,
-                        "estimatedCost": u["estimatedCost"], "costPartial": u["costPartial"], "overCap": over,
-                        "capUsage": cap_usage, "overCapReasons": reasons})
+                        "estimatedCost": u["estimatedCost"], "costPartial": u["costPartial"],
+                        "quotaBreakdown": qb, "costBasis": qb["costBasis"],
+                        "overCap": over, "capUsage": cap_usage, "overCapReasons": reasons})
         else:
             out.update({"requests": None, "tokens": None, "promptTokens": None, "candidateTokens": None,
                         "clients": None, "models": None, "byModel": None, "estimatedCost": None,
-                        "costPartial": False, "overCap": None, "capUsage": None, "overCapReasons": None})
+                        "costPartial": False, "quotaBreakdown": None, "overCap": None,
+                        "capUsage": None, "overCapReasons": None})
             if credit:
                 out["credit"] = None
+
+        has_usage = bool((out.get("requests") or 0) > 0 or (out.get("tokens") or 0) > 0)
+        e_sources = set(elig_info.get("sources") or ())
+        if has_usage:
+            e_sources.add("usage")
+        if exc or (row and row.get("rule")):
+            e_sources.add("rule")
+        if u_groups:
+            e_sources.add("group")
+        out["hasUsage"] = has_usage
+        out["eligibleSources"] = sorted(e_sources)
+
         if force_review:
             out["forceReview"] = True
         if flags:
@@ -882,7 +1201,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
             review_queue.append({"uid": u["uid"], "email": u["email"], "requests": u["requests"],
                                  "tokens": u["tokens"], "estimatedCost": u["estimatedCost"],
                                  "capUsage": u["capUsage"], "overCapReasons": u["overCapReasons"],
-                                 "caps": u["caps"], "exception": u["exception"], "credit": u.get("credit")})
+                                 "caps": u["caps"], "exception": u["exception"], "credit": u.get("credit"),
+                                 "ruleSource": u.get("ruleSource"), "groups": u.get("groups")})
     if credit:
         users.sort(key=lambda u: (-(((u.get("credit") or {}).get("costMonth")) or 0), -(u["tokens"] or 0), u["email"]))
     else:
@@ -898,9 +1218,18 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     costs = [u["estimatedCost"] for u in users if u.get("estimatedCost") is not None]
     used_models = {m["model"] for u in users for m in (u.get("byModel") or [])}
     policy_out = _policy_view(ctx, p, ag, credit, cw, budget_n, _pricing_public(pricing, used_models), mode, anchors)
+    all_models_flat = [m for u in users for m in (u.get("byModel") or [])]
+    tot_qb = caps_usage.summarize_quota(all_models_flat, fallback_cost=round(sum(costs), 6) if costs else 0.0)
     totals = {"requests": records if usage_ok else None,
               "tokens": sum(u["tokens"] or 0 for u in users) if usage_ok else None,
               "estimatedCost": round(sum(costs), 6) if usage_ok else None,
+              "includedRequests": tot_qb["includedRequests"] if usage_ok else None,
+              "includedTokens": tot_qb["includedTokens"] if usage_ok else None,
+              "includedListValue": tot_qb["includedListValue"] if usage_ok else None,
+              "includedListPartial": tot_qb["includedListPartial"] if usage_ok else False,
+              "overageRequests": tot_qb["overageRequests"] if usage_ok else None,
+              "overageTokens": tot_qb["overageTokens"] if usage_ok else None,
+              "overageCost": tot_qb["overageCost"] if usage_ok else None,
               "overCap": sum(1 for u in users if u["overCap"]) if usage_ok else None,
               "suspended": by_state[CAPPED] if readable else None,
               "review": len(plan["review"]), "exceptions": len(exception_rows)}
@@ -918,6 +1247,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                        "costMonth": round(sum(r["costMonth"] for r in crows), 6) if usage_ok else None,
                        "budgetUsedUp": sum(1 for r in crows if r["budgetUsedUp"]) if usage_ok else None})
     known_population = readable or usage_ok
+    active_count = sum(1 for u in users if u.get("hasUsage")) if known_population else None
+    unused_count = sum(1 for u in users if not u.get("hasUsage")) if known_population else None
+    licensed_count = sum(1 for u in users if u.get("licensed")) if known_population else None
     last_activity_at = _latest_active_iso(rows, window_rows, *seg_rows) if usage_ok else None
     recent_requests = records if usage_ok else None
     recent_users = sum(1 for u in users if (u.get("requests") or 0) > 0) if usage_ok else None
@@ -942,9 +1274,25 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
             LOG.debug("telemetry lookback unavailable: %s", err.code)
             telemetry_detected = None
     inference_log = str(ag.get("inference_log_name") or "").strip() or DEFAULT_INFERENCE_LOG
+    grp_list = groups_snap.get("groups") or []
+    groups_summary = {
+        "mode": groups_snap.get("mode") or "caps_api",
+        "readable": bool(groups_snap.get("readable")),
+        "total": len(grp_list),
+        "withCaps": sum(1 for g in grp_list if g.get("capRule")),
+        "sharedPools": sum(1 for g in grp_list if g.get("pool") == "shared"),
+        "blocked": sum(1 for g in grp_list if g.get("blocked")),
+        "items": [{"id": g["id"], "name": g["name"], "priority": g["priority"],
+                   "memberCount": g["memberCount"], "hasRule": bool(g.get("capRule")),
+                   "ruleType": (g.get("capRule") or {}).get("type"), "pool": g.get("pool"),
+                   "blocked": g["blocked"], "overCap": g.get("overCap")} for g in grp_list],
+    }
     payload = {
         "policy": policy_out, "usageSource": SOURCE if usage_ok else "unavailable", "gates": gates,
         "population": {"total": len(users) if known_population else None,
+                       "active": active_count,
+                       "unused": unused_count,
+                       "licensed": licensed_count,
                        "byState": by_state if known_population else None,
                        "enforceableCoverage": round((by_state[EA] + by_state[CAPPED] + by_state[BLOCKED]) / len(users),
                                                     4) if (readable and users) else None},
@@ -952,6 +1300,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         "manualActions": [] if readable else None,
         "reviewQueue": review_queue if (readable and usage_ok) else None,
         "exceptions": exception_rows, "totals": totals,
+        "groupsSummary": groups_summary,
+        "iamGroups": list(elig.get("iamGroups") or []),
+        "projectCoverage": coverage,
         "enforcement": {"mode": mode, "backend": backend, "lastRun": last_run, "source": SOURCE,
                         "scheduler": {"configured": True, "lastRun": sched_run, "stale": False, "job": None},
                         "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None,
@@ -1076,8 +1427,14 @@ def historical_usage(ctx):
     data = reply.data if isinstance(reply.data, dict) else {}
     currency = str(data.get("currency") or policy.get("currency") or ag.get("currency") or "USD").upper()
     prefixes = governance.credit_prefixes(ag)
+    try:
+        pr_reply = client.get(caps_usage.PRICING_PATH)
+        price_map = caps_usage.price_index(pr_reply.data if isinstance(pr_reply.data, dict) else {})
+    except CapsApiError:
+        price_map = {}
 
     users = []
+    all_models = []
     tot_req = tot_tok = tot_in = tot_out = tot_cached = 0
     tot_cost = 0.0
     cost_known = True
@@ -1085,10 +1442,13 @@ def historical_usage(ctx):
         sc = caps_usage.surface_counts(row, SURFACE)
         if sc["requests"] == 0 and sc["tokens"] == 0:
             continue
-        by_model = [m for m in caps_usage.model_entries(row, prefixes, currency) if m.get("surface") == SURFACE]
+        by_model = [m for m in caps_usage.model_entries(row, prefixes, currency, price_map=price_map)
+                    if m.get("surface") == SURFACE]
+        all_models.extend(by_model)
         priced = [m["cost"] for m in by_model if m.get("cost") is not None]
         est_cost = round(sum(priced), 6) if priced else None
         cost_partial = any(bool(m.get("costPartial")) for m in by_model)
+        qb = caps_usage.summarize_quota(by_model, fallback_cost=est_cost)
         last_active = iso(parse_rfc3339(row.get("last_active"))) if row.get("last_active") else None
         users.append({
             "uid": uid_for(email),
@@ -1100,6 +1460,8 @@ def historical_usage(ctx):
             "cachedTokens": sc["cachedTokens"],
             "estimatedCost": est_cost,
             "costPartial": cost_partial,
+            "costBasis": qb["costBasis"],
+            "quotaBreakdown": qb,
             "lastActive": last_active,
             "models": sorted({m["model"] for m in by_model}),
             "byModel": by_model,
@@ -1114,6 +1476,7 @@ def historical_usage(ctx):
         else:
             tot_cost += est_cost
     users.sort(key=lambda u: (-(u["tokens"] or 0), -(u["requests"] or 0), u["email"]))
+    tot_qb = caps_usage.summarize_quota(all_models, fallback_cost=round(tot_cost, 6) if cost_known else None)
     return {
         "period": period_key,
         "start": start_date.isoformat(),
@@ -1129,6 +1492,13 @@ def historical_usage(ctx):
             "candidateTokens": tot_out,
             "cachedTokens": tot_cached,
             "estimatedCost": round(tot_cost, 6) if cost_known else None,
+            "includedRequests": tot_qb["includedRequests"],
+            "includedTokens": tot_qb["includedTokens"],
+            "includedListValue": tot_qb["includedListValue"],
+            "includedListPartial": tot_qb["includedListPartial"],
+            "overageRequests": tot_qb["overageRequests"],
+            "overageTokens": tot_qb["overageTokens"],
+            "overageCost": tot_qb["overageCost"],
         },
         "users": users,
     }
@@ -1635,16 +2005,24 @@ def enforcement_status(ctx):
         _warn(ctx, POLICY_PATH, err)
         p = {}
     services = list(p.get("default_block_services") or [])
+    cap_scope = p.get("cap_scope") if p.get("cap_scope") in ("total", "per_project") else (
+        ag.get("cap_scope") if ag.get("cap_scope") in ("total", "per_project") else "total"
+    )
     out = {"backend": p.get("enforcement_backend") or None, "attachment": ag.get("deny_attachment") or "projects",
            "policyId": "gcp-ai-caps-managed", "permissions": [], "geApp": "gemini_enterprise" in services,
            "agentPlatform": "gemini_platform" in services, "services": services,
            "meteredSurfaces": list(p.get("metered_surfaces") or []),
+           "capScope": cap_scope, "projectCoverage": None,
            "surgeGuard": {"min": to_int(p.get("surge_guard_min")) or 10,
                           "ratio": float(p.get("surge_guard_ratio") or 0.5)},
            "job": {"configured": None, "job": None, "error": None, "latest": None},
            "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None, "lastTriggerVia": None,
                         "triggers": 0},
            "deny": None, "leftover": None, "spendCaps": None, "source": SOURCE}
+    try:
+        out["projectCoverage"] = project_coverage(ctx, policy=p)
+    except (ApiError, CapsApiError) as err:
+        LOG.warning("project coverage check unavailable: %s", getattr(err, "code", "error"))
     record = gstate.get("deny") or {}
     recorded = [ap for ap in record.get("attachments") or [] if isinstance(ap, str)]
     if recorded:
@@ -1725,16 +2103,26 @@ def clear_legacy_deny_record(ctx, recorded):
 
 
 SPEND_CAP_VIEWER_KEYS = ("enabled", "accountConfigured", "error")
+COVERAGE_VIEWER_KEYS = ("capScope", "coveredCount", "uncoveredCount", "unknownCount", "totalProjects", "allCovered")
 
 
 def enforcement_viewer_view(data):
     """GET .../enforcement for viewers and guests (the route's viewer_view, applied after the cache, which does not
-    know the caller): spend caps keep only SPEND_CAP_VIEWER_KEYS. Caps and desired amounts are keyed by project id,
-    which guest redaction cannot reach because dict keys are never scrubbed."""
-    caps = data.get("spendCaps") if isinstance(data, dict) else None
-    if not isinstance(caps, dict):
+    know the caller): spend caps keep only SPEND_CAP_VIEWER_KEYS and project coverage keeps only summary counts.
+    Project IDs are never exposed to viewers or guests."""
+    if not isinstance(data, dict):
         return data
-    return dict(data, spendCaps=dict({key: caps.get(key) for key in SPEND_CAP_VIEWER_KEYS}, adminOnly=True))
+    caps = data.get("spendCaps")
+    cov = data.get("projectCoverage")
+    changed = False
+    out = dict(data)
+    if isinstance(caps, dict):
+        out["spendCaps"] = dict({key: caps.get(key) for key in SPEND_CAP_VIEWER_KEYS}, adminOnly=True)
+        changed = True
+    if isinstance(cov, dict):
+        out["projectCoverage"] = dict({key: cov.get(key) for key in COVERAGE_VIEWER_KEYS}, adminOnly=True)
+        changed = True
+    return out if changed else data
 
 
 def _caps_audit_rows(data, limit):
@@ -1827,6 +2215,8 @@ def policy_body(ag, workspace_tz="UTC"):
                         cycle_start=str(ag.get("cycle_start") or ""))
     if ag.get("enforcement_backend") in ("iam_deny", "notify_only"):
         body["enforcement_backend"] = ag["enforcement_backend"]
+    if ag.get("cap_scope") in ("total", "per_project"):
+        body["cap_scope"] = ag["cap_scope"]
     currency = str(ag.get("currency") or "").strip().upper()
     if len(currency) == 3 and currency.isalpha():
         body["currency"] = currency
@@ -1850,7 +2240,7 @@ def overlay_settings(ctx, effective):
     credit = governance.credit_mode(ag)
     for name in ("token_cap", "request_cap", "reset_timezone", "reset_time", "reset_weekday", "reset_day",
                  "cycle_days", "cycle_start", "enforcement_mode", "enforcement_backend", "change_budget_min",
-                 "change_budget_ratio", "surge_guard_min", "surge_guard_ratio", "currency"):
+                 "change_budget_ratio", "surge_guard_min", "surge_guard_ratio", "currency", "cap_scope"):
         if p.get(name) is not None:
             ag[name] = p[name]
     if not credit:
@@ -1894,6 +2284,7 @@ _POLICY_FIELDS = {
     "reset_timezone": ("reset_timezone",), "reset_time": ("reset_time",), "reset_weekday": ("reset_weekday",),
     "reset_day": ("reset_day",), "cycle_days": ("cycle_days",), "cycle_start": ("cycle_start",),
     "enforcement_mode": ("enforcement_mode",), "enforcement_backend": ("enforcement_backend",),
+    "cap_scope": ("cap_scope",),
     "deny_ge_app": ("default_block_services", "metered_surfaces"),
     "deny_agent_platform": ("default_block_services", "metered_surfaces"),
     "cap_model": ("period", "window", "cost_cap"),

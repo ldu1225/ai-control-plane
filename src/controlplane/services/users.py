@@ -247,7 +247,8 @@ def caps_access_state(email, internal):
 
 
 CAP_FIELDS = ("exception", "suspension", "restoreAt", "overCap", "overCapReasons", "capUsage", "estimatedCost",
-              "caps", "credit")
+              "caps", "credit", "ruleSource", "blockSource", "groups", "groupPools", "capScope", "multiProject",
+              "projects", "quotaBreakdown", "licensed", "tier", "assignedProjects")
 
 
 def _blocked_map(ctx):
@@ -440,7 +441,9 @@ def list_users(ctx):
                "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map)}
         if caps:
             # Caps API costs are estimates at list (or contract) price, not billed amounts (FinOps shows those).
-            row["costBasis"] = _cost_basis(u_models) if est_cost is not None else None
+            qb = caps_usage.summarize_quota(u_models, fallback_cost=est_cost)
+            row["quotaBreakdown"] = qb
+            row["costBasis"] = qb["costBasis"] if (est_cost is not None or qb["hasIncluded"]) else None
         rows.append(row)
     rows.sort(key=lambda r: (-(r["estimatedCost"] if r["estimatedCost"] is not None else -1.0),
                              -sum(r[k] or 0 for k in ("gePrompts", "agentCalls", "notebooklmPrompts",
@@ -628,7 +631,9 @@ def detail(ctx):
             "currency": total_ccy if priced_models else None,
         }
         if caps:
-            model_totals["costBasis"] = _cost_basis(models_all) if priced_models else None
+            qb = caps_usage.summarize_quota(models_all, fallback_cost=model_totals["cost"])
+            model_totals["quotaBreakdown"] = qb
+            model_totals["costBasis"] = qb["costBasis"] if (priced_models or qb["hasIncluded"]) else None
     # Lists stay null unless their source query succeeded.
     agents = None
     if "agents" in res:

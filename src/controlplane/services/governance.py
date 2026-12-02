@@ -1027,7 +1027,8 @@ POLICY_KEYS = frozenset({
     "cap_model", "period", "window", "reset_timezone", "reset_weekday", "reset_time", "reset_day", "cycle_days",
     "cycle_start", "token_cap", "request_cap", "cost_cap", "currency", "pricing_source", "model_prices",
     "input_price_per_million", "output_price_per_million", "credit_per_user_month", "paid_budget_month",
-    "org_paid_budget_month", "credit_model_prefixes", "credit_source", "credit_by_tier", "enforcement_mode"})
+    "org_paid_budget_month", "credit_model_prefixes", "credit_source", "credit_by_tier", "enforcement_mode",
+    "cap_scope"})
 
 
 # ---------------------------------------------------------------------------

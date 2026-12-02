@@ -12,7 +12,7 @@ from fake_caps_api import API_KEY, FakeCapsState, fact, start_fake_caps
 
 from controlplane import timeutil
 from controlplane.caps_client import CapsClient
-from controlplane.services import caps_budgets, caps_chargeback, caps_governance, caps_usage
+from controlplane.services import caps_budgets, caps_chargeback, caps_governance, caps_groups, caps_usage
 
 SPEC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "caps_api_openapi.yaml")
 # Writes exercised by the client tests (test_caps_client.py).
@@ -20,9 +20,9 @@ CLIENT_WRITES = (("PUT", "/v1/caps/policy"), ("POST", "/v1/users/{email}/block")
 # Body fields the Caps API v1.4.9 implementation accepts but its OpenAPI document does not declare (sent only for custom
 # cap periods; see caps_governance.policy_body).
 KNOWN_UNDECLARED = {("PUT", "/v1/caps/policy"): {"cycle_days", "cycle_start"}}
-# Every Caps API operation the control plane calls (S2 reads, S4 writes, S7 chargeback).
-DECLARED = tuple(caps_usage.ENDPOINTS) + tuple(caps_governance.ENDPOINTS) + tuple(caps_budgets.ENDPOINTS) + \
-    tuple(caps_chargeback.ENDPOINTS)
+# Every Caps API operation the control plane calls (S2 reads, S4 writes, S7 chargeback, groups).
+DECLARED = tuple(caps_usage.ENDPOINTS) + tuple(caps_governance.ENDPOINTS) + tuple(caps_groups.ENDPOINTS) + \
+    tuple(caps_budgets.ENDPOINTS) + tuple(caps_chargeback.ENDPOINTS)
 
 
 def load_spec():
@@ -119,8 +119,8 @@ class CapsContractTest(unittest.TestCase):
 
 
 class CapsWriteContractTest(unittest.TestCase):
-    """Every call of the S4 write paths, the S7 chargeback and the S5 migration script, made against the fake, is an
-    operation of the Caps OpenAPI document; query parameters and request body fields are declared there; every
+    """Every call of the S4 write paths, groups, the S7 chargeback and the S5 migration script, made against the fake,
+    is an operation of the Caps OpenAPI document; query parameters and request body fields are declared there; every
     declared endpoint is exercised; enforcement runs always send an explicit dryRun."""
 
     def test_every_write_path_call_is_in_the_contract(self):
@@ -153,7 +153,24 @@ class CapsWriteContractTest(unittest.TestCase):
             caps_governance.enforcement_status(ctx())
             caps_governance.audit_log(ctx(params={"limit": "5"}))
             caps_governance.caps_api_status(ctx())   # the health probe (GET /v1/health)
-            system.settings_post(ctx(body={"section": "governance", "values": {"token_cap": 1200, "period": "weekly"}}))
+            system.settings_post(ctx(body={"section": "governance",
+                                           "values": {"token_cap": 1200, "period": "weekly", "cap_scope": "total"}}))
+            # Priority-based groups & bulk actions
+            caps_groups.save_group(ctx(body={"id": "vip-eng", "name": "VIP Engineering", "priority": 10,
+                                             "members": [tw.ALICE], "googleGroup": "vip@example.com",
+                                             "capRule": {"type": "limit", "pool": "per_member", "costCap": 200}}))
+            caps_groups.list_groups(ctx())
+            caps_groups.save_group(ctx(body={"id": "vip-eng", "update": True, "name": "VIP Eng Updated",
+                                             "priority": 20, "members": [tw.ALICE, tw.BOB]}))
+            caps_groups.update_members(ctx(body={"id": "vip-eng", "target": "members", "add": [tw.CAROL]}))
+            caps_groups.update_members(ctx(body={"id": "vip-eng", "target": "exclusions", "add": [tw.CAROL]}))
+            caps_groups.sync_group(ctx(body={"id": "vip-eng"}))
+            caps_groups.save_group_cap(ctx(body={"id": "vip-eng",
+                                                 "capRule": {"type": "limit", "pool": "shared", "costCap": 500}}))
+            caps_groups.group_action(ctx(body={"id": "vip-eng", "action": "block", "reason": "audit"}))
+            caps_groups.group_action(ctx(body={"id": "vip-eng", "action": "unblock", "reason": "clear"}))
+            caps_groups.save_group_cap(ctx(body={"id": "vip-eng", "remove": True}))
+            caps_groups.delete_group(ctx(body={"id": "vip-eng"}))
             users.access_action(ctx(body={"email": tw.ALICE, "action": "block_all"}))
             bctx = ctx(body={"nodes": [{"scope": "project", "project": "demo-project", "monthlyPaidUsd": 5,
                                         "action": "hard_cap"}]}, settings=case.settings(spend_caps=True))
@@ -194,8 +211,8 @@ class CapsWriteContractTest(unittest.TestCase):
                 self.assertEqual(extra, set(), "%s %s sends undeclared body fields" % hit)
             if hit == ("POST", "/v1/caps/enforce"):
                 self.assertIn("dryRun", body)          # never rely on the Caps default (a dry run)
-        for endpoint in tuple(caps_governance.ENDPOINTS) + tuple(caps_budgets.ENDPOINTS) + \
-                tuple(caps_chargeback.ENDPOINTS):
+        for endpoint in tuple(caps_governance.ENDPOINTS) + tuple(caps_groups.ENDPOINTS) + \
+                tuple(caps_budgets.ENDPOINTS) + tuple(caps_chargeback.ENDPOINTS):
             self.assertIn(endpoint, seen, "declared endpoint never exercised: %s %s" % endpoint)
         self.assertIn({"dryRun": False}, state.enforce_bodies)
 

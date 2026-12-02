@@ -41,12 +41,12 @@ def hour(ts):
 
 
 def fact(email, surface, model, ts, requests=1, input_tokens=0, output_tokens=0, cached_tokens=0, client=None,
-         project="demo-project", list_cost=None):
+         project="demo-project", list_cost=None, traffic=None):
     """One atomic hourly usage slice (the fake aggregates these into facts and user rows)."""
     return {"email": email, "surface": surface, "model": model, "bucket_start": hour(ts), "client": client,
             "project": project, "location": "global", "requests": requests, "input_tokens": input_tokens,
             "output_tokens": output_tokens, "cached_tokens": cached_tokens,
-            "total_tokens": input_tokens + output_tokens, "list_cost": list_cost}
+            "total_tokens": input_tokens + output_tokens, "list_cost": list_cost, "traffic": traffic}
 
 
 class FakeCapsState:
@@ -82,13 +82,22 @@ class FakeCapsState:
                        "window": "calendar", "reset_timezone": "UTC", "reset_day": 1, "reset_weekday": 0,
                        "reset_time": "00:00", "cycle_days": 30, "cycle_start": "", "enforcement_mode": "manual",
                        "enforcement_backend": "iam_deny", "default_block_services": ["antigravity"],
-                       "metered_surfaces": ["antigravity"], "change_budget_min": 10, "change_budget_ratio": 0.2,
+                       "metered_surfaces": ["antigravity"], "cap_scope": "total", "project_defaults": {},
+                       "change_budget_min": 10, "change_budget_ratio": 0.2,
                        "surge_guard_min": 10, "surge_guard_ratio": 0.5}
         self.window = ("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")   # current_window start / end (next reset)
         self.rules = {}
         self.blocks = {}
         self.suspensions = {}
         self.project_caps = {}
+        self.managed_projects = {"demo-project"}
+        self.hub_project = "demo-project"
+        # Groups state (v1.4.9+)
+        self.groups_enabled = True
+        self.groups = {}
+        self.group_caps = {}
+        self.group_blocks = {}
+        self.google_group_directory = {}   # google_group_email -> list[email] or Exception/str error
         self.audit = []
         self.enforce_bodies = []
         self.credit_per_user_month = 10.0
@@ -113,6 +122,8 @@ class FakeCapsState:
 
     # -- data views ----------------------------------------------------------------------------------------------
     def cost(self, rec):
+        if rec.get("traffic") == "included_quota":
+            return 0.0
         p = self.unit_price
         uncached = max(0, rec["input_tokens"] - rec["cached_tokens"])
         return round((uncached * p["input"] + rec["cached_tokens"] * p["cached"] + rec["output_tokens"] * p["output"])
@@ -141,32 +152,156 @@ class FakeCapsState:
             if not a["email"]:
                 continue
             u = users.setdefault(a["email"], {"email": a["email"], "uid": "caps-uid-not-acp", "principal_type": "user",
-                                              "by_model": {}, "by_surface": {}, "last_active": None,
-                                              **{k: 0 for k in COUNTERS}})
+                                              "by_model": {}, "by_surface": {}, "by_project": {}, "projects": set(),
+                                              "last_active": None, **{k: 0 for k in COUNTERS}})
             for k in COUNTERS:
                 u[k] += a[k]
             m = u["by_model"].setdefault((a["model"], a["surface"]), {"model": a["model"], "surface": a["surface"],
-                                                                       "publisher": None,
+                                                                       "publisher": None, "by_traffic": {},
+                                                                       "_billable_cost": 0.0,
                                                                        **{k: 0 for k in COUNTERS}})
             s = u["by_surface"].setdefault(a["surface"], {k: 0 for k in COUNTERS})
+            proj = a.get("project") or "demo-project"
+            u["projects"].add(proj)
+            pr = u["by_project"].setdefault(proj, {"project": proj, "estimated_cost": 0.0, **{k: 0 for k in COUNTERS}})
+            acost = self.cost(a)
             for k in COUNTERS:
                 m[k] += a[k]
                 s[k] += a[k]
+                pr[k] += a[k]
+            m["_billable_cost"] = round(m["_billable_cost"] + acost, 6)
+            pr["estimated_cost"] = round(pr["estimated_cost"] + acost, 6)
+            tkey = a.get("traffic")
+            if tkey:
+                tb = m["by_traffic"].setdefault(tkey, {k: 0 for k in COUNTERS})
+                for k in COUNTERS:
+                    tb[k] += a[k]
             if u["last_active"] is None or a["bucket_start"] > u["last_active"]:
                 u["last_active"] = a["bucket_start"]
         rows = []
         for u in users.values():
             models = []
             for m in u["by_model"].values():
-                m = dict(m, estimated_cost=self.cost(m), cost_partial=False, cost_basis="official_sku", by_traffic={})
+                bt = m.pop("by_traffic")
+                bcost = m.pop("_billable_cost")
+                if bt and set(bt) == {"included_quota"}:
+                    basis = "included_quota"
+                elif bt and "included_quota" in bt:
+                    basis = "mixed"
+                else:
+                    basis = "official_sku"
+                m = dict(m, estimated_cost=bcost, cost_partial=False, cost_basis=basis, by_traffic=bt)
                 models.append(m)
             models.sort(key=lambda r: (-r["estimated_cost"], r["model"]))
             cost = round(sum(m["estimated_cost"] for m in models), 6)
+            projs = sorted(u["projects"]) or ["demo-project"]
+            by_proj = sorted(u["by_project"].values(), key=lambda x: x["project"])
             rows.append(dict(u, by_model=models, surfaces=sorted(u["by_surface"]), estimated_cost=cost,
-                             cost_partial=False, currency=self.currency, projects=["demo-project"],
-                             multi_project=False, by_project=[]))
+                             cost_partial=False, currency=self.currency, projects=projs,
+                             multi_project=len(projs) > 1, by_project=by_proj))
         rows.sort(key=lambda r: (-r["estimated_cost"], r["email"]))
         return rows
+
+    # -- groups helpers ------------------------------------------------------------------------------------------
+    def group_view(self, gid):
+        g = self.groups[gid]
+        members = sorted(set(g.get("members") or ()))
+        synced = sorted(set(g.get("synced_members") or ()))
+        excluded = sorted(set(g.get("excluded") or ()))
+        effective = sorted((set(members) | set(synced)) - set(excluded))
+        return {
+            "object": "group",
+            "id": gid,
+            "name": g.get("name") or gid,
+            "description": g.get("description") or "",
+            "priority": int(g.get("priority", 100)),
+            "members": members,
+            "google_group": g.get("google_group"),
+            "synced_members": synced,
+            "synced_at": g.get("synced_at"),
+            "sync_error": g.get("sync_error"),
+            "excluded": excluded,
+            "effective_members": effective,
+            "member_count": len(effective),
+            "cap_rule": self.group_caps.get(gid),
+            "block": self.group_blocks.get(gid),
+            "model_rule": None,
+            "created_at": g.get("created_at") or "2026-11-01T00:00:00Z",
+            "updated_at": g.get("updated_at") or "2026-11-20T00:00:00Z",
+            "updated_by": "key:acp-bff",
+        }
+
+    def ordered_groups(self):
+        views = [self.group_view(gid) for gid in self.groups]
+        views.sort(key=lambda v: (v["priority"], v["id"]))
+        return views
+
+    def _eval_triplet(self, u, c, t, r):
+        reasons, ratios = [], [0.0]
+        if t:
+            ratios.append(u["total_tokens"] / float(t))
+            if u["total_tokens"] >= t:
+                reasons.append("tokens")
+        if r:
+            ratios.append(u["requests"] / float(r))
+            if u["requests"] >= r:
+                reasons.append("requests")
+        if c:
+            ratios.append(u["estimated_cost"] / float(c))
+            if u["estimated_cost"] >= c:
+                reasons.append("cost")
+        return reasons, max(ratios)
+
+    def group_cap_rows(self):
+        metered = set(self.policy.get("metered_surfaces") or ["antigravity"])
+        atoms = [a for a in self.window_atoms(self.window[0], self.window[1]) if a["surface"] in metered]
+        usage = {u["email"]: u for u in self.user_rows(atoms)}
+        out = []
+        for g in self.ordered_groups():
+            gid = g["id"]
+            rule = self.group_caps.get(gid)
+            blk = self.group_blocks.get(gid)
+            eff = g["effective_members"]
+            pooled = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
+                      "total_tokens": 0, "estimated_cost": 0.0}
+            for e in eff:
+                u = usage.get(e)
+                if not u:
+                    continue
+                for k in COUNTERS:
+                    pooled[k] += u[k]
+                pooled["estimated_cost"] = round(pooled["estimated_cost"] + u["estimated_cost"], 6)
+            pool = (rule or {}).get("pool") if isinstance(rule, dict) else None
+            over_cap = None
+            util = None
+            limit_out = None
+            if isinstance(rule, dict) and rule.get("type") == "limit":
+                c, t, r = rule.get("cost_cap"), rule.get("token_cap"), rule.get("request_cap")
+                limit_out = {"cost_cap": c, "token_cap": t, "request_cap": r, "currency": self.currency}
+                if pool == "shared":
+                    reasons, ratio = self._eval_triplet(pooled, c or 0, t or 0, r or 0)
+                    over_cap = bool(reasons)
+                    util = round(ratio * 100.0, 2)
+            out.append({
+                "object": "group_cap",
+                "group": gid,
+                "name": g["name"],
+                "priority": g["priority"],
+                "rule": rule,
+                "block": blk,
+                "pool": pool,
+                "member_count": len(eff),
+                "member_status": {"active": len(eff), "over_cap": 0, "suspended": 0, "blocked": len(eff) if blk else 0},
+                "usage": dict(pooled, currency=self.currency, cost_partial=False),
+                "limit": limit_out,
+                "remaining": None,
+                "utilization_pct": util,
+                "over_cap": over_cap,
+                "over_projects": [],
+                "members": [],
+                "period": {"start": self.window[0], "end": self.window[1]},
+            })
+        return out
 
     # -- caps state ----------------------------------------------------------------------------------------------
     def policy_view(self):
@@ -177,47 +312,111 @@ class FakeCapsState:
         metered = set(self.policy.get("metered_surfaces") or ["antigravity"])
         atoms = [a for a in self.window_atoms(self.window[0], self.window[1]) if a["surface"] in metered]
         usage = {u["email"]: u for u in self.user_rows(atoms)}
-        people = sorted(set(usage) | set(self.rules) | set(self.blocks) | set(self.suspensions))
+        ordered = self.ordered_groups()
+        gcap_map = {gc["group"]: gc for gc in self.group_cap_rows()}
+        member_groups = {}
+        for g in ordered:
+            for e in g["effective_members"]:
+                member_groups.setdefault(e, []).append(g)
+        grp_blocked_members = {e for g in ordered if g["id"] in self.group_blocks for e in g["effective_members"]}
+        people = sorted(set(usage) | set(self.rules) | set(self.blocks) | set(self.suspensions) | grp_blocked_members)
+        cap_scope = self.policy.get("cap_scope") or "total"
         rows = []
         for email in people:
             u = usage.get(email) or {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
-                                     "total_tokens": 0, "estimated_cost": 0.0, "last_active": None}
+                                     "total_tokens": 0, "estimated_cost": 0.0, "last_active": None,
+                                     "by_project": [], "projects": [], "multi_project": False}
             rule = self.rules.get(email)
-            limit_rule = rule if (rule and rule.get("type") == "limit") else {}
+            u_groups = member_groups.get(email) or []
+            u_gids = [g["id"] for g in u_groups]
+            shared_pools = [g["id"] for g in u_groups
+                            if isinstance(self.group_caps.get(g["id"]), dict)
+                            and self.group_caps[g["id"]].get("pool") == "shared"]
+            # Resolution order: user rule > lowest-priority group rule > global policy
+            winning_group = None
+            winning_grule = None
+            if not rule:
+                for g in u_groups:
+                    gr = self.group_caps.get(g["id"])
+                    if isinstance(gr, dict) and gr.get("pool") != "shared":
+                        winning_group, winning_grule = g["id"], gr
+                        break
+            effective_rule = rule or winning_grule
+            rule_source = "user" if rule else (("group:%s" % winning_group) if winning_group else "policy")
+            limit_rule = effective_rule if (effective_rule and effective_rule.get("type") == "limit") else {}
             c = limit_rule.get("cost_cap") if limit_rule.get("cost_cap") is not None else self.policy["cost_cap"]
             t = limit_rule.get("token_cap") if limit_rule.get("token_cap") is not None else self.policy["token_cap"]
-            r = limit_rule.get("request_cap") if limit_rule.get("request_cap") is not None else self.policy[
-                "request_cap"]
-            reasons, ratios = [], [0.0]
-            if t:
-                ratios.append(u["total_tokens"] / float(t))
-                if u["total_tokens"] >= t:
-                    reasons.append("tokens")
-            if r:
-                ratios.append(u["requests"] / float(r))
-                if u["requests"] >= r:
-                    reasons.append("requests")
-            if c:
-                ratios.append(u["estimated_cost"] / float(c))
-                if u["estimated_cost"] >= c:
-                    reasons.append("cost")
+            r = limit_rule.get("request_cap") if limit_rule.get("request_cap") is not None else self.policy["request_cap"]
+            eff_scope = (effective_rule or {}).get("scope") or cap_scope
+
+            proj_statuses = []
+            over_projects = []
+            if eff_scope == "per_project" and u.get("by_project"):
+                reasons = []
+                max_ratio = 0.0
+                for pr in u["by_project"]:
+                    preas, prat = self._eval_triplet(pr, c, t, r)
+                    max_ratio = max(max_ratio, prat)
+                    if preas:
+                        over_projects.append(pr["project"])
+                        for x in preas:
+                            if x not in reasons:
+                                reasons.append(x)
+                    proj_statuses.append({
+                        "project": pr["project"], "status": "over_cap" if preas else "active",
+                        "over_cap": bool(preas), "over_cap_reasons": preas,
+                        "utilization_pct": round(prat * 100.0, 2), "limit": None, "usage": pr,
+                        "remaining": None, "blocked_services": [], "enforcement_status": "none",
+                    })
+                ratio = max_ratio
+                over_scope = over_projects if over_projects else None
+            else:
+                reasons, ratio = self._eval_triplet(u, c, t, r)
+                for pr in u.get("by_project") or ():
+                    proj_statuses.append({
+                        "project": pr["project"], "status": "active", "over_cap": False, "over_cap_reasons": [],
+                        "utilization_pct": None, "limit": None, "usage": pr, "remaining": None,
+                        "blocked_services": [], "enforcement_status": "none",
+                    })
+                over_scope = "all" if reasons else None
+
+            # Shared pool caps apply in addition (unless user has explicit allow)
+            if not (rule and rule.get("type") == "allow"):
+                for sp_id in shared_pools:
+                    gc = gcap_map.get(sp_id)
+                    if gc and gc.get("over_cap"):
+                        reasons.append("group:%s" % sp_id)
+                        ratio = max(ratio, float(gc.get("utilization_pct") or 100.0) / 100.0)
+                        if over_scope is None:
+                            over_scope = "all"
+
             over = bool(reasons)
             blk = self.blocks.get(email)
+            grp_blk_id = next((g["id"] for g in u_groups if self.group_blocks.get(g["id"])), None)
             susp = self.suspensions.get(email)
             restore_at, source = None, None
+            user_allow = bool(rule and rule.get("type") == "allow")
+            group_allow = bool(not rule and winning_grule and winning_grule.get("type") == "allow")
             if blk is not None or (rule and rule.get("type") == "block"):
                 status = "blocked"
                 source = "manual" if blk is not None else "rule"
                 restore_at = (blk or {}).get("until")
+            elif not user_allow and (grp_blk_id is not None or (winning_grule and winning_grule.get("type") == "block")):
+                status = "blocked"
+                source = "group:%s" % (grp_blk_id or winning_group)
+                restore_at = (self.group_blocks.get(grp_blk_id) or {}).get("until")
             elif susp is not None:
                 status, source, restore_at = "suspended", "auto_cap", susp.get("until") or self.window[1]
-            elif over and not (rule and rule.get("type") == "allow"):
+            elif over and not (user_allow or group_allow):
                 status = "over_cap"
             else:
                 status = "active"
             rows.append({"email": email, "uid": "caps-uid-not-acp", "status": status, "block_source": source,
                          "over_cap": over, "over_cap_reasons": reasons,
-                         "utilization_pct": round(max(ratios) * 100.0, 2),
+                         "over_scope": over_scope, "cap_scope": eff_scope,
+                         "multi_project": bool(u.get("multi_project")),
+                         "rule_source": rule_source, "groups": u_gids, "group_pools": shared_pools,
+                         "utilization_pct": round(ratio * 100.0, 2),
                          "limit": {"cost_cap": c or None, "token_cap": t or None, "request_cap": r or None,
                                    "currency": self.currency},
                          "usage": {"requests": u["requests"], "input_tokens": u["input_tokens"],
@@ -225,7 +424,7 @@ class FakeCapsState:
                                    "total_tokens": u["total_tokens"], "estimated_cost": u["estimated_cost"],
                                    "cost_partial": False, "currency": self.currency,
                                    "last_active": u.get("last_active")},
-                         "restore_at": restore_at, "rule": rule, "projects": [], "blocked_services":
+                         "restore_at": restore_at, "rule": rule, "projects": proj_statuses, "blocked_services":
                          list(self.policy["default_block_services"]) if status in ("blocked", "suspended") else [],
                          "enforcement_status": "enforced" if status in ("blocked", "suspended") else "none"})
         return rows
@@ -438,6 +637,55 @@ def start_fake_caps(state=None):
                 self._send(200, {"object": "list", "data": rows, "enforcement_mode": "log_iam_deny",
                                  "billing_account_configured": False, "billing_currency": None,
                                  "spend_caps_enabled": False, "sync_error": None, "total": len(rows)})
+            elif path.startswith("/v1/projects/") and path.endswith("/capabilities"):
+                parts = path.split("/")
+                project = parts[3] if len(parts) >= 5 else ""
+                if project not in state.managed_projects:
+                    self._error(403, "forbidden", "Project '%s' is not managed by this control plane." % project)
+                else:
+                    self._send(200, {
+                        "object": "capabilities", "project_id": project,
+                        "role": "hub" if project == state.hub_project else "managed",
+                        "source": "cache",
+                        "antigravity": {"available": True, "api_enabled": True, "locations": ["global", "us"],
+                                        "inference_logs_recent": True, "reason": "dev_tools_enabled"},
+                        "gemini_platform": {"available": True, "locations": ["global"]},
+                        "gemini_enterprise": {"available": True, "locations": ["global"]},
+                        "org_policy_writable": True, "quotas_api": True, "deny_writable": True,
+                        "allowed_models_policy": None,
+                    })
+            elif path == "/v1/groups":
+                if not state.groups_enabled:
+                    self._error(404, "not_found", "Groups endpoint not supported.")
+                else:
+                    rows = state.ordered_groups()
+                    if q.get("member"):
+                        m = q["member"].strip().lower()
+                        rows = [g for g in rows if m in g["effective_members"]]
+                    chunk, more, cursor = _page(rows, query, 100, state.page_size)
+                    self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
+                                     "total": len(rows)})
+            elif path.startswith("/v1/groups/") and len(path.split("/")) == 4:
+                gid = path.split("/")[3]
+                if not state.groups_enabled or gid not in state.groups:
+                    self._error(404, "not_found", "Group not found.")
+                else:
+                    self._send(200, state.group_view(gid))
+            elif path == "/v1/caps/groups":
+                if not state.groups_enabled:
+                    self._error(404, "not_found", "Group caps not supported.")
+                else:
+                    rows = state.group_cap_rows()
+                    chunk, more, cursor = _page(rows, query, 100, state.page_size)
+                    self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
+                                     "total": len(rows), "period": {"start": state.window[0], "end": state.window[1]}})
+            elif path.startswith("/v1/caps/groups/") and len(path.split("/")) == 5:
+                gid = path.split("/")[4]
+                if not state.groups_enabled or gid not in state.groups:
+                    self._error(404, "not_found", "Group not found.")
+                else:
+                    hit = next(gc for gc in state.group_cap_rows() if gc["group"] == gid)
+                    self._send(200, hit)
             else:
                 self._error(404, "not_found", "Unknown path.")
 
@@ -523,6 +771,122 @@ def start_fake_caps(state=None):
                                           "deferred": [], "capacity_held": [], "withheld_restores": False,
                                           "aborted": False, "abort_reason": None, "change_budget": 10},
                                  "changes": changes})
+            elif method == "POST" and path == "/v1/groups":
+                if not state.groups_enabled:
+                    self._error(404, "not_found", "Groups not supported.")
+                else:
+                    gid = str(body.get("id") or "").strip().lower()
+                    if not gid:
+                        self._error(400, "bad_request", "id required")
+                    elif gid in state.groups:
+                        self._error(409, "conflict", "Group already exists.")
+                    else:
+                        gg = body.get("google_group")
+                        synced, sync_err, synced_at = [], None, None
+                        if gg and gg in state.google_group_directory:
+                            val = state.google_group_directory[gg]
+                            if isinstance(val, list):
+                                synced, synced_at = list(val), "2026-11-20T00:00:00Z"
+                            else:
+                                sync_err = str(val)
+                        state.groups[gid] = {
+                            "id": gid, "name": body.get("name") or gid, "description": body.get("description") or "",
+                            "priority": int(body.get("priority", 100)), "members": list(body.get("members") or []),
+                            "excluded": list(body.get("excluded") or []), "google_group": gg,
+                            "synced_members": synced, "synced_at": synced_at, "sync_error": sync_err,
+                        }
+                        self._audit("group.created", gid, {"priority": state.groups[gid]["priority"]})
+                        self._send(201, state.group_view(gid))
+            elif path.startswith("/v1/groups/") and len(parts) == 4 and method in ("PATCH", "DELETE"):
+                gid = parts[3]
+                if not state.groups_enabled or gid not in state.groups:
+                    self._error(404, "not_found", "Group not found.")
+                elif method == "PATCH":
+                    g = state.groups[gid]
+                    for k in ("name", "description", "priority", "members", "excluded", "google_group"):
+                        if k in body:
+                            g[k] = body[k]
+                    self._audit("group.updated", gid, {"priority": g.get("priority")})
+                    self._send(200, state.group_view(gid))
+                else:
+                    state.groups.pop(gid, None)
+                    state.group_caps.pop(gid, None)
+                    state.group_blocks.pop(gid, None)
+                    self._audit("group.deleted", gid)
+                    self._send(200, {"id": gid, "deleted": True})
+            elif path.startswith("/v1/groups/") and len(parts) == 5 and method == "POST":
+                gid, sub = parts[3], parts[4]
+                if not state.groups_enabled or gid not in state.groups:
+                    self._error(404, "not_found", "Group not found.")
+                elif sub == "members":
+                    g = state.groups[gid]
+                    cur = set(g.get("members") or ())
+                    cur |= {m.lower() for m in (body.get("add") or ())}
+                    cur -= {m.lower() for m in (body.get("remove") or ())}
+                    g["members"] = sorted(cur)
+                    self._audit("group.membership_changed", gid)
+                    self._send(200, state.group_view(gid))
+                elif sub == "exclusions":
+                    g = state.groups[gid]
+                    cur = set(g.get("excluded") or ())
+                    cur |= {m.lower() for m in (body.get("add") or ())}
+                    cur -= {m.lower() for m in (body.get("remove") or ())}
+                    g["excluded"] = sorted(cur)
+                    self._send(200, state.group_view(gid))
+                elif sub == "sync":
+                    g = state.groups[gid]
+                    gg = g.get("google_group")
+                    if not gg:
+                        self._send(200, {"synced": False, "members": 0, "added": [], "removed": [],
+                                         "error": "No google_group configured."})
+                    else:
+                        val = state.google_group_directory.get(gg)
+                        if isinstance(val, list):
+                            prev = set(g.get("synced_members") or ())
+                            nxt = {m.lower() for m in val}
+                            g["synced_members"] = sorted(nxt)
+                            g["synced_at"] = "2026-11-20T01:00:00Z"
+                            g["sync_error"] = None
+                            self._send(200, {"synced": True, "members": len(nxt),
+                                             "added": sorted(nxt - prev), "removed": sorted(prev - nxt)})
+                        else:
+                            err_msg = str(val or "Groups Reader role required.")
+                            g["sync_error"] = err_msg
+                            self._send(200, {"synced": False, "members": len(g.get("synced_members") or ()),
+                                             "added": [], "removed": [], "error": err_msg,
+                                             "hint": "Grant Groups Reader admin role in Google Workspace."})
+                elif sub == "block":
+                    g = state.group_view(gid)
+                    state.group_blocks[gid] = {"services": body.get("services") or list(state.policy["default_block_services"]),
+                                               "projects": body.get("projects"), "reason": body.get("reason") or "",
+                                               "until": body.get("until")}
+                    self._audit("group.blocked", gid)
+                    self._send(200, {"object": "group_block", "group": gid,
+                                     "members_blocked": list(g["effective_members"]), "members_not_affected": [],
+                                     "enforcement": {"status": "applied"}})
+                elif sub == "unblock":
+                    state.group_blocks.pop(gid, None)
+                    if (state.group_caps.get(gid) or {}).get("type") == "block":
+                        state.group_caps.pop(gid, None)
+                    self._audit("group.unblocked", gid)
+                    self._send(200, {"object": "group_unblock", "group": gid, "unblocked": True})
+                else:
+                    self._error(404, "not_found", "Unknown group action.")
+            elif path.startswith("/v1/caps/groups/") and len(parts) == 5 and method in ("PUT", "DELETE"):
+                gid = parts[4]
+                if not state.groups_enabled or gid not in state.groups:
+                    self._error(404, "not_found", "Group not found.")
+                elif method == "PUT":
+                    rule = dict(body, type=body.get("type") or "limit", pool=body.get("pool") or "per_member")
+                    state.group_caps[gid] = rule
+                    self._audit("caps.group.updated", gid, {"type": rule["type"], "pool": rule["pool"]})
+                    self._send(200, {"object": "group_cap_rule", "group": gid, "rule": rule})
+                elif gid not in state.group_caps:
+                    self._error(404, "not_found", "No group cap rule configured.")
+                else:
+                    state.group_caps.pop(gid, None)
+                    self._audit("caps.group.deleted", gid)
+                    self._send(200, {"group": gid, "deleted": True})
             elif path.startswith("/v1/caps/projects/") and path.endswith("/lift") and method == "POST":
                 project = parts[4]
                 if project not in state.project_caps:
@@ -553,6 +917,9 @@ def start_fake_caps(state=None):
 
         def do_POST(self):  # noqa: N802
             self._write("POST")
+
+        def do_PATCH(self):  # noqa: N802
+            self._write("PATCH")
 
         def do_DELETE(self):  # noqa: N802
             self._write("DELETE")
