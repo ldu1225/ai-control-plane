@@ -7,9 +7,9 @@
 import { h, mount, append } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
-import { fmt, isNum, DASH, getTimezone } from '../core/format.js';
+import { fmt, isNum, DASH, getTimezone, isoDateInZone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
-import { isAdmin, rangeParams, store } from '../core/state.js';
+import { isAdmin, rangeParams, recentMonths, monthRange, today, store } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, badge, statusBadge, button, banner, segmented, selectInput, tabs, progress, userCell, confirmDialog, openModal,
   toast, setBusy, field, textInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin,
@@ -631,6 +631,7 @@ function renderStatus(ctx, body, s, hooks) {
           cost: money(totals.estimatedCost, histCcy),
         })))) : null;
     const exportBase = `antigravity-usage-${d.period || peopleState.period.replace(':', '-')}`;
+    const histRange = d.start && d.end ? { start: d.start, end: d.end, key: peopleState.period } : null;
     let content;
     if (!rows.length) {
       content = emptyState({
@@ -645,6 +646,7 @@ function renderStatus(ctx, body, s, hooks) {
         ccy: histCcy,
         showCreditTag: credit,
         exportName: `${exportBase}-by-model`,
+        drawerRange: histRange,
       });
     } else {
       content = dataTable({
@@ -652,7 +654,7 @@ function renderStatus(ctx, body, s, hooks) {
         rows, pageSize: 15, exportName: exportBase,
         initialSort: { key: 'tokens', dir: 'desc' },
         emptyText: t('No Antigravity usage was recorded in this period.'),
-        onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, onChanged: () => ctx.rerender() }),
+        onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: histRange, onChanged: () => ctx.rerender() }),
       });
     }
     mount(peopleHost, notice ? h('div', { class: 'card-body flush-top' }, notice) : null, summaryBar, content);
@@ -715,6 +717,7 @@ function renderStatus(ctx, body, s, hooks) {
       }));
       return;
     }
+    const curRange = capDrawerRange(policy);
     if (peopleState.view === 'models') {
       mount(peopleHost, userModelBreakdownTable(ctx, flatPeopleModels, {
         state: peopleState,
@@ -722,6 +725,7 @@ function renderStatus(ctx, body, s, hooks) {
         ccy: credit ? 'USD' : ccy,
         showCreditTag: credit,
         exportName: 'antigravity-user-models',
+        drawerRange: curRange,
       }));
       return;
     }
@@ -731,7 +735,7 @@ function renderStatus(ctx, body, s, hooks) {
       initialSort: credit ? { key: 'paidMonth', dir: 'desc' } : { key: 'estimatedCost', dir: 'desc' },
       emptyText: t('No Antigravity usage was recorded in this window.'),
       unavailableText: t('Usage and IAM data could not be read, so the user population is unknown.'),
-      onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, onChanged: () => ctx.rerender() }),
+      onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: curRange, onChanged: () => ctx.rerender() }),
     }));
   }
   periodSel = selectInput(periodOptions, peopleState.period, (v) => selectPeriod(v), { 'aria-label': t('Period') });
@@ -925,7 +929,17 @@ function flattenUserModels(users) {
   return out;
 }
 
-function userModelBreakdownTable(ctx, allRows, { state, onFilter, ccy, showCreditTag, exportName }) {
+function capDrawerRange(policy) {
+  if (!policy || !policy.windowStart) return null;
+  const tz = policy.resetTimezone || getTimezone();
+  const start = isoDateInZone(policy.windowStart, tz);
+  if (!start) return null;
+  const endRaw = isoDateInZone(policy.windowEnd, tz) || today();
+  const end = endRaw && endRaw >= start ? endRaw : start;
+  return { start, end, key: 'cap' };
+}
+
+function userModelBreakdownTable(ctx, allRows, { state, onFilter, ccy, showCreditTag, exportName, drawerRange = null }) {
   const emails = Array.from(new Set(allRows.map((r) => r.email).filter(Boolean))).sort();
   const models = Array.from(new Set(allRows.map((r) => r.model).filter(Boolean))).sort();
   if (state.user !== 'all' && !emails.includes(state.user)) state.user = 'all';
@@ -981,23 +995,14 @@ function userModelBreakdownTable(ctx, allRows, { state, onFilter, ccy, showCredi
       initialSort: { key: 'cost', dir: 'desc' },
       toolbar,
       emptyText: t('No per-user model usage was recorded in this window.'),
-      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, onChanged: () => ctx.rerender() }),
+      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, range: drawerRange, onChanged: () => ctx.rerender() }),
     }));
 }
 
 /* ------------------------------------------------------------------ monthly usage report (chargeback) */
 
 function monthOptions(count = 6) {
-  const out = [];
-  const d = new Date();
-  for (let i = 0; i < count; i += 1) {
-    const y = d.getFullYear();
-    const m = d.getMonth() + 1;
-    out.push(`${y}-${String(m).padStart(2, '0')}`);
-    d.setDate(1);
-    d.setMonth(d.getMonth() - 1);
-  }
-  return out;
+  return recentMonths(count);
 }
 
 function billingReportCard(ctx) {
@@ -1023,12 +1028,15 @@ function billingReportCard(ctx) {
     const notice = warningsNotice(lastRes.meta && lastRes.meta.warnings);
     const amount = (u) => (state.credit ? u.chargeable : u.cost);
     const creditCaps = r.capModel === 'credit_budget';
+    const ym = r.month || state.month;
+    const mr = monthRange(ym);
+    const reportRange = mr ? { ...mr, key: `month:${ym}` } : null;
     let content;
     if (!rows.length) {
       const prev = state.month === months[0] && months[1] ? months[1] : null;
       content = emptyState({
         icon: 'file-text', compact: true,
-        title: t('No Antigravity usage in {month}', { month: r.month || state.month }),
+        title: t('No Antigravity usage in {month}', { month: ym }),
         body: t('Usage appears when Antigravity for organizations writes its inference log with Metadata logging turned on.'),
         action: prev ? button({
           label: t('View {month} report', { month: prev }), size: 'sm', variant: 'primary',
@@ -1046,7 +1054,8 @@ function billingReportCard(ctx) {
         onFilter: renderBody,
         ccy,
         showCreditTag: creditCaps,
-        exportName: `antigravity-usage-${r.month || state.month}-by-model`,
+        exportName: `antigravity-usage-${ym}-by-model`,
+        drawerRange: reportRange,
       });
     } else {
       content = dataTable({
@@ -1079,9 +1088,9 @@ function billingReportCard(ctx) {
           { key: 'credit', label: t('Credit'), align: 'num', render: (u) => (state.credit ? money(u.credit, ccy) : h('span', { class: 'text-muted' }, DASH)), value: (u) => (state.credit ? u.credit : null) },
           { key: 'chargeable', label: state.credit ? t('Amount to charge') : t('Cost'), align: 'num', render: (u) => h('span', { class: 'fw-600' }, money(amount(u), ccy)), value: (u) => amount(u) },
         ],
-        rows, pageSize: 10, searchable: rows.length > 10, exportName: `antigravity-usage-${r.month || state.month}`,
+        rows, pageSize: 10, searchable: rows.length > 10, exportName: `antigravity-usage-${ym}`,
         initialSort: { key: 'chargeable', dir: 'desc' },
-        onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, onChanged: () => ctx.rerender() }),
+        onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: reportRange, onChanged: () => ctx.rerender() }),
       });
     }
     const totals = r.totals || {};
@@ -1560,7 +1569,7 @@ function queueCard(ctx, s) {
     content = dataTable({
       columns, rows, pageSize: 8, searchable: rows.length > 8, initialSort: { key: 'capUsage', dir: 'desc' },
       exportName: manual ? 'antigravity-review-queue' : 'antigravity-planned-suspensions',
-      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, onChanged: () => ctx.rerender() }),
+      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, range: capDrawerRange(policy), onChanged: () => ctx.rerender() }),
     });
   }
   const bulk = manual && rows && rows.length > 1 ? h('div', { class: 'row' },
@@ -1673,7 +1682,7 @@ function suspendedCard(ctx, s) {
       { key: 'usage', label: t('Usage now'), align: 'num', render: (u) => h('div', { class: 'cell-stack' }, h('span', { class: 'fw-600' }, isNum(u.tokens) ? fmt.compact(u.tokens) : DASH), isNum(u.estimatedCost) ? h('span', { class: 'cell-sub' }, money(u.estimatedCost, ccy)) : null), value: (u) => u.tokens },
       { key: 'actions', label: '', actions: true, render: (u) => button({ label: t('Restore now'), icon: 'unlock', size: 'sm', onClick: () => { if (requireAdmin(t('Restore now'), 'resourcemanager.projects.setIamPolicy')) decide(ctx, [u], 'allow', backendOf(s), policy); } }) },
     ];
-    content = dataTable({ columns, rows, pageSize: 8, searchable: rows.length > 8, exportName: 'antigravity-suspended', initialSort: { key: 'restoreAt', dir: 'asc' }, onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, onChanged: () => ctx.rerender() }) });
+    content = dataTable({ columns, rows, pageSize: 8, searchable: rows.length > 8, exportName: 'antigravity-suspended', initialSort: { key: 'restoreAt', dir: 'asc' }, onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: capDrawerRange(policy), onChanged: () => ctx.rerender() }) });
   }
   return card({ title: t('Suspended users'), subtitle: resetText(policy), flush: true, body: content });
 }
@@ -1727,7 +1736,7 @@ function exceptionsCard(ctx, s) {
     ];
     content = dataTable({
       columns, rows, pageSize: 8, searchable: rows.length > 8, exportName: 'antigravity-exception-rules', initialSort: { key: 'until', dir: 'asc' },
-      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, onChanged: () => ctx.rerender() }),
+      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, range: capDrawerRange(policy), onChanged: () => ctx.rerender() }),
     });
   }
   return card({

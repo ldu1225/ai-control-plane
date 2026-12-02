@@ -905,6 +905,8 @@ dialog.drawer[open] { display: flex; flex-direction: column; animation: slide-in
 .menu-header .who span { font-size: var(--text-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .popover-body { padding: 8px; display: grid; gap: 12px; }
 .preset-list { display: grid; gap: 1px; }
+.month-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.month-grid .chip { justify-content: center; }
 .date-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
 /* Tooltip */
@@ -1541,7 +1543,8 @@ a.chip-link:hover { border-color: var(--border-strong); background: var(--hover)
 /* The section wrappers add no box of their own: their cards stay direct items of the drawer grid (same gaps). */
 .drawer-section { display: contents; }
 .drawer-head-row { align-items: center; }
-.drawer-head-row .drawer-range { margin-left: auto; }
+.drawer-head-row .drawer-range { margin-left: auto; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.drawer-head-row .drawer-range .select { height: 28px; font-size: 12px; padding-block: 0; }
 .stat .stat-skeleton { display: block; width: 64%; height: 14px; margin: 5px 0; }
 
 /* ---------- Status cells and exception rule pills ---------- */

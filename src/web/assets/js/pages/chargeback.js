@@ -11,7 +11,7 @@ import { h, mount, frag, downloadText, toCsv } from '../core/dom.js';
 import { t, getLocale } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
 import { api, ApiError, isAbort } from '../core/api.js';
-import { isAdmin, today, store } from '../core/state.js';
+import { isAdmin, today, monthRange, store } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, badge, button, banner, chip, segmented, selectInput, stat, kv, listCell, userCell,
   principalCell, emptyState, load, warningsNotice, confirmDialog, toast, setBusy, requireAdmin,
@@ -1251,7 +1251,10 @@ function breakdownCard(ctx, d, orgEmpty) {
           initialSort: { key: 'cost', dir: 'desc' },
           toolbar,
           emptyText: t('No per-user model usage was recorded in this window.'),
-          onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.kind === 'workforce' ? null : r.person }),
+          onRowClick: (r) => r.uid && openUserDrawer(r.uid, {
+            email: r.kind === 'workforce' ? null : r.person,
+            range: monthRange(month) ? { ...monthRange(month), key: `month:${month}` } : null,
+          }),
         }));
       return;
     }
@@ -1265,7 +1268,10 @@ function breakdownCard(ctx, d, orgEmpty) {
         initialSort: { key: 'total', dir: 'desc' },
         toolbar: h('div', { class: 'row wrap' }, modeSeg, toggle),
         emptyText: state.unassignedOnly ? t('Everyone with usage belongs to an organization unit.') : t('No usage by people in this month.'),
-        onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.kind === 'workforce' ? null : r.person }),
+        onRowClick: (r) => r.uid && openUserDrawer(r.uid, {
+          email: r.kind === 'workforce' ? null : r.person,
+          range: monthRange(month) ? { ...monthRange(month), key: `month:${month}` } : null,
+        }),
       }));
   };
 

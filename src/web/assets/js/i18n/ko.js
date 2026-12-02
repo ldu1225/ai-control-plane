@@ -104,6 +104,7 @@ const KO = {
   "Last 90 days": "최근 90일",
   "Month to date": "이번 달",
   "Previous month": "지난달",
+  "By month": "월별",
   "Custom range": "사용자 지정 기간",
   "Quick ranges": "빠른 선택",
   "Start date": "시작일",

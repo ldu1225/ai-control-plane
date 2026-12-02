@@ -6,17 +6,18 @@ import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
 import { fmt, change, isNum, DASH, getTimezone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
-import { store, rangeParams, isAdmin, session } from '../core/state.js';
+import { store, rangeParams, computeRange, recentMonths, monthRange, isAdmin, session } from '../core/state.js';
 import {
   card, kpi, kpiSkeleton, warningsNotice, errorState, skeleton, openDrawer, avatar, badge, statusBadge, dataTable,
-  confirmDialog, toast, button, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, chip, progress, requireAdmin,
+  confirmDialog, toast, button, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, chip, progress, requireAdmin,
 } from '../core/components.js';
 import { errorText, serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES } from '../core/charts.js';
 
-export function rangeText() {
+export function rangeText(range = null) {
+  const r = range && range.start && range.end ? range : store.range;
   const g = store.granularity === 'week' ? t('Weekly') : t('Daily');
-  return `${fmt.dateRange(store.range.start, store.range.end)} \u00b7 ${g}`;
+  return `${fmt.dateRange(r.start, r.end)} \u00b7 ${g}`;
 }
 
 export function deltaOf(metric) {
@@ -317,15 +318,74 @@ function mergeWarnings(...metas) {
   return out;
 }
 
+const DRAWER_ROLLING_PRESETS = [
+  ['7d', 'Last 7 days'],
+  ['14d', 'Last 14 days'],
+  ['30d', 'Last 30 days'],
+  ['90d', 'Last 90 days'],
+];
+
+function buildDrawerPeriods(initialRange) {
+  const init = initialRange && initialRange.start && initialRange.end
+    ? { start: initialRange.start, end: initialRange.end, key: initialRange.key || null }
+    : { start: store.range.start, end: store.range.end, key: store.range.preset || null };
+  const months = recentMonths(6);
+  let initKey = init.key || null;
+  if (initKey === 'days:30') initKey = '30d';
+  else if (initKey === 'days:90') initKey = '90d';
+  else if (initKey === 'mtd' && months[0]) initKey = `month:${months[0]}`;
+  else if (initKey === 'prev_month' && months[1]) initKey = `month:${months[1]}`;
+
+  const options = [];
+  if (initKey === 'cap') {
+    options.push({
+      value: 'cap',
+      label: `${t('Current cap period')} (${fmt.dateRange(init.start, init.end)})`,
+      start: init.start,
+      end: init.end,
+    });
+  }
+  months.forEach((ym, i) => {
+    const mr = monthRange(ym);
+    if (!mr) return;
+    options.push({
+      value: `month:${ym}`,
+      label: i === 0 ? `${ym} (${t('Month to date')})` : ym,
+      start: mr.start,
+      end: mr.end,
+    });
+  });
+  if (initKey && initKey.startsWith('month:') && !options.some((o) => o.value === initKey)) {
+    options.push({ value: initKey, label: initKey.slice(6), start: init.start, end: init.end });
+  }
+  DRAWER_ROLLING_PRESETS.forEach(([key, label]) => {
+    const r = computeRange(key);
+    if (r) options.push({ value: key, label: t(label), start: r.start, end: r.end });
+  });
+
+  let active = (initKey && options.find((o) => o.value === initKey))
+    || options.find((o) => o.start === init.start && o.end === init.end)
+    || null;
+  if (!active) {
+    active = { value: 'custom', label: fmt.dateRange(init.start, init.end), start: init.start, end: init.end };
+    options.unshift(active);
+  }
+  return { options, active };
+}
+
 /**
  * User details. `email` is the address of the row that was opened: it is shown at once and sent with the uid, so the
  * server does not have to resolve the uid against every user's activity first (it verifies that both match).
+ * `range` optionally pins the initial window (for example, the Antigravity settlement period or selected month) instead
+ * of the global top-bar range; a period selector inside the drawer lets the viewer switch months or rolling windows.
  * The details load as two parts at the same time and each part is shown as soon as it arrives: core (Antigravity
  * usage, models, costs and access) and activity (Gemini Enterprise, Gemini Notebook, Gemini Platform and Model Armor over
  * time, agents and files: the slowest query). Closing the drawer cancels what is still loading.
  */
-export function openUserDrawer(uid, { onChanged, email } = {}) {
+export function openUserDrawer(uid, { onChanged, email, range } = {}) {
   const known = typeof email === 'string' && email.includes('@') ? email.trim().toLowerCase() : null;
+  const periods = buildDrawerPeriods(range);
+  let activeOpt = periods.active;
   const drawer = openDrawer({
     title: known || t('User details'),
     subtitle: t('Loading'),
@@ -342,7 +402,7 @@ export function openUserDrawer(uid, { onChanged, email } = {}) {
     hasAvatar = true;
   };
   showAvatar(known);
-  const controller = new AbortController();
+  let controller = new AbortController();
   drawer.dialog.addEventListener('close', () => controller.abort());
   const base = known ? { uid, email: known } : { uid };
   const data = {};
@@ -350,18 +410,42 @@ export function openUserDrawer(uid, { onChanged, email } = {}) {
   const errors = {};
   let view = null;
 
+  const currentRange = () => ({ start: activeOpt.start, end: activeOpt.end });
+  const selectPeriod = (nextKey) => {
+    const next = periods.options.find((o) => o.value === nextKey);
+    if (!next || next.value === activeOpt.value) return;
+    activeOpt = next;
+    controller.abort();
+    controller = new AbortController();
+    DETAIL_PARTS.forEach((p) => { delete data[p]; delete metas[p]; delete errors[p]; });
+    if (view) view.reset();
+    if (subEl) subEl.textContent = t('Loading');
+    DETAIL_PARTS.forEach(fetchPart);
+    update();
+  };
+
   const update = () => {
     if (!drawer.dialog.isConnected) return;
-    if (DETAIL_PARTS.every((p) => errors[p])) {
-      view = null;
-      mount(drawer.body, errorState(errors.core, {
-        onRetry: () => { mount(drawer.body, skeleton('lines')); DETAIL_PARTS.forEach(fetchPart); },
-      }));
-      return;
+    if (!view) {
+      view = userDetailView(drawer, onChanged, fetchPart, {
+        periods: periods.options,
+        getActiveKey: () => activeOpt.value,
+        getRange: currentRange,
+        onSelectPeriod: selectPeriod,
+      });
     }
-    if (!DETAIL_PARTS.some((p) => data[p])) return; // the first skeleton stays until a part arrives
     const pending = {};
     DETAIL_PARTS.forEach((p) => { pending[p] = !data[p] && !errors[p]; });
+    if (DETAIL_PARTS.every((p) => errors[p])) {
+      view.renderError(errors.core, () => {
+        DETAIL_PARTS.forEach((p) => { delete data[p]; delete metas[p]; delete errors[p]; });
+        view.reset();
+        DETAIL_PARTS.forEach(fetchPart);
+        update();
+      });
+      if (subEl) subEl.textContent = t('No recent activity');
+      return;
+    }
     const d = mergeUserDetail(data.core, data.activity);
     const u = d.user;
     if (titleEl) titleEl.textContent = u.email || known || t('Unattributed');
@@ -370,19 +454,21 @@ export function openUserDrawer(uid, { onChanged, email } = {}) {
       else subEl.textContent = (pending.core || pending.activity) ? t('Loading') : t('No recent activity');
     }
     showAvatar(u.email || '?');
-    if (!view) view = userDetailView(drawer, onChanged, fetchPart);
     view.render(d, { pending, errors, warnings: mergeWarnings(metas.core, metas.activity) });
   };
 
   function fetchPart(part) {
     delete errors[part];
     delete data[part];
-    api.get('/api/v1/users/detail', rangeParams({ ...base, part }), { signal: controller.signal }).then((res) => {
+    const reqController = controller;
+    const rng = currentRange();
+    api.get('/api/v1/users/detail', rangeParams({ ...base, part, start: rng.start, end: rng.end }), { signal: reqController.signal }).then((res) => {
+      if (reqController !== controller) return;
       data[part] = res.data || {};
       metas[part] = res.meta;
       update();
     }).catch((err) => {
-      if (isAbort(err)) return;
+      if (isAbort(err) || reqController !== controller) return;
       errors[part] = err;
       update();
     });
@@ -390,11 +476,12 @@ export function openUserDrawer(uid, { onChanged, email } = {}) {
   }
 
   DETAIL_PARTS.forEach(fetchPart);
+  update();
   return drawer;
 }
 
 /** The drawer body: fixed sections filled as the parts arrive, so what is already shown does not move or redraw. */
-function userDetailView(drawer, onChanged, retry) {
+function userDetailView(drawer, onChanged, retry, periodCtrl) {
   const section = () => h('div', { class: 'drawer-section' });
   // Core sections first, activity sections last: the slower activity part never pushes down what is already shown.
   const hosts = {
@@ -408,19 +495,54 @@ function userDetailView(drawer, onChanged, retry) {
     return errors[part] ? 'error' : 'ready';
   };
   const failed = (part, err) => card({ body: errorState(err, { compact: true, onRetry: () => retry(part) }) });
+  const headBadges = h('div', { class: 'row wrap' });
+  const rangeSpan = h('span', { class: 'cell-sub' });
+  const periodWrap = selectInput(
+    periodCtrl.periods.map((o) => ({ value: o.value, label: o.label })),
+    periodCtrl.getActiveKey(),
+    (v) => periodCtrl.onSelectPeriod(v),
+    { 'aria-label': t('Period') },
+  );
+  const periodSelectEl = periodWrap.querySelector('select');
+  mount(hosts.head, h('div', { class: 'row wrap drawer-head-row' },
+    headBadges,
+    h('div', { class: 'drawer-range' }, periodWrap, rangeSpan)));
+
+  const syncHeadRange = () => {
+    const rng = periodCtrl.getRange();
+    if (periodSelectEl && periodSelectEl.value !== periodCtrl.getActiveKey()) periodSelectEl.value = periodCtrl.getActiveKey();
+    rangeSpan.textContent = rangeText(rng);
+    return rng;
+  };
+
   return {
+    reset() {
+      shown.core = null;
+      shown.activity = null;
+    },
+    renderError(err, onRetryAll) {
+      syncHeadRange();
+      mount(headBadges);
+      mount(hosts.notice);
+      mount(hosts.stats);
+      mount(hosts.models, card({ body: errorState(err, { onRetry: onRetryAll }) }));
+      mount(hosts.agy);
+      mount(hosts.access);
+      mount(hosts.activity);
+      mount(hosts.lists);
+    },
     render(d, { pending, errors, warnings }) {
+      const rng = syncHeadRange();
       mount(hosts.notice, warningsNotice(warnings));
-      mount(hosts.head, h('div', { class: 'row wrap drawer-head-row' },
+      mount(headBadges,
         surfaceChips(d.user && d.user.surfaces),
-        d.iam ? iamBadge(d.iam, { surfaceContext: 'users' }) : null,
-        h('span', { class: 'cell-sub drawer-range' }, rangeText())));
+        d.iam ? iamBadge(d.iam, { surfaceContext: 'users' }) : null);
       mount(hosts.stats, detailStats(d, pending));
       const core = stateOf('core', pending, errors);
       if (shown.core !== core) {
         shown.core = core;
         if (core === 'pending') {
-          mount(hosts.models, card({ title: t('Models used'), subtitle: rangeText(), body: skeleton('table') }));
+          mount(hosts.models, card({ title: t('Models used'), subtitle: rangeText(rng), body: skeleton('table') }));
           mount(hosts.agy);
           mount(hosts.access, card({ title: t('Antigravity access (IAM)'), body: skeleton('lines') }));
         } else if (core === 'error') {
@@ -428,7 +550,7 @@ function userDetailView(drawer, onChanged, retry) {
           mount(hosts.agy);
           mount(hosts.access);
         } else {
-          mount(hosts.models, modelsSection(d));
+          mount(hosts.models, modelsSection(d, rng));
           mount(hosts.agy, agySection(d));
           mount(hosts.access, d.iam ? [iamCard(drawer, d, onChanged), workspaceAccessCard(drawer, d, onChanged)] : null);
         }
@@ -437,13 +559,13 @@ function userDetailView(drawer, onChanged, retry) {
       if (shown.activity !== act) {
         shown.activity = act;
         if (act === 'pending') {
-          mount(hosts.activity, card({ title: t('Activity'), subtitle: rangeText(), body: skeleton('block', 200) }));
+          mount(hosts.activity, card({ title: t('Activity'), subtitle: rangeText(rng), body: skeleton('block', 200) }));
           mount(hosts.lists);
         } else if (act === 'error') {
           mount(hosts.activity, failed('activity', errors.activity));
           mount(hosts.lists);
         } else {
-          mount(hosts.activity, activitySection(d));
+          mount(hosts.activity, activitySection(d, rng));
           mount(hosts.lists, listSections(d));
         }
       }
@@ -485,7 +607,7 @@ function detailStats(d, pending) {
     stat(t('Model Armor blocks'), show(pending.activity, fmt.int(m.armorBlocks))));
 }
 
-function modelsSection(d) {
+function modelsSection(d, range = null) {
   const modelRows = modelRowsOf(d);
   if (!modelRows.length) return null;
   const { ccy: costCcy } = costOf(d, modelRows);
@@ -556,13 +678,13 @@ function modelsSection(d) {
   drawModels();
   return card({
     title: t('Models used'),
-    subtitle: `${t('Per-model requests, tokens and estimated cost for this user')} \u00b7 ${rangeText()}`,
+    subtitle: `${t('Per-model requests, tokens and estimated cost for this user')} \u00b7 ${rangeText(range)}`,
     flush: true,
     body: host,
   });
 }
 
-function activitySection(d) {
+function activitySection(d, range = null) {
   const actHost = h('div');
   const WORKSPACE_KEYS = ['gePrompts', 'agentCalls', 'notebooklmPrompts'];
   const ACT_COLORS = { gePrompts: colorAt(0), agentCalls: colorAt(1), notebooklmPrompts: colorAt(2), antigravityRequests: colorAt(3) };
@@ -576,7 +698,7 @@ function activitySection(d) {
   const actToggle = hasAg ? segmented(
     [{ value: 'workspace', label: t('Workspace') }, { value: 'antigravity', label: 'Antigravity' }],
     'workspace', (v) => { if (actChart) actChart.update(actOpts(v)); }, { label: t('Activity') }) : null;
-  const c = card({ title: t('Activity'), subtitle: rangeText(), actions: actToggle, body: actHost });
+  const c = card({ title: t('Activity'), subtitle: rangeText(range), actions: actToggle, body: actHost });
   requestAnimationFrame(() => { actChart = lineChart(actHost, actOpts('workspace')); });
   return c;
 }

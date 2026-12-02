@@ -822,7 +822,7 @@ _FORMER_PLATFORM_NAMES = ("vertex ai", "agent platform", "gemini enterprise agen
 
 def display_service(name):
     """Cloud Billing service names as shown to people: billing rows and the Billing Catalog still carry the former
-    names of Gemini Platform ("Vertex AI", "Agent Platform"); the UI shows the current name."""
+    names of Gemini Platform (_FORMER_PLATFORM_NAMES); the UI shows the current name."""
     if isinstance(name, str) and name.strip().lower() in _FORMER_PLATFORM_NAMES:
         return "Gemini Platform"
     return name

@@ -79,6 +79,31 @@ export function computeRange(preset, anchor = today()) {
   }
 }
 
+/** Last `count` calendar months (YYYY-MM, newest first) anchored to workspace today(). */
+export function recentMonths(count = 6, anchor = today()) {
+  const base = parseDate(anchor) || new Date();
+  let y = base.getUTCFullYear();
+  let m = base.getUTCMonth() + 1;
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    out.push(`${y}-${String(m).padStart(2, '0')}`);
+    m -= 1;
+    if (m === 0) { m = 12; y -= 1; }
+  }
+  return out;
+}
+
+/** Calendar date range { start, end } for YYYY-MM (clamped to `anchor` for the current month). */
+export function monthRange(ym, anchor = today()) {
+  if (typeof ym !== 'string' || !/^\d{4}-\d{2}$/.test(ym)) return null;
+  const [y, m] = ym.split('-').map(Number);
+  if (m < 1 || m > 12) return null;
+  const start = `${ym}-01`;
+  const last = isoDate(new Date(Date.UTC(y, m, 0)));
+  const end = anchor && start <= anchor && anchor < last ? anchor : last;
+  return { start, end };
+}
+
 export function initState(boot) {
   store.boot = boot;
   const prefs = readPrefs();

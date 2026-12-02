@@ -7,10 +7,10 @@ import { t, setLocale, getLocale } from './core/i18n.js';
 import { fmt, isNum, setTimezone, parseDate } from './core/format.js';
 import { api, setCsrfToken, setUnauthenticatedHandler, setForbiddenHandler, isAbort } from './core/api.js';
 import {
-  store, on, initState, setRange, setGranularity, setProject, setModel, isModuleEnabled, session, isAdmin, PRESETS, computeRange, savePrefs,
+  store, on, initState, setRange, setGranularity, setProject, setModel, isModuleEnabled, session, isAdmin, PRESETS, computeRange, recentMonths, monthRange, savePrefs,
 } from './core/state.js';
 import {
-  button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, toast, initTooltips, statusBadge, errorState,
+  button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, chip, toast, initTooltips, statusBadge, errorState,
   alertPermissionRequired, requireAdmin,
 } from './core/components.js';
 import { errorText, serverText } from './core/messages.js';
@@ -460,11 +460,26 @@ function openRangePicker(anchor) {
       close();
       setRange('custom', s, e);
     };
+    const months = recentMonths(6);
+    const selectMonth = (ym, idx) => {
+      close();
+      if (idx === 0) { setRange('mtd'); return; }
+      if (idx === 1) { setRange('prev_month'); return; }
+      const mr = monthRange(ym);
+      if (mr) setRange('custom', mr.start, mr.end);
+    };
     return h('div', { class: 'popover-body' },
       h('div', { class: 'menu-label' }, t('Quick ranges')),
       h('div', { class: 'preset-list' }, PRESETS.map((p) => {
         const r = computeRange(p);
         return menuItem({ label: t(PRESET_LABELS[p]), desc: fmt.dateRange(r.start, r.end), checked: store.range.preset === p, onClick: () => { close(); setRange(p); } });
+      })),
+      h('div', { class: 'menu-sep' }),
+      h('div', { class: 'menu-label' }, t('By month')),
+      h('div', { class: 'month-grid' }, months.map((ym, idx) => {
+        const mr = monthRange(ym);
+        const pressed = Boolean(mr && store.range.start === mr.start && store.range.end === mr.end);
+        return chip(ym, { pressed, onClick: () => selectMonth(ym, idx) });
       })),
       h('div', { class: 'menu-sep' }),
       h('div', { class: 'menu-label' }, t('Custom range')),

@@ -165,6 +165,28 @@ export function isoDate(dt) {
   return dt.toISOString().slice(0, 10);
 }
 
+/** ISO timestamp -> calendar date (YYYY-MM-DD) in `tz` (or the workspace timezone). */
+export function isoDateInZone(iso, tz = null) {
+  if (!iso) return null;
+  if (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  const zone = tz || timezone || 'UTC';
+  if (typeof globalThis.Temporal !== 'undefined' && globalThis.Temporal.Instant) {
+    try {
+      return globalThis.Temporal.Instant.from(String(iso)).toZonedDateTimeISO(zone).toPlainDate().toString();
+    } catch (e) { /* fall through to Intl fallback */ }
+  }
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return null;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      year: 'numeric', month: '2-digit', day: '2-digit', timeZone: zone,
+    }).formatToParts(dt);
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    if (map.year && map.month && map.day) return `${map.year}-${map.month}-${map.day}`;
+  } catch (e) { /* fall back to UTC calendar date */ }
+  return isoDate(dt);
+}
+
 export function addDays(d, n) {
   const dt = parseDate(d);
   if (!dt) return d;
