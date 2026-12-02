@@ -213,6 +213,18 @@ class FrontendHygieneTest(unittest.TestCase):
         for key in ("project_overage_config", "dev_tools_config_legacy", "unavailable", "tierConfigs"):
             self.assertIn(key, devtools)
 
+        # Regression (#32 Defect #3 / Screenshot 1): extractQuota must strictly gate split flags on
+        # hasIncluded (incTok > 0 || incReqs > 0) and never infer Included + Overage from basis === 'mixed' alone.
+        extract_fn = shared.split("export function extractQuota(", 1)[1].split("\nexport function ", 1)[0]
+        self.assertIn("const hasIncluded = incTok > 0 || incReqs > 0;", extract_fn)
+        self.assertIn("const isWaivedOnly = hasIncluded &&", extract_fn)
+        self.assertIn("const isWaivedMixed = hasIncluded &&", extract_fn)
+        self.assertIn("const isIncludedOnly = hasIncluded &&", extract_fn)
+        self.assertIn("const isMixed = hasIncluded &&", extract_fn)
+        self.assertNotIn("excludeIncludedQuota && (basis === 'mixed'", extract_fn)
+        self.assertIn("if (!q || !q.hasIncluded) return null;", shared)
+        self.assertIn("Mixed pricing", shared)
+
 
 if __name__ == "__main__":
     unittest.main()

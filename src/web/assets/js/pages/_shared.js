@@ -213,6 +213,8 @@ export function extractQuota(obj) {
   const ovCost = isNum(ovObj && ovObj.billedCost) ? ovObj.billedCost : (isNum(qb.overageCost) ? qb.overageCost : fallbackCost);
 
   const basis = obj.costBasis || qb.costBasis || null;
+  const hasIncluded = incTok > 0 || incReqs > 0;
+  const hasOverageTraffic = ovTok > 0 || ovReqs > 0;
 
   let excludeIncludedQuota;
   if (typeof qb.excludeIncludedQuota === 'boolean') {
@@ -224,22 +226,21 @@ export function extractQuota(obj) {
   } else if (typeof qb.quotaWaived === 'boolean') {
     excludeIncludedQuota = qb.quotaWaived;
   } else {
-    excludeIncludedQuota = basis === 'included_quota' || basis === 'mixed'
-      || (incTok > 0 && ovTok === 0 && isNum(fallbackCost) && fallbackCost === 0);
+    excludeIncludedQuota = hasIncluded && (
+      basis === 'included_quota'
+      || basis === 'mixed'
+      || (!hasOverageTraffic && isNum(fallbackCost) && fallbackCost === 0)
+    );
   }
   const mode = excludeIncludedQuota ? 'overage_only' : 'bill_all';
-
-  const hasIncluded = typeof qb.hasIncluded === 'boolean' ? qb.hasIncluded : (incTok > 0 || incReqs > 0);
-  const hasOverage = typeof qb.hasOverage === 'boolean'
-    ? qb.hasOverage
-    : (ovTok > 0 || ovReqs > 0 || (excludeIncludedQuota && isNum(ovCost) && ovCost > 0));
+  const hasOverage = hasOverageTraffic || (hasIncluded && excludeIncludedQuota && isNum(ovCost) && ovCost > 0);
 
   const incBilled = isNum(incBilledRaw)
     ? incBilledRaw
     : (excludeIncludedQuota ? 0 : (hasIncluded && !hasOverage ? fallbackCost : incVal));
   const incWaived = isNum(incWaivedRaw)
     ? incWaivedRaw
-    : (excludeIncludedQuota && isNum(incVal) ? incVal : 0);
+    : (excludeIncludedQuota && hasIncluded && isNum(incVal) ? incVal : 0);
   const totalBilledCost = isNum(qb.totalBilledCost)
     ? qb.totalBilledCost
     : (isNum(fallbackCost) ? fallbackCost
@@ -248,10 +249,10 @@ export function extractQuota(obj) {
     ? qb.totalListValue
     : (isNum(incVal) && isNum(ovListVal) ? incVal + ovListVal : (isNum(incVal) && !hasOverage ? incVal : null));
 
-  const isWaivedOnly = excludeIncludedQuota && (basis === 'included_quota' || (hasIncluded && !hasOverage && !(isNum(ovCost) && ovCost > 0)));
-  const isWaivedMixed = excludeIncludedQuota && (basis === 'mixed' || (hasIncluded && (hasOverage || (isNum(ovCost) && ovCost > 0))));
-  const isIncludedOnly = excludeIncludedQuota ? isWaivedOnly : (hasIncluded && !hasOverage);
-  const isMixed = excludeIncludedQuota ? isWaivedMixed : (hasIncluded && hasOverage);
+  const isWaivedOnly = hasIncluded && excludeIncludedQuota && !hasOverage && !(isNum(ovCost) && ovCost > 0);
+  const isWaivedMixed = hasIncluded && excludeIncludedQuota && (hasOverage || (isNum(ovCost) && ovCost > 0));
+  const isIncludedOnly = hasIncluded && (excludeIncludedQuota ? isWaivedOnly : !hasOverage);
+  const isMixed = hasIncluded && (excludeIncludedQuota ? isWaivedMixed : hasOverage);
 
   return {
     mode,
@@ -291,9 +292,10 @@ export function costBasisBadge(basis, qb = null) {
     case 'list_price':
       return badge(t('List price'), 'info', { size: 'sm', title: t('Estimated from observed token usage at official Google Cloud list prices.') });
     case 'included_quota':
+      if (q && !q.hasIncluded) return null;
       return badge(t('Included quota'), 'success', { size: 'sm', title: t('Covered by Google included regular quota ($0 billed). Only overage usage beyond included quota counts toward cost caps.') });
     case 'mixed':
-      return badge(t('Included + Overage'), 'warning', { size: 'sm', title: t('Includes both $0 regular seat quota and billable overage tokens. Only overage cost counts toward cost caps.') });
+      return badge(t('Mixed pricing'), 'neutral', { size: 'sm', title: t('Combines multiple pricing sources (for example list, contract, or billing export prices).') });
     case 'unpriced':
       return badge(t('Unpriced'), 'warning', { size: 'sm', title: t('No unit price is configured for this model yet.') });
     default:
@@ -303,8 +305,10 @@ export function costBasisBadge(basis, qb = null) {
 
 /** Compact badge explaining Regular Quota vs Overage handling in both `overage_only` ($0 waived) and `bill_all` (billed) modes. */
 export function quotaBadge(basis, qb = null) {
-  const q = qb || (basis ? { costBasis: basis, excludeIncludedQuota: basis === 'included_quota' || basis === 'mixed', isWaivedOnly: basis === 'included_quota', isWaivedMixed: basis === 'mixed', isIncludedOnly: basis === 'included_quota', isMixed: basis === 'mixed', hasIncluded: basis === 'included_quota' || basis === 'mixed', hasOverage: basis === 'mixed' } : null);
-  if (!q) return null;
+  const q = qb || (basis === 'included_quota'
+    ? { costBasis: basis, excludeIncludedQuota: true, isWaivedOnly: true, isWaivedMixed: false, isIncludedOnly: true, isMixed: false, hasIncluded: true, hasOverage: false }
+    : null);
+  if (!q || !q.hasIncluded) return null;
   if (q.isWaivedOnly) {
     return badge(t('Included quota'), 'success', {
       size: 'sm',
@@ -370,12 +374,15 @@ export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = nu
   if (q && q.isWaivedMixed) {
     const savedVal = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
     const ovDisp = isNum(q.overageCost) ? _formatModelMoney(q.overageCost, resolvedCcy) : amtText;
-    const subParts = [
-      isNum(savedVal) && savedVal > 0
+    const subParts = [];
+    if (q.includedTokens > 0 || q.includedRequests > 0) {
+      subParts.push(isNum(savedVal) && savedVal > 0
         ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(savedVal, resolvedCcy) })
-        : t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) }),
-      t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: ovDisp }),
-    ];
+        : t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) }));
+    }
+    if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(q.overageCost) && q.overageCost > 0)) {
+      subParts.push(t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: ovDisp }));
+    }
     const tipParts = [
       t('Regular quota ($0): {tok} tokens', { tok: fmt.compact(q.includedTokens) }),
       isNum(savedVal) && savedVal > 0 ? t('List value saved: ~{v}', { v: _formatModelMoney(savedVal, resolvedCcy) }) : null,
@@ -385,20 +392,23 @@ export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = nu
       h('div', { class: 'quota-cost-top' },
         h('span', { class: 'fw-600 tabular' }, amtText),
         quotaBadge(q.costBasis, q)),
-      showSub ? h('span', { class: 'cell-sub' }, subParts.join(' \u00b7 ')) : null);
+      showSub && subParts.length ? h('span', { class: 'cell-sub' }, subParts.join(' \u00b7 ')) : null);
   }
   if (q && !q.excludeIncludedQuota && q.hasIncluded) {
     const regCost = isNum(q.includedBilledCost) ? q.includedBilledCost : (q.hasOverage ? q.includedListValue : rawCost);
     const ovCost = isNum(q.overageCost) ? q.overageCost : (q.hasOverage && isNum(regCost) ? Math.max(0, rawCost - regCost) : 0);
     if (q.hasOverage) {
-      const subParts = [
-        isNum(regCost)
+      const subParts = [];
+      if (q.includedTokens > 0 || q.includedRequests > 0) {
+        subParts.push(isNum(regCost)
           ? t('Regular {tok} ({v})', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(regCost, resolvedCcy) })
-          : t('Regular {tok}', { tok: fmt.compact(q.includedTokens) }),
-        isNum(ovCost)
+          : t('Regular {tok}', { tok: fmt.compact(q.includedTokens) }));
+      }
+      if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(ovCost) && ovCost > 0)) {
+        subParts.push(isNum(ovCost)
           ? t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: _formatModelMoney(ovCost, resolvedCcy) })
-          : t('Overage {tok}', { tok: fmt.compact(q.overageTokens) }),
-      ];
+          : t('Overage {tok}', { tok: fmt.compact(q.overageTokens) }));
+      }
       const tipParts = [
         t('Bill-all mode: Regular Quota and Overage are both billed at list price.'),
         t('Regular quota (billed): {tok} tokens ({v})', { tok: fmt.compact(q.includedTokens), v: isNum(regCost) ? _formatModelMoney(regCost, resolvedCcy) : DASH }),
@@ -408,7 +418,7 @@ export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = nu
         h('div', { class: 'quota-cost-top' },
           h('span', { class: 'fw-600 tabular' }, amtText),
           quotaBadge(q.costBasis, q)),
-        showSub ? h('span', { class: 'cell-sub' }, subParts.join(' \u00b7 ')) : null);
+        showSub && subParts.length ? h('span', { class: 'cell-sub' }, subParts.join(' \u00b7 ')) : null);
     }
     const subText = isNum(q.includedListValue) && q.includedListValue > 0
       ? t('Regular {tok} \u00b7 list {v}', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(q.includedListValue, resolvedCcy) })
@@ -554,7 +564,7 @@ export function filteredCostSummary(rows, ccy = 'USD', { showUserCount = true } 
       t('Regular quota'),
       hasIncBilled ? `${fmt.compact(incTok)} \u00b7 ${_formatModelMoney(incBilled, resolvedCcy)}` : fmt.compact(incTok),
     ) : null,
-    incTok > 0 ? item(
+    incTok > 0 && (ovTok > 0 || ovCost > 0) ? item(
       isWaivedMode ? t('Billable overage') : t('Overage'),
       `${fmt.compact(ovTok)} \u00b7 ${_formatModelMoney(ovCost, resolvedCcy)}`,
       ovCost > 0,
@@ -1497,7 +1507,7 @@ function iamCard(drawer, d, onChanged) {
             ? t('{tok} tokens ({reqs} requests) \u00b7 ~{v} list value saved', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests), v: _formatModelMoney(qb.includedWaivedCost || qb.includedListValue, ccy) })
             : t('{tok} tokens ({reqs} requests)', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests) }),
         ] : null,
-        !iam.credit && qb && qb.hasSplit && qb.excludeIncludedQuota ? [
+        !iam.credit && qb && qb.hasSplit && qb.excludeIncludedQuota && qb.hasOverage ? [
           t('Billable overage'),
           t('{tok} tokens ({reqs} requests) \u00b7 {v}', { tok: fmt.compact(qb.overageTokens), reqs: fmt.int(qb.overageRequests), v: _formatModelMoney(qb.overageCost || 0, ccy) }),
         ] : null,
@@ -1507,7 +1517,7 @@ function iamCard(drawer, d, onChanged) {
             ? t('{tok} tokens ({reqs} requests) \u00b7 {v}', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests), v: _formatModelMoney(qb.includedBilledCost, ccy) })
             : t('{tok} tokens ({reqs} requests)', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests) }),
         ] : null,
-        !iam.credit && qb && qb.hasSplit && !qb.excludeIncludedQuota ? [
+        !iam.credit && qb && qb.hasSplit && !qb.excludeIncludedQuota && qb.hasOverage ? [
           t('Overage (billed)'),
           t('{tok} tokens ({reqs} requests) \u00b7 {v}', { tok: fmt.compact(qb.overageTokens), reqs: fmt.int(qb.overageRequests), v: _formatModelMoney(qb.overageCost || 0, ccy) }),
         ] : null,

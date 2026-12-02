@@ -534,12 +534,17 @@ function renderStatus(ctx, body, s, hooks) {
       body.append(banner({
         tone: 'info',
         title: t('Bill-all pricing active \u2014 Regular Quota and Overage both billed'),
-        text: t('Regular Quota: {regTok} tokens ({regCost}) \u00b7 Overage: {ovTok} tokens ({ovCost}). Both buckets are billed at list price and counted toward cost caps. To exempt included seat quota ($0), toggle it in Edit policy.', {
-          regTok: fmt.compact(totQb.includedTokens),
-          regCost: regCostText,
-          ovTok: fmt.compact(totQb.overageTokens),
-          ovCost: ovCostText,
-        }),
+        text: totQb.hasOverage
+          ? t('Regular Quota: {regTok} tokens ({regCost}) \u00b7 Overage: {ovTok} tokens ({ovCost}). Both buckets are billed at list price and counted toward cost caps. To exempt included seat quota ($0), toggle it in Edit policy.', {
+            regTok: fmt.compact(totQb.includedTokens),
+            regCost: regCostText,
+            ovTok: fmt.compact(totQb.overageTokens),
+            ovCost: ovCostText,
+          })
+          : t('Regular Quota: {regTok} tokens ({regCost}). Regular Quota is billed at list price and counted toward cost caps. To exempt included seat quota ($0), toggle it in Edit policy.', {
+            regTok: fmt.compact(totQb.includedTokens),
+            regCost: regCostText,
+          }),
       }));
     }
   }
@@ -576,21 +581,31 @@ function renderStatus(ctx, body, s, hooks) {
   if (hasIncSplit) {
     if (totQb.excludeIncludedQuota) {
       const savedVal = isNum(totQb.includedWaivedCost) && totQb.includedWaivedCost > 0 ? totQb.includedWaivedCost : totQb.includedListValue;
-      costMetaText = isNum(savedVal) && savedVal > 0
-        ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), saved: money(savedVal, ccy), ov: money(totQb.overageCost || 0, ccy) })
-        : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), ov: money(totQb.overageCost || 0, ccy) });
-    } else if (isNum(totQb.includedBilledCost) && isNum(totQb.overageCost)) {
-      costMetaText = t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
-        tok: fmt.compact(totQb.includedTokens),
-        inc: money(totQb.includedBilledCost, ccy),
-        ovTok: fmt.compact(totQb.overageTokens),
-        ov: money(totQb.overageCost, ccy),
-      });
+      if (totQb.hasOverage) {
+        costMetaText = isNum(savedVal) && savedVal > 0
+          ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), saved: money(savedVal, ccy), ov: money(totQb.overageCost || 0, ccy) })
+          : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), ov: money(totQb.overageCost || 0, ccy) });
+      } else {
+        costMetaText = isNum(savedVal) && savedVal > 0
+          ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(totQb.includedTokens), v: money(savedVal, ccy) })
+          : t('Regular {tok} ($0)', { tok: fmt.compact(totQb.includedTokens) });
+      }
+    } else if (totQb.hasOverage) {
+      costMetaText = isNum(totQb.includedBilledCost) && isNum(totQb.overageCost)
+        ? t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
+          tok: fmt.compact(totQb.includedTokens),
+          inc: money(totQb.includedBilledCost, ccy),
+          ovTok: fmt.compact(totQb.overageTokens),
+          ov: money(totQb.overageCost, ccy),
+        })
+        : t('Regular {tok} \u00b7 Overage {ovTok}', {
+          tok: fmt.compact(totQb.includedTokens),
+          ovTok: fmt.compact(totQb.overageTokens),
+        });
     } else {
-      costMetaText = t('Regular {tok} \u00b7 Overage {ovTok}', {
-        tok: fmt.compact(totQb.includedTokens),
-        ovTok: fmt.compact(totQb.overageTokens),
-      });
+      costMetaText = isNum(totQb.includedBilledCost)
+        ? t('Regular {tok} ({v})', { tok: fmt.compact(totQb.includedTokens), v: money(totQb.includedBilledCost, ccy) })
+        : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(totQb.includedTokens) });
     }
   }
   const effectiveWaivedMode = hasIncSplit ? totQb.excludeIncludedQuota : Boolean(policy.excludeIncludedQuota);
@@ -951,18 +966,28 @@ function renderStatus(ctx, body, s, hooks) {
     if (hQb && hQb.hasIncluded) {
       if (hQb.excludeIncludedQuota) {
         const savedVal = isNum(hQb.includedWaivedCost) && hQb.includedWaivedCost > 0 ? hQb.includedWaivedCost : hQb.includedListValue;
-        histIncText = isNum(savedVal) && savedVal > 0
-          ? ` \u00b7 ${t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), saved: money(savedVal, histCcy), ov: money(hQb.overageCost || 0, histCcy) })}`
-          : ` \u00b7 ${t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), ov: money(hQb.overageCost || 0, histCcy) })}`;
-      } else if (isNum(hQb.includedBilledCost) && isNum(hQb.overageCost)) {
-        histIncText = ` \u00b7 ${t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
-          tok: fmt.compact(hQb.includedTokens),
-          inc: money(hQb.includedBilledCost, histCcy),
-          ovTok: fmt.compact(hQb.overageTokens),
-          ov: money(hQb.overageCost, histCcy),
-        })}`;
+        if (hQb.hasOverage) {
+          histIncText = isNum(savedVal) && savedVal > 0
+            ? ` \u00b7 ${t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), saved: money(savedVal, histCcy), ov: money(hQb.overageCost || 0, histCcy) })}`
+            : ` \u00b7 ${t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), ov: money(hQb.overageCost || 0, histCcy) })}`;
+        } else {
+          histIncText = isNum(savedVal) && savedVal > 0
+            ? ` \u00b7 ${t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(hQb.includedTokens), v: money(savedVal, histCcy) })}`
+            : ` \u00b7 ${t('Regular {tok} ($0)', { tok: fmt.compact(hQb.includedTokens) })}`;
+        }
+      } else if (hQb.hasOverage) {
+        histIncText = isNum(hQb.includedBilledCost) && isNum(hQb.overageCost)
+          ? ` \u00b7 ${t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
+            tok: fmt.compact(hQb.includedTokens),
+            inc: money(hQb.includedBilledCost, histCcy),
+            ovTok: fmt.compact(hQb.overageTokens),
+            ov: money(hQb.overageCost, histCcy),
+          })}`
+          : ` \u00b7 ${t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(hQb.includedTokens), ovTok: fmt.compact(hQb.overageTokens) })}`;
       } else {
-        histIncText = ` \u00b7 ${t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(hQb.includedTokens), ovTok: fmt.compact(hQb.overageTokens) })}`;
+        histIncText = isNum(hQb.includedBilledCost)
+          ? ` \u00b7 ${t('Regular {tok} ({v})', { tok: fmt.compact(hQb.includedTokens), v: money(hQb.includedBilledCost, histCcy) })}`
+          : ` \u00b7 ${t('Regular {tok} \u00b7 billed', { tok: fmt.compact(hQb.includedTokens) })}`;
       }
     }
     const summaryBar = rows.length ? h('div', { class: 'card-body flush-top' },

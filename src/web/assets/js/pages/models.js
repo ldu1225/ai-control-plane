@@ -90,8 +90,13 @@ function modelQuotaSubtext(q, ccy) {
       : t('Regular {tok} \u00b7 $0 billed', { tok: fmt.compact(q.includedTokens) });
   }
   if (q.isWaivedMixed) {
-    const ovDisp = isNum(q.overageCost) ? fmt.currency(q.overageCost, ccy, { precise: true }) : DASH;
-    return `${t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) })} \u00b7 ${t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: ovDisp })}`;
+    const parts = [];
+    if (q.includedTokens > 0 || q.includedRequests > 0) parts.push(t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) }));
+    if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(q.overageCost) && q.overageCost > 0)) {
+      const ovDisp = isNum(q.overageCost) ? fmt.currency(q.overageCost, ccy, { precise: true }) : DASH;
+      parts.push(t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: ovDisp }));
+    }
+    return parts.length ? parts.join(' \u00b7 ') : null;
   }
   if (q.hasOverage) {
     const regDisp = isNum(q.includedBilledCost) ? fmt.currency(q.includedBilledCost, ccy, { precise: true }) : null;
@@ -100,12 +105,14 @@ function modelQuotaSubtext(q, ccy) {
       ? t('Regular {reg} ({rv}) \u00b7 Overage {ov} ({ovv})', { reg: fmt.compact(q.includedTokens), rv: regDisp, ov: fmt.compact(q.overageTokens), ovv: ovDisp })
       : t('Regular {reg} \u00b7 Overage {ov}', { reg: fmt.compact(q.includedTokens), ov: fmt.compact(q.overageTokens) });
   }
-  return t('Regular {tok} \u00b7 billed', { tok: fmt.compact(q.includedTokens) });
+  return isNum(q.includedBilledCost)
+    ? t('Regular {tok} ({v})', { tok: fmt.compact(q.includedTokens), v: fmt.currency(q.includedBilledCost, ccy, { precise: true }) })
+    : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(q.includedTokens) });
 }
 
 function modelCostDisplay(m, ccy, maxCost) {
   const q = extractQuota(m);
-  const basisEl = q && q.hasSplit ? quotaBadge(m.costBasis, q) : costBasisBadge(m.costBasis);
+  const basisEl = q && q.hasSplit ? quotaBadge(m.costBasis, q) : costBasisBadge(m.costBasis, q);
   const sub = modelQuotaSubtext(q, ccy);
   const amountText = isNum(m.cost) ? fmt.currency(m.cost, ccy) : DASH;
   const barVal = isNum(m.cost) && maxCost > 0 ? m.cost / maxCost : 0;
@@ -154,15 +161,26 @@ function renderPage(ctx, body, d) {
   if (isNum(totals.productCost) && totals.productCost > 0) {
     spendMeta = h('span', null, t('Plus {v} in product charges', { v: fmt.currency(totals.productCost, ccy, { compact: true }) }));
   } else if (mIncTok > 0) {
+    const mHasOv = mOvTok > 0 || mOvCost > 0;
     if (mAnyWaived && !mAnyBilledReg) {
       const saved = mIncWaived > 0 ? mIncWaived : mIncVal;
-      spendMeta = h('span', null, saved > 0
-        ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), saved: fmt.currency(saved, ccy, { precise: true }), ov: fmt.currency(mOvCost, ccy, { precise: true }) })
-        : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), ov: fmt.currency(mOvCost, ccy, { precise: true }) }));
-    } else {
+      if (mHasOv) {
+        spendMeta = h('span', null, saved > 0
+          ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), saved: fmt.currency(saved, ccy, { precise: true }), ov: fmt.currency(mOvCost, ccy, { precise: true }) })
+          : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), ov: fmt.currency(mOvCost, ccy, { precise: true }) }));
+      } else {
+        spendMeta = h('span', null, saved > 0
+          ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(mIncTok), v: fmt.currency(saved, ccy, { precise: true }) })
+          : t('Regular {tok} ($0)', { tok: fmt.compact(mIncTok) }));
+      }
+    } else if (mHasOv) {
       spendMeta = h('span', null, mHasIncBilled
         ? t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', { tok: fmt.compact(mIncTok), inc: fmt.currency(mIncBilled, ccy, { precise: true }), ovTok: fmt.compact(mOvTok), ov: fmt.currency(mOvCost, ccy, { precise: true }) })
         : t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(mIncTok), ovTok: fmt.compact(mOvTok) }));
+    } else {
+      spendMeta = h('span', null, mHasIncBilled
+        ? t('Regular {tok} ({v})', { tok: fmt.compact(mIncTok), v: fmt.currency(mIncBilled, ccy, { precise: true }) })
+        : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(mIncTok) }));
     }
   } else if (d.costSource === 'token_estimate') {
     spendMeta = h('span', null, t('Token-estimated ({ccy})', { ccy }));
@@ -331,7 +349,7 @@ function openModelDrawer(initialModel, { range } = {}) {
 
   const renderHead = (m) => {
     const mq = extractQuota(m);
-    const basisEl = mq && mq.hasSplit ? quotaBadge(m.costBasis, mq) : costBasisBadge(m.costBasis);
+    const basisEl = mq && mq.hasSplit ? quotaBadge(m.costBasis, mq) : costBasisBadge(m.costBasis, mq);
     mount(headBadges,
       m.enabled ? badge(t('Tracking enabled'), 'success', { dot: true }) : badge(t('Tracking disabled'), 'neutral'),
       m.isNew ? badge(t('New'), 'accent') : null,
@@ -383,7 +401,7 @@ function openModelDrawer(initialModel, { range } = {}) {
         body: h('div', { class: 'stack' },
           proportionBar(barSegs),
           kv([
-            m.costBasis ? [t('Cost basis'), costBasisBadge(m.costBasis)] : null,
+            m.costBasis ? [t('Cost basis'), costBasisBadge(m.costBasis, mq)] : null,
             mq.excludeIncludedQuota
               ? [
                 t('Included quota ($0)'),
@@ -397,10 +415,10 @@ function openModelDrawer(initialModel, { range } = {}) {
                   ? t('{tok} tokens ({reqs} requests) \u00b7 {v}', { tok: fmt.compact(mq.includedTokens), reqs: fmt.int(mq.includedRequests), v: fmt.currency(mq.includedBilledCost, ccy, { precise: true }) })
                   : t('{tok} tokens ({reqs} requests)', { tok: fmt.compact(mq.includedTokens), reqs: fmt.int(mq.includedRequests) }),
               ],
-            [
+            mq.hasOverage ? [
               mq.excludeIncludedQuota ? t('Billable overage') : t('Overage (billed)'),
               t('{tok} tokens ({reqs} requests) \u00b7 {v}', { tok: fmt.compact(mq.overageTokens), reqs: fmt.int(mq.overageRequests), v: fmt.currency(mq.overageCost || 0, ccy, { precise: true }) }),
-            ],
+            ] : null,
           ])),
       }));
     }
@@ -511,7 +529,7 @@ function openModelDrawer(initialModel, { range } = {}) {
                 render: (u) => {
                   const uq = extractQuota(u);
                   if (uq && uq.hasSplit) return quotaCostCell(u, u.currency || ccy, { showSub: true, costField: 'cost' });
-                  const b = costBasisBadge(u.costBasis);
+                  const b = costBasisBadge(u.costBasis, uq);
                   return isNum(u.cost)
                     ? h('div', { class: 'quota-cost-top' }, h('span', { class: 'fw-600 tabular' }, fmt.currency(u.cost, u.currency || ccy, { precise: true })), b)
                     : (b || DASH);

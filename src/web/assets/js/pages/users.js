@@ -88,28 +88,41 @@ function renderPage(ctx, body, d) {
   let costKpiMeta = t('{n} model records', { n: fmt.int(userModels.length) });
   let costKpiTip = null;
   if (incTok > 0) {
+    const hasOv = ovTok > 0 || ovCost > 0;
     if (anyWaived && !anyBilledReg) {
       const savedVal = incWaived > 0 ? incWaived : incVal;
-      costKpiMeta = savedVal > 0
-        ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', {
-          tok: fmt.compact(incTok),
-          saved: fmt.currency(savedVal, ccy, { precise: true }),
-          ov: fmt.currency(ovCost, ccy, { precise: true }),
-        })
-        : t('Included {tok} ($0) \u00b7 Overage {ov}', {
-          tok: fmt.compact(incTok),
-          ov: fmt.currency(ovCost, ccy, { precise: true }),
-        });
+      if (hasOv) {
+        costKpiMeta = savedVal > 0
+          ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', {
+            tok: fmt.compact(incTok),
+            saved: fmt.currency(savedVal, ccy, { precise: true }),
+            ov: fmt.currency(ovCost, ccy, { precise: true }),
+          })
+          : t('Included {tok} ($0) \u00b7 Overage {ov}', {
+            tok: fmt.compact(incTok),
+            ov: fmt.currency(ovCost, ccy, { precise: true }),
+          });
+      } else {
+        costKpiMeta = savedVal > 0
+          ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(incTok), v: fmt.currency(savedVal, ccy, { precise: true }) })
+          : t('Regular {tok} ($0)', { tok: fmt.compact(incTok) });
+      }
       costKpiTip = t('Overage-only mode: seat-included Regular Quota is waived ($0) and shown separately. Only billable Overage is included in Estimated cost.');
     } else {
-      costKpiMeta = hasIncBilled
-        ? t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
-          tok: fmt.compact(incTok),
-          inc: fmt.currency(incBilled, ccy, { precise: true }),
-          ovTok: fmt.compact(ovTok),
-          ov: fmt.currency(ovCost, ccy, { precise: true }),
-        })
-        : t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(incTok), ovTok: fmt.compact(ovTok) });
+      if (hasOv) {
+        costKpiMeta = hasIncBilled
+          ? t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
+            tok: fmt.compact(incTok),
+            inc: fmt.currency(incBilled, ccy, { precise: true }),
+            ovTok: fmt.compact(ovTok),
+            ov: fmt.currency(ovCost, ccy, { precise: true }),
+          })
+          : t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(incTok), ovTok: fmt.compact(ovTok) });
+      } else {
+        costKpiMeta = hasIncBilled
+          ? t('Regular {tok} ({v})', { tok: fmt.compact(incTok), v: fmt.currency(incBilled, ccy, { precise: true }) })
+          : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(incTok) });
+      }
       costKpiTip = t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price.');
     }
   }

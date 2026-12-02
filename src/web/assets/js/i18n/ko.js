@@ -4566,6 +4566,9 @@ const KO = {
   "Contract / override price": "계약 · 재정의 단가",
   "Cloud Billing catalog": "Cloud Billing 카탈로그",
   "The connected Caps API does not support the exclude_included_quota policy toggle (requires Caps API v1.5.0+). Other policy changes were applied.": "연결된 Caps API가 기본 쿼터 면제 토글(exclude_included_quota)을 지원하지 않습니다(Caps API v1.5.0 이상 필요). 그 외 다른 정책 변경 사항은 정상 적용되었습니다.",
+  "Mixed pricing": "복합 단가",
+  "Combines multiple pricing sources (for example list, contract, or billing export prices).": "여러 단가 소스(공시 단가, 계약 단가, 결제 내보내기 등)가 함께 적용되었습니다.",
+  "Regular Quota: {regTok} tokens ({regCost}). Regular Quota is billed at list price and counted toward cost caps. To exempt included seat quota ($0), toggle it in Edit policy.": "기본 쿼터: {regTok} 토큰 ({regCost}). 전체 과금 모드에 따라 기본 쿼터도 공시 단가로 과금되며 비용 한도에 합산됩니다. 좌석 기본 쿼터를 $0 면제하려면 정책 편집에서 토글을 켜십시오.",
 };
 
 export default KO;
