@@ -1695,18 +1695,21 @@ VPCSC_RUNTIME_SERVICES=(storage.googleapis.com bigquery.googleapis.com discovery
   iap.googleapis.com networkservices.googleapis.com networksecurity.googleapis.com cloudtrace.googleapis.com
   serviceusage.googleapis.com billingbudgets.googleapis.com)
 
-# vpcsc_runtime_check PROJECT PROJECT_NUMBER RUNTIME_SA WAIT_SECONDS
+# vpcsc_runtime_check PROJECT PROJECT_NUMBER RUNTIME_SA WAIT_SECONDS [SINCE_UTC] [BRIDGE_SA] [LIKELY_VPCSC]
 # After a deployment: reads the VPC Service Controls denials (Policy Denied audit logs) that the dashboard's runtime
-# service account caused in the last 30 minutes. With denials it names the refused services and prints the one ingress
-# rule that admits the dashboard; it never changes the perimeter (only its administrators can). A perimeter that refuses
-# the dashboard one service refuses it every restricted service, while the first requests after a deployment touch only
-# a few (Cloud Storage at start-up, BigQuery from maintenance): the rule also lists every service in VPCSC_RESTRICTED that
-# the dashboard calls. Waits up to WAIT_SECONDS for audit entries to arrive (they take a minute or two). Never fails the
-# caller.
+# service account caused since SINCE_UTC (or in the last 30 minutes). With denials it names the refused services and
+# prints the one ingress rule that admits the dashboard; it never changes the perimeter (only its administrators can).
+# A perimeter that refuses the dashboard one service refuses it every restricted service, while the first requests after
+# a deployment touch only a few (Cloud Storage at start-up, BigQuery from maintenance): the rule lists every restricted
+# service the dashboard calls (or the full VPCSC_RUNTIME_SERVICES list when ACM Policy Reader is unavailable so
+# VPCSC_RESTRICTED is empty). Waits up to WAIT_SECONDS for audit entries to arrive (they take a minute or two). Never
+# fails the caller.
 vpcsc_runtime_check() {
-  local project="$1" number="$2" sa="$3" wait="${4:-0}" waited=0 seen="" filter svc rc=0
-  local -a blocked=()
+  local project="$1" number="$2" sa="$3" wait="${4:-0}" since="${5:-}" bridge_sa="${6:-}" likely="${7:-0}"
+  local waited=0 seen="" bridge_seen="" filter bridge_filter svc rc=0 all_runtime_csv=""
+  local -a blocked=() bridge_svcs=()
   filter="log_id(\"cloudaudit.googleapis.com/policy\") AND protoPayload.authenticationInfo.principalEmail=\"${sa}\""
+  [[ -n "$since" ]] && filter="${filter} AND timestamp>=\"${since}\""
   while :; do
     rc=0
     seen="$(gcloud logging read "$filter" --project "$project" --freshness=30m --limit=200 \
@@ -1719,23 +1722,52 @@ vpcsc_runtime_check() {
     sleep "${ACP_VPCSC_POLL_SECONDS:-15}"
     waited=$((waited + 15))
   done
-  if [[ -z "$seen" ]]; then
+  if [[ -n "$bridge_sa" ]]; then
+    bridge_filter="log_id(\"cloudaudit.googleapis.com/policy\") AND protoPayload.authenticationInfo.principalEmail=\"${bridge_sa}\""
+    [[ -n "$since" ]] && bridge_filter="${bridge_filter} AND timestamp>=\"${since}\""
+    bridge_seen="$(gcloud logging read "$bridge_filter" --project "$project" --freshness=30m --limit=50 \
+      --format='value(protoPayload.serviceName)' 2>/dev/null || true)"
+    bridge_seen="$(printf '%s\n' "$bridge_seen" | sed '/^[[:space:]]*$/d' | sort -u | paste -sd' ' - || true)"
+  fi
+  if [[ -z "$seen" && -z "$bridge_seen" ]]; then
     if [[ "$wait" -gt 0 && "$rc" != "0" ]]; then
       warn "VPC Service Controls: could not read the audit logs of ${project}; if the dashboard shows no settings or data, look for denials of ${sa} in Logs Explorer: log_id(\"cloudaudit.googleapis.com/policy\")"
     elif [[ "$wait" -gt 0 ]]; then
       info "VPC Service Controls: no denial for the dashboard's service account ${sa}"
+      if [[ "$likely" == "1" && -z "${VPCSC_RESTRICTED:-}" ]]; then
+        all_runtime_csv="$(IFS=','; printf '%s' "${VPCSC_RUNTIME_SERVICES[*]}")"
+        info "VPC Service Controls guidance (${project}, ACM perimeter list unreadable): if the dashboard later reports empty settings/data inside a perimeter, add an ingress rule admitting serviceAccount:${sa} for restricted services (${all_runtime_csv})${bridge_sa:+ and serviceAccount:${bridge_sa} for secretmanager.googleapis.com}."
+      fi
     fi
     return 0
   fi
-  read -r -a blocked <<<"$seen"
-  for svc in "${VPCSC_RUNTIME_SERVICES[@]}"; do
-    if [[ ",${VPCSC_RESTRICTED:-}," == *",${svc},"* && " ${seen} " != *" ${svc} "* ]]; then
-      blocked+=("$svc")
+  if [[ -n "$seen" ]]; then
+    read -r -a blocked <<<"$seen"
+    if [[ -n "${VPCSC_RESTRICTED:-}" ]]; then
+      for svc in "${VPCSC_RUNTIME_SERVICES[@]}"; do
+        if [[ ",${VPCSC_RESTRICTED}," == *",${svc},"* && " ${seen} " != *" ${svc} "* ]]; then
+          blocked+=("$svc")
+        fi
+      done
+    else
+      for svc in "${VPCSC_RUNTIME_SERVICES[@]}"; do
+        if [[ " ${seen} " != *" ${svc} "* ]]; then
+          blocked+=("$svc")
+        fi
+      done
     fi
-  done
-  warn "VPC Service Controls blocks the dashboard's service account ${sa} (refused so far: ${seen// /, }). The dashboard cannot read its settings or data until the perimeter admits it. A perimeter administrator adds this ingress rule, which covers every restricted service the dashboard calls (console: Security > VPC Service Controls > perimeter > Edit > Ingress policy > Add rule); no redeployment is needed:"
-  vpcsc_print_rule "serviceAccount:${sa}" "$number" "${blocked[@]}"
-  warn "[한국어 안내] VPC 서비스 제어가 대시보드 런타임 계정(${sa})의 호출을 막고 있습니다(지금까지 막힌 서비스: ${seen// /, }). 경계 관리자가 위 인그레스 규칙 하나를 추가하면 재배포 없이 바로 동작합니다(콘솔: 보안 > VPC Service Controls > 경계 수정 > 인그레스 정책 > 규칙 추가). gcloud --set-ingress-policies 는 규칙 목록 전체를 바꾸므로 기존 규칙을 함께 넣어야 합니다."
+    warn "VPC Service Controls blocks the dashboard's service account ${sa} (refused so far: ${seen// /, }). The dashboard cannot read its settings or data until the perimeter admits it. A perimeter administrator adds this ingress rule, which covers every restricted service the dashboard calls (console: Security > VPC Service Controls > perimeter > Edit > Ingress policy > Add rule); no redeployment is needed:"
+    vpcsc_print_rule "serviceAccount:${sa}" "$number" "${blocked[@]}"
+    warn "[한국어 안내] VPC 서비스 제어가 대시보드 런타임 계정(${sa})의 호출을 막고 있습니다(지금까지 막힌 서비스: ${seen// /, }). 경계 관리자가 위 인그레스 규칙 하나를 추가하면 재배포 없이 바로 동작합니다(콘솔: 보안 > VPC Service Controls > 경계 수정 > 인그레스 정책 > 규칙 추가). gcloud --set-ingress-policies 는 규칙 목록 전체를 바꾸므로 기존 규칙을 함께 넣어야 합니다."
+  fi
+  if [[ -n "$bridge_sa" ]] && { [[ -n "$bridge_seen" ]] || { [[ -n "$seen" ]] && [[ -z "${VPCSC_RESTRICTED:-}" || ",${VPCSC_RESTRICTED}," == *",secretmanager.googleapis.com,"* ]]; }; }; then
+    if [[ -n "$bridge_seen" ]]; then
+      read -r -a bridge_svcs <<<"$bridge_seen"
+    fi
+    [[ " ${bridge_svcs[*]-} " == *" secretmanager.googleapis.com "* ]] || bridge_svcs+=(secretmanager.googleapis.com)
+    warn "VPC Service Controls sign-in bridge notice: if secretmanager.googleapis.com is restricted by the perimeter, also admit ${bridge_sa}${bridge_seen:+ (refused so far: ${bridge_seen// /, })}:"
+    vpcsc_print_rule "serviceAccount:${bridge_sa}" "$number" "${bridge_svcs[@]}"
+  fi
   return 0
 }
 

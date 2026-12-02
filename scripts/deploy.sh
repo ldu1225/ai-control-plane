@@ -52,13 +52,17 @@
 #                           (sensitiveLoggingEnabled)
 #   --dataset NAME / --dataset-location LOC / --ge-locations LIST   Audit dataset, its location (default: --region),
 #                           Gemini Enterprise locations
-#   --vpc-network NAME      Send Cloud Run egress through this VPC (needed when run.allowedVPCEgress forces it)
-#   --vpc-subnet NAME       Subnet for --vpc-network (enable Private Google Access on it)
+#   --vpc-network NAME      Send Cloud Run egress through this VPC (needed when run.allowedVPCEgress forces it;
+#                           "none" clears a saved VPC network/subnet and removes VPC egress from existing services)
+#   --vpc-subnet NAME       Subnet for --vpc-network (enable Private Google Access on it; "none" clears)
+#   --vpc-egress MODE       Cloud Run VPC egress mode when --vpc-network is set: all-traffic (default) or
+#                           private-ranges-only
 #   --image IMAGE           Deploy this prebuilt image and skip the build (REGION-docker.pkg.dev/PROJECT/REPO/NAME:TAG)
 #   --worker-pool POOL      Build in this Cloud Build private pool: a pool name in --region, or
-#                           projects/PROJECT/locations/REGION/workerPools/POOL (default: the default pool; the source is
-#                           fetched from the public Git repository when this is a clean checkout of it, so VPC Service
-#                           Controls perimeters that restrict Cloud Storage do not stop the build)
+#                           projects/PROJECT/locations/REGION/workerPools/POOL ("none" clears a saved pool; default:
+#                           the default pool; the source is fetched from the public Git repository when this is a clean
+#                           checkout of it, so VPC Service Controls perimeters that restrict Cloud Storage do not stop
+#                           the build)
 #   --skip-preflight-blockers  Continue even when the organization policy preflight finds blockers
 #   --config FILE           Read settings from FILE (CLI flags override FILE values)
 #   --dry-run               Print commands that would run without changing anything
@@ -101,6 +105,7 @@ IGNORED_FLAGS=()   # flags of the retired local enforcement engine: accepted, wa
 CLI_MAINTENANCE_SCHEDULE=""
 CLI_VPC_NETWORK=""
 CLI_VPC_SUBNET=""
+CLI_VPC_EGRESS=""
 CLI_PREFLIGHT_STRICT=""
 CLI_IMAGE=""
 CLI_WORKER_POOL=""
@@ -148,6 +153,7 @@ while [[ $# -gt 0 ]]; do
     --no-prepare-linked-projects) CLI_PREPARE_LINKED="false"; shift ;;
     --vpc-network) need_arg "$@"; CLI_VPC_NETWORK="$2"; shift 2 ;;
     --vpc-subnet) need_arg "$@"; CLI_VPC_SUBNET="$2"; shift 2 ;;
+    --vpc-egress) need_arg "$@"; CLI_VPC_EGRESS="$2"; shift 2 ;;
     --image) need_arg "$@"; CLI_IMAGE="$2"; shift 2 ;;
     --worker-pool) need_arg "$@"; CLI_WORKER_POOL="$2"; shift 2 ;;
     --skip-preflight-blockers) CLI_PREFLIGHT_STRICT="false"; shift ;;
@@ -245,14 +251,26 @@ SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-${AUTO_DISCOVER_PROJECTS:-}}"
 [[ -n "$CLI_MAINTENANCE_SCHEDULE" ]] && MAINTENANCE_SCHEDULE="$CLI_MAINTENANCE_SCHEDULE"
 [[ -n "$CLI_VPC_NETWORK" ]] && VPC_NETWORK="$CLI_VPC_NETWORK"
 [[ -n "$CLI_VPC_SUBNET" ]] && VPC_SUBNET="$CLI_VPC_SUBNET"
+[[ -n "$CLI_VPC_EGRESS" ]] && VPC_EGRESS="$CLI_VPC_EGRESS"
 [[ -n "$CLI_IMAGE" ]] && IMAGE="$CLI_IMAGE"
 [[ -n "$CLI_WORKER_POOL" ]] && CLOUD_BUILD_WORKER_POOL="$CLI_WORKER_POOL"
 [[ -n "$CLI_PREFLIGHT_STRICT" ]] && PREFLIGHT_STRICT="$CLI_PREFLIGHT_STRICT"
-# "none" is an explicit empty list (--link-projects none, --viewers none): it clears what deploy.env or the installer's
-# snapshot holds, where an empty flag value would be refused as a likely mistake.
+# "none" is an explicit empty value (--link-projects none, --viewers none, --vpc-network none, --vpc-subnet none,
+# --worker-pool none): it clears what deploy.env or the installer's snapshot holds, where an empty flag value would be
+# refused as a likely mistake.
 is_none() { [[ "$(trim_ws "${1:-}" | tr '[:upper:]' '[:lower:]')" == "none" ]]; }
 is_none "${SCAN_PROJECTS:-}" && SCAN_PROJECTS=""
 is_none "${ALLOWED_USERS:-}" && ALLOWED_USERS=""
+CLEAR_VPC_NETWORK=0
+if is_none "$CLI_VPC_NETWORK" || is_none "${VPC_NETWORK:-}"; then
+  CLEAR_VPC_NETWORK=1
+  VPC_NETWORK=""
+  if [[ -z "$CLI_VPC_SUBNET" ]] || is_none "$CLI_VPC_SUBNET"; then
+    VPC_SUBNET=""
+  fi
+fi
+is_none "${VPC_SUBNET:-}" && VPC_SUBNET=""
+is_none "${CLOUD_BUILD_WORKER_POOL:-}" && CLOUD_BUILD_WORKER_POOL=""
 
 # Caps API key handed over in the environment (CAPS_API_KEY, a one-time import; it never belongs in deploy.env): moved
 # at once into a private file and taken out of the environment, so no child process (gcloud, curl) inherits it and it
@@ -463,6 +481,28 @@ if [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then
     || die "CLOUD_BUILD_WORKER_POOL (--worker-pool) must be a private pool name or projects/PROJECT/locations/REGION/workerPools/POOL"
   POOL_REGION="${BASH_REMATCH[1]}"
 fi
+# Direct VPC / Shared VPC validation (fails fast before any API call or container build).
+VPC_NETWORK="$(trim_ws "${VPC_NETWORK:-}")"
+VPC_SUBNET="$(trim_ws "${VPC_SUBNET:-}")"
+VPC_EGRESS="$(trim_ws "${VPC_EGRESS:-all-traffic}" | tr '[:upper:]' '[:lower:]')"
+[[ -n "$VPC_EGRESS" ]] || VPC_EGRESS="all-traffic"
+case "$VPC_EGRESS" in
+  all-traffic|private-ranges-only) ;;
+  *) die "VPC_EGRESS (--vpc-egress) must be all-traffic or private-ranges-only (got '${VPC_EGRESS}')" ;;
+esac
+[[ -z "$VPC_NETWORK" || -n "$VPC_SUBNET" ]] || die "--vpc-network needs --vpc-subnet"
+[[ -z "$VPC_SUBNET" || -n "$VPC_NETWORK" ]] || die "--vpc-subnet needs --vpc-network"
+VPC_HOST_PROJECT=""
+if [[ "$VPC_NETWORK" =~ ^projects/([^/]+)/global/networks/([^/]+)$ ]]; then
+  VPC_HOST_PROJECT="${BASH_REMATCH[1]}"
+fi
+if [[ "$VPC_SUBNET" =~ ^projects/([^/]+)/regions/([^/]+)/subnetworks/([^/]+)$ ]]; then
+  [[ -n "$VPC_HOST_PROJECT" ]] || VPC_HOST_PROJECT="${BASH_REMATCH[1]}"
+  _subnet_region="$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$_subnet_region" != "$(printf '%s' "$REGION" | tr '[:upper:]' '[:lower:]')" ]]; then
+    die "VPC_SUBNET (--vpc-subnet) is in region '${_subnet_region}', which does not match --region '${REGION}' (Cloud Run Direct VPC requires a subnet in the same region '${REGION}'). Pass a subnet in '${REGION}' or set --region '${_subnet_region}'."
+  fi
+fi
 
 # Keep this list in sync with MODULE_IDS in src/controlplane/config.py (checked by the unit tests).
 MODULE_IDS=(overview gemini_enterprise notebooklm model_usage agent_gateway agent_registry agent_deployments
@@ -522,21 +562,44 @@ info "access mode: ${ACCESS_MODE}    dashboard URL: ${BASE_URL}"
 [[ "$DRY_RUN" == "1" ]] && info "dry run: commands that change anything are printed, not executed"
 info "Caps API: ${CAPS_API_BASE_URL} (usage, caps and enforcement; key in Secret Manager ${CAPS_KEY_SECRET_NAME})"
 
+# _retry_sleep SECONDS: sleeps SECONDS unless ACP_RETRY_SLEEP overrides the duration (used by unit tests).
+_retry_sleep() {
+  local secs="$1"
+  if [[ -n "${ACP_RETRY_SLEEP-}" ]]; then
+    secs="$ACP_RETRY_SLEEP"
+  fi
+  [[ "$secs" == "0" ]] || sleep "$secs"
+}
+
 # caps_api_get PATH [auth]: GET CAPS_API_BASE_URL/PATH with curl, no redirects, https only (loopback http only in
-# offline tests). Prints the HTTP status (000 when unreachable) and leaves the body in $CAPS_KEY_DIR/body. With auth the
-# key goes in a header file read by curl (-H @file): never on a command line, in the environment or in the output.
+# offline tests). Retries transient 000/502/503/504 responses (Direct VPC cold starts can take 20-60s). Prints the HTTP
+# status (000 when unreachable) and leaves the body in $CAPS_KEY_DIR/body. With auth the key goes in a header file read
+# by curl (-H @file): never on a command line, in the environment or in the output.
 caps_api_get() {
-  local hdr="${CAPS_KEY_DIR}/auth.hdr" code
-  local -a args=(-sS -o "${CAPS_KEY_DIR}/body" -w '%{http_code}' --max-time 20 --connect-timeout 10 --max-redirs 0
+  local hdr="${CAPS_KEY_DIR}/auth.hdr" code attempt wait_s
+  local -a args=(-sS -o "${CAPS_KEY_DIR}/body" -w '%{http_code}' --max-time 30 --connect-timeout 10 --max-redirs 0
     -H 'Accept: application/json')
+  local -a waits=(5 10 15)
   [[ "$CAPS_API_BASE_URL" == https://* ]] && args+=(--proto '=https')
   if [[ "${2:-}" == "auth" ]]; then
     (umask 077; { printf 'Authorization: Bearer '; tr -d '\r\n' <"$CAPS_KEY_FILE"; printf '\n'; } >"$hdr")
     args+=(-H "@${hdr}")
   fi
-  code="$(curl "${args[@]}" "${CAPS_API_BASE_URL}$1" 2>"${CAPS_KEY_DIR}/curl.err" || true)"
+  for attempt in 1 2 3 4; do
+    code="$(curl "${args[@]}" "${CAPS_API_BASE_URL}$1" 2>"${CAPS_KEY_DIR}/curl.err" || true)"
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+    case "$code" in
+      000|502|503|504)
+        if [[ $attempt -lt 4 ]]; then
+          wait_s="${waits[$((attempt - 1))]}"
+          warn "Caps API GET $1 returned HTTP ${code} (attempt ${attempt}/4); retrying in ${wait_s}s..."
+          _retry_sleep "$wait_s"
+          continue
+        fi ;;
+    esac
+    break
+  done
   rm -f "$hdr"
-  [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
   printf '%s' "$code"
 }
 # Caps API preflight, before anything is built or deployed: the public health endpoint answers HTTP 200 (and
@@ -575,9 +638,11 @@ fi
 
 # Organization policies, VPC Service Controls and restricted services: adapt automatically or stop before creating
 # anything, with remediation (customer projects often enforce these; see README 14).
-VPC_NETWORK="$(trim_ws "${VPC_NETWORK:-}")"; VPC_SUBNET="$(trim_ws "${VPC_SUBNET:-}")"
-[[ -z "$VPC_NETWORK" || -n "$VPC_SUBNET" ]] || die "--vpc-network needs --vpc-subnet"
 preflight_org_policies "$PROJECT_ID" "$REGION" "$DATASET_LOCATION"
+if [[ "$ORGPOL_VPC_EGRESS" == "1" && -n "$VPC_NETWORK" && "$VPC_EGRESS" != "all-traffic" ]]; then
+  warn "run.allowedVPCEgress requires all-traffic; overriding --vpc-egress ${VPC_EGRESS} -> all-traffic"
+  VPC_EGRESS="all-traffic"
+fi
 # A perimeter that restricts Cloud Storage refuses Cloud Build's default pool an uploaded source archive (step 4).
 VPCSC_STORAGE=0
 [[ ",${VPCSC_RESTRICTED}," == *",storage.googleapis.com,"* ]] && VPCSC_STORAGE=1
@@ -593,6 +658,13 @@ fi
 # ------------------------------------------------------------------------------- 1. APIs & Service Agents
 log "1/8 Enabling all required AI, governance and platform APIs"
 enable_project_apis "$PROJECT_ID" "$NEED_IAP" "$NEED_SCHED" 0
+if [[ -n "$VPC_NETWORK" ]]; then
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run gcloud services enable compute.googleapis.com --project "$PROJECT_ID" --quiet
+  else
+    gcloud services enable compute.googleapis.com --project "$PROJECT_ID" --quiet >/dev/null 2>&1 || true
+  fi
+fi
 SID_APIS=(
   cloudbuild.googleapis.com
   artifactregistry.googleapis.com
@@ -627,9 +699,19 @@ caps_store_key() {  # adds the key file as a new version of the secret (the file
   done
   die "could not add a version to ${CAPS_KEY_SECRET_NAME}: $(tail -n 2 "$GCLOUD_ERR")"
 }
-caps_check_key() {  # GET /v1/caps/policy with the key: 200, or stop with the reason
-  local code
-  code="$(caps_api_get /v1/caps/policy auth)"
+caps_check_key() {  # caps_check_key [fresh]: GET /v1/caps/policy with the key: 200, or stop with the reason
+  local fresh="${1:-}" code attempt wait_s
+  local -a waits=(5 10)
+  for attempt in 1 2 3; do
+    code="$(caps_api_get /v1/caps/policy auth)"
+    if [[ "$fresh" == "fresh" && "$code" == "401" && $attempt -lt 3 ]]; then
+      wait_s="${waits[$((attempt - 1))]}"
+      warn "Caps API returned HTTP 401 for the newly issued key (attempt ${attempt}/3; waiting ${wait_s}s for multi-instance key cache refresh)..."
+      _retry_sleep "$wait_s"
+      continue
+    fi
+    break
+  done
   case "$code" in
     200) info "Caps API key accepted (GET /v1/caps/policy: HTTP 200)" ;;
     401|403) die "the Caps API refused the key (GET /v1/caps/policy returned HTTP ${code}): it is invalid, revoked or lacks the scope caps:read. Issue a new one with --rotate-caps-api-key --caps-api-project CAPS_PROJECT, or export CAPS_API_KEY with a key that has the scopes usage:read caps:read caps:write users:write models:read, then re-run." ;;
@@ -686,7 +768,7 @@ else
       # The bootstrap key is read from its file inside Python and sent in a request header; the new key is written to
       # the private key file (mode 0600). Neither is printed or passed as an argument.
       if ! python3 - "$CAPS_BOOT_FILE" "$CAPS_KEY_FILE" "$CAPS_API_BASE_URL" "$CAPS_KEY_NAME" $CAPS_KEY_SCOPES <<'PYISSUE'
-import json, os, sys, urllib.error, urllib.request
+import json, os, re, sys, time, urllib.error, urllib.request
 boot_path, out_path, base, name = sys.argv[1:5]
 scopes = sys.argv[5:]
 with open(boot_path, encoding="utf-8") as fh:
@@ -696,17 +778,67 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+def sanitize_body(raw):
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                text = str(err_obj.get("message"))
+            elif parsed.get("detail"):
+                text = str(parsed.get("detail"))
+            elif parsed.get("message"):
+                text = str(parsed.get("message"))
+    except Exception:  # pylint: disable=broad-except
+        pass
+    text = re.sub(r"gcpai_[A-Za-z0-9_-]+", "[redacted]", text)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = " ".join(text.split())
+    return text[:200]
+
+def sleep_wait(secs):
+    override = os.environ.get("ACP_RETRY_SLEEP")
+    delay = float(override) if override is not None and override != "" else float(secs)
+    if delay > 0:
+        time.sleep(delay)
+
 req = urllib.request.Request(base + "/v1/admin/api-keys", method="POST",
                              data=json.dumps({"name": name[:120], "scopes": scopes}).encode("utf-8"),
                              headers={"Authorization": "Bearer " + boot, "Content-Type": "application/json",
                                       "Accept": "application/json"})
-try:
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as resp:
-        doc = json.load(resp)
-except urllib.error.HTTPError as err:
-    sys.exit("POST /v1/admin/api-keys returned HTTP %d (the bootstrap key needs the admin scope)" % err.code)
-except Exception as err:  # pylint: disable=broad-except
-    sys.exit("POST /v1/admin/api-keys failed (%s)" % type(err).__name__)
+waits = (5, 10, 15)
+doc = None
+for attempt in range(4):
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as resp:
+            doc = json.load(resp)
+        break
+    except urllib.error.HTTPError as err:
+        detail = ""
+        try:
+            detail = sanitize_body(err.read(512))
+        except Exception:  # pylint: disable=broad-except
+            pass
+        if err.code in (502, 503, 504) and attempt < 3:
+            print("    warning: POST /v1/admin/api-keys returned HTTP %d (attempt %d/4); retrying in %ds..."
+                  % (err.code, attempt + 1, waits[attempt]), file=sys.stderr)
+            sleep_wait(waits[attempt])
+            continue
+        if err.code in (401, 403):
+            extra = (": " + detail) if detail else ""
+            sys.exit("POST /v1/admin/api-keys returned HTTP %d (the bootstrap key needs the admin scope)%s" % (err.code, extra))
+        extra = (": " + detail) if detail else ""
+        sys.exit("POST /v1/admin/api-keys returned HTTP %d%s" % (err.code, extra))
+    except Exception as err:  # pylint: disable=broad-except
+        if attempt < 3:
+            print("    warning: POST /v1/admin/api-keys failed (%s, attempt %d/4); retrying in %ds..."
+                  % (type(err).__name__, attempt + 1, waits[attempt]), file=sys.stderr)
+            sleep_wait(waits[attempt])
+            continue
+        sys.exit("POST /v1/admin/api-keys failed (%s)" % type(err).__name__)
 key = doc.get("key") if isinstance(doc, dict) else None
 if not isinstance(key, str) or not key.startswith("gcpai_"):
     sys.exit("POST /v1/admin/api-keys returned no gcpai_ key")
@@ -721,7 +853,7 @@ PYISSUE
       rm -f "$CAPS_BOOT_FILE"
       # Stored first, so a later failure never leaves an issued key behind that the next run cannot reuse.
       caps_store_key
-      caps_check_key ;;
+      caps_check_key fresh ;;
   esac
 fi
 rm -f "$CAPS_KEY_FILE"
@@ -1019,8 +1151,8 @@ write_build_config() {
 # output goes to the terminal and to $BUILD_LOG. IAM/API propagation errors of fresh projects are retried; a VPC Service
 # Controls denial is not (the perimeter answers the same way every time) and sets BUILD_VPCSC=1.
 cloud_build() {
-  local source="$1" scope="$2" cfg="${CB_DIR}/cloudbuild-${1}.yaml" out="${CB_DIR}/attempt.log" attempt id region=""
-  local -a args=()
+  local source="$1" scope="$2" cfg="${CB_DIR}/cloudbuild-${1}.yaml" out="${CB_DIR}/attempt.log" attempt id region="" wait_s
+  local -a args=() waits=(15 20 30)
   write_build_config "$cfg" "$source"
   if [[ "$source" == "git" ]]; then
     args=(--no-source)
@@ -1038,7 +1170,7 @@ cloud_build() {
     pool) region="$POOL_REGION"; args+=(--worker-pool "$CLOUD_BUILD_WORKER_POOL") ;;
   esac
   [[ -z "$region" ]] || args+=(--region "$region")
-  for attempt in 1 2 3; do
+  for attempt in 1 2 3 4; do
     if gcloud builds submit "${args[@]}" --project "$PROJECT_ID" --config "$cfg" 2>&1 | tee "$out"; then
       cat "$out" >>"$BUILD_LOG"
       return 0
@@ -1054,9 +1186,10 @@ cloud_build() {
       BUILD_VPCSC=1
       return 1
     fi
-    if [[ $attempt -lt 3 ]] && grep -Eiq 'PERMISSION_DENIED|AccessDenied|denied|unauthorized|403|NOT_FOUND|does not exist|serviceAccount|actAs|propagation|UNAVAILABLE|DEADLINE_EXCEEDED' "$out"; then
-      warn "Cloud Build attempt ${attempt}/3 hit IAM/API propagation; retrying in 12s..."
-      sleep 12
+    if [[ $attempt -lt 4 ]] && grep -Eiq 'PERMISSION_DENIED|AccessDenied|denied|unauthorized|403|NOT_FOUND|does not exist|serviceAccount|actAs|propagation|UNAVAILABLE|DEADLINE_EXCEEDED' "$out"; then
+      wait_s="${waits[$((attempt - 1))]}"
+      warn "Cloud Build attempt ${attempt}/4 hit IAM/API propagation; retrying in ${wait_s}s..."
+      _retry_sleep "$wait_s"
     else
       return 1
     fi
@@ -1416,6 +1549,7 @@ fi
 
 # ------------------------------------------------------------------------------- 7. deploy
 log "7/8 Deploying Cloud Run"
+DEPLOY_START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ENV_VARS="^##^PROJECT_ID=${PROJECT_ID}##AUDIT_DATASET_ID=${AUDIT_DATASET}##WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
 ENV_VARS+="##ORGANIZATION_NAME=${ORGANIZATION_NAME}##DEFAULT_LOCALE=${DEFAULT_LOCALE}##ADMIN_EMAILS=${ADMIN_EMAILS}"
 ENV_VARS+="##SETTINGS_BUCKET=${SETTINGS_BUCKET}##DISCOVERY_ENGINE_LOCATIONS=${DISCOVERY_ENGINE_LOCATIONS}"
@@ -1459,8 +1593,19 @@ IAP_ORG_DOMAIN="$(iap_org_domain "$PROJECT_ID")"
 add_env IAP_ORG_DOMAIN "$IAP_ORG_DOMAIN"
 COMMON=(--image "$IMAGE" --project "$PROJECT_ID" --region "$REGION" --cpu-boost --quiet)
 [[ -n "$ORGPOL_BINAUTHZ" ]] && COMMON+=(--binary-authorization "$ORGPOL_BINAUTHZ")
-[[ -n "$VPC_NETWORK" ]] && COMMON+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress all-traffic)
+[[ -n "$VPC_NETWORK" ]] && COMMON+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress "$VPC_EGRESS")
 MAIN=("${COMMON[@]}" --service-account "$SA_EMAIL")
+BRIDGE_NET_ARGS=()
+if [[ "$CLEAR_VPC_NETWORK" == "1" && -z "$VPC_NETWORK" ]]; then
+  if gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" >/dev/null 2>&1; then
+    MAIN+=(--clear-network)
+    info "clearing Direct VPC egress on existing Cloud Run service ${SERVICE_NAME} (--clear-network)"
+  fi
+  if [[ "$ACCESS_MODE" == "google" ]] && gcloud run services describe "$BRIDGE_NAME" --project "$PROJECT_ID" --region "$REGION" >/dev/null 2>&1; then
+    BRIDGE_NET_ARGS=(--clear-network)
+    info "clearing Direct VPC egress on existing sign-in bridge ${BRIDGE_NAME} (--clear-network)"
+  fi
+fi
 
 RUN_DEPLOY_HELP="$(gcloud run deploy --help 2>&1 || true)"
 NO_IAP_ARGS=()
@@ -1471,6 +1616,35 @@ INVOKER_CHECK_ARGS=()
 EFFECTIVE_ACCESS_MODE="$ACCESS_MODE"
 IAP_FALLBACK=0
 
+# Detects Direct VPC / Shared VPC / subnet / compute.networkUser failures so we fail fast with exact remediation
+# instead of misleadingly falling back to ID/password or burning 60s in IAP retries.
+is_vpc_deploy_error() {
+  [[ -n "$VPC_NETWORK" ]] || return 1
+  grep -Eiq 'compute\.networkUser|compute\.subnetworks\.|compute\.networks\.|serverless-robot-prod|subnetwork|subnet|Shared VPC|Direct VPC|network_interfaces|vpc_access|vpc-egress|not enough IP|smaller than /26|IP range.*exhaust|compute\.googleapis\.com|host project|network .* does not exist|network .* was not found' "$1" 2>/dev/null
+}
+
+die_vpc_deploy_error() {
+  local err_tail host_proj="${VPC_HOST_PROJECT-}"
+  [[ -n "$host_proj" ]] || host_proj="HOST_PROJECT_ID"
+  err_tail="$(tail -n 10 "$1" 2>/dev/null || true)"
+  rm -f "$1"
+  die "Cloud Run Direct VPC / Shared VPC deployment failed for ${PROJECT_ID} (network=${VPC_NETWORK}, subnet=${VPC_SUBNET}, region=${REGION}):
+${err_tail}
+
+  Check these VPC prerequisites and re-run:
+    1) Grant roles/compute.networkUser on the Host Project (or subnet) to the Cloud Run Service Agent:
+         gcloud projects add-iam-policy-binding ${host_proj} --member=\"serviceAccount:${RUN_SERVICE_AGENT}\" --role=\"roles/compute.networkUser\"
+    2) Verify the subnet is in region ${REGION}, has size >= /26, and has Private Google Access enabled.
+    3) Ensure compute.googleapis.com is enabled on ${PROJECT_ID}.
+    4) To deploy without Direct VPC egress instead (for example VPC-SC ingress exception), clear saved VPC settings:
+         --vpc-network none
+
+  [한국어 안내] Direct VPC / Shared VPC 설정 또는 권한 오류로 Cloud Run 배포를 즉시 중단했습니다.
+    - Host Project(${host_proj})에 Cloud Run 서비스 에이전트(${RUN_SERVICE_AGENT})의 roles/compute.networkUser 권한을 부여하세요.
+    - 서브넷이 ${REGION} 리전의 /26 이상이며 Private Google Access가 켜져 있는지 확인하세요.
+    - Direct VPC 없이 배포하려면 --vpc-network none 을 넣어 다시 실행하세요."
+}
+
 # Deploys the public-entry dashboard service (which enforces signed session cookies on every route).
 # 1) Tries --no-invoker-iam-check (succeeds under Domain Restricted Sharing without allUsers).
 # 2) Falls back to --allow-unauthenticated.
@@ -1478,34 +1652,51 @@ IAP_FALLBACK=0
 #    Direct Cloud Run IAP. IAP is then the allowlist: ADMIN_EMAILS / ALLOWED_USERS (and IAP_MEMBERS) are admitted, the
 #    dashboard adds accounts approved later, and the summary says so (ID/password sign-in sits behind IAP too).
 deploy_main_resilient() {
-  local public_env="$1"
+  local public_env="$1" deploy_log=""
   if [[ "$DRY_RUN" == "1" ]]; then
     run gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} --no-invoker-iam-check \
       --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
       --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"
     return 0
   fi
+  deploy_log="$(mktemp)"
   if [[ "$RUN_DEPLOY_HELP" == *"--no-invoker-iam-check"* && "$ORGPOL_REQUIRE_INVOKER_IAM" != "1" ]]; then
     if gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} --no-invoker-iam-check \
         --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-        --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"; then
+        --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$deploy_log"; then
+      rm -f "$deploy_log"
       return 0
     fi
+    is_vpc_deploy_error "$deploy_log" && die_vpc_deploy_error "$deploy_log"
     warn "--no-invoker-iam-check was rejected; retrying with --allow-unauthenticated..."
   fi
   if [[ "$ORGPOL_DRS" == "1" && "$ORGPOL_REQUIRE_INVOKER_IAM" == "1" ]]; then
     info "organization policies allow neither --no-invoker-iam-check nor allUsers; deploying with Cloud Run IAP"
   elif gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --allow-unauthenticated \
       --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-      --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"; then
+      --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$deploy_log"; then
+    rm -f "$deploy_log"
     return 0
+  else
+    is_vpc_deploy_error "$deploy_log" && die_vpc_deploy_error "$deploy_log"
   fi
+  rm -f "$deploy_log"
   warn "organization policy blocks unauthenticated Cloud Run entry; automatically switching ${SERVICE_NAME} to Direct Cloud Run IAP..."
   local iap_env="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
-  retry gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
-    --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-    --set-env-vars "$iap_env" --set-secrets "$MAIN_SECRETS" \
-    || die "Cloud Run deployment failed under all access modes for ${PROJECT_ID}"
+  local iap_attempt iap_ok=0
+  deploy_log="$(mktemp)"
+  for iap_attempt in 1 2 3 4 5 6; do
+    if gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
+        --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
+        --set-env-vars "$iap_env" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$deploy_log"; then
+      iap_ok=1
+      break
+    fi
+    is_vpc_deploy_error "$deploy_log" && die_vpc_deploy_error "$deploy_log"
+    [[ $iap_attempt -lt 6 ]] && _retry_sleep 10
+  done
+  rm -f "$deploy_log"
+  [[ "$iap_ok" == "1" ]] || die "Cloud Run deployment failed under all access modes for ${PROJECT_ID}"
   retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
     --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
   configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
@@ -1519,7 +1710,7 @@ case "$ACCESS_MODE" in
   google)
     info "sign-in bridge ${BRIDGE_NAME} (IAP signs users in with Google; the dashboard approves accounts)"
     if [[ "$DRY_RUN" == "1" ]]; then
-      run gcloud run deploy "$BRIDGE_NAME" "${COMMON[@]}" --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
+      run gcloud run deploy "$BRIDGE_NAME" "${COMMON[@]}" ${BRIDGE_NET_ARGS[@]+"${BRIDGE_NET_ARGS[@]}"} --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
         --memory 512Mi --cpu 1 --max-instances 3 --timeout 60 \
         --set-env-vars "^##^AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${BRIDGE_NAME}##BRIDGE_RETURN_URL=${BASE_URL}##ORGANIZATION_NAME=${ORGANIZATION_NAME}" \
         --set-secrets "$SECRETS"
@@ -1527,17 +1718,18 @@ case "$ACCESS_MODE" in
     else
       BRIDGE_LOG="$(mktemp)"
       for bridge_attempt in 1 2 3; do
-        if gcloud run deploy "$BRIDGE_NAME" "${COMMON[@]}" --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
+        if gcloud run deploy "$BRIDGE_NAME" "${COMMON[@]}" ${BRIDGE_NET_ARGS[@]+"${BRIDGE_NET_ARGS[@]}"} --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
             --memory 512Mi --cpu 1 --max-instances 3 --timeout 60 \
             --set-env-vars "^##^AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${BRIDGE_NAME}##BRIDGE_RETURN_URL=${BASE_URL}##ORGANIZATION_NAME=${ORGANIZATION_NAME}" \
             --set-secrets "$SECRETS" 2>&1 | tee "$BRIDGE_LOG"; then
           BRIDGE_READY=1
           break
         fi
+        is_vpc_deploy_error "$BRIDGE_LOG" && die_vpc_deploy_error "$BRIDGE_LOG"
         if [[ $bridge_attempt -lt 3 ]] && grep -Eiq 'does not exist|serviceAccount|propagation|not ready|DEADLINE_EXCEEDED|UNAVAILABLE' "$BRIDGE_LOG" \
             && ! grep -Eiq 'organization|FAILED_PRECONDITION|not supported' "$BRIDGE_LOG"; then
           warn "sign-in bridge attempt ${bridge_attempt}/3 waiting on IAM/agent propagation; retrying in 8s..."
-          sleep 8
+          _retry_sleep 8
         else
           break
         fi
@@ -1580,9 +1772,26 @@ case "$ACCESS_MODE" in
     ;;
   iap)
     IAP_ENV="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
-    run retry gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
-      --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-      --set-env-vars "$IAP_ENV" --set-secrets "$MAIN_SECRETS"
+    if [[ "$DRY_RUN" == "1" ]]; then
+      run retry gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
+        --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
+        --set-env-vars "$IAP_ENV" --set-secrets "$MAIN_SECRETS"
+    else
+      IAP_DEPLOY_LOG="$(mktemp)"
+      IAP_DEPLOY_OK=0
+      for iap_attempt in 1 2 3 4 5 6; do
+        if gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
+            --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
+            --set-env-vars "$IAP_ENV" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$IAP_DEPLOY_LOG"; then
+          IAP_DEPLOY_OK=1
+          break
+        fi
+        is_vpc_deploy_error "$IAP_DEPLOY_LOG" && die_vpc_deploy_error "$IAP_DEPLOY_LOG"
+        [[ $iap_attempt -lt 6 ]] && _retry_sleep 10
+      done
+      rm -f "$IAP_DEPLOY_LOG"
+      [[ "$IAP_DEPLOY_OK" == "1" ]] || die "Cloud Run IAP deployment failed for ${PROJECT_ID}"
+    fi
     run retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
       --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
     configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
@@ -1650,7 +1859,9 @@ if [[ "$DRY_RUN" != "1" ]] && gcloud scheduler jobs describe "$LEGACY_PRICING_JO
 fi
 
 if [[ "$DRY_RUN" != "1" ]]; then
-  HTTP_CODE="$(python3 - "${BASE_URL}/api/v1/auth/state" <<'PYPROBE' || echo "000"
+  HTTP_CODE="000"
+  for _probe_attempt in 1 2 3; do
+    HTTP_CODE="$(python3 - "${BASE_URL}/api/v1/auth/state" <<'PYPROBE' || echo "000"
 import sys, urllib.error, urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1665,6 +1876,11 @@ except Exception:
     print("000")
 PYPROBE
 )"
+    if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "302" || "$HTTP_CODE" == "401" ]]; then
+      break
+    fi
+    [[ $_probe_attempt -lt 3 ]] && _retry_sleep 5
+  done
   if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "302" || "$HTTP_CODE" == "401" ]]; then
     info "live readiness verified (${BASE_URL} responded HTTP ${HTTP_CODE})"
   else
@@ -1676,10 +1892,23 @@ PYPROBE
     fi
   fi
   # VPC Service Controls can refuse the dashboard's own calls too (settings in Cloud Storage, BigQuery, Gemini
-  # Enterprise, Gemini Platform). Inside a known perimeter, wait for the audit logs of its first requests.
+  # Enterprise, Gemini Platform). Skip the long wait when Cloud Run egresses through a VPC (Case 1/2); without a VPC
+  # (Case 3), wait for audit logs inside a known perimeter (120s) or when a Cloud Build private worker pool signals a
+  # likely perimeter without ACM Policy Reader access (60s).
   VPCSC_WAIT=0
-  [[ -n "$VPCSC_RESTRICTED" || "$BUILD_VPCSC" == "1" ]] && VPCSC_WAIT=120
-  vpcsc_runtime_check "$PROJECT_ID" "$PROJECT_NUMBER" "$SA_EMAIL" "$VPCSC_WAIT"
+  VPCSC_LIKELY=0
+  if [[ -z "$VPC_NETWORK" ]]; then
+    if [[ -n "$VPCSC_RESTRICTED" || "$BUILD_VPCSC" == "1" ]]; then
+      VPCSC_WAIT=120
+      VPCSC_LIKELY=1
+    elif [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then
+      VPCSC_WAIT=60
+      VPCSC_LIKELY=1
+    fi
+  fi
+  VPCSC_BRIDGE_SA=""
+  [[ "$BRIDGE_READY" == "1" ]] && VPCSC_BRIDGE_SA="$BRIDGE_SA"
+  vpcsc_runtime_check "$PROJECT_ID" "$PROJECT_NUMBER" "$SA_EMAIL" "$VPCSC_WAIT" "$DEPLOY_START_UTC" "$VPCSC_BRIDGE_SA" "$VPCSC_LIKELY"
 fi
 
 log "Deployment complete: ${PROJECT_ID}"

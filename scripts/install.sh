@@ -80,7 +80,8 @@ Options
 
   Passed to scripts/deploy.sh (see scripts/deploy.sh --help) and saved for later runs:
   --access-mode MODE  --org-name NAME  --service-name NAME  --billing-account ID
-  --dataset NAME  --dataset-location LOC  --ge-locations LIST  --vpc-network NAME  --vpc-subnet NAME
+  --dataset NAME  --dataset-location LOC  --ge-locations LIST
+  --vpc-network NAME  --vpc-subnet NAME  --vpc-egress MODE  ("none" clears --vpc-network/--vpc-subnet)
   --read-only | --no-read-only  --[no-]data-access-logs  --[no-]log-prompts
   --[no-]prepare-linked-projects  --[no-]auto-discover-projects
   --maintenance-schedule CRON | --no-maintenance-schedule
@@ -88,7 +89,7 @@ Options
   --caps-api-project ID               Project of the Caps API: issues this dashboard's API key with its bootstrap
                                       key once (the key itself is stored in Secret Manager, never in a file)
   --worker-pool POOL                  Build the image in this Cloud Build private pool
-                                      (projects/P/locations/R/workerPools/NAME, or NAME in --region)
+                                      (projects/P/locations/R/workerPools/NAME, or NAME in --region; none clears)
   Passed to scripts/deploy.sh for this run only: --config FILE  --skip-preflight-blockers
   --image IMAGE                       Deploy this prebuilt image (REGION-docker.pkg.dev/...) instead of building one
   --rotate-caps-api-key               Issue a new Caps API key (needs --caps-api-project) instead of reusing it
@@ -180,6 +181,8 @@ CLI_LINK_PROJECTS=""
 CLI_REGION=""
 CLI_ADMINS=""
 CLI_VIEWERS=""
+CLI_VPC_NETWORK_NONE=0
+CLI_VPC_SUBNET_EXPLICIT=0
 EXTRA_ARGS=()      # passed to scripts/deploy.sh
 PREPARE_ARGS=()    # passed to scripts/prepare.sh (--prepare-only); it takes fewer flags than deploy.sh
 # Settings given on this run (KEY and value), written to deploy.<project>.env so that later runs keep them.
@@ -244,8 +247,33 @@ while [[ $# -gt 0 ]]; do
       save_setting ACCESS_MODE "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --org-name) need_val "$@"; save_setting ORGANIZATION_NAME "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --billing-account) need_val "$@"; save_setting BILLING_ACCOUNT_ID "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --vpc-network) need_val "$@"; save_setting VPC_NETWORK "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --vpc-subnet) need_val "$@"; save_setting VPC_SUBNET "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --vpc-network)
+      need_val "$@"
+      if [[ "$(lower_trim "$2")" == "none" ]]; then
+        CLI_VPC_NETWORK_NONE=1
+        save_setting VPC_NETWORK ""
+        EXTRA_ARGS+=(--vpc-network none)
+      else
+        CLI_VPC_NETWORK_NONE=0
+        save_setting VPC_NETWORK "$2"
+        EXTRA_ARGS+=("$1" "$2")
+      fi
+      shift 2 ;;
+    --vpc-subnet)
+      need_val "$@"
+      if [[ "$(lower_trim "$2")" == "none" ]]; then
+        CLI_VPC_SUBNET_EXPLICIT=0
+        save_setting VPC_SUBNET ""
+        EXTRA_ARGS+=(--vpc-subnet none)
+      else
+        CLI_VPC_SUBNET_EXPLICIT=1
+        save_setting VPC_SUBNET "$2"
+        EXTRA_ARGS+=("$1" "$2")
+      fi
+      shift 2 ;;
+    --vpc-egress)
+      need_val "$@"; one_of "$1" "$(lower_trim "$2")" all-traffic private-ranges-only
+      save_setting VPC_EGRESS "$(lower_trim "$2")"; EXTRA_ARGS+=("$1" "$(lower_trim "$2")"); shift 2 ;;
     --maintenance-schedule) need_val "$@"; save_setting MAINTENANCE_SCHEDULE "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --caps-api-url)
       need_val "$@"
@@ -255,7 +283,16 @@ while [[ $# -gt 0 ]]; do
     # Retired local enforcement engine: passed on (deploy.sh warns that they are ignored), never saved.
     --enforcement-schedule|--enforcement-backend|--deny-attachment|--enforcement-job-region)
       need_val "$@"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --worker-pool) need_val "$@"; save_setting CLOUD_BUILD_WORKER_POOL "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --worker-pool)
+      need_val "$@"
+      if [[ "$(lower_trim "$2")" == "none" ]]; then
+        save_setting CLOUD_BUILD_WORKER_POOL ""
+        EXTRA_ARGS+=(--worker-pool none)
+      else
+        save_setting CLOUD_BUILD_WORKER_POOL "$2"
+        EXTRA_ARGS+=("$1" "$2")
+      fi
+      shift 2 ;;
     # Deploy switches.
     --read-only) save_setting ENABLE_GOVERNANCE_ACTIONS false; EXTRA_ARGS+=("$1"); shift ;;
     --no-read-only) save_setting ENABLE_GOVERNANCE_ACTIONS true; EXTRA_ARGS+=("$1"); shift ;;
@@ -408,6 +445,9 @@ fi
 # refused: it is more often a mistake than a wish.
 [[ "$(lower_trim "$CLI_LINK_PROJECTS")" == "none" ]] && CLI_LINK_PROJECTS="none"
 [[ "$(lower_trim "$CLI_VIEWERS")" == "none" ]] && CLI_VIEWERS="none"
+if [[ "$CLI_VPC_NETWORK_NONE" == "1" && "$CLI_VPC_SUBNET_EXPLICIT" != "1" ]]; then
+  save_setting VPC_SUBNET ""
+fi
 
 NORMALIZED_LINK_PROJECTS=""
 if [[ -n "$CLI_LINK_PROJECTS" && "$CLI_LINK_PROJECTS" != "none" ]]; then

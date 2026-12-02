@@ -43,10 +43,13 @@ class FakeCaps:
         self.lock = threading.Lock()
         self.reset()
 
-    def reset(self, health=200, health_body=None):
+    def reset(self, health=200, health_body=None, health_seq=None, policy_seq=None, issue_seq=None):
         with self.lock:
             self.requests, self.issued = [], []
             self.health, self.health_body = health, health_body or {"status": "ok", "version": "1.4.8"}
+            self.health_seq = list(health_seq or [])
+            self.policy_seq = list(policy_seq or [])
+            self.issue_seq = list(issue_seq or [])
 
 
 FAKE_CAPS = FakeCaps()
@@ -72,16 +75,35 @@ class _FakeCapsHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # pylint: disable=invalid-name
         auth, _ = self._record()
         if self.path == "/v1/health":
-            self._answer(FAKE_CAPS.health, FAKE_CAPS.health_body)
+            with FAKE_CAPS.lock:
+                nxt = FAKE_CAPS.health_seq.pop(0) if FAKE_CAPS.health_seq else None
+            if nxt is not None:
+                code, body = nxt if isinstance(nxt, tuple) else (nxt, FAKE_CAPS.health_body)
+                self._answer(code, body)
+            else:
+                self._answer(FAKE_CAPS.health, FAKE_CAPS.health_body)
         elif self.path == "/v1/caps/policy":
-            ok = (auth or "").startswith("Bearer gcpai_") and auth != "Bearer " + CAPS_REVOKED_KEY
-            self._answer(200 if ok else 401, {"enforcement_mode": "auto"} if ok else
-                         {"error": {"type": "auth", "code": "invalid_api_key", "message": "invalid key"}})
+            with FAKE_CAPS.lock:
+                nxt = FAKE_CAPS.policy_seq.pop(0) if FAKE_CAPS.policy_seq else None
+            if nxt is not None:
+                code, body = nxt if isinstance(nxt, tuple) else (nxt, {"enforcement_mode": "auto"} if nxt == 200 else {"error": {"code": "invalid_api_key", "message": "stale cache"}})
+                self._answer(code, body)
+            else:
+                ok = (auth or "").startswith("Bearer gcpai_") and auth != "Bearer " + CAPS_REVOKED_KEY
+                self._answer(200 if ok else 401, {"enforcement_mode": "auto"} if ok else
+                             {"error": {"type": "auth", "code": "invalid_api_key", "message": "invalid key"}})
         else:
             self._answer(404, {"error": {"type": "not_found", "code": "not_found", "message": self.path}})
 
     def do_POST(self):  # pylint: disable=invalid-name
         auth, _ = self._record()
+        if self.path == "/v1/admin/api-keys":
+            with FAKE_CAPS.lock:
+                nxt = FAKE_CAPS.issue_seq.pop(0) if FAKE_CAPS.issue_seq else None
+            if nxt is not None:
+                code, body = nxt
+                self._answer(code, body)
+                return
         if self.path == "/v1/admin/api-keys" and auth == "Bearer " + CAPS_BOOTSTRAP_KEY:
             with FAKE_CAPS.lock:
                 key = "gcpai_issued_test_key_%d_not_a_secret" % (len(FAKE_CAPS.issued) + 1)
@@ -97,7 +119,7 @@ class _FakeCapsHandler(http.server.BaseHTTPRequestHandler):
 _CAPS_SERVER = None
 _SAVED_ENV = {}
 _MODULE_ENV = ("CAPS_API_BASE_URL", "CAPS_ALLOW_LOOPBACK_HTTP", "CAPS_API_PROJECT", "CAPS_API_KEY",
-               "CAPS_API_SERVICE", "ROTATE_CAPS_API_KEY")
+               "CAPS_API_SERVICE", "ROTATE_CAPS_API_KEY", "ACP_RETRY_SLEEP")
 
 
 def setUpModule():  # pylint: disable=invalid-name
@@ -108,7 +130,8 @@ def setUpModule():  # pylint: disable=invalid-name
     for key in _MODULE_ENV:
         _SAVED_ENV[key] = os.environ.pop(key, None)
     os.environ.update(CAPS_API_BASE_URL="http://127.0.0.1:%d" % _CAPS_SERVER.server_address[1],
-                      CAPS_ALLOW_LOOPBACK_HTTP="1", CAPS_API_PROJECT="demo-caps-proj")
+                      CAPS_ALLOW_LOOPBACK_HTTP="1", CAPS_API_PROJECT="demo-caps-proj",
+                      ACP_RETRY_SLEEP="0")
 
 
 def tearDownModule():  # pylint: disable=invalid-name
@@ -3248,10 +3271,344 @@ class SinkDedupeTest(unittest.TestCase):
             "--worker-pool",
             "--vpc-network",
             "--vpc-subnet",
+            "--vpc-egress",
             "--caps-api-url",
             "--caps-api-project",
         ):
             self.assertIn(required, flags, f"Missing required Stage-2 CLI flag {required} in scripts/install.sh")
+
+
+class VpcScHardeningTest(unittest.TestCase):
+    """VPC-SC & email-zero-gap script hardening tests (#2-#8, #12)."""
+
+    BASE_CFG = (
+        'PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\nCREATE_LOG_SINK="false"\n'
+        'ENABLE_DATA_ACCESS_LOGS="false"\nENABLE_GE_OBSERVABILITY="false"\n'
+        'IMAGE="asia-northeast3-docker.pkg.dev/demo-hub-proj/acp/acp:test"\n'
+        'PUBLIC_BASE_URL="https://dashboard.invalid"\n'
+    )
+
+    def _deploy(self, tmp, *args, cfg_extra="", health_seq=None, policy_seq=None, issue_seq=None, **fake):
+        FAKE_CAPS.reset(health_seq=health_seq, policy_seq=policy_seq, issue_seq=issue_seq)
+        env, log = fake_env(tmp, ACP_VPCSC_POLL_SECONDS="0", **fake)
+        cfg = os.path.join(tmp, "deploy.env")
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write(self.BASE_CFG + cfg_extra)
+        res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", cfg, *args], env)
+        return res, read_log(log).splitlines(), list(FAKE_CAPS.requests)
+
+    def test_vpc_network_enables_compute_api(self):
+        # With --vpc-network -> enables compute.googleapis.com in Step 1.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls, _ = self._deploy(
+                tmp, "--vpc-network", "projects/host-p/global/networks/shared-vpc",
+                "--vpc-subnet", "projects/host-p/regions/asia-northeast3/subnetworks/sub-1",
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertTrue(any(c.startswith("services enable compute.googleapis.com --project demo-hub-proj") for c in calls), calls)
+        # Without --vpc-network -> does not call compute.googleapis.com enable.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls, _ = self._deploy(tmp)
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertFalse(any("compute.googleapis.com" in c for c in calls), calls)
+
+    def test_none_clears_sticky_vpc_and_worker_pool_and_passes_clear_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            copy_scripts(ws, *SCRIPT_FILES)
+            env, log = fake_env(tmp, ACP_SAVE_ENV_ON_DRY_RUN="1",
+                                FAKE_EXISTING="ai-control-plane,ai-control-plane-signin")
+            # 1) Save VPC + worker-pool settings via install.sh (Case 2).
+            res1 = run_script(
+                os.path.join(ws, "scripts/install.sh"),
+                [
+                    "--project", "demo-hub-proj",
+                    "--region", "asia-northeast3",
+                    "--worker-pool", "projects/host-p/locations/asia-northeast3/workerPools/pool-a",
+                    "--vpc-network", "projects/host-p/global/networks/shared-vpc",
+                    "--vpc-subnet", "projects/host-p/regions/asia-northeast3/subnetworks/sub-a",
+                    "--vpc-egress", "all-traffic",
+                    "--dry-run",
+                ],
+                env, cwd=ws,
+            )
+            self.assertEqual(res1.returncode, 0, msg=(res1.stdout, res1.stderr))
+            snap = os.path.join(ws, "deploy.demo-hub-proj.env")
+            with open(snap, encoding="utf-8") as fh:
+                saved1 = fh.read()
+            self.assertIn('VPC_NETWORK="projects/host-p/global/networks/shared-vpc"', saved1)
+            self.assertIn('VPC_SUBNET="projects/host-p/regions/asia-northeast3/subnetworks/sub-a"', saved1)
+            self.assertIn('VPC_EGRESS="all-traffic"', saved1)
+            self.assertIn('CLOUD_BUILD_WORKER_POOL="projects/host-p/locations/asia-northeast3/workerPools/pool-a"', saved1)
+
+            # 2) Clear VPC + worker pool via `--vpc-network none --worker-pool none` (Case 2 -> Case 3 fallback).
+            res2 = run_script(
+                os.path.join(ws, "scripts/install.sh"),
+                ["--project", "demo-hub-proj", "--vpc-network", "none", "--worker-pool", "none", "--dry-run"],
+                env, cwd=ws,
+            )
+            self.assertEqual(res2.returncode, 0, msg=(res2.stdout, res2.stderr))
+            with open(snap, encoding="utf-8") as fh:
+                saved2 = fh.read()
+            self.assertIn('VPC_NETWORK=""', saved2)
+            self.assertIn('VPC_SUBNET=""', saved2)
+            self.assertIn('CLOUD_BUILD_WORKER_POOL=""', saved2)
+            self.assertNotIn("--network ", res2.stderr)
+            # Existing services get --clear-network!
+            main_lines = [l for l in res2.stderr.splitlines() if "gcloud run deploy ai-control-plane --" in l]
+            bridge_lines = [l for l in res2.stderr.splitlines() if "gcloud run deploy ai-control-plane-signin --" in l]
+            self.assertTrue(main_lines and all("--clear-network" in l for l in main_lines), res2.stderr)
+            self.assertTrue(bridge_lines and all("--clear-network" in l for l in bridge_lines), res2.stderr)
+
+            # 3) Subsequent run without flags stays cleared (no sticky VPC reload) and does NOT pass --clear-network.
+            res3 = run_script(
+                os.path.join(ws, "scripts/install.sh"),
+                ["--project", "demo-hub-proj", "--dry-run"],
+                env, cwd=ws,
+            )
+            self.assertEqual(res3.returncode, 0, msg=(res3.stdout, res3.stderr))
+            self.assertNotIn("--network ", res3.stderr)
+            self.assertNotIn("--clear-network", res3.stderr)
+
+            # 4) When services do NOT exist yet, `--vpc-network none` never passes --clear-network.
+            env_new, _ = fake_env(tmp, ACP_SAVE_ENV_ON_DRY_RUN="1", FAKE_EXISTING="")
+            res4 = run_script(
+                os.path.join(ws, "scripts/install.sh"),
+                ["--project", "demo-hub-proj", "--vpc-network", "none", "--vpc-subnet", "none", "--dry-run"],
+                env_new, cwd=ws,
+            )
+            self.assertEqual(res4.returncode, 0, msg=(res4.stdout, res4.stderr))
+            self.assertNotIn("--clear-network", res4.stderr)
+
+    def test_caps_api_retries_503_401_cache_race_and_sanitizes_issue_errors(self):
+        # 1) Cold-start 503/502 on /v1/health, transient 503 on POST /v1/admin/api-keys,
+        #    and 2x 401 multi-instance cache race on GET /v1/caps/policy after fresh issue -> all recover cleanly!
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, reqs = self._deploy(
+                tmp,
+                health_seq=[503, 502, 200],
+                issue_seq=[(503, {"error": {"message": "cold start"}})],
+                policy_seq=[401, 401, 200],
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertEqual(len([r for r in reqs if r[1] == "/v1/health"]), 3)
+            self.assertEqual(len([r for r in reqs if r[1] == "/v1/admin/api-keys"]), 2)
+            self.assertEqual(len([r for r in reqs if r[1] == "/v1/caps/policy"]), 3)
+            self.assertIn("Caps API healthy (GET /v1/health: HTTP 200)", res.stdout)
+            self.assertIn("Caps API key accepted (GET /v1/caps/policy: HTTP 200)", res.stdout)
+
+        # 2) HTTP 500 on POST /v1/admin/api-keys does NOT retry, does NOT blame admin scope,
+        #    surfaces sanitized error message, and redacts any gcpai_ key token in the body.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, reqs = self._deploy(
+                tmp,
+                issue_seq=[(500, {"error": {"message": "GCS write failed for gcpai_leak_should_redact"}})],
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(len([r for r in reqs if r[1] == "/v1/admin/api-keys"]), 1)
+            self.assertIn("POST /v1/admin/api-keys returned HTTP 500: GCS write failed for [redacted]", res.stderr)
+            self.assertNotIn("admin scope", res.stderr)
+            self.assertNotIn("gcpai_leak_should_redact", res.stderr)
+
+        # 3) HTTP 403 on POST /v1/admin/api-keys fails fast without retrying and keeps the admin scope hint.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, reqs = self._deploy(
+                tmp,
+                issue_seq=[(403, {"error": {"message": "missing admin scope"}})],
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(len([r for r in reqs if r[1] == "/v1/admin/api-keys"]), 1)
+            self.assertIn("HTTP 403 (the bootstrap key needs the admin scope): missing admin scope", res.stderr)
+
+    def test_vpcsc_runtime_check_timestamp_expansion_and_wait_tuning(self):
+        common = os.path.join(ROOT, "scripts/lib/common.sh")
+        sa = "ai-control-plane-sa@demo-hub-proj.iam.gserviceaccount.com"
+        bridge_sa = "ai-control-plane-signin@demo-hub-proj.iam.gserviceaccount.com"
+        since = "2026-12-02T12:00:00Z"
+
+        # 1) Empty VPCSC_RESTRICTED + single denial seen -> expands to full VPCSC_RUNTIME_SERVICES + filters timestamp + bridge notice.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = fake_env(tmp, ACP_VPCSC_POLL_SECONDS="0",
+                                FAKE_SAY=json.dumps({r"^logging read .*ai-control-plane-sa": "storage.googleapis.com"}))
+            cmd = (f'set -euo pipefail; source "{common}"; VPCSC_RESTRICTED=""; '
+                   f'vpcsc_runtime_check demo-hub-proj 123456789012 "{sa}" 60 "{since}" "{bridge_sa}" 1')
+            res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, check=False)
+            calls = read_log(log).splitlines()
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        read_calls = [c for c in calls if c.startswith("logging read ")]
+        self.assertTrue(any(f'timestamp>="{since}"' in c for c in read_calls), read_calls)
+        for svc in ("storage.googleapis.com", "bigquery.googleapis.com", "discoveryengine.googleapis.com",
+                    "aiplatform.googleapis.com", "secretmanager.googleapis.com"):
+            self.assertIn(f"serviceName: {svc}", res.stderr)
+        self.assertIn(f"serviceAccount:{bridge_sa}", res.stderr)
+
+        # 2) Case 3 with --worker-pool & no --vpc-network & no denials -> waits (polls >1x) and prints guidance for SA + bridge SA.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = fake_env(tmp, ACP_VPCSC_POLL_SECONDS="0")
+            cmd = (f'set -euo pipefail; source "{common}"; VPCSC_RESTRICTED=""; '
+                   f'vpcsc_runtime_check demo-hub-proj 123456789012 "{sa}" 60 "{since}" "{bridge_sa}" 1')
+            res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, check=False)
+            calls = read_log(log).splitlines()
+        self.assertEqual(res.returncode, 0)
+        sa_reads = [c for c in calls if c.startswith("logging read ") and sa in c]
+        self.assertGreaterEqual(len(sa_reads), 4, sa_reads)
+        self.assertIn(f"serviceAccount:{sa}", res.stdout)
+        self.assertIn(f"serviceAccount:{bridge_sa}", res.stdout)
+
+        # 3) Case 1/2 with --vpc-network set -> VPCSC_WAIT=0 (single poll, no 120s loop) and timestamp filter passed!
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls, _ = self._deploy(
+                tmp,
+                "--vpc-network", "projects/host-p/global/networks/vpc1",
+                "--vpc-subnet", "projects/host-p/regions/asia-northeast3/subnetworks/sub1",
+                "--worker-pool", "projects/host-p/locations/asia-northeast3/workerPools/p1",
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            sa_reads = [c for c in calls if c.startswith("logging read ") and sa in c]
+            self.assertEqual(len(sa_reads), 1, sa_reads)
+            self.assertIn('timestamp>="', sa_reads[0])
+
+    def test_shared_vpc_subnet_region_mismatch_and_fail_fast_vpc_errors(self):
+        # 1) Static subnet region mismatch fails BEFORE any API call or deploy.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls, _ = self._deploy(
+                tmp,
+                "--region", "asia-northeast3",
+                "--vpc-network", "projects/host-net-proj/global/networks/shared-vpc",
+                "--vpc-subnet", "projects/host-net-proj/regions/us-central1/subnetworks/sub-us",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("in region 'us-central1', which does not match --region 'asia-northeast3'", res.stderr)
+            self.assertEqual([c for c in calls if c.startswith("run deploy")], [])
+
+        # 2) compute.networkUser failure in deploy_main_resilient fails fast (1 attempt, NO IAP fallback!) with exact remediation.
+        vpc_err = "ERROR: Permission denied: service-123456789012@serverless-robot-prod.iam.gserviceaccount.com lacks roles/compute.networkUser on host project."
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls, _ = self._deploy(
+                tmp,
+                "--access-mode", "password",
+                "--vpc-network", "projects/host-net-proj/global/networks/shared-vpc",
+                "--vpc-subnet", "projects/host-net-proj/regions/asia-northeast3/subnetworks/sub-kr",
+                FAKE_FAIL_RE=r"^run deploy ai-control-plane ",
+                FAKE_SAY=json.dumps({r"^run deploy ai-control-plane ": vpc_err}),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            deploys = [c for c in calls if c.startswith("run deploy ai-control-plane ")]
+            self.assertEqual(len(deploys), 1, deploys)  # zero --allow-unauthenticated or --iap retries!
+            self.assertIn("roles/compute.networkUser", res.stderr)
+            self.assertIn("service-123456789012@serverless-robot-prod.iam.gserviceaccount.com", res.stderr)
+            self.assertIn("host-net-proj", res.stderr)
+            self.assertIn("--vpc-network none", res.stderr)
+
+        # 3) Shared VPC error on bridge deploy in ACCESS_MODE=google also fails fast without misleading password fallback.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls, _ = self._deploy(
+                tmp,
+                "--access-mode", "google",
+                "--vpc-network", "projects/host-net-proj/global/networks/shared-vpc",
+                "--vpc-subnet", "projects/host-net-proj/regions/asia-northeast3/subnetworks/sub-kr",
+                FAKE_FAIL_RE=r"^run deploy ai-control-plane-signin ",
+                FAKE_SAY=json.dumps({r"^run deploy ai-control-plane-signin ": vpc_err}),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            deploys = [c for c in calls if c.startswith("run deploy ") and "--help" not in c]
+            self.assertEqual(len(deploys), 1, deploys)
+            self.assertIn("roles/compute.networkUser", res.stderr)
+
+    def test_cloud_build_retries_4_attempts_on_iam_propagation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = fake_env(tmp, ACP_VPCSC_POLL_SECONDS="0", BUILD_SOURCE="upload")
+            # Override fake gcloud so `builds submit` fails 3x with propagation error and succeeds on attempt 4.
+            counter_file = os.path.join(tmp, "build_attempts.txt")
+            gc_path = os.path.join(tmp, "fakebin", "gcloud")
+            with open(gc_path, encoding="utf-8") as fh:
+                gc_body = fh.read()
+            inject = (
+                "if args[:2] == ['builds', 'submit']:\n"
+                f"    p = {counter_file!r}\n"
+                "    n = int(open(p).read()) if os.path.exists(p) else 0\n"
+                "    open(p, 'w').write(str(n + 1))\n"
+                "    if n < 3:\n"
+                "        print('ERROR: PERMISSION_DENIED: serviceAccount propagation in progress')\n"
+                "        sys.exit(1)\n"
+                "    sys.exit(0)\n"
+            )
+            gc_body = gc_body.replace('existing = [s for s in os.environ.get("FAKE_EXISTING"', inject + 'existing = [s for s in os.environ.get("FAKE_EXISTING"')
+            with open(gc_path, "w", encoding="utf-8") as fh:
+                fh.write(gc_body)
+            cfg = os.path.join(tmp, "deploy.env")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                fh.write(
+                    'PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="admin@example.org"\nCREATE_LOG_SINK="false"\n'
+                    'ENABLE_DATA_ACCESS_LOGS="false"\nENABLE_GE_OBSERVABILITY="false"\n'
+                    'PUBLIC_BASE_URL="https://dashboard.invalid"\n'
+                )
+            FAKE_CAPS.reset()
+            res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", cfg], env)
+            calls = read_log(log).splitlines()
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        submits = [c for c in calls if c.startswith("builds submit ")]
+        self.assertEqual(len(submits), 4, submits)
+        self.assertIn("attempt 1/4 hit IAM/API propagation; retrying in 15s", res.stderr)
+        self.assertIn("attempt 2/4 hit IAM/API propagation; retrying in 20s", res.stderr)
+        self.assertIn("attempt 3/4 hit IAM/API propagation; retrying in 30s", res.stderr)
+
+    def test_vpc_egress_flag_and_subnet_without_network_rejected(self):
+        # 1) --vpc-subnet alone fails fast.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, _ = self._deploy(tmp, "--vpc-subnet", "sub-only", "--dry-run")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("--vpc-subnet needs --vpc-network", res.stderr)
+
+        # 2) --vpc-egress private-ranges-only and all-traffic both accepted and forwarded.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, _ = self._deploy(
+                tmp, "--vpc-network", "my-vpc", "--vpc-subnet", "my-sub",
+                "--vpc-egress", "private-ranges-only", "--dry-run",
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertIn("--network my-vpc --subnet my-sub --vpc-egress private-ranges-only", res.stderr)
+
+        # 3) Invalid --vpc-egress rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, _ = self._deploy(
+                tmp, "--vpc-network", "my-vpc", "--vpc-subnet", "my-sub",
+                "--vpc-egress", "invalid-mode", "--dry-run",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("--vpc-egress", res.stderr)
+
+    def test_step8_readiness_probe_retries_transient_503(self):
+        attempts = []
+
+        class ProbeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # pylint: disable=invalid-name
+                attempts.append(self.path)
+                code = 503 if len(attempts) < 3 else 200
+                self.send_response(code)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):  # pylint: disable=arguments-differ
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProbeHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                res, _, _ = self._deploy(
+                    tmp,
+                    cfg_extra=f'PUBLIC_BASE_URL="{base_url}"\nACCESS_MODE="password"\n',
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertEqual(len(attempts), 3, attempts)
+        self.assertIn("live readiness verified", res.stdout)
+        self.assertIn("responded HTTP 200", res.stdout)
 
 
 if __name__ == "__main__":
