@@ -186,9 +186,10 @@ class ScenarioBase(unittest.TestCase):
 
 
 class QuotaSplitVisibilityScenarioTest(ScenarioBase):
-    """Scenario 1: Regular quota ($0) vs Billable overage across status, historical usage, and Users APIs."""
+    """Scenario 1: Regular quota ($0 when exclude_included_quota=True; billed at list price by default) vs Billable
+    overage across status, historical usage, and Users APIs."""
 
-    POLICY_OVERRIDES = {"cost_cap": 20.0, "token_cap": 0, "request_cap": 0}
+    POLICY_OVERRIDES = {"cost_cap": 20.0, "token_cap": 0, "request_cap": 0, "exclude_included_quota": True}
 
     def test_regular_quota_is_zero_cost_while_overage_trips_cost_cap_and_token_cap_counts_both(self):
         # gemini-3.8-flash list pricing in FakeCapsState: input $0.30/1M, output $2.50/1M

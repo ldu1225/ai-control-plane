@@ -947,14 +947,25 @@ class ChargebackTest(CapsWriteBase):
 
     def test_other_surfaces_are_taken_out(self):
         self.state.atoms.append(fact(BOB, "gemini_platform", "gemini-3.8-pro", "2026-11-06T05:00:00Z", requests=1,
-                                     input_tokens=5000000, output_tokens=0))
+                                     input_tokens=5000000, output_tokens=0, project="other-proj"))
         self.state.atoms.append(fact(BOB, "antigravity", "claude-sonnet-5-5", "2026-11-06T05:00:00Z", requests=1,
-                                     input_tokens=1000000, output_tokens=0))
+                                     input_tokens=1000000, output_tokens=0, project="demo-project"))
+        # 1. Caps API v1.5.0 scopes ?surface=antigravity server-side cleanly (no other-proj pollution, no warning).
         ctx = self.ctx()
         model = chargeback.build(ctx, "2026-11")
         bob = next(u for u in model["users"] if u["person"] == BOB)
         self.assertEqual(bob["cost"], 1.0)
-        self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
+        self.assertNotIn("other-proj", {p["project"] for p in model["summary"]["projects"]})
+
+        # 2. Legacy Caps API v1.4.12 (ignores ?surface=): ACP filters client-side, drops other-proj, and warns.
+        self.state.legacy_v1412 = True
+        self.client.invalidate()
+        ctx_legacy = self.ctx()
+        model_legacy = chargeback.build(ctx_legacy, "2026-11")
+        bob_legacy = next(u for u in model_legacy["users"] if u["person"] == BOB)
+        self.assertEqual(bob_legacy["cost"], 1.0)
+        self.assertNotIn("other-proj", {p["project"] for p in model_legacy["summary"]["projects"]})
+        self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx_legacy.warnings))
 
     def test_governance_billing_report_uses_the_caps_ledger_in_the_local_shape(self):
         from controlplane.services import caps_chargeback
@@ -1002,12 +1013,22 @@ class ChargebackTest(CapsWriteBase):
         other_user = "vertexonly@example.com"
         self.state.atoms.append(fact(other_user, "gemini_platform", "gemini-3.8-pro", "2026-11-06T05:00:00Z",
                                      requests=5, input_tokens=500000, output_tokens=10000))
+        # 1. Caps API v1.5.0 scopes ?surface=antigravity server-side.
         ctx = self.ctx(params={"month": "2026-11"})
         report = caps_chargeback.governance_billing_report(ctx)
         emails = {u["email"] for u in report["users"]}
         self.assertIn(ALICE, emails)
         self.assertNotIn(other_user, emails)
-        self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
+
+        # 2. Legacy Caps API v1.4.12 (ignores ?surface=): ACP drops non-Antigravity user and warns scope_filtered.
+        self.state.legacy_v1412 = True
+        self.client.invalidate()
+        ctx_legacy = self.ctx(params={"month": "2026-11"})
+        report_legacy = caps_chargeback.governance_billing_report(ctx_legacy)
+        emails_legacy = {u["email"] for u in report_legacy["users"]}
+        self.assertIn(ALICE, emails_legacy)
+        self.assertNotIn(other_user, emails_legacy)
+        self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx_legacy.warnings))
 
     def test_requests_only_non_antigravity_rows_are_dropped(self):
         from controlplane.services import caps_chargeback

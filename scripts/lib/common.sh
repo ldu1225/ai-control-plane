@@ -2013,13 +2013,292 @@ OR log_id("businessaicode.googleapis.com/inference_response")
 FILTER
 }
 
+# ai_log_filter_deduped PROJECT DATASET SINK
+# Inspects enabled Cloud Logging sinks in PROJECT targeting the exact BigQuery destination
+# bigquery.googleapis.com/projects/PROJECT/datasets/DATASET (excluding SINK itself).
+# Prints two header lines followed by the effective filter:
+#   Line 1: FULL | DEDUPED | SKIP
+#   Line 2: comma-separated names of overlapping existing sinks (empty for FULL)
+#   Line 3+: Log Router filter to apply (empty for SKIP)
+ai_log_filter_deduped() {
+  local project="$1" dataset="$2" sink="$3" dest sinks_json
+  dest="bigquery.googleapis.com/projects/${project}/datasets/${dataset}"
+  sinks_json="$(gcloud logging sinks list --project "$project" --format=json 2>/dev/null || true)"
+  if [[ -z "$sinks_json" ]]; then
+    printf 'FULL\n\n%s\n' "$(ai_log_filter)"
+    return 0
+  fi
+  ACP_SINKS_JSON="$sinks_json" python3 - "$dest" "$sink" "$(ai_log_filter)" <<'PYSINK'
+import json, os, re, sys, urllib.parse
+
+dest_target = sys.argv[1].rstrip("/")
+own_sink = sys.argv[2].rsplit("/", 1)[-1]
+full_filter = sys.argv[3]
+
+AUDIT_LOGS = (
+    "cloudaudit.googleapis.com/activity",
+    "cloudaudit.googleapis.com/data_access",
+)
+AUDIT_SERVICES = (
+    "aiplatform.googleapis.com",
+    "discoveryengine.googleapis.com",
+    "modelarmor.googleapis.com",
+    "businessaicode.googleapis.com",
+    "notebooklm.googleapis.com",
+    "geminidataanalytics.googleapis.com",
+    "generativelanguage.googleapis.com",
+)
+NON_AUDIT_LOGS = (
+    "discoveryengine.googleapis.com/gemini_enterprise_user_activity",
+    "discoveryengine.googleapis.com/gen_ai_user_message",
+    "modelarmor.googleapis.com/sanitize_operations",
+    "businessaicode.googleapis.com/inference_response",
+)
+
+try:
+    sinks = json.loads(os.environ.get("ACP_SINKS_JSON") or "[]")
+except Exception:
+    sinks = []
+
+if not isinstance(sinks, list):
+    sinks = []
+
+
+def unwrap_parens(expr):
+    expr = expr.strip()
+    while expr.startswith("(") and expr.endswith(")"):
+        depth, quote, wraps_all, i = 0, None, True, 0
+        while i < len(expr):
+            ch = expr[i]
+            if quote:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            else:
+                if ch in ('"', "'"):
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and i < len(expr) - 1:
+                        wraps_all = False
+                        break
+            i += 1
+        if wraps_all and depth == 0:
+            expr = expr[1:-1].strip()
+        else:
+            break
+    return expr
+
+
+def split_top_level(expr, op_name):
+    expr = unwrap_parens(expr)
+    parts, depth, quote, start, i, n = [], 0, None, 0, 0, len(expr)
+    op_len = len(op_name)
+    while i < n:
+        ch = expr[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif depth == 0 and (i == 0 or expr[i - 1].isspace() or expr[i - 1] in "()"):
+                if expr[i:i + op_len] == op_name and (
+                    i + op_len == n or expr[i + op_len].isspace() or expr[i + op_len] in "()"
+                ):
+                    parts.append(expr[start:i].strip())
+                    i += op_len
+                    start = i
+                    continue
+        i += 1
+    parts.append(expr[start:].strip())
+    return [p for p in parts if p]
+
+
+def is_negated(text):
+    t = unwrap_parens(text)
+    return bool(re.match(r"^(?:NOT\b|-)", t, re.I))
+
+
+def match_log_ids(factor, candidates):
+    """Returns set of candidate log_ids positively matched by a pure log_id/logName disjunction factor, or None."""
+    clauses = split_top_level(factor, "OR")
+    found = set()
+    for part in clauses:
+        part = unwrap_parens(part)
+        if is_negated(part):
+            return None
+        # Must be a simple log_id(...) or logName... match with no AND restriction
+        if len(split_top_level(part, "AND")) > 1:
+            return None
+        if not re.match(r"^(?:log_id\s*\(|logName\s*[:=])", part):
+            return None
+        low = part.lower()
+        for cid in candidates:
+            enc = urllib.parse.quote(cid, safe="").lower()
+            if cid.lower() in low or enc in low:
+                found.add(cid)
+    return found
+
+
+def match_services(factor):
+    """Returns set of AUDIT_SERVICES matched by a protoPayload.serviceName factor, or None if not a serviceName factor."""
+    f = unwrap_parens(factor)
+    if is_negated(f):
+        return None
+    if not re.match(r"^protoPayload\.serviceName\s*[:=]", f):
+        return None
+    low = f.lower()
+    return {svc for svc in AUDIT_SERVICES if svc in low}
+
+
+def is_excluded(excl_filters, log_id, service=None):
+    enc = urllib.parse.quote(log_id, safe="").lower()
+    lid_low = log_id.lower()
+    for ef in excl_filters:
+        t = ef.strip().lower()
+        if not t:
+            return True
+        if lid_low in t or enc in t:
+            return True
+        if service and service.lower() in t:
+            return True
+    return False
+
+
+covered_non_audit = set()
+covered_audit = set()  # (audit_log_id, service)
+covering_sinks = []
+
+for s in sinks:
+    if not isinstance(s, dict):
+        continue
+    if s.get("disabled") is True:
+        continue
+    name = str(s.get("name") or "").rsplit("/", 1)[-1]
+    if not name or name == own_sink:
+        continue
+    dest = str(s.get("destination") or "").rstrip("/")
+    if dest != dest_target:
+        continue
+    excl_filters = [
+        str(e.get("filter") or "")
+        for e in (s.get("exclusions") or [])
+        if isinstance(e, dict) and not e.get("disabled")
+    ]
+    flt = str(s.get("filter") or "").strip()
+    sink_cov_non_audit = set()
+    sink_cov_audit = set()
+    if not flt:
+        for lid in NON_AUDIT_LOGS:
+            if not is_excluded(excl_filters, lid):
+                sink_cov_non_audit.add(lid)
+        for aid in AUDIT_LOGS:
+            for svc in AUDIT_SERVICES:
+                if not is_excluded(excl_filters, aid, svc):
+                    sink_cov_audit.add((aid, svc))
+    else:
+        for or_clause in split_top_level(flt, "OR"):
+            and_factors = split_top_level(or_clause, "AND")
+            if not and_factors:
+                continue
+            if len(and_factors) == 1:
+                f0 = and_factors[0]
+                matched_na = match_log_ids(f0, NON_AUDIT_LOGS)
+                if matched_na:
+                    for lid in matched_na:
+                        if not is_excluded(excl_filters, lid):
+                            sink_cov_non_audit.add(lid)
+                matched_au = match_log_ids(f0, AUDIT_LOGS)
+                if matched_au:
+                    for aid in matched_au:
+                        for svc in AUDIT_SERVICES:
+                            if not is_excluded(excl_filters, aid, svc):
+                                sink_cov_audit.add((aid, svc))
+            elif len(and_factors) == 2:
+                # Handle (audit log_ids) AND (protoPayload.serviceName=...)
+                au0 = match_log_ids(and_factors[0], AUDIT_LOGS)
+                sv1 = match_services(and_factors[1])
+                au1 = match_log_ids(and_factors[1], AUDIT_LOGS)
+                sv0 = match_services(and_factors[0])
+                aids, svcs = (au0, sv1) if (au0 and sv1 is not None) else ((au1, sv0) if (au1 and sv0 is not None) else (None, None))
+                if aids and svcs:
+                    for aid in aids:
+                        for svc in svcs:
+                            if not is_excluded(excl_filters, aid, svc):
+                                sink_cov_audit.add((aid, svc))
+    if sink_cov_non_audit or sink_cov_audit:
+        covered_non_audit |= sink_cov_non_audit
+        covered_audit |= sink_cov_audit
+        covering_sinks.append(name)
+
+if not covered_non_audit and not covered_audit:
+    print("FULL")
+    print("")
+    print(full_filter)
+    sys.exit(0)
+
+rem_non_audit = [lid for lid in NON_AUDIT_LOGS if lid not in covered_non_audit]
+rem_act = [svc for svc in AUDIT_SERVICES if ("cloudaudit.googleapis.com/activity", svc) not in covered_audit]
+rem_da = [svc for svc in AUDIT_SERVICES if ("cloudaudit.googleapis.com/data_access", svc) not in covered_audit]
+
+clauses = []
+
+
+def svc_expr(svcs):
+    if len(svcs) == 1:
+        return 'protoPayload.serviceName="%s"' % svcs[0]
+    return "protoPayload.serviceName=(%s)" % " OR ".join('"%s"' % s for s in svcs)
+
+
+if rem_act and rem_da and rem_act == rem_da:
+    clauses.append(
+        '(\n'
+        '  (log_id("cloudaudit.googleapis.com/activity") OR log_id("cloudaudit.googleapis.com/data_access"))\n'
+        '  AND %s\n'
+        ')' % svc_expr(rem_act)
+    )
+else:
+    if rem_act:
+        clauses.append('(log_id("cloudaudit.googleapis.com/activity") AND %s)' % svc_expr(rem_act))
+    if rem_da:
+        clauses.append('(log_id("cloudaudit.googleapis.com/data_access") AND %s)' % svc_expr(rem_da))
+
+for lid in rem_non_audit:
+    clauses.append('log_id("%s")' % lid)
+
+names_csv = ",".join(dict.fromkeys(covering_sinks))
+if not clauses:
+    print("SKIP")
+    print(names_csv)
+else:
+    print("DEDUPED")
+    print(names_csv)
+    print("\nOR ".join(clauses))
+PYSINK
+}
+
 # ensure_ai_log_sink PROJECT DATASET LOCATION SINK
 # Creates the dataset (in LOCATION, only when missing) and the Log Router sink with partitioned tables, or
-# updates an existing sink to the current filter and destination. The sink's writer identity gets BigQuery
-# Data Editor on this dataset only; the writer is often the project's shared Logging service agent, so
-# nothing is granted at project level.
+# updates an existing sink to the current filter and destination. Before creating or updating SINK, inspects
+# existing enabled sinks in PROJECT targeting the same BigQuery dataset and excludes already-covered log IDs
+# (or skips SINK entirely if all required logs are already covered) to prevent duplicate ingestion.
+# The sink's writer identity gets BigQuery Data Editor on this dataset only; the writer is often the project's
+# shared Logging service agent, so nothing is granted at project level.
 ensure_ai_log_sink() {
   local project="$1" dataset="$2" location="$3" sink="$4" dest filter writer
+  local resolved status covering
   if bq --project_id "$project" show --dataset "${project}:${dataset}" >/dev/null 2>&1; then
     info "dataset ${project}:${dataset} exists"
   else
@@ -2029,7 +2308,21 @@ ensure_ai_log_sink() {
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}"
   fi
   dest="bigquery.googleapis.com/projects/${project}/datasets/${dataset}"
-  filter="$(ai_log_filter)"
+  resolved="$(ai_log_filter_deduped "$project" "$dataset" "$sink")"
+  status="$(printf '%s\n' "$resolved" | sed -n '1p')"
+  covering="$(printf '%s\n' "$resolved" | sed -n '2p')"
+  filter="$(printf '%s\n' "$resolved" | tail -n +3)"
+  if [[ "$status" == "SKIP" || -z "$filter" ]]; then
+    info "sink ${sink} skipped: existing sink(s) (${covering}) already route all required AI logs to ${project}:${dataset}"
+    if gcloud logging sinks describe "$sink" --project "$project" >/dev/null 2>&1; then
+      run gcloud logging sinks delete "$sink" --project "$project" --quiet
+      info "removed duplicate sink ${sink} (already covered by ${covering})"
+    fi
+    return 0
+  fi
+  if [[ "$status" == "DEDUPED" ]]; then
+    info "sink ${sink}: existing sink(s) (${covering}) already route overlapping logs to ${project}:${dataset}; routing only uncovered logs"
+  fi
   if gcloud logging sinks describe "$sink" --project "$project" >/dev/null 2>&1; then
     run gcloud logging sinks update "$sink" "$dest" --log-filter "$filter" --project "$project" --quiet
   else
@@ -2055,7 +2348,7 @@ ensure_ai_log_sink() {
 prepare_linked_project_telemetry() {
   local project="$1" dataset="$2" location="$3" sink="$4"
   local create_sink="${5:-true}" enable_audit="${6:-true}" enable_ge="${7:-true}" log_prompts="${8:-true}" fallback_loc="${9:-}"
-  local dest filter writer ge_locs sink_ok=0
+  local dest filter writer ge_locs sink_ok=0 resolved status covering
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
     info "[dry-run] linked project ${project}: best-effort APIs, ${project}:${dataset} (${location}) sink, Data Access logs & GE observability"
     return 0
@@ -2075,17 +2368,30 @@ prepare_linked_project_telemetry() {
     fi
     if bq --project_id "$project" show --dataset "${project}:${dataset}" >/dev/null 2>&1; then
       dest="bigquery.googleapis.com/projects/${project}/datasets/${dataset}"
-      filter="$(ai_log_filter)"
-      if gcloud logging sinks describe "$sink" --project "$project" >/dev/null 2>&1; then
-        gcloud logging sinks update "$sink" "$dest" --log-filter "$filter" --project "$project" --quiet >/dev/null 2>&1 && sink_ok=1 || true
+      resolved="$(ai_log_filter_deduped "$project" "$dataset" "$sink")"
+      status="$(printf '%s\n' "$resolved" | sed -n '1p')"
+      covering="$(printf '%s\n' "$resolved" | sed -n '2p')"
+      filter="$(printf '%s\n' "$resolved" | tail -n +3)"
+      if [[ "$status" == "SKIP" || -z "$filter" ]]; then
+        info "linked project ${project}: existing sink(s) (${covering}) already route all required AI logs to ${project}:${dataset}; skipping ${sink}"
+        if gcloud logging sinks describe "$sink" --project "$project" >/dev/null 2>&1; then
+          gcloud logging sinks delete "$sink" --project "$project" --quiet >/dev/null 2>&1 || true
+        fi
       else
-        gcloud logging sinks create "$sink" "$dest" --use-partitioned-tables --log-filter "$filter" \
-          --project "$project" --quiet >/dev/null 2>&1 && sink_ok=1 || true
-      fi
-      if [[ "$sink_ok" == "1" ]]; then
-        writer="$(gcloud logging sinks describe "$sink" --project "$project" --format='value(writerIdentity)' 2>/dev/null || true)"
-        if [[ -n "$writer" ]] && grant_dataset_role "$project" "$dataset" WRITER "$writer" >/dev/null 2>&1; then
-          info "linked project ${project}: log sink ${sink} -> ${project}:${dataset} ready"
+        if [[ "$status" == "DEDUPED" ]]; then
+          info "linked project ${project}: existing sink(s) (${covering}) already cover overlapping logs; routing only uncovered logs via ${sink}"
+        fi
+        if gcloud logging sinks describe "$sink" --project "$project" >/dev/null 2>&1; then
+          gcloud logging sinks update "$sink" "$dest" --log-filter "$filter" --project "$project" --quiet >/dev/null 2>&1 && sink_ok=1 || true
+        else
+          gcloud logging sinks create "$sink" "$dest" --use-partitioned-tables --log-filter "$filter" \
+            --project "$project" --quiet >/dev/null 2>&1 && sink_ok=1 || true
+        fi
+        if [[ "$sink_ok" == "1" ]]; then
+          writer="$(gcloud logging sinks describe "$sink" --project "$project" --format='value(writerIdentity)' 2>/dev/null || true)"
+          if [[ -n "$writer" ]] && grant_dataset_role "$project" "$dataset" WRITER "$writer" >/dev/null 2>&1; then
+            info "linked project ${project}: log sink ${sink} -> ${project}:${dataset} ready"
+          fi
         fi
       fi
     fi

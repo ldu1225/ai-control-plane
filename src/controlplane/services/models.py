@@ -372,7 +372,8 @@ def usage_data(ctx, rng):
                      "billingTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
                      "billingTokenDaily": {}, "billingTokenDailyByKind": {}, "other": {}, "named": authoritative,
                      "unmonitoredTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
-                     "unmonitoredDaily": {}, "unmonitoredDailyByKind": {}, "logs": {}}
+                     "unmonitoredDaily": {}, "unmonitoredDailyByKind": {}, "logs": {},
+                     "capsQuota": [], "capsCurrency": None}
             models[key] = entry
         elif name and authoritative and not entry["named"]:
             entry["name"] = name
@@ -507,40 +508,114 @@ def _monitored_service(service):
 def _merge_caps_facts(caps_data, model, status, platform_tokens):
     """Adds Caps API usage facts (caps_usage.model_facts) to the model entries: Antigravity tokens into the per-day
     "agy" slot (as the local inference-log sink did), Gemini Platform tokens into the per-day "logs" slot when Caps
-    reads them from inference logs. Input is stored without the cached part, like the Monitoring slots."""
+    reads them from inference logs. Input is stored without the cached part, like the Monitoring slots, and Caps
+    authoritative `list_cost` + `quota_breakdown` are preserved."""
     status["agy"] = True
     if platform_tokens:
         status["logs"] = True
+    caps_ccy = caps_data.get("currency")
     for row in caps_data.get("rows") or []:
         key = normalize_model_id(row["model"])
         if not key:
             continue
         day = row["day"]
+        rcost = row.get("cost")
+        has_cost = isinstance(rcost, (int, float)) and not isinstance(rcost, bool)
+        cached = int(row.get("cached") or 0)
+        inp = int(row.get("input") or 0)
+        outp = int(row.get("output") or 0)
+        tot = int(row.get("total") or 0)
         if row["surface"] == "antigravity":
             entry = model(key, display_name_for_id(row["model"]), authoritative=True)
             entry["sources"].add("antigravity")
-            agy = entry["agy"].setdefault(day, {"tokens": 0, "prompt": 0, "candidate": 0})
-            agy["tokens"] += row["total"]
-            agy["prompt"] += row["input"]
-            agy["candidate"] += row["output"]
+            if caps_ccy:
+                entry["capsCurrency"] = caps_ccy
+            agy = entry["agy"].setdefault(
+                day,
+                {"tokens": 0, "prompt": 0, "candidate": 0, "cached": 0, "cost": 0.0,
+                 "hasCost": False, "costComplete": True},
+            )
+            agy["tokens"] += tot
+            agy["prompt"] += max(0, inp - cached)
+            agy["cached"] += cached
+            agy["candidate"] += outp
+            if has_cost:
+                agy["cost"] = round(agy["cost"] + float(rcost), 6)
+                agy["hasCost"] = True
+            elif tot > 0:
+                agy["costComplete"] = False
+            if row.get("cost_partial"):
+                agy["costComplete"] = False
+            raw_qb = row.get("quota_breakdown")
+            if isinstance(raw_qb, dict):
+                nqb = caps_usage.normalize_caps_quota_breakdown(raw_qb)
+                if nqb is not None:
+                    entry["capsQuota"].append(nqb)
+            elif row.get("quota_type") == "included_quota" or (has_cost and float(rcost) == 0.0 and tot > 0):
+                entry["capsQuota"].append(caps_usage.normalize_caps_quota_breakdown({
+                    "mode": "overage_only",
+                    "exclude_included_quota": True,
+                    "included_quota": {
+                        "requests": int(row.get("requests") or 0),
+                        "input_tokens": inp, "output_tokens": outp,
+                        "cached_tokens": cached, "total_tokens": tot,
+                        "list_cost": None, "billed_cost": 0.0, "waived_cost": 0.0,
+                    },
+                    "overage": {
+                        "requests": 0, "input_tokens": 0, "output_tokens": 0,
+                        "cached_tokens": 0, "total_tokens": 0,
+                        "list_cost": 0.0, "billed_cost": 0.0,
+                    },
+                }))
+            elif row.get("quota_type") == "overage":
+                entry["capsQuota"].append(caps_usage.normalize_caps_quota_breakdown({
+                    "mode": "overage_only",
+                    "exclude_included_quota": True,
+                    "included_quota": {
+                        "requests": 0, "input_tokens": 0, "output_tokens": 0,
+                        "cached_tokens": 0, "total_tokens": 0,
+                        "list_cost": 0.0, "billed_cost": 0.0, "waived_cost": 0.0,
+                    },
+                    "overage": {
+                        "requests": int(row.get("requests") or 0),
+                        "input_tokens": inp, "output_tokens": outp,
+                        "cached_tokens": cached, "total_tokens": tot,
+                        "list_cost": float(rcost) if has_cost else None,
+                        "billed_cost": float(rcost) if has_cost else None,
+                    },
+                }))
         elif platform_tokens:
             entry = model(key, display_name_for_id(row["model"]), authoritative=True)
             entry["sources"].add("logs")
-            slot = entry["logs"].setdefault(day, {"input": 0, "output": 0, "cached": 0, "total": 0})
-            slot["input"] += max(0, row["input"] - row["cached"])
-            slot["output"] += row["output"]
-            slot["cached"] += row["cached"]
-            slot["total"] += row["total"]
+            if caps_ccy:
+                entry["capsCurrency"] = caps_ccy
+            slot = entry["logs"].setdefault(
+                day,
+                {"input": 0, "output": 0, "cached": 0, "total": 0, "cost": 0.0,
+                 "hasCost": False, "costComplete": True},
+            )
+            slot["input"] += max(0, inp - cached)
+            slot["output"] += outp
+            slot["cached"] += cached
+            slot["total"] += tot
+            if has_cost:
+                slot["cost"] = round(slot["cost"] + float(rcost), 6)
+                slot["hasCost"] = True
+            elif tot > 0:
+                slot["costComplete"] = False
+            if row.get("cost_partial"):
+                slot["costComplete"] = False
 
 
 def _model_tokens(entry):
     """Token figures for one model. Monitoring covers Gemini Platform traffic; billing token SKUs of services that
     Monitoring does not report (Gemini API) are added on top. With the Caps API, Gemini Platform tokens from inference
     logs ("logs") take Monitoring's place. Without either, all billing token SKUs are used. Antigravity inference
-    tokens are added in every case."""
+    tokens (including cached tokens) are added in every case."""
     agy_total = sum(v["tokens"] for v in entry["agy"].values())
     agy_prompt = sum(v["prompt"] for v in entry["agy"].values())
     agy_cand = sum(v["candidate"] for v in entry["agy"].values())
+    agy_cached = sum(v.get("cached", 0) for v in entry["agy"].values())
     logs = entry.get("logs") or {}
     if entry["mon"] is not None:
         mon = entry["mon"]
@@ -548,7 +623,8 @@ def _model_tokens(entry):
         extra = u["input"] + u["output"] + u["cached"] + u["tokens"]
         tokens = {"input": int(mon["input"] + u["input"]) + agy_prompt,
                   "output": int(mon["output"] + u["output"]) + agy_cand,
-                  "cached": int(mon["cached"] + u["cached"]), "total": int(mon["total"] + extra) + agy_total}
+                  "cached": int(mon["cached"] + u["cached"]) + agy_cached,
+                  "total": int(mon["total"] + extra) + agy_total}
         source = "mixed" if extra else "monitoring"
     elif logs:
         u = entry["unmonitoredTokens"]
@@ -556,12 +632,13 @@ def _model_tokens(entry):
         sums = {k: sum(v[k] for v in logs.values()) for k in ("input", "output", "cached", "total")}
         tokens = {"input": int(sums["input"] + u["input"]) + agy_prompt,
                   "output": int(sums["output"] + u["output"]) + agy_cand,
-                  "cached": int(sums["cached"] + u["cached"]), "total": int(sums["total"] + extra) + agy_total}
+                  "cached": int(sums["cached"] + u["cached"]) + agy_cached,
+                  "total": int(sums["total"] + extra) + agy_total}
         source = "logs"
     else:
         b = entry["billingTokens"]
         tokens = {"input": int(b["input"]) + agy_prompt, "output": int(b["output"]) + agy_cand,
-                  "cached": int(b["cached"]),
+                  "cached": int(b["cached"]) + agy_cached,
                   "total": int(b["input"] + b["output"] + b["cached"] + b["tokens"]) + agy_total}
         source = "billing" if (b["input"] or b["output"] or b["cached"] or b["tokens"]) else None
     return tokens, source
@@ -649,15 +726,41 @@ def model_flags(ctx, keys):
     return enabled, is_new
 
 
-def _estimated_model_cost(entry, rate):
-    """Returns (total_cost, {day: cost}) for one model entry using per-1M rates."""
-    if not rate:
-        return 0.0, {}
-    inp_r = float(rate.get("input") or 0.0) / 1_000_000.0
-    out_r = float(rate.get("output") or 0.0) / 1_000_000.0
-    cache_r = float(rate.get("cached") or 0.0) / 1_000_000.0
+def _has_caps_cost(entry):
+    """True when every Antigravity (and when Monitoring is absent, logs) day slot has authoritative Caps `list_cost`."""
+    agy_slots = list((entry.get("agy") or {}).values())
+    log_slots = list((entry.get("logs") or {}).values()) if entry.get("mon") is None else []
+    caps_slots = agy_slots + log_slots
+    if not caps_slots:
+        return False
+    return all(bool(s.get("hasCost")) and bool(s.get("costComplete", True)) for s in caps_slots)
+
+
+def _caps_currency_scale(entry, est_currency, est_fx):
+    caps_ccy = str(entry.get("capsCurrency") or "USD").upper()
+    target = str(est_currency or "USD").upper()
+    if caps_ccy == target:
+        return 1.0
+    if caps_ccy == "USD" and isinstance(est_fx, dict):
+        try:
+            rate = float(est_fx.get("rate"))
+            if rate > 0:
+                return rate
+        except (TypeError, ValueError):
+            pass
+    return 1.0
+
+
+def _estimated_model_cost(entry, rate, caps_scale=1.0):
+    """Returns (total_cost, {day: cost}) for one model entry. Prefers authoritative Caps API `list_cost` on Antigravity
+    and log slots when complete (already accounting for cached-token discounts, tiers, and included-quota waivers), and
+    falls back to per-1M rates with explicit cached-token pricing."""
+    inp_r = float((rate or {}).get("input") or 0.0) / 1_000_000.0
+    out_r = float((rate or {}).get("output") or 0.0) / 1_000_000.0
+    has_cache_r = bool(rate) and rate.get("cached") is not None
+    cache_r = (float(rate.get("cached") or 0.0) / 1_000_000.0) if has_cache_r else inp_r
     daily = {}
-    if entry.get("mon") is not None:
+    if rate and entry.get("mon") is not None:
         dbk_map = entry["mon"].get("dailyByKind") or {}
         if dbk_map:
             for day, dbk in dbk_map.items():
@@ -668,15 +771,35 @@ def _estimated_model_cost(entry, rate):
             for day, v in (entry["mon"].get("daily") or {}).items():
                 daily[day] = daily.get(day, 0.0) + v * inp_r
     for day, agy in (entry.get("agy") or {}).items():
-        prompt = agy.get("prompt", 0)
-        cand = agy.get("candidate", 0)
-        rem = max(0, agy.get("tokens", 0) - prompt - cand)
-        daily[day] = daily.get(day, 0.0) + prompt * inp_r + (cand + rem) * out_r
+        if agy.get("hasCost") and agy.get("costComplete", True):
+            daily[day] = daily.get(day, 0.0) + float(agy["cost"]) * caps_scale
+        elif rate:
+            prompt = agy.get("prompt", 0)
+            cand = agy.get("candidate", 0)
+            cached = agy.get("cached", 0)
+            rem = max(0, agy.get("tokens", 0) - prompt - cand - cached)
+            daily[day] = daily.get(day, 0.0) + prompt * inp_r + cached * cache_r + (cand + rem) * out_r
     if entry.get("mon") is None:
         for day, slot in (entry.get("logs") or {}).items():
-            daily[day] = daily.get(day, 0.0) + (slot.get("input", 0) * inp_r + slot.get("output", 0) * out_r
-                                                + slot.get("cached", 0) * cache_r)
+            if slot.get("hasCost") and slot.get("costComplete", True):
+                daily[day] = daily.get(day, 0.0) + float(slot["cost"]) * caps_scale
+            elif rate:
+                daily[day] = daily.get(day, 0.0) + (slot.get("input", 0) * inp_r + slot.get("output", 0) * out_r
+                                                    + slot.get("cached", 0) * cache_r)
     return sum(daily.values()), daily
+
+
+def _model_quota_and_basis(entry, cost, billing_mode, estimate_mode):
+    caps_q = entry.get("capsQuota") or []
+    qb = caps_usage.merge_quota_breakdowns(caps_q) if caps_q else None
+    if billing_mode:
+        return "billing_export", qb
+    if qb is not None:
+        basis = qb["costBasis"] if (cost is not None or qb.get("hasIncluded")) else "unpriced"
+        return basis, qb
+    if estimate_mode:
+        return ("list_price" if cost is not None else "unpriced"), None
+    return None, None
 
 
 def build_usage(ctx, rng, data=None):
@@ -718,24 +841,32 @@ def build_usage(ctx, rng, data=None):
                 skus_out = []
             else:
                 _, rate_info = pricing_sync.lookup_model_rate(rates_map, key, pricing_sync.model_aliases(ctx))
-                est_val, est_daily = _estimated_model_cost(entry, rate_info)
+                caps_scale = _caps_currency_scale(entry, est_currency, est_fx)
+                est_val, est_daily = _estimated_model_cost(entry, rate_info, caps_scale=caps_scale)
                 est_daily_by_key[key] = est_daily
-                cost = round(est_val, 6) if (rate_info or not tokens["total"]) else None
+                has_caps = _has_caps_cost(entry)
+                cost = round(est_val, 6) if (rate_info or has_caps or not tokens["total"]) else None
                 skus_out = []
                 if rate_info:
+                    waived_all = bool(cost == 0.0 and entry.get("capsQuota") and
+                                      all(q.get("costBasis") == "included_quota" for q in entry["capsQuota"]))
                     for slot, measure, label in (("input", "input_tokens", "Input Tokens"),
                                                  ("output", "output_tokens", "Output Tokens"),
                                                  ("cached", "cached_tokens", "Context Cache Tokens")):
                         if tokens[slot]:
                             unit = rate_info.get(slot)
+                            if waived_all:
+                                sku_cost = 0.0
+                            else:
+                                sku_cost = money(tokens[slot] * unit / 1_000_000.0) if unit is not None else None
                             skus_out.append({"sku": "%s — %s (Estimated)" % (entry["name"], label),
                                              "service": "Gemini Platform", "measure": measure, "unit": "tokens",
-                                             "amount": tokens[slot],
-                                             "cost": money(tokens[slot] * unit / 1_000_000.0) if unit is not None else None})
+                                             "amount": tokens[slot], "cost": sku_cost})
                     skus_out.sort(key=lambda s: -(s["cost"] or 0))
         else:
             cost = None
             skus_out = []
+        cost_basis_val, qb_val = _model_quota_and_basis(entry, cost, bool(status["billing"]), estimate_mode)
         inv = entry["inv"]
         item = {"key": key, "name": entry["name"], "vendor": vendor_for(entry["name"]),
                 "enabled": enabled.get(key, True), "isNew": is_new.get(key, False),
@@ -746,6 +877,8 @@ def build_usage(ctx, rng, data=None):
                                if entry["other"].get(m)],
                 "cost": money(cost) if cost is not None else None,
                 "costEstimated": estimate_mode,
+                "costBasis": cost_basis_val,
+                "quotaBreakdown": qb_val,
                 "share": None,
                 "skus": skus_out}
         models.append(item)
@@ -866,8 +999,9 @@ def _daily_tokens_by_kind(entry):
     for day, agy in (entry.get("agy") or {}).items():
         prompt = agy.get("prompt", 0)
         cand = agy.get("candidate", 0)
-        rem = max(0, agy.get("tokens", 0) - prompt - cand)
-        add(day, prompt, cand, 0, rem)
+        cached = agy.get("cached", 0)
+        rem = max(0, agy.get("tokens", 0) - prompt - cand - cached)
+        add(day, prompt, cand, cached, rem)
     return daily
 
 
@@ -887,35 +1021,36 @@ def _model_top_users(ctx, rng, model_key):
     caps = caps_usage.user_rows(ctx, rng)
     if caps is None:
         return None
+    pmap = caps_usage.price_map(ctx)
     ccy = caps.get("currency") or "USD"
     by_user = {}
     for email, row in (caps.get("rows") or {}).items():
         if "@" not in email:
             continue
-        for m in (row.get("by_model") or ()):
-            if not isinstance(m, dict):
-                continue
-            if normalize_model_id(str(m.get("model") or "")) != model_key:
-                continue
-            rec = by_user.setdefault(email, {
-                "uid": uid_for(email), "email": email, "surfaces": set(),
-                "requests": 0, "tokens": 0, "promptTokens": 0, "outputTokens": 0, "cachedTokens": 0,
-                "cost": 0.0, "hasCost": False, "currency": ccy,
-            })
-            sf = caps_usage.SURFACES.get(str(m.get("surface") or "antigravity"))
-            if sf:
-                rec["surfaces"].add(sf)
+        user_models = caps_usage.model_entries(row, (), ccy, email=email, price_map=pmap)
+        matched = [m for m in user_models if normalize_model_id(m["model"]) == model_key]
+        if not matched:
+            continue
+        rec = by_user.setdefault(email, {
+            "uid": uid_for(email), "email": email, "surfaces": set(),
+            "requests": 0, "tokens": 0, "promptTokens": 0, "outputTokens": 0, "cachedTokens": 0,
+            "cost": 0.0, "hasCost": False, "currency": ccy, "entries": [],
+        })
+        for m in matched:
+            if m.get("surface"):
+                rec["surfaces"].add(m["surface"])
             rec["requests"] += int(m.get("requests") or 0)
-            rec["tokens"] += int(m.get("total_tokens") or 0)
-            rec["promptTokens"] += int(m.get("input_tokens") or 0)
-            rec["outputTokens"] += int(m.get("output_tokens") or 0)
-            rec["cachedTokens"] += int(m.get("cached_tokens") or 0)
-            est = m.get("estimated_cost")
-            if isinstance(est, (int, float)) and not isinstance(est, bool):
-                rec["cost"] += float(est)
+            rec["tokens"] += int(m.get("tokens") or 0)
+            rec["promptTokens"] += int(m.get("promptTokens") or 0)
+            rec["outputTokens"] += int(m.get("outputTokens") or 0)
+            rec["cachedTokens"] += int(m.get("cachedTokens") or 0)
+            if isinstance(m.get("cost"), (int, float)) and not isinstance(m.get("cost"), bool):
+                rec["cost"] += float(m["cost"])
                 rec["hasCost"] = True
+            rec["entries"].append(m)
     out = []
     for rec in by_user.values():
+        qb = caps_usage.summarize_quota(rec["entries"], fallback_cost=rec["cost"] if rec["hasCost"] else None)
         out.append({
             "uid": rec["uid"], "email": rec["email"], "surfaces": sorted(rec["surfaces"]),
             "requests": rec["requests"], "tokens": rec["tokens"],
@@ -923,6 +1058,8 @@ def _model_top_users(ctx, rng, model_key):
             "cachedTokens": rec["cachedTokens"],
             "cost": money(rec["cost"]) if rec["hasCost"] else None,
             "currency": rec["currency"] if rec["hasCost"] else None,
+            "costBasis": qb["costBasis"] if (rec["hasCost"] or qb["hasIncluded"]) else None,
+            "quotaBreakdown": qb,
         })
     out.sort(key=lambda r: (-(r["cost"] if r["cost"] is not None else -1.0), -r["tokens"], -r["requests"], r["email"]))
     return out[:50]
@@ -955,6 +1092,8 @@ def detail(ctx):
             "invocations": 0 if status["invocations"] else None,
             "errorRate": None, "otherUsage": [],
             "cost": 0.0 if has_cost else None, "costEstimated": estimate_mode,
+            "costBasis": "billing_export" if status["billing"] else ("list_price" if estimate_mode else None),
+            "quotaBreakdown": None,
             "share": 0.0 if has_cost else None, "skus": [],
         }
 
@@ -982,9 +1121,10 @@ def detail(ctx):
             cost_daily = entry["costDaily"]
         elif estimate_mode and not is_non_token_model(key):
             from . import pricing_sync
-            rates_map, _est_ccy, _est_fx = pricing_sync.effective_token_rates(ctx)
+            rates_map, est_ccy, est_fx = pricing_sync.effective_token_rates(ctx)
             _, rate_info = pricing_sync.lookup_model_rate(rates_map, key, pricing_sync.model_aliases(ctx))
-            _, cost_daily = _estimated_model_cost(entry, rate_info)
+            caps_scale = _caps_currency_scale(entry, est_ccy, est_fx)
+            _, cost_daily = _estimated_model_cost(entry, rate_info, caps_scale=caps_scale)
     cost_vals = [round(v, 4) for v in timeutil.fold(rng, list(cost_daily.items()))] if has_cost else []
     cost_trend = timeutil.timeline(rng, [
         timeutil.series("cost", "Cost", cost_vals),
@@ -1019,6 +1159,15 @@ def detail(ctx):
         or bool(item.get("otherUsage"))
         or bool(item.get("skus"))
     )
+    top_users = _model_top_users(ctx, rng, key)
+    if top_users and item.get("quotaBreakdown") is None:
+        user_qbs = [u["quotaBreakdown"] for u in top_users if isinstance(u.get("quotaBreakdown"), dict)
+                    and (u["quotaBreakdown"].get("hasIncluded") or u["quotaBreakdown"].get("hasOverage"))]
+        if user_qbs:
+            merged_qb = caps_usage.merge_quota_breakdowns(user_qbs)
+            item = dict(item, quotaBreakdown=merged_qb)
+            if not status["billing"]:
+                item["costBasis"] = merged_qb["costBasis"]
     return {
         "model": item,
         "hasUsage": has_usage,
@@ -1039,7 +1188,7 @@ def detail(ctx):
             "cumulativeCost": cum_cost_trend,
             "invocations": inv_trend,
         },
-        "topUsers": _model_top_users(ctx, rng, key),
+        "topUsers": top_users,
     }
 
 

@@ -44,10 +44,13 @@ LOG = logging.getLogger("controlplane.ge_features")
 SOURCE = "api:discoveryengine.engines"
 WIDGET_SOURCE = "api:discoveryengine.widgetConfigs"
 DEV_TOOLS_SOURCE = "api:discoveryengine.devToolsConfig"
+OVERAGE_SOURCE = "api:discoveryengine.projectOverageConfig"
 COLLECTION = "default_collection"
 API_VERSION = "v1"
 ALPHA_VERSION = "v1alpha"
 WIDGET_CONFIG_ID = "default_search_widget_config"
+PROJECT_NUMBER_TTL = 3600
+_PROJECT_NUM_RE = re.compile(r"^projects/([0-9]+)(?:/|\Z)")
 
 ON, OFF = "FEATURE_STATE_ON", "FEATURE_STATE_OFF"
 STATE_OUT = {ON: "on", OFF: "off"}
@@ -114,6 +117,11 @@ def _widget_config_url(location, name):
 def _dev_tools_url(project, location):
     return "%s/%s/projects/%s/locations/%s/devToolsConfig" % (
         discovery_host(location), ALPHA_VERSION, project, location)
+
+
+def _project_overage_url(project_number, location):
+    return "%s/%s/projects/%s/locations/%s/projectOverageConfig" % (
+        discovery_host(location), ALPHA_VERSION, project_number, location)
 
 
 def _workspace_projects(ctx):
@@ -646,6 +654,129 @@ def _extract_mcp_servers(allowlist):
     return local_ids, remote_ids
 
 
+def _extract_project_number(value):
+    """Extracts a numeric GCP project number from a CRM v3 Project dict or 'projects/<num>/...' resource name."""
+    if isinstance(value, dict):
+        num = str(value.get("projectNumber") or "").strip()
+        if num.isdigit():
+            return num
+        value = value.get("name")
+    if isinstance(value, str):
+        hit = _PROJECT_NUM_RE.match(value.strip())
+        if hit:
+            return hit.group(1)
+    return None
+
+
+def _resolve_project_number(ctx, project, hint_name=None):
+    """Resolves the numeric GCP project number for `project` (via resource name hint, TTL cache, or CRM v3).
+    Never raises and never emits page warnings."""
+    if isinstance(project, str) and project.isdigit():
+        return project
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    key = ("ge_project_number", project)
+    num = _extract_project_number(hint_name)
+    if num:
+        if cache is not None and hasattr(cache, "set"):
+            cache.set(key, num, PROJECT_NUMBER_TTL)
+        return num
+    if cache is not None and hasattr(cache, "get"):
+        hit, cached = cache.get(key)
+        if hit and cached:
+            return cached
+    url = "https://cloudresourcemanager.googleapis.com/v3/projects/%s" % project
+    try:
+        data = ctx.rest("GET", url, timeout=10)
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("CRM v3 project number lookup failed project=%s: %s", project, type(err).__name__)
+        return None
+    num = _extract_project_number(data)
+    if num and cache is not None and hasattr(cache, "set"):
+        cache.set(key, num, PROJECT_NUMBER_TTL)
+    return num
+
+
+def _state_to_bool(state):
+    if not isinstance(state, str):
+        return None
+    up = state.strip().upper()
+    if up in ("ENABLED", "OVERAGE_STATE_ENABLED", "ACTIVE", "ON"):
+        return True
+    if up in ("DISABLED", "OVERAGE_STATE_DISABLED", "INACTIVE", "OFF"):
+        return False
+    return None
+
+
+def _legacy_overage(overage_cfg):
+    cfg = overage_cfg if isinstance(overage_cfg, dict) else {}
+    if "overageEnabled" in cfg:
+        return {
+            "overageEnabled": bool(cfg["overageEnabled"]),
+            "source": "dev_tools_config_legacy",
+            "tierConfigs": [],
+            "legacyDeprecated": True,
+        }
+    return {
+        "overageEnabled": None,
+        "source": "unavailable",
+        "tierConfigs": [],
+        "legacyDeprecated": True,
+    }
+
+
+def _parse_project_overage_config(raw):
+    """Normalizes Discovery Engine v1alpha ProjectOverageConfig into the structured `overage` object, or None if the
+    payload has no overage fields."""
+    if not isinstance(raw, dict):
+        return None
+    raw_tiers = (
+        raw.get("tierConfigs")
+        if isinstance(raw.get("tierConfigs"), list)
+        else (
+            raw.get("overageTierConfigs")
+            if isinstance(raw.get("overageTierConfigs"), list)
+            else (raw.get("tierOverageConfigs") if isinstance(raw.get("tierOverageConfigs"), list) else [])
+        )
+    )
+    tier_configs = []
+    tier_bools = []
+    for entry in raw_tiers[:32]:
+        if not isinstance(entry, dict):
+            continue
+        clean = _sanitize_json(entry)
+        if not isinstance(clean, dict):
+            continue
+        t_enabled = None
+        if isinstance(clean.get("overageEnabled"), bool):
+            t_enabled = clean["overageEnabled"]
+        elif isinstance(clean.get("enabled"), bool):
+            t_enabled = clean["enabled"]
+        else:
+            t_enabled = _state_to_bool(clean.get("overageState") or clean.get("state"))
+        if t_enabled is not None:
+            tier_bools.append(t_enabled)
+        tier_configs.append(clean)
+
+    enabled = None
+    if isinstance(raw.get("overageEnabled"), bool):
+        enabled = raw["overageEnabled"]
+    elif isinstance(raw.get("enabled"), bool):
+        enabled = raw["enabled"]
+    else:
+        enabled = _state_to_bool(raw.get("overageState") or raw.get("state"))
+    if enabled is None and tier_bools:
+        enabled = any(tier_bools)
+
+    if enabled is None and not tier_configs:
+        return None
+    return {
+        "overageEnabled": enabled,
+        "source": "project_overage_config",
+        "tierConfigs": tier_configs,
+        "legacyDeprecated": False,
+    }
+
+
 def _parse_dev_tools_config(raw, project, location):
     """Normalize a Discovery Engine v1alpha DevToolsConfig payload into a stable dashboard schema."""
     raw = raw if isinstance(raw, dict) else {}
@@ -723,19 +854,65 @@ def _parse_dev_tools_config(raw, project, location):
             "allowedModels": allowed_models,
             "allowedThirdPartyModels": allowed_3p,
         },
-        "overage": {
-            "overageEnabled": bool(overage_cfg["overageEnabled"]) if "overageEnabled" in overage_cfg else None,
-        },
+        "overage": _legacy_overage(overage_cfg),
         "features": feature_extra,
     }
+
+
+def _enrich_project_overage_configs(ctx, configs):
+    """Best-effort lookup of v1alpha `projectOverageConfig` for every discovered (project, location).
+    On 404 (`Method not visible to labels` / `NOT_FOUND`), 403, or any upstream error, silently falls back to the
+    legacy `devToolsConfig.overageConfig` already populated on each config entry (never warns or fails the page)."""
+    if not configs:
+        return
+    # 1. Resolve numeric project numbers (preferring devToolsConfig.resourceName hints, then cache / CRM v3).
+    hints = {}
+    for cfg in configs:
+        proj = cfg["project"]
+        if proj not in hints:
+            num = _extract_project_number(cfg.get("resourceName"))
+            if num:
+                hints[proj] = cfg.get("resourceName")
+    unique_projects = sorted({cfg["project"] for cfg in configs})
+    num_tasks = {
+        proj: (lambda p=proj, h=hints.get(proj): _resolve_project_number(ctx, p, hint_name=h))
+        for proj in unique_projects
+    }
+    proj_numbers = {}
+    for proj, (ok, val) in ctx.run(num_tasks).items():
+        if ok and isinstance(val, str) and val.isdigit():
+            proj_numbers[proj] = val
+
+    # 2. Query projectOverageConfig in parallel for each (project, location) with a resolved project number.
+    ov_tasks = {}
+    for cfg in configs:
+        pnum = proj_numbers.get(cfg["project"])
+        if not pnum:
+            continue
+        url = _project_overage_url(pnum, cfg["location"])
+        ov_tasks[cfg["key"]] = (lambda u=url: ctx.rest("GET", u, timeout=15))
+    if not ov_tasks:
+        return
+    by_key = {cfg["key"]: cfg for cfg in configs}
+    for key, (ok, val) in ctx.run(ov_tasks).items():
+        if not ok:
+            LOG.debug("projectOverageConfig fallback key=%s kind=%s", key, getattr(val, "kind", type(val).__name__))
+            continue
+        parsed_ov = _parse_project_overage_config(val)
+        if parsed_ov is not None:
+            ctx.add_source(OVERAGE_SOURCE)
+            by_key[key]["overage"] = parsed_ov
+            if parsed_ov.get("overageEnabled") is not None or parsed_ov.get("tierConfigs"):
+                by_key[key]["hasAnyConfig"] = True
 
 
 def dev_tools_inventory(ctx):
     """GET /api/v1/gemini-enterprise/dev-tools
 
-    Reads Discovery Engine v1alpha `devToolsConfig` for every selected project and location (global, us, eu, and any
-    configured Discovery Engine locations). Returns live AI Developer Tools settings and Antigravity authorized
-    models per (project, location)."""
+    Reads Discovery Engine v1alpha `devToolsConfig` (and best-effort `projectOverageConfig` with silent fallback to
+    `devToolsConfig.overageConfig`) for every selected project and location (global, us, eu, and any configured
+    Discovery Engine locations). Returns live AI Developer Tools settings and Antigravity authorized models per
+    (project, location)."""
     projects = list(getattr(ctx, "projects", None) or [ctx.project])
     locations = _dev_tools_locations(ctx)
     tasks = {}
@@ -765,6 +942,8 @@ def dev_tools_inventory(ctx):
         configs.append(parsed)
         observed_models.update(parsed["models"]["allowedModels"])
         observed_3p.update(parsed["models"]["allowedThirdPartyModels"])
+
+    _enrich_project_overage_configs(ctx, configs)
 
     if unreadable:
         ctx.warn(

@@ -206,6 +206,18 @@ def price_index(pricing_payload):
     return index
 
 
+def price_map(ctx):
+    """Normalized Caps price index from GET /v1/pricing (cached by CapsClient), or {} when unavailable."""
+    client = caps_client.client_for(ctx)
+    if client is None:
+        return {}
+    try:
+        reply = client.get(PRICING_PATH)
+    except CapsApiError:
+        return {}
+    return price_index(reply.data if isinstance(reply.data, dict) else {})
+
+
 def estimate_traffic_value(model, bucket, price_map):
     """List-price equivalent value (in Caps currency) of a TrafficUsage bucket using the Caps price index, or None when
     no unit price exists for `model`."""
@@ -229,48 +241,82 @@ def estimate_traffic_value(model, bucket, price_map):
 
 def _extract_quota_split(m, price_map):
     """Splits a Caps UserUsage.by_model row into seat-included quota (included_quota / REGULAR_QUOTA) vs billable
-    overage / on-demand counters and estimates the list-price value offset by included quota."""
+    overage / on-demand counters and estimates the list-price value for both buckets."""
     by_traffic = m.get("by_traffic") if isinstance(m.get("by_traffic"), dict) else {}
     raw_basis = str(m.get("cost_basis") or "").strip().lower()
     total_reqs = to_int(m.get("requests"))
+    total_in = to_int(m.get("input_tokens"))
+    total_out = to_int(m.get("output_tokens"))
+    total_cached = to_int(m.get("cached_tokens"))
     total_toks = to_int(m.get("total_tokens"))
     inc_bucket = by_traffic.get("included_quota") if isinstance(by_traffic.get("included_quota"), dict) else None
     if inc_bucket is None and raw_basis == "included_quota":
         inc_bucket = {
             "requests": total_reqs,
-            "input_tokens": to_int(m.get("input_tokens")),
-            "output_tokens": to_int(m.get("output_tokens")),
-            "cached_tokens": to_int(m.get("cached_tokens")),
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "cached_tokens": total_cached,
             "cache_write_tokens": to_int(m.get("cache_write_tokens")),
             "total_tokens": total_toks,
         }
     inc_reqs = to_int((inc_bucket or {}).get("requests"))
+    inc_in = to_int((inc_bucket or {}).get("input_tokens"))
+    inc_out = to_int((inc_bucket or {}).get("output_tokens"))
+    inc_cached = to_int((inc_bucket or {}).get("cached_tokens"))
     inc_toks = to_int((inc_bucket or {}).get("total_tokens"))
     if inc_bucket is not None and inc_toks == 0:
-        inc_toks = to_int(inc_bucket.get("input_tokens")) + to_int(inc_bucket.get("output_tokens"))
+        inc_toks = inc_in + inc_out
     other_buckets = [v for k, v in by_traffic.items() if k != "included_quota" and isinstance(v, dict)]
     if other_buckets:
         ov_reqs = sum(to_int(b.get("requests")) for b in other_buckets)
+        ov_in = sum(to_int(b.get("input_tokens")) for b in other_buckets)
+        ov_out = sum(to_int(b.get("output_tokens")) for b in other_buckets)
+        ov_cached = sum(to_int(b.get("cached_tokens")) for b in other_buckets)
         ov_toks = sum(to_int(b.get("total_tokens")) or (to_int(b.get("input_tokens")) + to_int(b.get("output_tokens")))
                       for b in other_buckets)
     elif inc_bucket is not None and (raw_basis == "included_quota" or total_toks <= inc_toks):
         # Only included_quota traffic exists; any remaining requests have 0 tokens (e.g. failed/cancelled calls).
         ov_reqs = 0
+        ov_in = ov_out = ov_cached = 0
         ov_toks = max(0, total_toks - inc_toks)
     else:
         ov_reqs = max(0, total_reqs - inc_reqs)
+        ov_in = max(0, total_in - inc_in)
+        ov_out = max(0, total_out - inc_out)
+        ov_cached = max(0, total_cached - inc_cached)
         ov_toks = max(0, total_toks - inc_toks)
     inc_val = None
     if inc_toks > 0:
         inc_val = estimate_traffic_value(m.get("model"), inc_bucket, price_map) if price_map else None
     elif inc_reqs == 0:
         inc_val = 0.0
+    ov_val = None
+    if ov_toks > 0 and price_map:
+        if other_buckets:
+            vals = [estimate_traffic_value(m.get("model"), b, price_map) for b in other_buckets]
+            if all(v is not None for v in vals):
+                ov_val = round(sum(vals), 6)
+        else:
+            ov_val = estimate_traffic_value(
+                m.get("model"),
+                {"input_tokens": ov_in, "output_tokens": ov_out, "cached_tokens": ov_cached, "cache_write_tokens": 0},
+                price_map,
+            )
+    elif ov_toks == 0:
+        ov_val = 0.0
     return {
         "includedRequests": inc_reqs,
+        "includedInputTokens": inc_in,
+        "includedOutputTokens": inc_out,
+        "includedCachedTokens": inc_cached,
         "includedTokens": inc_toks,
         "includedListValue": inc_val,
         "overageRequests": ov_reqs,
+        "overageInputTokens": ov_in,
+        "overageOutputTokens": ov_out,
+        "overageCachedTokens": ov_cached,
         "overageTokens": ov_toks,
+        "overageListValue": ov_val,
     }
 
 
@@ -280,13 +326,17 @@ def _model_sort_key(row):
             row.get("email") or "", row.get("model") or "")
 
 
-def model_entries(row, prefixes, currency, email=None, price_map=None):
+def model_entries(row, prefixes, currency, email=None, price_map=None, exclude_included_quota=None):
     """The Antigravity and Gemini Platform model rows of one Caps user row, in the users page row shape (the shape of
     users._agy_model_entries / _ap_model_entries), cost-sorted, with costShare, costBasis and included_quota vs overage
     breakdown."""
     from . import credit_ledger
+    row = row if isinstance(row, dict) else {}
+    if exclude_included_quota is None and isinstance(row.get("quota_breakdown"), dict):
+        if isinstance(row["quota_breakdown"].get("exclude_included_quota"), bool):
+            exclude_included_quota = row["quota_breakdown"]["exclude_included_quota"]
     out = []
-    for m in (row or {}).get("by_model") or []:
+    for m in row.get("by_model") or []:
         if not isinstance(m, dict):
             continue
         surface = SURFACES.get(str(m.get("surface") or "antigravity"))
@@ -299,26 +349,73 @@ def model_entries(row, prefixes, currency, email=None, price_map=None):
         cost = m.get("estimated_cost")
         cost = round(float(cost), 6) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
         qsplit = _extract_quota_split(m, price_map)
-        if qsplit["includedTokens"] > 0 and qsplit["overageTokens"] > 0:
+        raw_basis = str(m.get("cost_basis") or "").strip().lower()
+        if exclude_included_quota is True:
+            waived = True
+        elif exclude_included_quota is False:
+            waived = False
+        else:
+            waived = (raw_basis in ("included_quota", "mixed")) or (
+                qsplit["includedTokens"] > 0 and qsplit["overageTokens"] == 0 and cost == 0.0
+            )
+        if waived and qsplit["includedTokens"] > 0 and qsplit["overageTokens"] > 0:
             basis = "mixed"
-        elif qsplit["includedTokens"] > 0 and qsplit["overageTokens"] == 0:
+        elif waived and qsplit["includedTokens"] > 0 and qsplit["overageTokens"] == 0:
             basis = "included_quota"
         elif cost is not None:
             basis = cost_basis(m.get("cost_basis"))
         else:
             basis = "unpriced" if tokens > 0 else None
+
+        inc_list = qsplit["includedListValue"]
+        ov_list = qsplit["overageListValue"]
+        if waived:
+            inc_billed = 0.0
+            inc_waived = inc_list if inc_list is not None else 0.0
+            ov_cost = cost
+        else:
+            inc_waived = 0.0
+            if qsplit["includedTokens"] > 0:
+                if qsplit["overageTokens"] == 0:
+                    inc_billed = cost
+                    if inc_list is None and cost is not None:
+                        inc_list = cost
+                    ov_cost = 0.0
+                elif inc_list is not None and cost is not None:
+                    inc_billed = round(min(cost, inc_list), 6)
+                    ov_cost = round(max(0.0, cost - inc_billed), 6)
+                elif ov_list is not None and cost is not None:
+                    ov_cost = round(min(cost, ov_list), 6)
+                    inc_billed = round(max(0.0, cost - ov_cost), 6)
+                else:
+                    inc_billed = inc_list
+                    ov_cost = ov_list
+            else:
+                inc_billed = 0.0
+                ov_cost = cost
+
         entry = {"model": model, "surface": surface, "requests": to_int(m.get("requests")),
                  "tokens": tokens, "promptTokens": prompt, "candidateTokens": output,
                  "cachedTokens": to_int(m.get("cached_tokens")), "outputTokens": output,
-                 "cost": cost, "overageCost": cost, "costPartial": bool(m.get("cost_partial")),
+                 "cost": cost, "overageCost": ov_cost, "costPartial": bool(m.get("cost_partial")),
                  "currency": currency if cost is not None else None,
                  "credit": credit_ledger.credit_eligible(model, prefixes) if surface == "antigravity" else None,
                  "lastUsed": None, "costBasis": basis,
+                 "quotaWaived": waived,
                  "includedRequests": qsplit["includedRequests"],
+                 "includedInputTokens": qsplit["includedInputTokens"],
+                 "includedOutputTokens": qsplit["includedOutputTokens"],
+                 "includedCachedTokens": qsplit["includedCachedTokens"],
                  "includedTokens": qsplit["includedTokens"],
-                 "includedListValue": qsplit["includedListValue"],
+                 "includedListValue": inc_list,
+                 "includedBilledCost": inc_billed,
+                 "includedWaivedCost": inc_waived,
                  "overageRequests": qsplit["overageRequests"],
-                 "overageTokens": qsplit["overageTokens"]}
+                 "overageInputTokens": qsplit["overageInputTokens"],
+                 "overageOutputTokens": qsplit["overageOutputTokens"],
+                 "overageCachedTokens": qsplit["overageCachedTokens"],
+                 "overageTokens": qsplit["overageTokens"],
+                 "overageListValue": ov_list}
         if email is not None:
             entry["uid"] = uid_for(email)
             entry["email"] = email
@@ -330,14 +427,176 @@ def model_entries(row, prefixes, currency, email=None, price_map=None):
     return out
 
 
-def summarize_quota(model_rows, fallback_cost=None):
-    """Aggregates regular (included_quota) vs billable overage metrics across model_entries rows."""
+def _build_quota_breakdown(mode, excl, inc, ov, basis, inc_partial=False):
+    inc_list = inc.get("listValue")
+    inc_billed = inc.get("billedCost")
+    inc_waived = inc.get("waivedCost")
+    ov_list = ov.get("listValue")
+    ov_billed = ov.get("billedCost")
+    has_inc = inc["tokens"] > 0 or inc["requests"] > 0
+    has_ov = ov["tokens"] > 0 or ov["requests"] > 0 or (isinstance(ov_billed, (int, float)) and ov_billed > 0)
+    if inc_list is not None and ov_list is not None:
+        tot_list = round(inc_list + ov_list, 6)
+    elif inc_list is not None and not has_ov:
+        tot_list = round(inc_list, 6)
+    elif ov_list is not None and not has_inc:
+        tot_list = round(ov_list, 6)
+    else:
+        tot_list = None
+    if inc_billed is not None and ov_billed is not None:
+        tot_billed = round(inc_billed + ov_billed, 6)
+    elif inc_billed is not None and not has_ov:
+        tot_billed = round(inc_billed, 6)
+    elif ov_billed is not None and not has_inc:
+        tot_billed = round(ov_billed, 6)
+    else:
+        tot_billed = None
+    return {
+        "mode": mode,
+        "excludeIncludedQuota": bool(excl),
+        "includedRequests": inc["requests"],
+        "includedTokens": inc["tokens"],
+        "includedListValue": inc_list,
+        "includedListPartial": bool(inc_partial),
+        "includedBilledCost": inc_billed,
+        "includedWaivedCost": round(float(inc_waived), 6) if isinstance(inc_waived, (int, float)) else 0.0,
+        "overageRequests": ov["requests"],
+        "overageTokens": ov["tokens"],
+        "overageCost": ov_billed,
+        "totalListValue": tot_list,
+        "totalBilledCost": tot_billed,
+        "hasIncluded": has_inc,
+        "hasOverage": has_ov,
+        "costBasis": basis,
+        "included": {
+            "requests": inc["requests"],
+            "inputTokens": inc["inputTokens"],
+            "outputTokens": inc["outputTokens"],
+            "cachedTokens": inc["cachedTokens"],
+            "tokens": inc["tokens"],
+            "listValue": inc_list,
+            "billedCost": inc_billed,
+            "waivedCost": round(float(inc_waived), 6) if isinstance(inc_waived, (int, float)) else 0.0,
+        },
+        "overage": {
+            "requests": ov["requests"],
+            "inputTokens": ov["inputTokens"],
+            "outputTokens": ov["outputTokens"],
+            "cachedTokens": ov["cachedTokens"],
+            "tokens": ov["tokens"],
+            "listValue": ov_list,
+            "billedCost": ov_billed,
+        },
+    }
+
+
+def normalize_caps_quota_breakdown(caps_qb, model_rows=None):
+    """Converts Caps API v1.5.0 `quota_breakdown` dict into the unified ACP camelCase `quotaBreakdown` shape."""
+    if not isinstance(caps_qb, dict):
+        return None
+    inc_raw = caps_qb.get("included_quota")
+    ov_raw = caps_qb.get("overage")
+    if not isinstance(inc_raw, dict) and not isinstance(ov_raw, dict):
+        return None
+    inc_raw = inc_raw if isinstance(inc_raw, dict) else {}
+    ov_raw = ov_raw if isinstance(ov_raw, dict) else {}
+    excl = bool(caps_qb.get("exclude_included_quota")) if isinstance(caps_qb.get("exclude_included_quota"), bool) else (
+        str(caps_qb.get("mode") or "") == "overage_only"
+    )
+    mode = str(caps_qb.get("mode") or ("overage_only" if excl else "bill_all"))
+    if mode not in ("bill_all", "overage_only"):
+        mode = "overage_only" if excl else "bill_all"
+
+    inc_toks = to_int(inc_raw.get("total_tokens"))
+    inc_reqs = to_int(inc_raw.get("requests"))
+    inc_list = _num_or_none(inc_raw.get("list_cost"))
+    inc_billed = _num_or_none(inc_raw.get("billed_cost"))
+    inc_waived = _num_or_none(inc_raw.get("waived_cost"))
+    if inc_waived is None:
+        inc_waived = (inc_list if (excl and inc_list is not None) else 0.0)
+    inc_partial = bool(inc_toks > 0 and inc_list is None)
+
+    ov_toks = to_int(ov_raw.get("total_tokens"))
+    ov_reqs = to_int(ov_raw.get("requests"))
+    ov_list = _num_or_none(ov_raw.get("list_cost"))
+    ov_billed = _num_or_none(ov_raw.get("billed_cost"))
+
+    inc = {
+        "requests": inc_reqs,
+        "inputTokens": to_int(inc_raw.get("input_tokens")),
+        "outputTokens": to_int(inc_raw.get("output_tokens")),
+        "cachedTokens": to_int(inc_raw.get("cached_tokens")),
+        "tokens": inc_toks,
+        "listValue": round(inc_list, 6) if inc_list is not None else (0.0 if inc_toks == 0 else None),
+        "billedCost": round(inc_billed, 6) if inc_billed is not None else (0.0 if (excl or inc_toks == 0) else None),
+        "waivedCost": round(inc_waived, 6),
+    }
+    ov = {
+        "requests": ov_reqs,
+        "inputTokens": to_int(ov_raw.get("input_tokens")),
+        "outputTokens": to_int(ov_raw.get("output_tokens")),
+        "cachedTokens": to_int(ov_raw.get("cached_tokens")),
+        "tokens": ov_toks,
+        "listValue": round(ov_list, 6) if ov_list is not None else (0.0 if ov_toks == 0 else None),
+        "billedCost": round(ov_billed, 6) if ov_billed is not None else (0.0 if ov_toks == 0 else None),
+    }
+    rows = [r for r in (model_rows or ()) if isinstance(r, dict)]
+    bases = {r.get("costBasis") for r in rows if r.get("costBasis")}
+    has_inc = inc["tokens"] > 0 or inc["requests"] > 0
+    has_ov = ov["tokens"] > 0 or ov["requests"] > 0 or (isinstance(ov["billedCost"], (int, float)) and ov["billedCost"] > 0)
+    if excl:
+        if has_inc and has_ov:
+            basis = "mixed"
+        elif has_inc:
+            basis = "included_quota"
+        elif len(bases) == 1:
+            basis = next(iter(bases))
+        elif bases:
+            basis = "mixed"
+        else:
+            basis = "list_price"
+    else:
+        non_inc = {b for b in bases if b != "included_quota"}
+        if len(non_inc) == 1:
+            basis = next(iter(non_inc))
+        elif non_inc:
+            basis = "mixed"
+        else:
+            basis = "list_price"
+    return _build_quota_breakdown(mode, excl, inc, ov, basis, inc_partial=inc_partial)
+
+
+def summarize_quota(model_rows, fallback_cost=None, caps_qb=None, exclude_included_quota=None):
+    """Aggregates regular (included_quota) vs billable overage metrics across model_entries rows, preferring
+    Caps API v1.5.0 `quota_breakdown` when present and falling back cleanly to `by_traffic` + `price_map` on legacy
+    Caps API v1.4.12."""
+    if isinstance(caps_qb, dict):
+        normalized = normalize_caps_quota_breakdown(caps_qb, model_rows=model_rows)
+        if normalized is not None:
+            return normalized
     rows = [r for r in (model_rows or ()) if isinstance(r, dict)]
     inc_reqs = sum(to_int(r.get("includedRequests")) for r in rows)
+    inc_in = sum(to_int(r.get("includedInputTokens")) for r in rows)
+    inc_out = sum(to_int(r.get("includedOutputTokens")) for r in rows)
+    inc_cached = sum(to_int(r.get("includedCachedTokens")) for r in rows)
     inc_toks = sum(to_int(r.get("includedTokens")) for r in rows)
     ov_reqs = sum(to_int(r.get("overageRequests")) for r in rows)
+    ov_in = sum(to_int(r.get("overageInputTokens")) for r in rows)
+    ov_out = sum(to_int(r.get("overageOutputTokens")) for r in rows)
+    ov_cached = sum(to_int(r.get("overageCachedTokens")) for r in rows)
     ov_toks = sum(to_int(r.get("overageTokens")) for r in rows)
-    inc_vals = [r["includedListValue"] for r in rows if to_int(r.get("includedTokens")) > 0]
+
+    if exclude_included_quota is not None:
+        excl = bool(exclude_included_quota)
+    else:
+        waived_flags = [r.get("quotaWaived") for r in rows if isinstance(r.get("quotaWaived"), bool)]
+        if waived_flags:
+            excl = any(waived_flags)
+        else:
+            excl = any(r.get("costBasis") in ("included_quota", "mixed") for r in rows)
+    mode = "overage_only" if excl else "bill_all"
+
+    inc_vals = [r.get("includedListValue") for r in rows if to_int(r.get("includedTokens")) > 0]
     inc_known = [v for v in inc_vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
     if inc_toks == 0:
         inc_list_value = 0.0
@@ -348,40 +607,152 @@ def summarize_quota(model_rows, fallback_cost=None):
     else:
         inc_list_value = None
         inc_list_partial = True
-    priced = [r["cost"] for r in rows if isinstance(r.get("cost"), (int, float)) and not isinstance(r.get("cost"), bool)]
-    if priced:
-        ov_cost = round(sum(priced), 6)
-    elif isinstance(fallback_cost, (int, float)) and not isinstance(fallback_cost, bool):
-        ov_cost = round(float(fallback_cost), 6)
-    elif not rows:
-        ov_cost = 0.0
+
+    ov_costs = [r.get("overageCost") for r in rows if to_int(r.get("overageTokens")) > 0
+                and isinstance(r.get("overageCost"), (int, float))
+                and not isinstance(r.get("overageCost"), bool)]
+    priced_all = [r.get("cost") for r in rows if isinstance(r.get("cost"), (int, float))
+                  and not isinstance(r.get("cost"), bool)]
+    if excl:
+        inc_billed = 0.0
+        inc_waived = inc_list_value if inc_list_value is not None else 0.0
+        if priced_all:
+            ov_cost = round(sum(priced_all), 6)
+        elif isinstance(fallback_cost, (int, float)) and not isinstance(fallback_cost, bool):
+            ov_cost = round(float(fallback_cost), 6)
+        elif not rows:
+            ov_cost = 0.0
+        else:
+            ov_cost = None
+        ov_list_value = ov_cost
     else:
-        ov_cost = None
+        inc_waived = 0.0
+        inc_billed_vals = [r.get("includedBilledCost") for r in rows if to_int(r.get("includedTokens")) > 0]
+        inc_billed_known = [v for v in inc_billed_vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if inc_toks == 0:
+            inc_billed = 0.0
+        elif inc_billed_known:
+            inc_billed = round(sum(inc_billed_known), 6)
+        else:
+            inc_billed = inc_list_value
+        if ov_toks == 0:
+            ov_cost = 0.0
+        elif ov_costs:
+            ov_cost = round(sum(ov_costs), 6)
+        elif priced_all and inc_billed is not None:
+            ov_cost = round(max(0.0, sum(priced_all) - inc_billed), 6)
+        elif isinstance(fallback_cost, (int, float)) and not isinstance(fallback_cost, bool) and inc_billed is not None:
+            ov_cost = round(max(0.0, float(fallback_cost) - inc_billed), 6)
+        else:
+            ov_cost = None
+        ov_list_vals = [r.get("overageListValue") for r in rows if to_int(r.get("overageTokens")) > 0]
+        ov_list_known = [v for v in ov_list_vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        ov_list_value = 0.0 if ov_toks == 0 else (round(sum(ov_list_known), 6) if ov_list_known else ov_cost)
+
     has_inc = inc_toks > 0 or inc_reqs > 0
     has_ov = ov_toks > 0 or ov_reqs > 0 or (isinstance(ov_cost, (int, float)) and ov_cost > 0)
     bases = {r.get("costBasis") for r in rows if r.get("costBasis")}
-    if has_inc and has_ov:
-        basis = "mixed"
-    elif has_inc:
-        basis = "included_quota"
-    elif len(bases) == 1:
-        basis = next(iter(bases))
-    elif bases:
-        basis = "mixed"
+    if excl:
+        if has_inc and has_ov:
+            basis = "mixed"
+        elif has_inc:
+            basis = "included_quota"
+        elif len(bases) == 1:
+            basis = next(iter(bases))
+        elif bases:
+            basis = "mixed"
+        else:
+            basis = "list_price"
     else:
-        basis = "list_price"
-    return {
-        "includedRequests": inc_reqs,
-        "includedTokens": inc_toks,
-        "includedListValue": inc_list_value,
-        "includedListPartial": inc_list_partial,
-        "overageRequests": ov_reqs,
-        "overageTokens": ov_toks,
-        "overageCost": ov_cost,
-        "hasIncluded": has_inc,
-        "hasOverage": has_ov,
-        "costBasis": basis,
+        non_inc = {b for b in bases if b != "included_quota"}
+        if len(non_inc) == 1:
+            basis = next(iter(non_inc))
+        elif non_inc:
+            basis = "mixed"
+        else:
+            basis = "list_price"
+    inc = {"requests": inc_reqs, "inputTokens": inc_in, "outputTokens": inc_out, "cachedTokens": inc_cached,
+           "tokens": inc_toks, "listValue": inc_list_value, "billedCost": inc_billed, "waivedCost": inc_waived}
+    ov = {"requests": ov_reqs, "inputTokens": ov_in, "outputTokens": ov_out, "cachedTokens": ov_cached,
+          "tokens": ov_toks, "listValue": ov_list_value, "billedCost": ov_cost}
+    return _build_quota_breakdown(mode, excl, inc, ov, basis, inc_partial=inc_list_partial)
+
+
+def merge_quota_breakdowns(items, exclude_included_quota=None):
+    """Sums multiple normalized ACP quotaBreakdown dicts into a single totals quotaBreakdown."""
+    valid = [q for q in (items or ()) if isinstance(q, dict)]
+    if not valid:
+        excl = bool(exclude_included_quota) if exclude_included_quota is not None else False
+        return _build_quota_breakdown(
+            "overage_only" if excl else "bill_all", excl,
+            {"requests": 0, "inputTokens": 0, "outputTokens": 0, "cachedTokens": 0, "tokens": 0,
+             "listValue": 0.0, "billedCost": 0.0, "waivedCost": 0.0},
+            {"requests": 0, "inputTokens": 0, "outputTokens": 0, "cachedTokens": 0, "tokens": 0,
+             "listValue": 0.0, "billedCost": 0.0},
+            "list_price",
+        )
+    excl = bool(exclude_included_quota) if exclude_included_quota is not None else any(
+        bool(q.get("excludeIncludedQuota")) for q in valid
+    )
+    mode = "overage_only" if excl else "bill_all"
+
+    def sum_int(section, key, flat_key):
+        return sum(to_int((q.get(section) or {}).get(key) if isinstance(q.get(section), dict) else q.get(flat_key))
+                   for q in valid)
+
+    def sum_opt(section, key, flat_key, has_tokens):
+        if not has_tokens:
+            return 0.0, False
+        vals = []
+        missing = False
+        for q in valid:
+            sec = q.get(section) if isinstance(q.get(section), dict) else {}
+            toks = to_int(sec.get("tokens") if sec else q.get("includedTokens" if section == "included" else "overageTokens"))
+            if toks <= 0:
+                continue
+            v = sec.get(key) if key in sec else q.get(flat_key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                vals.append(float(v))
+            else:
+                missing = True
+        if not vals and missing:
+            return None, True
+        return round(sum(vals), 6), missing
+
+    inc_toks = sum_int("included", "tokens", "includedTokens")
+    ov_toks = sum_int("overage", "tokens", "overageTokens")
+    inc_list, inc_part = sum_opt("included", "listValue", "includedListValue", inc_toks > 0)
+    inc_part = inc_part or any(bool(q.get("includedListPartial")) for q in valid)
+    inc_billed, _ = sum_opt("included", "billedCost", "includedBilledCost", inc_toks > 0)
+    if excl and inc_billed is None:
+        inc_billed = 0.0
+    inc_waived = round(sum(float(q.get("includedWaivedCost") or 0.0) for q in valid), 6)
+    ov_list, _ = sum_opt("overage", "listValue", "overageCost", ov_toks > 0)
+    ov_billed, _ = sum_opt("overage", "billedCost", "overageCost", ov_toks > 0)
+    inc = {
+        "requests": sum_int("included", "requests", "includedRequests"),
+        "inputTokens": sum_int("included", "inputTokens", "includedInputTokens"),
+        "outputTokens": sum_int("included", "outputTokens", "includedOutputTokens"),
+        "cachedTokens": sum_int("included", "cachedTokens", "includedCachedTokens"),
+        "tokens": inc_toks, "listValue": inc_list, "billedCost": inc_billed, "waivedCost": inc_waived,
     }
+    ov = {
+        "requests": sum_int("overage", "requests", "overageRequests"),
+        "inputTokens": sum_int("overage", "inputTokens", "overageInputTokens"),
+        "outputTokens": sum_int("overage", "outputTokens", "overageOutputTokens"),
+        "cachedTokens": sum_int("overage", "cachedTokens", "overageCachedTokens"),
+        "tokens": ov_toks, "listValue": ov_list, "billedCost": ov_billed,
+    }
+    bases = {q.get("costBasis") for q in valid if q.get("costBasis")}
+    has_inc = inc["tokens"] > 0 or inc["requests"] > 0
+    has_ov = ov["tokens"] > 0 or ov["requests"] > 0 or (isinstance(ov_billed, (int, float)) and ov_billed > 0)
+    if excl:
+        basis = "mixed" if (has_inc and has_ov) else ("included_quota" if has_inc else (
+            next(iter(bases)) if len(bases) == 1 else ("mixed" if bases else "list_price")))
+    else:
+        non_inc = {b for b in bases if b != "included_quota"}
+        basis = next(iter(non_inc)) if len(non_inc) == 1 else ("mixed" if non_inc else "list_price")
+    return _build_quota_breakdown(mode, excl, inc, ov, basis, inc_partial=inc_part)
 
 
 def usage_object(ctx, rng, surface="antigravity"):
@@ -476,9 +847,12 @@ def facts(ctx, rng, group_by, email=None, surface=None):
             replies.append(value)
     rows = []
     token_sources = {}
+    currency = None
     for reply in replies:
         _note(ctx, FACTS_PATH, reply)
         data = reply.data
+        if currency is None and isinstance(data.get("currency"), str) and data["currency"].strip():
+            currency = data["currency"].strip().upper()
         token_sources.update((data.get("telemetry") or {}).get("token_sources") or {})
         for item in data.get("data") or []:
             if not isinstance(item, dict):
@@ -489,7 +863,7 @@ def facts(ctx, rng, group_by, email=None, surface=None):
             day = ts.astimezone(rng.tz).date()
             if rng.contains(day):
                 rows.append((day, item))
-    return {"rows": rows, "tokenSources": token_sources}
+    return {"rows": rows, "tokenSources": token_sources, "currency": currency}
 
 
 def client_facts(ctx, rng, email):
@@ -513,7 +887,8 @@ def client_facts(ctx, rng, email):
 
 def model_facts(ctx, rng):
     """Per model and surface daily tokens: {"rows": [{model, surface, day, requests, input, output, cached, total,
-    cost}], "platformTokens": True when Caps has Gemini Platform tokens from inference logs} or None."""
+    cost, cost_partial, quota_type, quota_breakdown}], "platformTokens": True when Caps has Gemini Platform tokens
+    from inference logs, "currency": str|None} or None."""
     got = facts(ctx, rng, "model,surface")
     if got is None:
         return None
@@ -526,10 +901,13 @@ def model_facts(ctx, rng):
         rows.append({"model": model, "surface": "gemini_platform" if surface == "vertex_ai" else surface, "day": day,
                      "requests": to_int(item.get("requests")), "input": to_int(item.get("input_tokens")),
                      "output": to_int(item.get("output_tokens")), "cached": to_int(item.get("cached_tokens")),
-                     "total": to_int(item.get("total_tokens")), "cost": item.get("list_cost")})
+                     "total": to_int(item.get("total_tokens")), "cost": item.get("list_cost"),
+                     "cost_partial": bool(item.get("cost_partial")),
+                     "quota_type": item.get("quota_type"),
+                     "quota_breakdown": item.get("quota_breakdown") if isinstance(item.get("quota_breakdown"), dict) else None})
     sources = got["tokenSources"]
     platform = sources.get("gemini_platform") or sources.get("vertex_ai")
-    return {"rows": rows, "platformTokens": platform == "logs"}
+    return {"rows": rows, "platformTokens": platform == "logs", "currency": got.get("currency")}
 
 
 # ---------------------------------------------------------------------------------------------------------------

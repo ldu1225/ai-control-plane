@@ -3109,6 +3109,151 @@ class BuildSourceAndVpcScTest(unittest.TestCase):
             self.assertNotIn("IMAGE=", saved)
 
 
+class SinkDedupeTest(unittest.TestCase):
+    """Bug #1: Stage-2 install must never create duplicate BigQuery log ingestion alongside Stage-1 / existing sinks."""
+
+    def _run_common(self, body, sinks=None, existing="", dry_run="0", dataset_json='{"access": []}'):
+        common = os.path.join(ROOT, "scripts/lib/common.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            say = {}
+            if sinks is not None:
+                say[r"^logging sinks list "] = json.dumps(sinks)
+            env, log = fake_env(tmp, FAKE_EXISTING=existing, FAKE_SAY=json.dumps(say), FAKE_DATASET=dataset_json)
+            # Make logging sinks describe return a writerIdentity when queried for writerIdentity
+            gc_path = os.path.join(tmp, "fakebin", "gcloud")
+            with open(gc_path, encoding="utf-8") as fh:
+                gc_body = fh.read()
+            gc_body = gc_body.replace(
+                'elif "describe" in args:',
+                'elif "writerIdentity" in line:\n    print("serviceAccount:sink-123@gcp-sa-logging.iam.gserviceaccount.com")\nelif "describe" in args:',
+            )
+            with open(gc_path, "w", encoding="utf-8") as fh:
+                fh.write(gc_body)
+            env["DRY_RUN"] = dry_run
+            cmd = f'set -euo pipefail\nsource "{common}"\n{body}'
+            res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, check=False)
+            calls = read_log(log).splitlines()
+        return res, calls
+
+    def test_stage1_caps_sink_excludes_overlapping_logs_from_acp_sink(self):
+        dest = "bigquery.googleapis.com/projects/demo-proj/datasets/ge_analytics"
+        caps_sink = {
+            "name": "gcp-ai-usage-caps-api-ai-logs",
+            "destination": dest,
+            "filter": (
+                'log_id("businessaicode.googleapis.com/inference_response") '
+                'OR log_id("aiplatform.googleapis.com/inference_request") '
+                'OR (log_id("cloudaudit.googleapis.com/data_access") AND protoPayload.serviceName="aiplatform.googleapis.com") '
+                'OR log_id("discoveryengine.googleapis.com/gemini_enterprise_user_activity")'
+            ),
+        }
+        res, calls = self._run_common(
+            'ai_log_filter_deduped demo-proj ge_analytics ai-control-plane-ai-logs',
+            sinks=[caps_sink],
+        )
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        lines = res.stdout.splitlines()
+        self.assertEqual(lines[0], "DEDUPED")
+        self.assertEqual(lines[1], "gcp-ai-usage-caps-api-ai-logs")
+        flt = "\n".join(lines[2:])
+        ops, clauses, depth = split_top_level(flt)
+        self.assertEqual(depth, 0)
+        self.assertEqual(set(ops), {"OR"})
+        # Already covered by Stage-1 Caps sink -> MUST be excluded from ACP filter
+        self.assertNotIn("businessaicode.googleapis.com/inference_response", flt)
+        self.assertNotIn("discoveryengine.googleapis.com/gemini_enterprise_user_activity", flt)
+        # Uncovered logs MUST still be routed
+        self.assertIn('log_id("discoveryengine.googleapis.com/gen_ai_user_message")', flt)
+        self.assertIn('log_id("modelarmor.googleapis.com/sanitize_operations")', flt)
+        # Activity audit still includes aiplatform; data_access audit excludes aiplatform but keeps others
+        act_clause = next(c for c in clauses if "cloudaudit.googleapis.com/activity" in c)
+        da_clause = next(c for c in clauses if "cloudaudit.googleapis.com/data_access" in c)
+        self.assertIn("aiplatform.googleapis.com", act_clause)
+        self.assertNotIn("aiplatform.googleapis.com", da_clause)
+        self.assertIn("discoveryengine.googleapis.com", da_clause)
+        self.assertIn("notebooklm.googleapis.com", da_clause)
+
+    def test_full_coverage_skips_sink_creation_and_removes_existing_duplicate(self):
+        dest = "bigquery.googleapis.com/projects/demo-proj/datasets/ge_analytics"
+        catch_all = {"name": "corp-all-logs", "destination": dest, "filter": ""}
+        # 1. When ACP sink does not exist -> skipped, never created
+        res, calls = self._run_common(
+            'ensure_ai_log_sink demo-proj ge_analytics asia-northeast3 ai-control-plane-ai-logs',
+            sinks=[catch_all], existing="", dry_run="1",
+        )
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("skipped: existing sink(s) (corp-all-logs)", res.stdout)
+        self.assertFalse([c for c in calls if "logging sinks create" in c or "logging sinks update" in c])
+        # 2. When ACP sink already existed -> deleted to stop 2x ingestion
+        res2, calls2 = self._run_common(
+            'ensure_ai_log_sink demo-proj ge_analytics asia-northeast3 ai-control-plane-ai-logs',
+            sinks=[catch_all, {"name": "ai-control-plane-ai-logs", "destination": dest, "filter": library_filter()}],
+            existing="ai-control-plane-ai-logs", dry_run="0",
+        )
+        self.assertEqual(res2.returncode, 0, msg=(res2.stdout, res2.stderr))
+        self.assertTrue(any("logging sinks delete ai-control-plane-ai-logs" in c for c in calls2), calls2)
+        self.assertFalse([c for c in calls2 if "logging sinks create" in c or "logging sinks update" in c])
+
+    def test_disabled_different_dataset_or_excluded_sinks_do_not_suppress_acp_sink(self):
+        dest = "bigquery.googleapis.com/projects/demo-proj/datasets/ge_analytics"
+        sinks = [
+            {"name": "disabled-sink", "destination": dest, "disabled": True, "filter": ""},
+            {"name": "other-ds-sink", "destination": "bigquery.googleapis.com/projects/demo-proj/datasets/other_ds", "filter": ""},
+            {"name": "pubsub-sink", "destination": "pubsub.googleapis.com/projects/demo-proj/topics/t", "filter": ""},
+            {
+                "name": "excl-sink",
+                "destination": dest,
+                "filter": 'log_id("businessaicode.googleapis.com/inference_response")',
+                "exclusions": [{"name": "drop-agy", "filter": 'log_id("businessaicode.googleapis.com/inference_response")'}],
+            },
+            {
+                "name": "filtered-sink",
+                "destination": dest,
+                "filter": 'log_id("businessaicode.googleapis.com/inference_response") AND severity>=ERROR',
+            },
+        ]
+        res, _ = self._run_common(
+            'ai_log_filter_deduped demo-proj ge_analytics ai-control-plane-ai-logs',
+            sinks=sinks,
+        )
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        lines = res.stdout.splitlines()
+        self.assertEqual(lines[0], "FULL")
+        self.assertEqual(normalize("\n".join(lines[2:])), normalize(library_filter()))
+
+    def test_prepare_linked_project_telemetry_dedupes_overlapping_sink(self):
+        dest = "bigquery.googleapis.com/projects/spoke-proj/datasets/ge_analytics"
+        caps_sink = {
+            "name": "gcp-ai-usage-caps-api-ai-logs",
+            "destination": dest,
+            "filter": 'log_id("businessaicode.googleapis.com/inference_response")',
+        }
+        res, calls = self._run_common(
+            'prepare_linked_project_telemetry spoke-proj ge_analytics asia-northeast3 ai-control-plane-ai-logs true false false false',
+            sinks=[caps_sink], existing="spoke-proj:ge_analytics",
+        )
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("already cover overlapping logs", res.stdout)
+        full_log = "\n".join(calls)
+        create_calls = [c for c in calls if "logging sinks create ai-control-plane-ai-logs" in c]
+        self.assertEqual(len(create_calls), 1, calls)
+        self.assertNotIn("businessaicode.googleapis.com/inference_response", full_log)
+        self.assertIn("discoveryengine.googleapis.com/gen_ai_user_message", full_log)
+
+    def test_install_sh_preserves_required_stage2_cli_flags(self):
+        flags = parser_flags("scripts/install.sh")
+        for required in (
+            "--project",
+            "--region",
+            "--worker-pool",
+            "--vpc-network",
+            "--vpc-subnet",
+            "--caps-api-url",
+            "--caps-api-project",
+        ):
+            self.assertIn(required, flags, f"Missing required Stage-2 CLI flag {required} in scripts/install.sh")
+
+
 if __name__ == "__main__":
     unittest.main()
 

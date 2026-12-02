@@ -244,6 +244,10 @@ DEFAULTS = {
             # total = one combined cap per person across all managed projects;
             # per_project = default cap applies separately within each managed project.
             "cap_scope": "total",
+            # Regular Quota (REGULAR_QUOTA) billing mode (synced to Caps API v1.5.0+ PUT /v1/caps/policy):
+            # False (default) = bill all usage (REGULAR_QUOTA + OVERAGE_QUOTA) at list price while still showing split;
+            # True = exempt seat-included REGULAR_QUOTA at $0 and bill/cap OVERAGE_QUOTA only.
+            "exclude_included_quota": False,
         },
     },
     # Internal chargeback: usage allocated to people, projects and the organization tree (services/chargeback.py).
@@ -948,6 +952,7 @@ VALIDATORS = {
     "governance.antigravity.surge_guard_ratio": _float(0.01, 1.0),
     "governance.antigravity.spend_caps": _bool,
     "governance.antigravity.cap_scope": _enum("total", "per_project"),
+    "governance.antigravity.exclude_included_quota": _bool,
     "caps_api.base_url": _pred(valid_caps_base_url, "https base URL (http only for a loopback host in tests)"),
     "caps_api.read_timeout_seconds": _int(1, 120),
     "caps_api.write_timeout_seconds": _int(1, 300),
@@ -1211,6 +1216,7 @@ LIST_ENV_MAP = {
 BOOL_ENV_MAP = {
     "SCAN_ALL_PROJECTS": "workspace.scan_all_projects",
     "GUEST_ACCESS": "security.guest_access",
+    "EXCLUDE_INCLUDED_QUOTA": "governance.antigravity.exclude_included_quota",
 }
 _TRUE, _FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
 

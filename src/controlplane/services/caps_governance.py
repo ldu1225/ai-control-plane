@@ -477,6 +477,46 @@ def split_cost_usd(row, prefixes, rate):
     return gemini, other, known, partial
 
 
+def included_waived_at_source(rows, exclude_included_quota=None):
+    """True when the Caps API already priced seat-included quota tokens (`REGULAR_QUOTA`) at $0 for any Antigravity
+    row in `rows` (so `credit_ledger` must NOT subtract free weekly credit a second time).
+
+    - Caps API v1.5.0+: checks `row["quota_breakdown"]` (`exclude_included_quota is True` with included tokens or
+      waived_cost > 0). In `bill_all` mode (`exclude_included_quota is False`), returns False.
+    - Legacy Caps API v1.4.12 (no `quota_breakdown`): detects `cost_basis` in ("included_quota", "mixed") or
+      `by_traffic.included_quota` tokens > 0 (unless `exclude_included_quota is False`)."""
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        qb = row.get("quota_breakdown")
+        if isinstance(qb, dict):
+            excl = qb.get("exclude_included_quota")
+            if isinstance(excl, bool):
+                if not excl:
+                    continue
+                inc = qb.get("included_quota") if isinstance(qb.get("included_quota"), dict) else {}
+                waived_cost = inc.get("waived_cost")
+                if to_int(inc.get("total_tokens")) > 0 or (
+                    isinstance(waived_cost, (int, float)) and not isinstance(waived_cost, bool) and waived_cost > 0
+                ):
+                    return True
+                continue
+        if exclude_included_quota is False:
+            continue
+        for m in _agy_models(row):
+            raw_basis = str(m.get("cost_basis") or "").strip().lower()
+            if raw_basis in ("included_quota", "mixed"):
+                return True
+            bt = m.get("by_traffic") if isinstance(m.get("by_traffic"), dict) else {}
+            inc_b = bt.get("included_quota") if isinstance(bt.get("included_quota"), dict) else None
+            if inc_b is not None and (
+                to_int(inc_b.get("total_tokens")) > 0
+                or to_int(inc_b.get("input_tokens")) + to_int(inc_b.get("output_tokens")) > 0
+            ):
+                return True
+    return False
+
+
 def _local_dates(a, b, zone, today):
     """Local dates [start, end] whose days belong to the segment [a, b): a day belongs to the segment its local
     midnight start falls in. None when the segment holds no whole day boundary."""
@@ -496,6 +536,12 @@ def _policy_view(ctx, p, ag, credit, cw, budget_n, pricing_public, mode, anchors
     cap_scope = p.get("cap_scope") if p.get("cap_scope") in ("total", "per_project") else (
         ag.get("cap_scope") if ag.get("cap_scope") in ("total", "per_project") else "total"
     )
+    quota_toggle_supported = isinstance(p.get("exclude_included_quota"), bool)
+    exclude_inc = bool(p["exclude_included_quota"]) if quota_toggle_supported else bool(
+        ag.get("exclude_included_quota", False)
+    )
+    inc_values = [str(v) for v in (p.get("antigravity_included_quota_values") or ("REGULAR_QUOTA",))
+                  if isinstance(v, str) and v.strip()]
     out = {"tokenCap": to_int(p.get("token_cap")), "requestCap": to_int(p.get("request_cap")),
            "costCap": 0.0 if credit else float(p.get("cost_cap") or 0.0),
            "currency": str(p.get("currency") or ag.get("currency") or "USD").upper(),
@@ -514,6 +560,10 @@ def _policy_view(ctx, p, ag, credit, cw, budget_n, pricing_public, mode, anchors
            "creditPerUserMonth": float(ag.get("credit_per_user_month") or 0), "changeBudget": budget_n,
            "enforcementMode": mode, "capModel": governance.CREDIT_MODEL if credit else governance.PERIOD_MODEL,
            "capScope": cap_scope, "projectDefaults": dict(p.get("project_defaults") or {}),
+           "excludeIncludedQuota": exclude_inc,
+           "quotaToggleSupported": quota_toggle_supported,
+           "includedQuotaMode": "overage_only" if exclude_inc else "bill_all",
+           "includedQuotaValues": inc_values or ["REGULAR_QUOTA"],
            "pricing": pricing_public, "enforcementBackend": p.get("enforcement_backend") or "iam_deny",
            "source": SOURCE}
     return out
@@ -976,6 +1026,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     population = {e for e in population if identity.is_person_key(e)}
 
     # Credit ledgers (D1).
+    caps_exclude_inc = p["exclude_included_quota"] if isinstance(p.get("exclude_included_quota"), bool) else None
     ledgers, terms, org_paid, org_budget, org_used_up = {}, {}, None, None, False
     if credit and usage_ok:
         tiers = governance.license_credits(ctx)
@@ -983,8 +1034,18 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
             exc = exception_of(email, rows.get(email), mirror)
             tier, tier_credit = tiers.get(email) or (None, None)
             credit_month, budget = governance.credit_terms(ag, exc, tier_credit)
-            terms[email] = {"creditMonth": round(credit_month, 6),
-                            "creditSource": governance.credit_source_of(exc, tier), "tier": tier}
+            user_seg_rows = [srows.get(email) for srows in seg_rows]
+            waived_at_source = included_waived_at_source(user_seg_rows, exclude_included_quota=caps_exclude_inc)
+            if waived_at_source:
+                # Seat-included quota was already priced at $0 at source by the Caps API: never deduct weekly free
+                # credit a second time on top of overage usage.
+                effective_credit_week = 0.0
+                terms[email] = {"creditMonth": 0.0, "creditSource": "included_quota", "tier": tier,
+                                "creditSkippedWaived": True}
+            else:
+                effective_credit_week = credit_month / 4.0
+                terms[email] = {"creditMonth": round(credit_month, 6),
+                                "creditSource": governance.credit_source_of(exc, tier), "tier": tier}
             costs, known, partial, week_cost = [], True, False, 0.0
             for seg, srows in zip(segs, seg_rows):
                 g, o, k, part = split_cost_usd(srows.get(email), prefixes, rate)
@@ -992,7 +1053,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                 costs.append((g, o))
                 if seg.in_week:
                     week_cost += g + o
-            led = credit_ledger.run(segs, costs, credit_month / 4.0)
+            led = credit_ledger.run(segs, costs, effective_credit_week)
             ledgers[email] = (led, budget, known, partial, week_cost)
         org_paid = round(sum(item[0].paid_month for item in ledgers.values()), 6)
         org_budget = governance.usd_budget(ag.get("org_paid_budget_month"))
@@ -1113,9 +1174,18 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
             if over_t:
                 times.append(next_reset)
             reset_at = None if (not times or None in times) else max(times)
-            merged = _merged_models([r.get(email) for r, s in zip(seg_rows, segs) if s.in_month])
-            by_model = caps_usage.model_entries(merged, prefixes, caps_currency, price_map=price_map)
-            qb = caps_usage.summarize_quota(by_model, fallback_cost=round(week_cost, 6) if known else None)
+            month_user_rows = [r.get(email) for r, s in zip(seg_rows, segs) if s.in_month and isinstance(r.get(email), dict)]
+            merged = _merged_models(month_user_rows)
+            by_model = caps_usage.model_entries(merged, prefixes, caps_currency, price_map=price_map,
+                                                exclude_included_quota=caps_exclude_inc)
+            seg_qbs = [caps_usage.normalize_caps_quota_breakdown(r.get("quota_breakdown"), model_rows=by_model)
+                       for r in month_user_rows if isinstance(r.get("quota_breakdown"), dict)]
+            seg_qbs = [q for q in seg_qbs if q is not None]
+            if seg_qbs:
+                qb = caps_usage.merge_quota_breakdowns(seg_qbs, exclude_included_quota=caps_exclude_inc)
+            else:
+                qb = caps_usage.summarize_quota(by_model, fallback_cost=round(week_cost, 6) if known else None,
+                                                exclude_included_quota=caps_exclude_inc)
             out.update({"requests": u["requests"], "tokens": u["tokens"], "promptTokens": u["promptTokens"],
                         "candidateTokens": u["candidateTokens"], "clients": [],
                         "models": sorted({m["model"] for m in by_model}), "byModel": by_model,
@@ -1138,10 +1208,15 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                 over, reasons = True, reasons + ["unit_budget"]
                 if month_reset is not None:
                     reset_at = max(reset_at, month_reset) if reset_at is not None else month_reset
-            by_model = caps_usage.model_entries(window_rows.get(email) or {}, prefixes, caps_currency,
-                                                price_map=price_map) if window_rows else []
+            w_row = window_rows.get(email) or {}
+            by_model = caps_usage.model_entries(w_row, prefixes, caps_currency,
+                                                price_map=price_map, exclude_included_quota=caps_exclude_inc) if window_rows else []
             by_model = [m for m in by_model if m.get("surface") == SURFACE]
-            qb = caps_usage.summarize_quota(by_model, fallback_cost=u["estimatedCost"])
+            raw_caps_qb = (row or {}).get("quota_breakdown") if isinstance((row or {}).get("quota_breakdown"), dict) else (
+                w_row.get("quota_breakdown") if isinstance(w_row.get("quota_breakdown"), dict) else None
+            )
+            qb = caps_usage.summarize_quota(by_model, fallback_cost=u["estimatedCost"], caps_qb=raw_caps_qb,
+                                            exclude_included_quota=caps_exclude_inc)
             out.update({"requests": u["requests"], "tokens": u["tokens"], "promptTokens": u["promptTokens"],
                         "candidateTokens": u["candidateTokens"], "clients": [],
                         "models": sorted({m["model"] for m in by_model}), "byModel": by_model,
@@ -1218,8 +1293,13 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     costs = [u["estimatedCost"] for u in users if u.get("estimatedCost") is not None]
     used_models = {m["model"] for u in users for m in (u.get("byModel") or [])}
     policy_out = _policy_view(ctx, p, ag, credit, cw, budget_n, _pricing_public(pricing, used_models), mode, anchors)
-    all_models_flat = [m for u in users for m in (u.get("byModel") or [])]
-    tot_qb = caps_usage.summarize_quota(all_models_flat, fallback_cost=round(sum(costs), 6) if costs else 0.0)
+    user_qbs = [u["quotaBreakdown"] for u in users if isinstance(u.get("quotaBreakdown"), dict)]
+    if user_qbs:
+        tot_qb = caps_usage.merge_quota_breakdowns(user_qbs, exclude_included_quota=caps_exclude_inc)
+    else:
+        all_models_flat = [m for u in users for m in (u.get("byModel") or [])]
+        tot_qb = caps_usage.summarize_quota(all_models_flat, fallback_cost=round(sum(costs), 6) if costs else 0.0,
+                                            exclude_included_quota=caps_exclude_inc)
     totals = {"requests": records if usage_ok else None,
               "tokens": sum(u["tokens"] or 0 for u in users) if usage_ok else None,
               "estimatedCost": round(sum(costs), 6) if usage_ok else None,
@@ -1227,9 +1307,12 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
               "includedTokens": tot_qb["includedTokens"] if usage_ok else None,
               "includedListValue": tot_qb["includedListValue"] if usage_ok else None,
               "includedListPartial": tot_qb["includedListPartial"] if usage_ok else False,
+              "includedBilledCost": tot_qb["includedBilledCost"] if usage_ok else None,
+              "includedWaivedCost": tot_qb["includedWaivedCost"] if usage_ok else None,
               "overageRequests": tot_qb["overageRequests"] if usage_ok else None,
               "overageTokens": tot_qb["overageTokens"] if usage_ok else None,
               "overageCost": tot_qb["overageCost"] if usage_ok else None,
+              "quotaBreakdown": tot_qb if usage_ok else None,
               "overCap": sum(1 for u in users if u["overCap"]) if usage_ok else None,
               "suspended": by_state[CAPPED] if readable else None,
               "review": len(plan["review"]), "exceptions": len(exception_rows)}
@@ -1433,8 +1516,10 @@ def historical_usage(ctx):
     except CapsApiError:
         price_map = {}
 
+    hist_excl = policy["exclude_included_quota"] if isinstance(policy.get("exclude_included_quota"), bool) else None
     users = []
     all_models = []
+    hist_qbs = []
     tot_req = tot_tok = tot_in = tot_out = tot_cached = 0
     tot_cost = 0.0
     cost_known = True
@@ -1442,13 +1527,16 @@ def historical_usage(ctx):
         sc = caps_usage.surface_counts(row, SURFACE)
         if sc["requests"] == 0 and sc["tokens"] == 0:
             continue
-        by_model = [m for m in caps_usage.model_entries(row, prefixes, currency, price_map=price_map)
+        by_model = [m for m in caps_usage.model_entries(row, prefixes, currency, price_map=price_map,
+                                                        exclude_included_quota=hist_excl)
                     if m.get("surface") == SURFACE]
         all_models.extend(by_model)
         priced = [m["cost"] for m in by_model if m.get("cost") is not None]
         est_cost = round(sum(priced), 6) if priced else None
         cost_partial = any(bool(m.get("costPartial")) for m in by_model)
-        qb = caps_usage.summarize_quota(by_model, fallback_cost=est_cost)
+        qb = caps_usage.summarize_quota(by_model, fallback_cost=est_cost, caps_qb=row.get("quota_breakdown"),
+                                        exclude_included_quota=hist_excl)
+        hist_qbs.append(qb)
         last_active = iso(parse_rfc3339(row.get("last_active"))) if row.get("last_active") else None
         users.append({
             "uid": uid_for(email),
@@ -1476,7 +1564,14 @@ def historical_usage(ctx):
         else:
             tot_cost += est_cost
     users.sort(key=lambda u: (-(u["tokens"] or 0), -(u["requests"] or 0), u["email"]))
-    tot_qb = caps_usage.summarize_quota(all_models, fallback_cost=round(tot_cost, 6) if cost_known else None)
+    raw_sum_qb = (data.get("summary") or {}).get("quota_breakdown") if isinstance(data.get("summary"), dict) else None
+    if isinstance(raw_sum_qb, dict):
+        tot_qb = caps_usage.normalize_caps_quota_breakdown(raw_sum_qb, model_rows=all_models)
+    elif hist_qbs:
+        tot_qb = caps_usage.merge_quota_breakdowns(hist_qbs, exclude_included_quota=hist_excl)
+    else:
+        tot_qb = caps_usage.summarize_quota(all_models, fallback_cost=round(tot_cost, 6) if cost_known else None,
+                                            exclude_included_quota=hist_excl)
     return {
         "period": period_key,
         "start": start_date.isoformat(),
@@ -1496,9 +1591,12 @@ def historical_usage(ctx):
             "includedTokens": tot_qb["includedTokens"],
             "includedListValue": tot_qb["includedListValue"],
             "includedListPartial": tot_qb["includedListPartial"],
+            "includedBilledCost": tot_qb["includedBilledCost"],
+            "includedWaivedCost": tot_qb["includedWaivedCost"],
             "overageRequests": tot_qb["overageRequests"],
             "overageTokens": tot_qb["overageTokens"],
             "overageCost": tot_qb["overageCost"],
+            "quotaBreakdown": tot_qb,
         },
         "users": users,
     }
@@ -2217,6 +2315,7 @@ def policy_body(ag, workspace_tz="UTC"):
         body["enforcement_backend"] = ag["enforcement_backend"]
     if ag.get("cap_scope") in ("total", "per_project"):
         body["cap_scope"] = ag["cap_scope"]
+    body["exclude_included_quota"] = bool(ag.get("exclude_included_quota", False))
     currency = str(ag.get("currency") or "").strip().upper()
     if len(currency) == 3 and currency.isalpha():
         body["currency"] = currency
@@ -2240,7 +2339,8 @@ def overlay_settings(ctx, effective):
     credit = governance.credit_mode(ag)
     for name in ("token_cap", "request_cap", "reset_timezone", "reset_time", "reset_weekday", "reset_day",
                  "cycle_days", "cycle_start", "enforcement_mode", "enforcement_backend", "change_budget_min",
-                 "change_budget_ratio", "surge_guard_min", "surge_guard_ratio", "currency", "cap_scope"):
+                 "change_budget_ratio", "surge_guard_min", "surge_guard_ratio", "currency", "cap_scope",
+                 "exclude_included_quota"):
         if p.get(name) is not None:
             ag[name] = p[name]
     if not credit:
@@ -2285,6 +2385,7 @@ _POLICY_FIELDS = {
     "reset_day": ("reset_day",), "cycle_days": ("cycle_days",), "cycle_start": ("cycle_start",),
     "enforcement_mode": ("enforcement_mode",), "enforcement_backend": ("enforcement_backend",),
     "cap_scope": ("cap_scope",),
+    "exclude_included_quota": ("exclude_included_quota",),
     "deny_ge_app": ("default_block_services", "metered_surfaces"),
     "deny_agent_platform": ("default_block_services", "metered_surfaces"),
     "cap_model": ("period", "window", "cost_cap"),
@@ -2307,17 +2408,41 @@ def policy_update(ag, keys, workspace_tz="UTC"):
 def sync_policy(ctx, ag, workspace_tz, keys=None):
     """PUT /v1/caps/policy with the fields that the settings save of `keys` changes, from the would-be settings `ag`
     (before they are saved: a refusal leaves both unchanged). Raises ApiError (503 when the Caps API is unavailable).
-    Returns the Caps policy, or None when no Caps field changes."""
+    If connected to a legacy Caps API (v1.4.12) that returns 400 on `exclude_included_quota`, strips that unsupported
+    field and retries cleanly without failing. Returns the Caps policy, or None when no Caps field changes."""
     body = policy_update(ag, keys, workspace_tz)
     if not body:
         return None
     fw = Forwarder(ctx)
+    stripped_quota_toggle = False
     try:
         data = fw.call("PUT", POLICY_PATH, body=body)
     except CapsApiError as err:
-        raise fw.fail("caps_policy_sync", "global", err, {"keys": sorted(keys or [])[:50]})
-    fw.audit("caps_policy_sync", {"result": "success", "target": "global", "keys": sorted(keys or [])[:50],
-                                  "fields": sorted(body)})
+        if err.status == 400 and "exclude_included_quota" in body:
+            stripped = {k: v for k, v in body.items() if k != "exclude_included_quota"}
+            stripped_quota_toggle = True
+            ctx.warn(
+                caps_usage.source_label(POLICY_PATH),
+                "legacy_caps_api",
+                "The connected Caps API does not support the exclude_included_quota policy toggle (requires Caps API "
+                "v1.5.0+). Other policy changes were applied.",
+            )
+            if stripped:
+                try:
+                    data = fw.call("PUT", POLICY_PATH, body=stripped)
+                    body = stripped
+                except CapsApiError as retry_err:
+                    raise fw.fail("caps_policy_sync", "global", retry_err, {"keys": sorted(keys or [])[:50]})
+            else:
+                data = {}
+                body = stripped
+        else:
+            raise fw.fail("caps_policy_sync", "global", err, {"keys": sorted(keys or [])[:50]})
+    audit_payload = {"result": "success", "target": "global", "keys": sorted(keys or [])[:50],
+                     "fields": sorted(body)}
+    if stripped_quota_toggle:
+        audit_payload["strippedUnsupportedFields"] = ["exclude_included_quota"]
+    fw.audit("caps_policy_sync", audit_payload)
     after_write(ctx)
     return data
 

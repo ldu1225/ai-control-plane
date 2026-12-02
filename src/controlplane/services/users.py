@@ -361,8 +361,9 @@ def list_users(ctx):
              "iam": lambda: iam_context(ctx)}
     if caps:
         # Per-person Antigravity and Gemini Platform model rows and list-price costs (the same cached Caps answer
-        # user_table reads).
+        # user_table reads), plus cached Caps unit prices for included_quota list-value estimation.
         tasks["caps"] = lambda: caps_usage.user_rows(ctx, rng)
+        tasks["caps_pricing"] = lambda: caps_usage.price_map(ctx)
     else:
         # Without the Caps API: Gemini Platform model calls from the audit logs; no Antigravity usage or costs.
         tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng)
@@ -390,6 +391,7 @@ def list_users(ctx):
     prefixes = credit_ledger.credit_prefixes(ag)
     ccy = None
     caps_rows = res["caps"][1] if ("caps" in res and res["caps"][0]) else None
+    pmap = res["caps_pricing"][1] if ("caps_pricing" in res and res["caps_pricing"][0] and isinstance(res["caps_pricing"][1], dict)) else {}
     if caps_rows is not None:
         ccy = caps_rows.get("currency") or None
     out["currency"] = ccy
@@ -400,7 +402,7 @@ def list_users(ctx):
         for email, crow in caps_rows["rows"].items():
             if "@" not in email:
                 continue
-            entries = caps_usage.model_entries(crow, prefixes, ccy, email=email)
+            entries = caps_usage.model_entries(crow, prefixes, ccy, email=email, price_map=pmap)
             if not ctx.settings["modules"].get("antigravity", True):
                 entries = [e for e in entries if e["surface"] != "antigravity"]
             user_models.extend(entries)
@@ -441,7 +443,8 @@ def list_users(ctx):
                "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map)}
         if caps:
             # Caps API costs are estimates at list (or contract) price, not billed amounts (FinOps shows those).
-            qb = caps_usage.summarize_quota(u_models, fallback_cost=est_cost)
+            crow = (caps_rows["rows"].get(email) if caps_rows is not None else None) or {}
+            qb = caps_usage.summarize_quota(u_models, fallback_cost=est_cost, caps_qb=crow.get("quota_breakdown"))
             row["quotaBreakdown"] = qb
             row["costBasis"] = qb["costBasis"] if (est_cost is not None or qb["hasIncluded"]) else None
         rows.append(row)
@@ -546,6 +549,8 @@ def detail(ctx):
         # hourly facts that give byClient and the request series in the workspace time zone.
         tasks["caps_user"] = lambda: caps_usage.user_rows(ctx, rng, email=email)
         tasks["caps_clients"] = lambda: caps_usage.client_facts(ctx, rng, email)
+        if want_core:
+            tasks["caps_pricing"] = lambda: caps_usage.price_map(ctx)
     elif ctx.settings["modules"].get("antigravity", True):
         caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
     if want_core:
@@ -592,11 +597,14 @@ def detail(ctx):
     if "ap_models" in res and res["ap_models"][0]:
         models_all.extend(_ap_model_entries(res["ap_models"][1], include_user=False))
     caps_ccy = None
+    caps_row_detail = {}
     if caps:
+        pmap = res["caps_pricing"][1] if ("caps_pricing" in res and res["caps_pricing"][0] and isinstance(res["caps_pricing"][1], dict)) else {}
         ok, got = res.get("caps_user") or (False, None)
         if ok and got is not None:
             caps_ccy = got.get("currency") or None
             row = got["rows"].get(email) or {}
+            caps_row_detail = row
             with_agy = ctx.settings["modules"].get("antigravity", True)
             agy = caps_usage.surface_counts(row, "antigravity")
             gp = caps_usage.surface_counts(row, "gemini_platform")
@@ -610,7 +618,7 @@ def detail(ctx):
             if last is not None and (last_active is None or last > last_active):
                 last_active = last
             if want_core:
-                models_all = caps_usage.model_entries(row, prefixes, caps_ccy)
+                models_all = caps_usage.model_entries(row, prefixes, caps_ccy, price_map=pmap)
                 if not with_agy:
                     models_all = [m for m in models_all if m["surface"] != "antigravity"]
                 by_model = [m for m in models_all if m["surface"] == "antigravity"] if with_agy else None
@@ -631,7 +639,8 @@ def detail(ctx):
             "currency": total_ccy if priced_models else None,
         }
         if caps:
-            qb = caps_usage.summarize_quota(models_all, fallback_cost=model_totals["cost"])
+            qb = caps_usage.summarize_quota(models_all, fallback_cost=model_totals["cost"],
+                                            caps_qb=caps_row_detail.get("quota_breakdown"))
             model_totals["quotaBreakdown"] = qb
             model_totals["costBasis"] = qb["costBasis"] if (priced_models or qb["hasIncluded"]) else None
     # Lists stay null unless their source query succeeded.

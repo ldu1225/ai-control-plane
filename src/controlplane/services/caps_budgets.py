@@ -59,6 +59,63 @@ def _configured(data):
     return out
 
 
+def _clean_str_list(value):
+    if not isinstance(value, list):
+        return None
+    out = []
+    for item in value:
+        if isinstance(item, str) and item.strip():
+            s = item.strip()
+            if s not in out:
+                out.append(s)
+    return out
+
+
+def _explicit_project_extras(raw_nodes):
+    """Extracts optional explicit `services` / `exceptions` overrides passed on raw project budget nodes."""
+    extras = {}
+    if not isinstance(raw_nodes, list):
+        return extras
+    for entry in raw_nodes:
+        if not isinstance(entry, dict) or entry.get("scope") != "project":
+            continue
+        proj = str(entry.get("project") or "").strip().lower()
+        if not proj:
+            continue
+        rec = {}
+        if "services" in entry and isinstance(entry["services"], list):
+            svcs = _clean_str_list(entry["services"])
+            if svcs:
+                rec["services"] = svcs
+        if "exceptions" in entry and isinstance(entry["exceptions"], list):
+            rec["exceptions"] = _clean_str_list(entry["exceptions"]) or []
+        if rec:
+            extras[proj] = rec
+    return extras
+
+
+def _project_cap_body(amount, action, existing=None, explicit=None, apply=False, dry_run=False):
+    """Builds a PUT /v1/caps/projects/{project_id} body while preserving existing `services`, `exceptions`, and
+    `currency` so budget saves / spend-cap applies never wipe custom project cap rules on legacy or current Caps API."""
+    body = {"monthly_usd": amount, "action": action, "apply": bool(apply), "dryRun": bool(dry_run)}
+    existing = existing if isinstance(existing, dict) else {}
+    explicit = explicit if isinstance(explicit, dict) else {}
+    if "services" in explicit:
+        body["services"] = list(explicit["services"])
+    else:
+        prev_svcs = _clean_str_list(existing.get("services"))
+        if prev_svcs:
+            body["services"] = prev_svcs
+    if "exceptions" in explicit:
+        body["exceptions"] = list(explicit["exceptions"])
+    elif isinstance(existing.get("exceptions"), list):
+        body["exceptions"] = _clean_str_list(existing.get("exceptions")) or []
+    ccy = str(existing.get("currency") or "").strip().upper()
+    if len(ccy) == 3 and ccy.isalpha():
+        body["currency"] = ccy
+    return body
+
+
 def _call(fw, method, template, project, body=None, ok_statuses=()):
     """A project-cap write through the Forwarder (path template recorded for the audit entry)."""
     path = _path(template, project)
@@ -130,6 +187,7 @@ def save_budgets(ctx):
     hard = isinstance(raw, list) and any(isinstance(n, dict) and n.get("action") == "hard_cap" for n in raw)
     nodes = budgets.validate_nodes(raw, org_model.load(ctx),
                                    workspace=budgets.workspace_projects(ctx) if hard else None)
+    raw_extras = _explicit_project_extras(raw)
     previous = {n["project"] for n in budgets.load(ctx).nodes if n.get("scope") == "project"}
     wanted = {n["project"]: n for n in nodes if caps_action(ctx, n)}
     local_only = sorted(n["project"] for n in nodes if n["scope"] == "project" and not caps_action(ctx, n))
@@ -142,13 +200,18 @@ def save_budgets(ctx):
     try:
         for project, node in sorted(wanted.items()):
             rec = configured.get(project) or {}
+            extra = raw_extras.get(project) or {}
             amount = round(float(node["monthlyPaidUsd"]), 2)
             action = caps_action(ctx, node)
-            if rec and rec.get("action") == action and round(float(rec.get("monthly_usd") or -1), 2) == amount:
+            same_svcs = ("services" not in extra) or (_clean_str_list(rec.get("services")) == extra["services"])
+            same_excs = ("exceptions" not in extra) or ((_clean_str_list(rec.get("exceptions")) or []) == extra["exceptions"])
+            prev_amt = rec.get("monthly_usd") if rec.get("monthly_usd") is not None else rec.get("amount")
+            if rec and rec.get("action") == action and round(float(prev_amt if prev_amt is not None else -1), 2) == amount \
+                    and same_svcs and same_excs:
                 synced["unchanged"] += 1
                 continue
-            _call(fw, "PUT", PROJECT_PATH, project, {"monthly_usd": amount, "action": action, "apply": False,
-                                                    "dryRun": False})
+            put_body = _project_cap_body(amount, action, existing=rec, explicit=extra, apply=False, dry_run=False)
+            _call(fw, "PUT", PROJECT_PATH, project, put_body)
             synced["put"] += 1
         for project in sorted((previous - set(wanted)) & set(configured)):
             _call(fw, "DELETE", PROJECT_PATH, project, ok_statuses=(404,))
@@ -228,12 +291,16 @@ def apply_spend_caps(ctx):
     desired = [(n["project"], n["monthlyPaidUsd"]) for n in budgets.load(ctx).nodes
                if n.get("scope") == "project" and n.get("action") == "hard_cap"]
     fw = caps_governance.Forwarder(ctx)
+    try:
+        configured = _configured(caps_projects(ctx, fresh=True)) if desired else {}
+    except CapsApiError as err:
+        raise fw.fail("spend_caps_apply", "%d projects" % len(desired), err)
     results = []
     for project, amount in desired:
         try:
-            data = _call(fw, "PUT", PROJECT_PATH, project, {"monthly_usd": round(float(amount), 2),
-                                                           "action": "hard_cap", "apply": True,
-                                                           "dryRun": bool(dry_run)})
+            put_body = _project_cap_body(round(float(amount), 2), "hard_cap",
+                                         existing=configured.get(project), apply=True, dry_run=bool(dry_run))
+            data = _call(fw, "PUT", PROJECT_PATH, project, put_body)
         except CapsApiError as err:
             if err.unavailable and not results:
                 raise fw.fail("spend_caps_apply", "%d projects" % len(desired), err)

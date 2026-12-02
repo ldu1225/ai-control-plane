@@ -53,7 +53,7 @@ class HealthStatusTest(CapsBase):
         ctx = self.ctx()
         self.assertEqual(caps_governance.caps_api_status(ctx, probe=False)["reachable"], None)   # never probed
         status = caps_governance.caps_api_status(ctx)
-        self.assertEqual((status["configured"], status["reachable"], status["version"]), (True, True, "1.4.9"))
+        self.assertEqual((status["configured"], status["reachable"], status["version"]), (True, True, "1.5.0"))
         caps_governance.caps_api_status(ctx)
         self.assertEqual(self.state.count("GET", "/v1/health"), 1)        # cached for HEALTH_TTL
         self.assertTrue(caps_governance.caps_api_status(ctx, probe=False)["reachable"])   # bootstrap: no call

@@ -50,8 +50,10 @@ def fact(email, surface, model, ts, requests=1, input_tokens=0, output_tokens=0,
 
 
 class FakeCapsState:
-    def __init__(self, api_key=API_KEY):
+    def __init__(self, api_key=API_KEY, legacy_v1412=False, legacy_reject_surface=False):
         self.api_key = api_key
+        self.legacy_v1412 = bool(legacy_v1412)
+        self.legacy_reject_surface = bool(legacy_reject_surface)
         self.lock = threading.Lock()
         self.calls = []
         self.atoms = []           # hourly slices (see fact())
@@ -85,6 +87,9 @@ class FakeCapsState:
                        "metered_surfaces": ["antigravity"], "cap_scope": "total", "project_defaults": {},
                        "change_budget_min": 10, "change_budget_ratio": 0.2,
                        "surge_guard_min": 10, "surge_guard_ratio": 0.5}
+        if not self.legacy_v1412:
+            self.policy["exclude_included_quota"] = False
+            self.policy["antigravity_included_quota_values"] = ["REGULAR_QUOTA"]
         self.window = ("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")   # current_window start / end (next reset)
         self.rules = {}
         self.blocks = {}
@@ -121,13 +126,49 @@ class FakeCapsState:
             return sum(1 for m, p, _ in self.calls if m == method and p == path)
 
     # -- data views ----------------------------------------------------------------------------------------------
-    def cost(self, rec):
-        if rec.get("traffic") == "included_quota":
-            return 0.0
+    def _exclude_included(self):
+        if self.legacy_v1412:
+            return True
+        return bool(self.policy.get("exclude_included_quota", False))
+
+    def list_cost(self, rec):
+        if rec.get("list_cost") is not None:
+            return round(float(rec["list_cost"]), 6)
         p = self.unit_price
         uncached = max(0, rec["input_tokens"] - rec["cached_tokens"])
         return round((uncached * p["input"] + rec["cached_tokens"] * p["cached"] + rec["output_tokens"] * p["output"])
                      / 1e6, 6)
+
+    def cost(self, rec):
+        if rec.get("traffic") == "included_quota" and self._exclude_included():
+            return 0.0
+        return self.list_cost(rec)
+
+    def quota_breakdown(self, atoms):
+        excl = self._exclude_included()
+        inc = {k: 0 for k in COUNTERS}
+        ov = {k: 0 for k in COUNTERS}
+        inc_list = ov_list = 0.0
+        for a in atoms:
+            if a.get("surface") != "antigravity":
+                continue
+            lc = self.list_cost(a)
+            if a.get("traffic") == "included_quota":
+                for k in COUNTERS:
+                    inc[k] += a[k]
+                inc_list = round(inc_list + lc, 6)
+            else:
+                for k in COUNTERS:
+                    ov[k] += a[k]
+                ov_list = round(ov_list + lc, 6)
+        inc_billed = 0.0 if excl else inc_list
+        inc_waived = inc_list if excl else 0.0
+        return {
+            "mode": "overage_only" if excl else "bill_all",
+            "exclude_included_quota": excl,
+            "included_quota": dict(inc, list_cost=inc_list, billed_cost=inc_billed, waived_cost=inc_waived),
+            "overage": dict(ov, list_cost=ov_list, billed_cost=ov_list),
+        }
 
     def window_atoms(self, start=None, end=None, email=None, surface=None, model=None):
         out = []
@@ -176,17 +217,22 @@ class FakeCapsState:
                 tb = m["by_traffic"].setdefault(tkey, {k: 0 for k in COUNTERS})
                 for k in COUNTERS:
                     tb[k] += a[k]
+            elif a.get("surface") == "antigravity" and not self.legacy_v1412:
+                tb = m["by_traffic"].setdefault("overage", {k: 0 for k in COUNTERS})
+                for k in COUNTERS:
+                    tb[k] += a[k]
             if u["last_active"] is None or a["bucket_start"] > u["last_active"]:
                 u["last_active"] = a["bucket_start"]
         rows = []
+        excl = self._exclude_included()
         for u in users.values():
             models = []
             for m in u["by_model"].values():
                 bt = m.pop("by_traffic")
                 bcost = m.pop("_billable_cost")
-                if bt and set(bt) == {"included_quota"}:
+                if excl and bt and set(bt) == {"included_quota"}:
                     basis = "included_quota"
-                elif bt and "included_quota" in bt:
+                elif excl and bt and "included_quota" in bt:
                     basis = "mixed"
                 else:
                     basis = "official_sku"
@@ -196,9 +242,13 @@ class FakeCapsState:
             cost = round(sum(m["estimated_cost"] for m in models), 6)
             projs = sorted(u["projects"]) or ["demo-project"]
             by_proj = sorted(u["by_project"].values(), key=lambda x: x["project"])
-            rows.append(dict(u, by_model=models, surfaces=sorted(u["by_surface"]), estimated_cost=cost,
-                             cost_partial=False, currency=self.currency, projects=projs,
-                             multi_project=len(projs) > 1, by_project=by_proj))
+            row = dict(u, by_model=models, surfaces=sorted(u["by_surface"]), estimated_cost=cost,
+                       cost_partial=False, currency=self.currency, projects=projs,
+                       multi_project=len(projs) > 1, by_project=by_proj)
+            if not self.legacy_v1412:
+                mine = [a for a in atoms if a["email"] == u["email"]]
+                row["quota_breakdown"] = self.quota_breakdown(mine)
+            rows.append(row)
         rows.sort(key=lambda r: (-r["estimated_cost"], r["email"]))
         return rows
 
@@ -411,53 +461,78 @@ class FakeCapsState:
                 status = "over_cap"
             else:
                 status = "active"
-            rows.append({"email": email, "uid": "caps-uid-not-acp", "status": status, "block_source": source,
-                         "over_cap": over, "over_cap_reasons": reasons,
-                         "over_scope": over_scope, "cap_scope": eff_scope,
-                         "multi_project": bool(u.get("multi_project")),
-                         "rule_source": rule_source, "groups": u_gids, "group_pools": shared_pools,
-                         "utilization_pct": round(ratio * 100.0, 2),
-                         "limit": {"cost_cap": c or None, "token_cap": t or None, "request_cap": r or None,
-                                   "currency": self.currency},
-                         "usage": {"requests": u["requests"], "input_tokens": u["input_tokens"],
-                                   "output_tokens": u["output_tokens"], "cached_tokens": u["cached_tokens"],
-                                   "total_tokens": u["total_tokens"], "estimated_cost": u["estimated_cost"],
-                                   "cost_partial": False, "currency": self.currency,
-                                   "last_active": u.get("last_active")},
-                         "restore_at": restore_at, "rule": rule, "projects": proj_statuses, "blocked_services":
-                         list(self.policy["default_block_services"]) if status in ("blocked", "suspended") else [],
-                         "enforcement_status": "enforced" if status in ("blocked", "suspended") else "none"})
+            row_out = {"email": email, "uid": "caps-uid-not-acp", "status": status, "block_source": source,
+                       "over_cap": over, "over_cap_reasons": reasons,
+                       "over_scope": over_scope, "cap_scope": eff_scope,
+                       "multi_project": bool(u.get("multi_project")),
+                       "rule_source": rule_source, "groups": u_gids, "group_pools": shared_pools,
+                       "utilization_pct": round(ratio * 100.0, 2),
+                       "limit": {"cost_cap": c or None, "token_cap": t or None, "request_cap": r or None,
+                                 "currency": self.currency},
+                       "usage": {"requests": u["requests"], "input_tokens": u["input_tokens"],
+                                 "output_tokens": u["output_tokens"], "cached_tokens": u["cached_tokens"],
+                                 "total_tokens": u["total_tokens"], "estimated_cost": u["estimated_cost"],
+                                 "cost_partial": False, "currency": self.currency,
+                                 "last_active": u.get("last_active")},
+                       "restore_at": restore_at, "rule": rule, "projects": proj_statuses, "blocked_services":
+                       list(self.policy["default_block_services"]) if status in ("blocked", "suspended") else [],
+                       "enforcement_status": "enforced" if status in ("blocked", "suspended") else "none"}
+            if not self.legacy_v1412:
+                row_out["quota_breakdown"] = u.get("quota_breakdown") or self.quota_breakdown([])
+            rows.append(row_out)
         return rows
 
-    def billing_rows(self, month=None):
+    def billing_rows(self, month=None, surface=None, project=None):
         atoms = [a for a in self.atoms if a["email"] and (not month or a["bucket_start"][:7] == month)]
+        if project and project != "all":
+            atoms = [a for a in atoms if a.get("project") == project]
+        if not self.legacy_v1412 and surface and surface != "all":
+            atoms = [a for a in atoms if a["surface"] == surface]
+        excl = self._exclude_included()
         out = []
         for u in self.user_rows(atoms):
             mine = [a for a in atoms if a["email"] == u["email"]]
+            has_waived_inc = excl and any(a.get("surface") == "antigravity" and a.get("traffic") == "included_quota"
+                                          and a.get("total_tokens", 0) > 0 for a in mine)
             gemini_agy = sum(self.cost(a) for a in mine if a["surface"] == "antigravity"
                              and a["model"].startswith("gemini"))
             cost = round(u["estimated_cost"], 2)
-            credit = round(min(gemini_agy, self.credit_per_user_month), 2)
+            credit = 0.0 if has_waived_inc else round(min(gemini_agy, self.credit_per_user_month), 2)
             projects = {}
             for a in mine:
                 p = projects.setdefault(a["project"], {"project": a["project"], "requests": 0, "total_tokens": 0,
-                                                       "cost": 0.0})
+                                                       "cost": 0.0, "_by_surface": {}})
                 p["requests"] += a["requests"]
                 p["total_tokens"] += a["total_tokens"]
-                p["cost"] = round(p["cost"] + self.cost(a), 6)
-            for p in projects.values():
+                acost = self.cost(a)
+                p["cost"] = round(p["cost"] + acost, 6)
+                bs = p["_by_surface"].setdefault(a["surface"], {"requests": 0, "total_tokens": 0, "cost": 0.0})
+                bs["requests"] += a["requests"]
+                bs["total_tokens"] += a["total_tokens"]
+                bs["cost"] = round(bs["cost"] + acost, 6)
+            proj_out = []
+            for p in sorted(projects.values(), key=lambda x: x["project"]):
+                bs_raw = p.pop("_by_surface")
                 p["credit"] = round(credit * (p["cost"] / u["estimated_cost"]), 2) if u["estimated_cost"] else 0.0
                 p["chargeable"] = round(max(0.0, p["cost"] - p["credit"]), 2)
                 p["cost"] = round(p["cost"], 2)
-            out.append({"email": u["email"], "uid": "caps-uid-not-acp", "requests": u["requests"],
-                        "input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"],
-                        "cached_tokens": u["cached_tokens"], "total_tokens": u["total_tokens"], "cost": cost,
-                        "cost_partial": False, "credit_applied": credit, "chargeable": round(max(0.0, cost - credit), 2),
-                        "projects": sorted(projects.values(), key=lambda x: x["project"]), "by_model": u["by_model"]})
+                if not self.legacy_v1412:
+                    p["by_surface"] = {sk: {"requests": sv["requests"], "total_tokens": sv["total_tokens"],
+                                            "cost": round(sv["cost"], 2)} for sk, sv in sorted(bs_raw.items())}
+                proj_out.append(p)
+            row = {"email": u["email"], "uid": "caps-uid-not-acp", "requests": u["requests"],
+                   "input_tokens": u["input_tokens"], "output_tokens": u["output_tokens"],
+                   "cached_tokens": u["cached_tokens"], "total_tokens": u["total_tokens"], "cost": cost,
+                   "cost_partial": False, "credit_applied": credit, "chargeable": round(max(0.0, cost - credit), 2),
+                   "projects": proj_out, "by_model": u["by_model"]}
+            if not self.legacy_v1412:
+                row["quota_breakdown"] = self.quota_breakdown(mine)
+            out.append(row)
         return out
 
     def facts(self, atoms, group_by, granularity):
         groups = {}
+        group_atoms = {}
         for a in atoms:
             bucket = a["bucket_start"] if granularity == "hour" else a["bucket_start"][:10] + "T00:00:00Z"
             dims = tuple((d, a.get(DIMENSION_FIELDS[d])) for d in group_by if d in DIMENSION_FIELDS)
@@ -470,10 +545,25 @@ class FakeCapsState:
                 for d, v in dims:
                     g[DIMENSION_FIELDS[d]] = v
                 groups[key] = g
+                group_atoms[key] = []
+            group_atoms[key].append(a)
             for k in COUNTERS:
                 g[k] += a[k]
             g["list_cost"] = round(g["list_cost"] + self.cost(a), 6)
-        return [groups[k] for k in sorted(groups, key=lambda k: tuple(str(x) for x in k))]
+        out = []
+        for k in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
+            g = groups[k]
+            if not self.legacy_v1412:
+                ga = [a for a in group_atoms[k] if a.get("surface") == "antigravity"]
+                if ga:
+                    traffics = {"included_quota" if a.get("traffic") == "included_quota" else "overage" for a in ga}
+                    g["quota_type"] = next(iter(traffics)) if len(traffics) == 1 else "mixed"
+                    g["quota_breakdown"] = self.quota_breakdown(ga)
+                else:
+                    g["quota_type"] = None
+                    g["quota_breakdown"] = None
+            out.append(g)
+        return out
 
 
 def _page(items, query, default_limit, page_size=None):
@@ -554,7 +644,8 @@ def start_fake_caps(state=None):
             path, query = begun
             q = {k: v[0] for k, v in query.items()}
             if path == "/v1/health":
-                self._send(200, {"status": "ok", "service": "gcp-ai-usage-caps-api", "version": "1.4.9"})
+                self._send(200, {"status": "ok", "service": "gcp-ai-usage-caps-api",
+                                 "version": "1.4.12" if state.legacy_v1412 else "1.5.0"})
             elif path == "/v1/usage/users":
                 start = q.get("start")
                 end = q.get("end")
@@ -567,14 +658,17 @@ def start_fake_caps(state=None):
                     atoms = [a for a in atoms if a.get("project") == q["project"]]
                 rows = state.user_rows(atoms)
                 chunk, more, cursor = _page(rows, query, 100, state.page_size)
+                summary = {"active_users": len(rows),
+                           "total_requests": sum(r["requests"] for r in rows),
+                           "total_tokens": sum(r["total_tokens"] for r in rows),
+                           "total_estimated_cost": round(sum(r["estimated_cost"] for r in rows), 6)}
+                if not state.legacy_v1412:
+                    summary["quota_breakdown"] = state.quota_breakdown(atoms)
                 self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
                                  "total": len(chunk), "currency": state.currency,
                                  "range": {"start": start, "end": end, "granularity": "day",
                                            "timezone": state.timezone},
-                                 "summary": {"active_users": len(rows),
-                                             "total_requests": sum(r["requests"] for r in rows),
-                                             "total_tokens": sum(r["total_tokens"] for r in rows),
-                                             "total_estimated_cost": round(sum(r["estimated_cost"] for r in rows), 6)},
+                                 "summary": summary,
                                  "telemetry": {"token_sources": dict(state.token_sources), "degraded_sources": []}})
             elif path == "/v1/usage/facts":
                 gran = q.get("granularity") or "day"
@@ -619,16 +713,29 @@ def start_fake_caps(state=None):
                 chunk, more, cursor = _page(items, query, 50, state.page_size)
                 self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor})
             elif path == "/v1/billing/users":
-                rows = state.billing_rows(q.get("month"))
+                if state.legacy_v1412 and state.legacy_reject_surface and q.get("surface"):
+                    self._error(400, "bad_request", "Unknown query parameter: surface")
+                    return
                 limit = int(q.get("limit") or 100)
                 if limit > 500:
                     self._error(400, "bad_request", "limit must be at most 500")
                     return
+                surf = q.get("surface")
+                rows = state.billing_rows(q.get("month"), surface=surf, project=q.get("project"))
                 chunk, more, cursor = _page(rows, query, 100, state.page_size)
-                self._send(200, {"object": "list", "month": q.get("month"), "currency": state.currency,
-                                 "allocation_mode": "credit_share", "complete": True, "data": chunk,
-                                 "has_more": more, "next_cursor": cursor, "total": len(rows), "by_project": [],
-                                 "totals": {}, "unattributed": []})
+                payload = {"object": "list", "month": q.get("month"), "currency": state.currency,
+                           "allocation_mode": "credit_share", "complete": True, "data": chunk,
+                           "has_more": more, "next_cursor": cursor, "total": len(rows), "by_project": [],
+                           "totals": {}, "unattributed": []}
+                if not state.legacy_v1412:
+                    payload["surface"] = surf or "all"
+                    atoms = [a for a in state.atoms if a["email"] and (not q.get("month") or a["bucket_start"][:7] == q.get("month"))]
+                    if q.get("project") and q.get("project") != "all":
+                        atoms = [a for a in atoms if a.get("project") == q.get("project")]
+                    if surf and surf != "all":
+                        atoms = [a for a in atoms if a["surface"] == surf]
+                    payload["totals"] = {"quota_breakdown": state.quota_breakdown(atoms)}
+                self._send(200, payload)
             elif path == "/v1/caps/projects":
                 rows = [{"project_id": p, "in_workspace": True, "configured": rec,
                          "iam_deny_cap": {"amount": rec.get("monthly_usd"), "currency": "USD", "state": "CONFIGURED",
@@ -706,6 +813,9 @@ def start_fake_caps(state=None):
             body = body if isinstance(body, dict) else {}
             parts = path.split("/")
             if method == "PUT" and path == "/v1/caps/policy":
+                if state.legacy_v1412 and ("exclude_included_quota" in body or "antigravity_included_quota_values" in body):
+                    self._error(400, "bad_request", "Unknown field: exclude_included_quota")
+                    return
                 state.policy.update(body)
                 if "currency" in body:
                     state.currency = body["currency"]
@@ -897,9 +1007,31 @@ def start_fake_caps(state=None):
             elif path.startswith("/v1/caps/projects/") and method in ("PUT", "DELETE"):
                 project = parts[4]
                 if method == "PUT":
-                    state.project_caps[project] = {"project_id": project, "monthly_usd": body.get("monthly_usd"),
-                                                   "amount": body.get("monthly_usd"), "currency": "USD",
-                                                   "action": body.get("action") or "hard_cap"}
+                    prev = state.project_caps.get(project) or {}
+                    if state.legacy_v1412:
+                        # Legacy Caps API v1.4.12 resets services/exceptions when omitted from PUT body!
+                        svcs = list(body["services"]) if body.get("services") is not None else [
+                            "antigravity", "gemini_platform", "gemini_enterprise"
+                        ]
+                        excs = list(body["exceptions"]) if body.get("exceptions") is not None else []
+                        ccy = body.get("currency") or "USD"
+                    else:
+                        svcs = list(body["services"]) if body.get("services") is not None else list(
+                            prev.get("services") or ["antigravity", "gemini_platform", "gemini_enterprise"]
+                        )
+                        excs = list(body["exceptions"]) if body.get("exceptions") is not None else list(
+                            prev.get("exceptions") or []
+                        )
+                        ccy = body.get("currency") or prev.get("currency") or "USD"
+                    state.project_caps[project] = {
+                        "project_id": project,
+                        "monthly_usd": body.get("monthly_usd"),
+                        "amount": body.get("monthly_usd"),
+                        "currency": ccy,
+                        "action": body.get("action") or "hard_cap",
+                        "services": svcs,
+                        "exceptions": excs,
+                    }
                     self._send(200, {"object": "project_cap", "project_id": project, "dry_run": bool(
                         body.get("dryRun")), "configured": state.project_caps[project],
                         "apply_result": {"status": "dry_run" if body.get("dryRun") else "configured"}

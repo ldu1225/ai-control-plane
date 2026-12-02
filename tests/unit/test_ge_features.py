@@ -67,6 +67,8 @@ class Cloud:
         self.widgets = {}    # (location, engine_id) -> WidgetConfig (END_USER_WEB)
         self.admin_widgets = {}  # location -> WidgetConfig (modelInfoView=ADMIN)
         self.dev_tools = {}  # (project, location) -> DevToolsConfig
+        self.overage_configs = {}  # (project_number, location) -> ProjectOverageConfig
+        self.project_numbers = {}  # project_id -> numeric project number string (CRM v3)
         self.fail = {}       # substring of "METHOD url" -> GcpError
         self.on_get = None   # hook run before an engine GET answers (simulates a concurrent change)
 
@@ -94,9 +96,21 @@ class Cloud:
         if path.endswith("/entries:write"):
             self.audit.extend(e["jsonPayload"] for e in body["entries"])
             return {}, {}
+        if "cloudresourcemanager" in (parsed.hostname or "") and "/v3/projects/" in path and method == "GET":
+            pid = path.rsplit("/", 1)[-1]
+            pnum = self.project_numbers.get(pid)
+            if pnum:
+                return {"name": "projects/%s" % pnum, "projectId": pid}, {}
+            return {}, {}
         if "discoveryengine" not in parsed.hostname:
             return {}, {}
         parts = path.split("/")
+        if path.endswith("/projectOverageConfig") and method == "GET":
+            proj_num, loc = parts[3], parts[5]
+            cfg = self.overage_configs.get((proj_num, loc))
+            if cfg is None:
+                raise GcpError("not_found", status=404, message="Method not visible to labels")
+            return json.loads(json.dumps(cfg)), {}
         if path.endswith("/devToolsConfig") and method == "GET":
             proj, loc = parts[3], parts[5]
             cfg = self.dev_tools.get((proj, loc))
@@ -505,7 +519,13 @@ class FeatureManagementTest(unittest.TestCase):
             "allowedModels": ["gemini-4-argon", "gemini-3.8-flash"],
             "allowedThirdPartyModels": ["claude-opus-5-5"],
         })
-        self.assertEqual(g["overage"], {"overageEnabled": True})
+        self.assertEqual(g["overage"], {
+            "overageEnabled": True,
+            "source": "dev_tools_config_legacy",
+            "tierConfigs": [],
+            "legacyDeprecated": True,
+        })
+        self.assertEqual(payload["meta"]["warnings"], [])
         self.assertEqual(g["features"], {"boostEnabled": False})
 
         # Verified *_NOT_ENFORCED enum mappings & default all_gemini mode.
@@ -627,6 +647,69 @@ class FeatureManagementTest(unittest.TestCase):
         self.assertEqual(payload["meta"]["warnings"], [])
         self.assertEqual(payload["data"]["availableModels"], [])
         self.assertNotIn(UPSTREAM_SECRET, json.dumps(payload))
+
+
+    def test_project_overage_config_primary_and_silent_fallbacks(self):
+        # 1. When ProjectOverageConfig returns 200 OK, it overrides legacy overageConfig with tierConfigs.
+        # Set LINKED devToolsConfig.name to non-numeric project ID to exercise CRM v3 number lookup + caching.
+        self.cloud.dev_tools[(LINKED, "us")]["name"] = "projects/%s/locations/us/devToolsConfig" % LINKED
+        self.cloud.project_numbers[LINKED] = "112233445566"
+        self.cloud.overage_configs[(NUMBER, "global")] = {
+            "name": "projects/%s/locations/global/projectOverageConfig" % NUMBER,
+            "overageEnabled": True,
+            "tierConfigs": [
+                {"subscriptionTier": "SUBSCRIPTION_TIER_ENTERPRISE", "overageEnabled": True},
+                {"subscriptionTier": "SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT", "overageEnabled": False},
+            ],
+        }
+        # Linked project resolved via CRM v3 project number lookup; derives overageEnabled from tierConfigs.
+        self.cloud.overage_configs[("112233445566", "us")] = {
+            "name": "projects/112233445566/locations/us/projectOverageConfig",
+            "tierConfigs": [
+                {"subscriptionTier": "SUBSCRIPTION_TIER_ENTERPRISE", "overageState": "OVERAGE_STATE_ENABLED"},
+            ],
+        }
+        status, payload = self.call("GET", "/api/v1/gemini-enterprise/dev-tools?refresh=1")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["meta"]["warnings"], [])
+        self.assertIn(ge_features.OVERAGE_SOURCE, payload["meta"]["sources"])
+        by_key = {c["key"]: c for c in payload["data"]["configs"]}
+
+        g = by_key["demo-project/global"]
+        self.assertEqual(g["overage"]["source"], "project_overage_config")
+        self.assertTrue(g["overage"]["overageEnabled"])
+        self.assertFalse(g["overage"]["legacyDeprecated"])
+        self.assertEqual(len(g["overage"]["tierConfigs"]), 2)
+
+        # Linked project US used CRM v3 number lookup and succeeded
+        lu = by_key["linked-project/us"]
+        self.assertEqual(lu["overage"]["source"], "project_overage_config")
+        self.assertTrue(lu["overage"]["overageEnabled"])
+        self.assertFalse(lu["overage"]["legacyDeprecated"])
+
+        # Locations where projectOverageConfig returned 404 silently fall back with zero warnings
+        e = by_key["demo-project/eu"]
+        self.assertEqual(e["overage"]["source"], "unavailable")
+        self.assertIsNone(e["overage"]["overageEnabled"])
+        self.assertTrue(e["overage"]["legacyDeprecated"])
+
+        # 2. On 403 PERMISSION_DENIED on projectOverageConfig, silently falls back to legacy devToolsConfig without warnings
+        self.cloud.fail["/projectOverageConfig"] = GcpError("denied", status=403, message=UPSTREAM_SECRET)
+        status2, payload2 = self.call("GET", "/api/v1/gemini-enterprise/dev-tools?refresh=1")
+        self.assertEqual(status2, 200, payload2)
+        self.assertEqual(payload2["meta"]["warnings"], [])
+        self.assertNotIn(UPSTREAM_SECRET, json.dumps(payload2))
+        by_key2 = {c["key"]: c for c in payload2["data"]["configs"]}
+        self.assertEqual(by_key2["demo-project/global"]["overage"], {
+            "overageEnabled": True,
+            "source": "dev_tools_config_legacy",
+            "tierConfigs": [],
+            "legacyDeprecated": True,
+        })
+
+        # 3. CRM v3 project number was cached (only 1 CRM lookup across both requests for linked-project)
+        crm_calls = [c for c in self.cloud.calls if "cloudresourcemanager" in c[1] and LINKED in c[1]]
+        self.assertEqual(len(crm_calls), 1, crm_calls)
 
 
 if __name__ == "__main__":

@@ -75,8 +75,8 @@ class CapsContractTest(unittest.TestCase):
         cls.spec = load_spec()
         cls.ops = operations(cls.spec)
 
-    def test_fixture_is_the_v1_4_9_contract(self):
-        self.assertEqual(self.spec["info"]["version"], "1.4.9")
+    def test_fixture_is_the_v1_5_0_contract(self):
+        self.assertEqual(self.spec["info"]["version"], "1.5.0")
 
     def test_declared_endpoints_exist(self):
         for method, template in DECLARED + CLIENT_WRITES:
@@ -154,7 +154,8 @@ class CapsWriteContractTest(unittest.TestCase):
             caps_governance.audit_log(ctx(params={"limit": "5"}))
             caps_governance.caps_api_status(ctx())   # the health probe (GET /v1/health)
             system.settings_post(ctx(body={"section": "governance",
-                                           "values": {"token_cap": 1200, "period": "weekly", "cap_scope": "total"}}))
+                                           "values": {"token_cap": 1200, "period": "weekly", "cap_scope": "total",
+                                                      "exclude_included_quota": True}}))
             # Priority-based groups & bulk actions
             caps_groups.save_group(ctx(body={"id": "vip-eng", "name": "VIP Engineering", "priority": 10,
                                              "members": [tw.ALICE], "googleGroup": "vip@example.com",
