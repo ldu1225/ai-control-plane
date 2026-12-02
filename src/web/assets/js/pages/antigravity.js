@@ -12,7 +12,7 @@ import { api, isAbort } from '../core/api.js';
 import { isAdmin, on, rangeParams, availableMonthsFor, monthRange, today, store } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, badge, statusBadge, button, banner, chip, segmented, selectInput, dropdownSelect, tabs, progress, userCell, confirmDialog, openModal,
-  toast, setBusy, field, textInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin,
+  toast, setBusy, field, textInput, switchInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin,
 } from '../core/components.js';
 import { abortReasonText, errorText, serverText } from '../core/messages.js';
 import { proportionBar } from '../core/charts.js';
@@ -45,6 +45,24 @@ const RULE_HINTS = {
   allow: 'The user is never suspended for exceeding a cap. A suspended user is restored now.',
   limit: 'The user is evaluated against these caps instead of the default policy. Empty fields keep the default cap.',
   block: 'Antigravity access is removed now (Caps API deny policy) and stays removed until the rule is deleted.',
+};
+const PRICE_SOURCE_LABELS = {
+  official_sku: 'Official SKU price',
+  override: 'Contract / override price',
+  cloud_billing_catalog: 'Cloud Billing catalog',
+  billing: 'Billed price',
+  catalog: 'Google price list',
+  manual: 'Entered price',
+  caps_api: 'Caps API price list',
+};
+const PRICE_SOURCE_TONES = {
+  official_sku: 'info',
+  override: 'accent',
+  cloud_billing_catalog: 'info',
+  billing: 'success',
+  catalog: 'info',
+  manual: 'neutral',
+  caps_api: 'info',
 };
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const SUSPENDED = 'CAPPED_BY_TOOL';
@@ -249,6 +267,7 @@ function weeklyCapsText(policy) {
 
 function costBasis(pricing) {
   if (!pricing || !pricing.configured) return pricing && pricing.source === 'manual' ? t('Token prices not entered') : t('No token prices found');
+  if (pricing.source === 'caps_api') return t('Estimated with Caps API official SKU / contract prices');
   if (pricing.source === 'manual') return t('Estimated with entered prices');
   const c = pricing.counts || {};
   if (c.billing && c.catalog) return t('Estimated with billed prices and the Google price list');
@@ -371,10 +390,15 @@ function compactControlBar(ctx, s) {
     : backendLabel(backendOf(s));
   const methodTitle = rt.configured ? `${backendSub(backendOf(s)) || ''} ${realtimeSub(rt)}`.trim() : backendSub(backendOf(s));
   const lastRunText = last ? `${fmt.relative(last.at)} \u00b7 ${t(statusLabel(last.result))}` : t('Not run yet');
+  const quotaModeValue = policy.excludeIncludedQuota ? t('Exempt ($0)') : t('Bill all usage');
+  const quotaModeTitle = policy.excludeIncludedQuota
+    ? t('Overage-only mode: Regular Quota tokens are waived ($0); only Overage counts toward cost caps.')
+    : t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.');
   return h('div', { class: 'agy-control-bar' },
     h('div', { class: 'agy-control-facts' },
       fact(t('Cap policy'), capSummary, credit ? resetText(policy) : `${periodLabel(policy)} \u00b7 ${resetText(policy)}`),
       fact(t('Cap period'), periodValue, periodTitle),
+      !credit ? fact(t('Regular quota'), quotaModeValue, quotaModeTitle) : null,
       fact(t('Project scope'), scopeValue, scopeTitle),
       fact(t('Enforcement method'), methodValue, methodTitle),
       fact(t('Last run'), lastRunText, last ? runSummary(last) : null)),
@@ -476,20 +500,48 @@ function renderStatus(ctx, body, s, hooks) {
       text: t('The Caps API does not currently scan or enforce caps on: {projects}. Add them to the Caps API SCAN_PROJECTS list (and attach its IAM deny policy) so total multi-project caps include every project in this workspace.', { projects: cov.uncovered.join(', ') }),
     }));
   }
-  if (!credit && isNum(policy.costCap) && policy.costCap > 0 && isNum(totals.includedTokens) && totals.includedTokens > 0 && !(isNum(totals.overageCost) && totals.overageCost > 0)) {
-    const savedStr = isNum(totals.includedListValue) && totals.includedListValue > 0
-      ? t(' (list value ~{v})', { v: money(totals.includedListValue, ccy) })
-      : '';
-    body.append(banner({
-      tone: 'info',
-      title: t('Usage so far is within Google included regular quota ($0 billed)'),
-      text: t('All {tok} tokens ({reqs} requests){saved} in this period were served under each user\'s weekly included seat quota (REGULAR_QUOTA = $0). The {cap} cost cap triggers only once billable overage (OVERAGE_QUOTA) begins. Set a Token cap or Request cap in Edit policy if you want to limit included-quota usage too.', {
-        tok: fmt.compact(totals.includedTokens),
-        reqs: fmt.int(totals.includedRequests || totals.requests || 0),
-        saved: savedStr,
-        cap: fmt.currency(policy.costCap, ccy),
-      }),
-    }));
+  const totQb = extractQuota(totals);
+  if (!credit && totQb && totQb.hasIncluded) {
+    if (totQb.excludeIncludedQuota) {
+      const savedVal = isNum(totQb.includedWaivedCost) && totQb.includedWaivedCost > 0 ? totQb.includedWaivedCost : totQb.includedListValue;
+      const savedStr = isNum(savedVal) && savedVal > 0 ? t(' (list value ~{v})', { v: money(savedVal, ccy) }) : '';
+      if (totQb.isWaivedOnly && isNum(policy.costCap) && policy.costCap > 0) {
+        body.append(banner({
+          tone: 'info',
+          title: t('Usage so far is within Google included regular quota ($0 billed)'),
+          text: t('All {tok} tokens ({reqs} requests){saved} in this period were served under each user\'s weekly included seat quota (REGULAR_QUOTA = $0). The {cap} cost cap triggers only once billable overage (OVERAGE_QUOTA) begins. Set a Token cap or Request cap in Edit policy if you want to limit included-quota usage too.', {
+            tok: fmt.compact(totQb.includedTokens),
+            reqs: fmt.int(totQb.includedRequests || totals.requests || 0),
+            saved: savedStr,
+            cap: fmt.currency(policy.costCap, ccy),
+          }),
+        }));
+      } else if (totQb.isWaivedMixed) {
+        body.append(banner({
+          tone: 'info',
+          title: t('Included seat quota exempt ($0 billed) \u00b7 Overage billed'),
+          text: t('Regular Quota: {regTok} tokens ($0 waived{saved}) \u00b7 Billable Overage: {ovTok} tokens ({ovCost}). Only billable Overage counts toward cost caps.', {
+            regTok: fmt.compact(totQb.includedTokens),
+            saved: savedStr,
+            ovTok: fmt.compact(totQb.overageTokens),
+            ovCost: money(totQb.overageCost || 0, ccy),
+          }),
+        }));
+      }
+    } else {
+      const regCostText = isNum(totQb.includedBilledCost) ? money(totQb.includedBilledCost, ccy) : DASH;
+      const ovCostText = isNum(totQb.overageCost) ? money(totQb.overageCost, ccy) : money(0, ccy);
+      body.append(banner({
+        tone: 'info',
+        title: t('Bill-all pricing active \u2014 Regular Quota and Overage both billed'),
+        text: t('Regular Quota: {regTok} tokens ({regCost}) \u00b7 Overage: {ovTok} tokens ({ovCost}). Both buckets are billed at list price and counted toward cost caps. To exempt included seat quota ($0), toggle it in Edit policy.', {
+          regTok: fmt.compact(totQb.includedTokens),
+          regCost: regCostText,
+          ovTok: fmt.compact(totQb.overageTokens),
+          ovCost: ovCostText,
+        }),
+      }));
+    }
   }
   if (usageUnavailable) {
     body.append(banner({ tone: 'warning', title: t('Antigravity usage could not be read'), text: t('The inference log query failed. Grant the service identity roles/logging.viewer (or read access to the BigQuery sink table) and check the data source notices above.') }));
@@ -519,12 +571,29 @@ function renderStatus(ctx, body, s, hooks) {
   let tabBar = null;
   const goTab = (id) => { if (tabBar) tabBar.setActive(id); };
 
-  const hasIncSplit = !credit && isNum(totals.includedTokens) && totals.includedTokens > 0;
-  const costMetaText = hasIncSplit
-    ? (isNum(totals.includedListValue) && totals.includedListValue > 0
-      ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(totals.includedTokens), saved: money(totals.includedListValue, ccy), ov: money(totals.overageCost || 0, ccy) })
-      : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(totals.includedTokens), ov: money(totals.overageCost || 0, ccy) }))
-    : costBasis(policy.pricing);
+  const hasIncSplit = !credit && Boolean(totQb && totQb.hasIncluded);
+  let costMetaText = costBasis(policy.pricing);
+  if (hasIncSplit) {
+    if (totQb.excludeIncludedQuota) {
+      const savedVal = isNum(totQb.includedWaivedCost) && totQb.includedWaivedCost > 0 ? totQb.includedWaivedCost : totQb.includedListValue;
+      costMetaText = isNum(savedVal) && savedVal > 0
+        ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), saved: money(savedVal, ccy), ov: money(totQb.overageCost || 0, ccy) })
+        : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), ov: money(totQb.overageCost || 0, ccy) });
+    } else if (isNum(totQb.includedBilledCost) && isNum(totQb.overageCost)) {
+      costMetaText = t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
+        tok: fmt.compact(totQb.includedTokens),
+        inc: money(totQb.includedBilledCost, ccy),
+        ovTok: fmt.compact(totQb.overageTokens),
+        ov: money(totQb.overageCost, ccy),
+      });
+    } else {
+      costMetaText = t('Regular {tok} \u00b7 Overage {ovTok}', {
+        tok: fmt.compact(totQb.includedTokens),
+        ovTok: fmt.compact(totQb.overageTokens),
+      });
+    }
+  }
+  const effectiveWaivedMode = hasIncSplit ? totQb.excludeIncludedQuota : Boolean(policy.excludeIncludedQuota);
 
   const costKpi = credit
     ? kpi({
@@ -537,7 +606,9 @@ function renderStatus(ctx, body, s, hooks) {
       label: t('Estimated cost'),
       value: isNum(totals.estimatedCost) ? fmt.currency(totals.estimatedCost, ccy) : DASH,
       meta: h('span', null, costMetaText),
-      tip: t('Billable overage cost counted toward cost caps. Usage within Google included weekly seat quota (REGULAR_QUOTA) is billed at $0 and shown separately.'),
+      tip: effectiveWaivedMode
+        ? t('Overage-only mode: seat-included Regular Quota is waived ($0) and shown separately. Only billable Overage counts toward cost caps.')
+        : t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.'),
     });
 
   let queueLabel = t('Awaiting review');
@@ -875,9 +946,25 @@ function renderStatus(ctx, body, s, hooks) {
         start: fmt.date(d.start, 'long'), end: fmt.date(d.end, 'long'), tz: d.timezone || policy.resetTimezone || 'UTC',
       })
       : t('Historical view \u00b7 caps enforce on the current period');
-    const histIncText = isNum(hTotals.includedTokens) && hTotals.includedTokens > 0
-      ? ` \u00b7 ${t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(hTotals.includedTokens), ov: money(hTotals.overageCost || 0, histCcy) })}`
-      : '';
+    const hQb = extractQuota(hTotals);
+    let histIncText = '';
+    if (hQb && hQb.hasIncluded) {
+      if (hQb.excludeIncludedQuota) {
+        const savedVal = isNum(hQb.includedWaivedCost) && hQb.includedWaivedCost > 0 ? hQb.includedWaivedCost : hQb.includedListValue;
+        histIncText = isNum(savedVal) && savedVal > 0
+          ? ` \u00b7 ${t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), saved: money(savedVal, histCcy), ov: money(hQb.overageCost || 0, histCcy) })}`
+          : ` \u00b7 ${t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), ov: money(hQb.overageCost || 0, histCcy) })}`;
+      } else if (isNum(hQb.includedBilledCost) && isNum(hQb.overageCost)) {
+        histIncText = ` \u00b7 ${t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
+          tok: fmt.compact(hQb.includedTokens),
+          inc: money(hQb.includedBilledCost, histCcy),
+          ovTok: fmt.compact(hQb.overageTokens),
+          ov: money(hQb.overageCost, histCcy),
+        })}`;
+      } else {
+        histIncText = ` \u00b7 ${t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(hQb.includedTokens), ovTok: fmt.compact(hQb.overageTokens) })}`;
+      }
+    }
     const summaryBar = rows.length ? h('div', { class: 'card-body flush-top' },
       h('div', { class: 'row wrap muted' },
         h('span', null, `${t('{users} users \u00b7 {requests} requests \u00b7 {tokens} tokens \u00b7 Estimated cost {cost}', {
@@ -1142,6 +1229,13 @@ function renderStatus(ctx, body, s, hooks) {
         [t('Token cap'), policy.tokenCap ? fmt.int(policy.tokenCap) : t('Disabled')],
         [t('Request cap'), policy.requestCap ? fmt.int(policy.requestCap) : t('Disabled')],
         [t('Cost cap per person'), policy.costCap ? h('span', null, fmt.currency(policy.costCap, ccy), pricing.configured ? null : h('span', { class: 'text-warning' }, ` \u00b7 ${t('no token prices')}`)) : t('Disabled')],
+        [t('Regular quota billing'), h('div', { class: 'row wrap' },
+          policy.excludeIncludedQuota
+            ? badge(t('Exempt ($0; Overage only)'), 'success', { size: 'sm' })
+            : badge(t('Bill all usage (default)'), 'info', { size: 'sm' }),
+          policy.quotaToggleSupported === false
+            ? h('span', { class: 'cell-sub', title: t('Runtime Regular Quota switching requires Caps API v1.5.0+.') }, t('Caps API v1.5+ required to switch'))
+            : null)],
         [t('Multi-project scope'), capScopeLabel(policy.capScope)],
         [t('Token prices'), pricingSummary(pricing, ccy)],
         [t('Settlement period'), periodLabel(policy)],
@@ -1260,11 +1354,16 @@ function flattenUserModels(users) {
         cost: m.cost,
         costPartial: m.costPartial,
         costBasis: m.costBasis,
+        quotaWaived: m.quotaWaived,
+        quotaBreakdown: m.quotaBreakdown,
         includedRequests: m.includedRequests,
         includedTokens: m.includedTokens,
         includedListValue: m.includedListValue,
+        includedBilledCost: m.includedBilledCost,
+        includedWaivedCost: m.includedWaivedCost,
         overageRequests: m.overageRequests,
         overageTokens: m.overageTokens,
+        overageListValue: m.overageListValue,
         overageCost: m.overageCost,
         costShare: share,
         credit: m.credit,
@@ -2462,8 +2561,10 @@ function usedPriceTable(pricing, ccy) {
   if (!rows.length) return null;
   const sourceBadge = (p) => {
     if (!p) return badge(t('No price'), 'warning', { size: 'sm' });
-    const label = { billing: 'Billed price', catalog: 'Google price list', manual: 'Entered price' }[p.source] || p.source;
-    return badge(t(label), p.source === 'billing' ? 'success' : 'neutral', { size: 'sm' });
+    const raw = String(p.source || '').trim();
+    const mapped = PRICE_SOURCE_LABELS[raw];
+    const tone = PRICE_SOURCE_TONES[raw] || 'neutral';
+    return badge(mapped ? t(mapped) : t('Catalog price'), tone, { size: 'sm', title: !mapped && raw ? raw : null });
   };
   return dataTable({
     title: t('Prices of models used in this period (per 1M tokens)'), searchable: false, pageSize: 6,
@@ -2503,11 +2604,54 @@ function tzChoices(workspaceTz, current) {
 }
 
 function priceInfoBlock(pricing, ccy) {
+  let desc;
+  if (pricing.source === 'caps_api') {
+    desc = t('Uses Caps API official Google Cloud SKU catalog prices and any configured contract overrides. Prices are synced in the Caps API and converted to the policy currency when needed.');
+  } else if (pricing.source === 'manual') {
+    desc = t('Entered token prices from Settings > Governance policy are used.');
+  } else {
+    desc = t('Prices are found automatically: what your billing account actually paid per token in the last 30 days, and the public Google Cloud price list for models without billed usage. Amounts are converted with the Google exchange rate.');
+  }
   return h('div', { class: 'stack-sm' },
     h('div', { class: pricing.configured ? 'fw-600' : 'fw-600 text-warning' }, pricingSummary(pricing, ccy)),
-    h('p', { class: 'muted' }, pricing.source === 'manual'
-      ? t('Entered token prices from Settings > Governance policy are used.')
-      : t('Prices are found automatically: what your billing account actually paid per token in the last 30 days, and the public Google Cloud price list for models without billed usage. Amounts are converted with the Google exchange rate.')));
+    h('p', { class: 'muted' }, desc));
+}
+
+function quotaToggleField({ checked, supported, onChange }) {
+  let current = Boolean(checked);
+  const note = h('div', { class: 'quota-toggle-note' });
+  const syncNote = () => {
+    if (!supported) {
+      note.textContent = t('Runtime Regular Quota switching requires Caps API v1.5.0+. Other policy settings save normally with zero errors.');
+      return;
+    }
+    note.textContent = current
+      ? t('On (Overage only): Regular Quota tokens are waived at $0; only Overage usage beyond included seat quota is billed and counted toward cost caps.')
+      : t('Off (default \u2014 Bill all usage): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.');
+  };
+  syncNote();
+  const labelText = t('Exempt included seat quota (Regular Quota = $0; bill Overage only)');
+  const sw = switchInput({
+    checked: current,
+    disabled: !supported,
+    label: labelText,
+    onChange: (v) => {
+      current = Boolean(v);
+      syncNote();
+      if (onChange) onChange(current);
+    },
+  });
+  const toggleRow = h('div', {
+    class: 'quota-toggle-row',
+    title: !supported ? t('Runtime Regular Quota switching requires Caps API v1.5.0+.') : null,
+  },
+    sw,
+    h('span', { class: supported ? 'fw-600' : 'text-muted' }, labelText),
+    !supported ? badge(t('Caps API v1.5+ required'), 'neutral', { size: 'sm', title: t('Runtime Regular Quota switching requires Caps API v1.5.0+.') }) : null);
+  return field({
+    label: t('Regular quota billing'),
+    control: h('div', { class: 'stack-sm' }, toggleRow, note),
+  });
 }
 
 function todayIsoInZone(tz) {
@@ -2534,10 +2678,12 @@ function monthDayOptions() {
  * everyone, all in USD; the weekly reset follows the project's 7-day Antigravity credit cycle. */
 async function editCreditPolicy(ctx, policy) {
   const workspaceTz = (store.boot && store.boot.workspace && store.boot.workspace.timezone) || 'UTC';
+  const toggleSupported = policy.quotaToggleSupported !== false;
   const state = {
     model: 'credit_budget', tz: policy.resetTimezone || workspaceTz,
     weekday: isNum(policy.resetWeekday) ? policy.resetWeekday : 0, at: policy.resetTime || '00:00',
     budgetMode: !isNum(policy.paidBudgetMonth) ? 'none' : (policy.paidBudgetMonth === 0 ? 'credits' : 'limit'),
+    excludeIncludedQuota: Boolean(policy.excludeIncludedQuota),
   };
   const numIn = (v, step, placeholder) => textInput({ value: isNum(v) ? String(v) : '', type: 'number', placeholder: placeholder || '', attrs: { min: 0, step } });
   const creditIn = numIn(isNum(policy.creditPerUserMonth) ? policy.creditPerUserMonth : 10, 1);
@@ -2571,6 +2717,11 @@ async function editCreditPolicy(ctx, policy) {
     subtitle: t('Amounts are in USD, like the Antigravity credit. Give specific people a different budget from the Paid budget column or with exception rules.'),
     wide: true,
     body: (el) => append(el, [
+      banner({
+        tone: 'info',
+        title: t('Legacy credit-budget cap model'),
+        text: t('This workspace still uses the legacy weekly credit + monthly paid budget model. You can keep using it or switch to standard fixed caps per period below.'),
+      }),
       field({
         label: t('Caps'),
         control: capModelSelect(state.model, (v) => {
@@ -2584,6 +2735,11 @@ async function editCreditPolicy(ctx, policy) {
             });
           }
         }),
+      }),
+      quotaToggleField({
+        checked: state.excludeIncludedQuota,
+        supported: toggleSupported,
+        onChange: (v) => { state.excludeIncludedQuota = v; },
       }),
       h('div', { class: 'field-row' },
         field({ label: t('Credit per person per month (USD)'), help: t('Gemini Enterprise Standard 10, Plus 15. Google applies a quarter of it every 7 days.'), control: h('div', { class: 'stack-sm' }, creditIn, h('div', { class: 'row' }, preset(t('Standard {v}', { v: '$10' }), 10), preset(t('Plus {v}', { v: '$15' }), 15)), weeklyNote) }),
@@ -2627,6 +2783,7 @@ async function editCreditPolicy(ctx, policy) {
       cap_model: state.model, credit_per_user_month: creditVal, paid_budget_month: budget, org_paid_budget_month: org,
       reset_timezone: state.tz, reset_weekday: state.weekday, reset_time: at, token_cap: tc, request_cap: rc,
     };
+    if (toggleSupported) values.exclude_included_quota = state.excludeIncludedQuota;
     setBusy(save, true, t('Saving'));
     try {
       const res = await api.post('/api/v1/settings', { section: 'governance', values });
@@ -2656,6 +2813,7 @@ async function editPolicy(ctx, policy) {
   const saved = typeof policy.currencySetting === 'string' ? policy.currencySetting : ccyOf(policy);
   const initialTz = policy.resetTimezone || workspaceTz;
   const savedCycleStart = policy.cycleStart && policy.cycleStart !== '1970-01-01' ? policy.cycleStart : '';
+  const toggleSupported = policy.quotaToggleSupported !== false;
   const state = {
     period: policy.period || 'monthly',
     window: policy.window || 'calendar',
@@ -2668,6 +2826,7 @@ async function editPolicy(ctx, policy) {
     at: policy.resetTime || '00:00',
     model: 'period',
     capScope: policy.capScope === 'per_project' ? 'per_project' : 'total',
+    excludeIncludedQuota: Boolean(policy.excludeIncludedQuota),
   };
   const uid = `agy-pol-${Date.now()}`;
   const shownCcy = () => state.currency || (saved ? 'USD' : ccyOf(policy));
@@ -2937,34 +3096,10 @@ async function editPolicy(ctx, policy) {
   };
   syncPeriodUI();
 
-  // Credit-based cap preset: weekly share of the Antigravity credit pool.
-  const creditUsd = weeklyCreditUsd(policy);
-  const creditBtn = button({
-    label: t('Set from Antigravity credits ({v} per week)', { v: fmt.currency(creditUsd, 'USD', { precise: true }) }), icon: 'dollar', size: 'sm',
-    onClick: () => {
-      let ccy = shownCcy();
-      let amount = creditUsd;
-      if (ccy !== 'USD') {
-        const fx = pricing.fx;
-        if (fx && fx.from === 'USD' && fx.to === ccy && isNum(fx.rate)) {
-          amount = Math.round(creditUsd * fx.rate * 100) / 100;
-        } else {
-          state.currency = 'USD';
-          currencySel.querySelector('select').value = 'USD';
-          ccy = 'USD';
-        }
-      }
-      state.period = 'weekly';
-      state.window = 'calendar';
-      const weeklyRadio = periodRadios.get('weekly');
-      if (weeklyRadio) weeklyRadio.checked = true;
-      const calRadio = windowRadios.get('calendar');
-      if (calRadio) calRadio.checked = true;
-      rolling90Radio.checked = false;
-      syncPeriodUI();
-      schedulePreview();
-      renderCost(amount);
-    },
+  const quotaToggle = quotaToggleField({
+    checked: state.excludeIncludedQuota,
+    supported: toggleSupported,
+    onChange: (v) => { state.excludeIncludedQuota = v; },
   });
   const priceInfo = priceInfoBlock(pricing, ccyOf(policy));
   const err = h('div', { class: 'field-error' });
@@ -2976,29 +3111,18 @@ async function editPolicy(ctx, policy) {
     subtitle: t('Caps apply to each person within the configured cap period. Give specific people a different amount from the Cost cap column of the usage table or with exception rules.'),
     wide: true,
     body: (el) => append(el, [
+      quotaToggle,
       h('div', { class: 'field-row' },
-        field({
-          label: t('Caps'),
-          help: t('Choose the credit caps to give everyone the weekly free credit and a monthly paid budget in USD.'),
-          control: capModelSelect(state.model, (v) => {
-            state.model = v;
-            if (v === 'credit_budget') {
-              m.close();
-              editCreditPolicy(ctx, { ...policy, capModel: 'credit_budget' });
-            }
-          }),
-        }),
-        field({
-          label: t('Multi-project scope'),
-          help: t('Total sums each person\'s usage across every Caps API managed project against one unified cap.'),
-          control: capScopeSel,
-        })),
-      h('div', { class: 'field-row' },
-        field({ label: t('Cost cap per person'), help: t('Users above this estimated cost are suspended (automatic mode) or queued for review.'), control: h('div', { class: 'stack-sm' }, costHost, creditBtn) }),
+        field({ label: t('Cost cap per person'), help: t('Users above this estimated cost are suspended (automatic mode) or queued for review.'), control: costHost }),
         field({ label: t('Currency'), help: t('Cost caps and estimates are shown in this currency'), control: currencySel })),
       h('div', { class: 'field-row' },
         field({ label: t('Token cap per user'), help: t('Total tokens within the period. 0 disables it.'), control: tokenIn }),
         field({ label: t('Request cap per user'), help: t('Inference requests within the period. 0 disables it.'), control: reqIn })),
+      field({
+        label: t('Multi-project scope'),
+        help: t('Total sums each person\'s usage across every Caps API managed project against one unified cap.'),
+        control: capScopeSel,
+      }),
       h('div', { class: 'stack-sm' }, periodFieldset, scheduleControls, previewBox, advancedDetails),
       field({ label: t('Token prices'), control: priceInfo }),
       err]),
@@ -3034,6 +3158,7 @@ async function editPolicy(ctx, policy) {
       cycle_start: state.period === 'custom' ? cStart : (savedCycleStart || ''),
       reset_time: at, cap_model: state.model,
     };
+    if (toggleSupported) values.exclude_included_quota = state.excludeIncludedQuota;
     setBusy(save, true, t('Saving'));
     try {
       const res = await api.post('/api/v1/settings', { section: 'governance', values });

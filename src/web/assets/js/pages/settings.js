@@ -1246,14 +1246,86 @@ async function ai(ctx, panel, data, editable) {
   }));
 }
 
+function isCapsVersionAtLeast(version, major, minor, patch = 0) {
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(version || ''));
+  if (!m) return null;
+  const a = [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
+  const b = [major, minor, patch];
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return true;
+}
+
+function excludeIncludedQuotaEditor(ctx) {
+  return ({ value, set, editable }) => {
+    const caps = (store.boot && store.boot.capsApi) || {};
+    let current = Boolean(value);
+    const known = caps.configured && caps.version ? isCapsVersionAtLeast(caps.version, 1, 5, 0) : null;
+    let supported = known !== false;
+    const labelText = t('Exempt included seat quota (Regular Quota = $0; bill Overage only)');
+    const row = h('div', { class: 'quota-toggle-row' });
+    const note = h('div', { class: 'quota-toggle-note' });
+    const renderToggle = () => {
+      const disabled = !editable || !supported;
+      const sw = switchInput({
+        checked: current,
+        disabled,
+        label: labelText,
+        onChange: (v) => {
+          if (!supported) return;
+          current = Boolean(v);
+          set(current);
+          syncNote();
+        },
+      });
+      row.title = !supported ? t('Runtime Regular Quota switching requires Caps API v1.5.0+.') : '';
+      mount(row,
+        sw,
+        h('span', { class: supported ? 'fw-600' : 'text-muted' }, labelText),
+        !supported ? badge(t('Caps API v1.5+ required'), 'neutral', { size: 'sm', title: t('Runtime Regular Quota switching requires Caps API v1.5.0+.') }) : null);
+      syncNote();
+    };
+    const syncNote = () => {
+      if (!supported) {
+        note.textContent = t('Runtime Regular Quota switching requires Caps API v1.5.0+. Other policy settings save normally with zero errors.');
+        return;
+      }
+      note.textContent = current
+        ? t('On (Overage only): Regular Quota tokens are waived at $0; only Overage usage beyond included seat quota is billed and counted toward cost caps.')
+        : t('Off (default \u2014 Bill all usage): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.');
+    };
+    renderToggle();
+    if (caps.configured && known === null) {
+      api.get('/api/v1/health', null, { signal: ctx.signal }).then((res) => {
+        if (ctx.signal.aborted) return;
+        const c = res && res.data && res.data.capsApi;
+        if (c && store.boot) store.boot.capsApi = c;
+        if (c && c.version && isCapsVersionAtLeast(c.version, 1, 5, 0) === false) {
+          supported = false;
+          renderToggle();
+        }
+      }).catch(() => { /* leave toggle interactive; backend safely strips unsupported field on legacy Caps API */ });
+    }
+    return { el: h('div', { class: 'stack-sm' }, row, note) };
+  };
+}
+
 function governance(ctx, panel, data, editable) {
   const workspaceTz = getPath(data.effective, ['workspace', 'timezone']) || 'UTC';
-  const capFields = [
-    { path: ['enforcement_mode'], label: t('Enforcement mode'), type: 'select', options: [{ value: 'manual', label: t('Manual review') }, { value: 'auto', label: t('Automatic suspension') }], help: t('Automatic suspends users over their cap until the period resets; manual waits for an administrator decision.') },
-    { path: ['cap_model'], label: t('Caps'), type: 'select', options: [{ value: '', label: t('Automatic: fixed caps per period, or the credit caps an earlier version already set') }, { value: 'period', label: t('Fixed caps per period') }, { value: 'credit_budget', label: t('Weekly free credit + monthly paid budget') }], help: t('Set the amounts on the Antigravity Controls page (Edit policy).') },
+  const ag = getPath(data.effective, ['governance', 'antigravity']) || {};
+  const isLegacyCredit = ag.cap_model === 'credit_budget';
+  const legacyCreditFields = isLegacyCredit ? [
+    { path: ['cap_model'], label: t('Caps'), type: 'select', options: [{ value: 'period', label: t('Fixed caps per period') }, { value: 'credit_budget', label: t('Weekly free credit + monthly paid budget') }], help: t('Legacy credit-budget mode is active. Switch to Fixed caps per period for standard cap management.') },
     { path: ['credit_per_user_month'], label: t('Antigravity credit per user and month (USD)'), type: 'number', min: 0, step: 0.5, help: t('Gemini Enterprise Standard 10, Plus 15. Used by the credit-based cap and the monthly usage report.') },
     { path: ['paid_budget_month'], label: t('Paid budget per person per month (USD)'), type: 'number', min: -1, step: 'any', help: t('-1 = no limit, 0 = credits only.') },
     { path: ['org_paid_budget_month'], label: t('Paid budget for everyone per month (USD)'), type: 'number', min: -1, step: 'any', help: t('-1 = no limit.') },
+  ] : [];
+  const capFields = [
+    { path: ['enforcement_mode'], label: t('Enforcement mode'), type: 'select', options: [{ value: 'manual', label: t('Manual review') }, { value: 'auto', label: t('Automatic suspension') }], help: t('Automatic suspends users over their cap until the period resets; manual waits for an administrator decision.') },
+    { path: ['cap_scope'], label: t('Multi-project scope'), type: 'select', options: [{ value: 'total', label: t('Total across all managed projects (recommended)') }, { value: 'per_project', label: t('Per project separately') }], help: t('Total sums each person\'s usage across every Caps API managed project against one unified cap.') },
+    { path: ['exclude_included_quota'], label: t('Regular quota billing'), type: 'custom', wide: true, render: excludeIncludedQuotaEditor(ctx) },
+    ...legacyCreditFields,
     { path: ['token_cap'], label: t('Token cap per user'), type: 'number', min: 0, step: 1000, help: t('0 disables the token cap.') },
     { path: ['request_cap'], label: t('Request cap per user'), type: 'number', min: 0, step: 10, help: t('0 disables the request cap.') },
     { path: ['cost_cap'], label: t('Cost cap per person'), type: 'number', min: 0, step: 'any', help: t('Amount in the currency below. 0 disables it. Individual amounts are set on the Antigravity Controls page.') },
@@ -1261,7 +1333,7 @@ function governance(ctx, panel, data, editable) {
     { path: ['period'], label: t('Settlement period'), type: 'select', options: [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['custom', 'Custom cycle'], ['all', 'Last 90 days']].map(([v, l]) => ({ value: v, label: t(l) })) },
     { path: ['window'], label: t('Window'), type: 'select', options: [{ value: 'calendar', label: t('Calendar (fixed reset)') }, { value: 'rolling', label: t('Rolling') }] },
     { path: ['reset_timezone'], label: t('Reset time zone'), type: 'timezone', keep: [workspaceTz], help: t('Empty uses the workspace time zone') },
-    { path: ['reset_weekday'], label: t('Weekly reset day'), type: 'select', numeric: true, options: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d, i) => ({ value: String(i), label: t(d) })), help: t('Used for weekly fixed caps or credit caps (every 7 days).') },
+    { path: ['reset_weekday'], label: t('Weekly reset day'), type: 'select', numeric: true, options: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d, i) => ({ value: String(i), label: t(d) })), help: t('Used for weekly fixed caps (every 7 days).') },
     { path: ['reset_day'], label: t('Monthly start day'), type: 'number', min: 1, max: 31, integer: true, help: t('Day of the month (1-31) when monthly cap periods begin. Shorter months use their last day.') },
     { path: ['cycle_days'], label: t('Cycle length (days)'), type: 'number', min: 1, max: 92, integer: true, help: t('Used when the settlement period is Custom cycle (1-92 days).') },
     { path: ['cycle_start'], label: t('Custom cycle start date'), type: 'date', help: t('Anchor date (YYYY-MM-DD) for custom cycles.') },
@@ -1271,12 +1343,17 @@ function governance(ctx, panel, data, editable) {
   ];
   panel.append(sectionForm(ctx, {
     title: t('Antigravity cap policy'), subtitle: t('Synced to the Caps API policy on save; the Caps API evaluates and enforces the caps.'), section: 'governance', data, editable,
-    // Three cards share the governance section: this one resets its own keys and the cap keys that no card shows,
+    intro: isLegacyCredit ? banner({
+      tone: 'info',
+      title: t('Legacy credit-budget cap model'),
+      text: t('This workspace still uses the legacy weekly credit + monthly paid budget model. Legacy settings are shown below for upgrade compatibility.'),
+    }) : null,
+    // Multiple cards share the governance section: this one resets its own keys and the cap keys that no card shows,
     // never the credit or enforcement settings below.
     resetKeys: capFields.map((f) => f.path.join('.')).concat(['model_prices', 'credit_model_prefixes', 'legacy_marker_roles', 'inference_log', 'audit_log_name']),
     fields: capFields,
   }));
-  panel.append(creditForm(ctx, data, editable));
+  if (isLegacyCredit) panel.append(creditForm(ctx, data, editable));
   panel.append(enforcementForm(ctx, data, editable));
   panel.append(sectionForm(ctx, {
     title: t('Agent lifecycle'), subtitle: t('Thresholds used to classify agents in the registry.'), section: 'agent_lifecycle', data, editable,

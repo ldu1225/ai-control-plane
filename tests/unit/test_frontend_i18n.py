@@ -81,7 +81,7 @@ class FrontendHygieneTest(unittest.TestCase):
         keys = set(_extract_ko_keys(KO_PATH.read_text(encoding="utf-8")))
         str_re = re.compile(r"(['\"])((?:\\.|(?!\1)[^\n])*)\1")
         maps = {
-            "pages/antigravity.js": ("GATE_TEXT", "REASON_LABELS", "TRIGGER_LABELS", "RULE_HINTS", "PERIODS", "WEEKDAYS"),
+            "pages/antigravity.js": ("GATE_TEXT", "REASON_LABELS", "TRIGGER_LABELS", "RULE_HINTS", "PRICE_SOURCE_LABELS", "PERIODS", "WEEKDAYS"),
             "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS"),
             "pages/gemini_features.js": ("GROUPS", "FEATURES", "MODEL_GROUPS", "STATE_LABELS", "MODEL_STATE_LABELS",
                                          "ROW_ACTIONS", "MODEL_ROW_ACTIONS", "RESULT_LABELS", "ERROR_HINTS"),
@@ -150,11 +150,68 @@ class FrontendHygieneTest(unittest.TestCase):
             "Spend caps are off. A Caps API hard cap denies every identity in the project, so turn spend caps on in "
             "Settings first.",
             "Unified governance for Gemini Enterprise and Gemini Platform",
+            "The connected Caps API does not support the exclude_included_quota policy toggle (requires Caps API "
+            "v1.5.0+). Other policy changes were applied.",
         ]
         unmatched = [s for s in samples
                      if s not in keys and not any(rx.search(s) and key in keys for rx, key in templates)]
         unmatched += [s for s in fixed if s not in keys]
         self.assertEqual(unmatched, [], f"Caps server sentences without a Korean rendering: {unmatched}")
+
+    def test_no_raw_html_injection_sinks_in_web_js(self):
+        sink_re = re.compile(r"\.\s*(?:innerHTML|outerHTML|insertAdjacentHTML)\b")
+        offenders = []
+        for js_file in sorted(JS_ROOT.rglob("*.js")):
+            for lineno, line in enumerate(js_file.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if code.lstrip().startswith("*"):
+                    continue
+                if sink_re.search(code):
+                    offenders.append(f"{js_file.relative_to(REPO_ROOT)}:{lineno}")
+        self.assertEqual(offenders, [], f"Disallowed raw HTML sinks found: {offenders}")
+
+    def test_phase1_quota_pricing_toggle_and_overage_contracts(self):
+        agy = (JS_ROOT / "pages" / "antigravity.js").read_text(encoding="utf-8")
+        shared = (JS_ROOT / "pages" / "_shared.js").read_text(encoding="utf-8")
+        users = (JS_ROOT / "pages" / "users.js").read_text(encoding="utf-8")
+        models = (JS_ROOT / "pages" / "models.js").read_text(encoding="utf-8")
+        settings = (JS_ROOT / "pages" / "settings.js").read_text(encoding="utf-8")
+        devtools = (JS_ROOT / "pages" / "gemini_devtools.js").read_text(encoding="utf-8")
+        ko = KO_PATH.read_text(encoding="utf-8")
+
+        for src_key in ("official_sku", "override", "cloud_billing_catalog", "billing", "catalog", "manual"):
+            self.assertIn(f"{src_key}:", agy, f"Missing price source mapping {src_key!r} in antigravity.js")
+        self.assertIn("pricing.source === 'caps_api'", agy)
+        self.assertIn("quotaToggleSupported", agy)
+        self.assertIn("exclude_included_quota", agy)
+
+        # Default editPolicy must not expose legacy capModelSelect; only editCreditPolicy keeps it for upgrades.
+        edit_pol_body = agy.split("async function editPolicy(", 1)[1]
+        self.assertNotIn("capModelSelect(", edit_pol_body)
+        self.assertIn("capModelSelect(", agy.split("async function editCreditPolicy(", 1)[1].split("async function editPolicy(", 1)[0])
+
+        # Exact English & Korean toggle label must match in antigravity.js, settings.js, and ko.js.
+        toggle_en = "Exempt included seat quota (Regular Quota = $0; bill Overage only)"
+        toggle_ko = "좌석 기본 쿼터(Regular Quota) $0 면제 (Overage만 과금)"
+        self.assertIn(toggle_en, agy)
+        self.assertIn(toggle_en, settings)
+        self.assertIn(f'"{toggle_en}": "{toggle_ko}"', ko)
+        self.assertIn("isLegacyCredit", settings)
+        self.assertIn("exclude_included_quota", settings)
+
+        # Unified quotaBreakdown & costBasis across _shared.js, users.js, models.js.
+        for key in ("excludeIncludedQuota", "includedBilledCost", "includedWaivedCost", "costBasisBadge"):
+            self.assertIn(key, shared)
+        for basis in ("billing_export", "list_price", "contract_price", "included_quota", "mixed", "unpriced"):
+            self.assertIn(f"'{basis}'", shared)
+        self.assertIn("extractQuota", users)
+        self.assertIn("costBasisBadge", models)
+        self.assertIn("quotaCostCell", models)
+        self.assertIn("Regular Quota vs Overage", models)
+
+        # ProjectOverageConfig + legacy fallback in gemini_devtools.js.
+        for key in ("project_overage_config", "dev_tools_config_legacy", "unavailable", "tierConfigs"):
+            self.assertIn(key, devtools)
 
 
 if __name__ == "__main__":

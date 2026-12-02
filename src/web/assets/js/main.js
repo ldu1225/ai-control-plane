@@ -521,6 +521,7 @@ async function loadHealth(force) {
   try {
     const res = await api.get('/api/v1/health', force ? { refresh: 1 } : null);
     healthState = res.data.checks || [];
+    if (res.data && res.data.capsApi && store.boot) store.boot.capsApi = res.data.capsApi;
   } catch (e) {
     healthState = [{ id: 'server', label: t('Control plane server'), status: 'error', detail: errorText(e) }];
   }

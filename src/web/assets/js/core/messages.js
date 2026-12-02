@@ -199,6 +199,7 @@ const NOTICE_CODES = {
   table_not_found: 'The table was not found.',
   dataset_not_found: 'The dataset was not found.',
   disabled: 'This connector is disabled.',
+  legacy_caps_api: 'The connected Caps API does not support the exclude_included_quota policy toggle (requires Caps API v1.5.0+). Other policy changes were applied.',
 };
 
 /* Fallback sentences by API error code (toasts, banners, inline form errors). */

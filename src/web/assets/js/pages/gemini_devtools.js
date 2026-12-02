@@ -10,7 +10,7 @@
  *   - Security policies (`agentConfig`: outside-workspace file access, terminal auto-execution, sandbox)
  *   - External web access (`browserConfig`: browser access, JavaScript auto-execution)
  *   - MCP servers (`mcpConfig`: enabled toggle & `mcpAllowlist` JSON), plugins (`pluginConfig`),
- *     pay-as-you-go overage (`overageConfig`), and any dynamic feature flags (`featureConfig`).
+ *     pay-as-you-go overage (`projectOverageConfig` with `overageConfig` legacy fallback), and any dynamic feature flags (`featureConfig`).
  *
  * Google Cloud currently restricts `UpdateDevToolsConfig` writes to Google Cloud Console (external REST
  * calls return 404 Method not found), so this view provides full cross-project auditing, drift detection,
@@ -106,6 +106,57 @@ const MODEL_AVAIL_LABELS = {
 
 function modelDisplayName(id) {
   return AGY_MODEL_LABELS[id] || id;
+}
+
+function overageSourceBadge(ov) {
+  if (!ov || !ov.source) return null;
+  if (ov.source === 'project_overage_config') {
+    return badge(t('ProjectOverageConfig'), 'info', {
+      size: 'sm',
+      title: t('Read from Discovery Engine v1alpha ProjectOverageConfig.'),
+    });
+  }
+  if (ov.source === 'dev_tools_config_legacy') {
+    return badge(t('Legacy DevToolsConfig fallback'), 'warning', {
+      size: 'sm',
+      title: t('ProjectOverageConfig was unavailable; falling back to deprecated DevToolsConfig.overageConfig.'),
+    });
+  }
+  if (ov.source === 'unavailable') {
+    return badge(t('Unavailable'), 'neutral', {
+      size: 'sm',
+      title: t('Neither ProjectOverageConfig nor DevToolsConfig.overageConfig returned overage settings.'),
+    });
+  }
+  return null;
+}
+
+function overageApiKey(configs) {
+  const list = Array.isArray(configs) ? configs : [];
+  const hasNew = list.some((c) => c && c.overage && c.overage.source === 'project_overage_config');
+  const hasLegacy = list.some((c) => c && c.overage && c.overage.source === 'dev_tools_config_legacy');
+  const hasUnavailable = list.some((c) => c && c.overage && c.overage.source === 'unavailable');
+  if (hasNew && !hasLegacy) return 'projectOverageConfig.overageEnabled';
+  if (hasNew || hasLegacy || hasUnavailable) return 'projectOverageConfig / overageConfig.overageEnabled';
+  return 'overageConfig.overageEnabled';
+}
+
+function openOverageTiersModal(cfg) {
+  const ov = (cfg && cfg.overage) || {};
+  const tiers = Array.isArray(ov.tierConfigs) ? ov.tierConfigs : [];
+  openModal({
+    title: t('Project overage tier configurations'),
+    subtitle: `${cfg.project} \u00b7 ${cfg.location}`,
+    wide: true,
+    body: (el) => append(el, [
+      h('div', { class: 'row wrap', style: 'margin:0 0 10px' },
+        badge(ov.overageEnabled === true ? t('Enabled') : (ov.overageEnabled === false ? t('Disabled') : t('Default')), ov.overageEnabled === true ? 'info' : 'neutral', { size: 'sm', dot: ov.overageEnabled === true }),
+        overageSourceBadge(ov),
+        h('span', { class: 'text-muted', style: 'font-size:13px' }, t('{n} tier(s)', { n: fmt.int(tiers.length) }))),
+      codeBlock(JSON.stringify(tiers, null, 2), { wrap: true }),
+    ]),
+    footer: (el, dialog) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => dialog.close() })]),
+  });
 }
 
 function buildSettingRows(configs) {
@@ -225,12 +276,32 @@ function buildSettingRows(configs) {
       key: 'overage.enabled',
       group: 'mcp',
       label: t('Pay-as-you-go overage'),
-      apiKey: 'overageConfig.overageEnabled',
-      val: (c) => (c.overage && c.overage.overageEnabled === true ? 'on'
-        : (c.overage && c.overage.overageEnabled === false ? 'off' : 'default')),
-      text: (c) => (c.overage && c.overage.overageEnabled === true ? t('Enabled')
-        : (c.overage && c.overage.overageEnabled === false ? t('Disabled') : t('Default'))),
+      apiKey: overageApiKey(configs),
+      val: (c) => {
+        const ov = (c && c.overage) || {};
+        const st = ov.overageEnabled === true ? 'on'
+          : (ov.overageEnabled === false ? 'off' : (ov.source === 'unavailable' ? 'unavailable' : 'default'));
+        const tc = Array.isArray(ov.tierConfigs) ? ov.tierConfigs.length : 0;
+        return tc ? `${st}:tiers=${tc}` : st;
+      },
+      text: (c) => {
+        const ov = (c && c.overage) || {};
+        if (ov.overageEnabled === true) return t('Enabled');
+        if (ov.overageEnabled === false) return t('Disabled');
+        if (ov.source === 'unavailable') return t('Unavailable');
+        return t('Default');
+      },
       tone: (c) => (c.overage && c.overage.overageEnabled === true ? 'info' : 'neutral'),
+      csv: (c) => {
+        const ov = (c && c.overage) || {};
+        const st = ov.overageEnabled === true ? t('Enabled')
+          : (ov.overageEnabled === false ? t('Disabled') : (ov.source === 'unavailable' ? t('Unavailable') : t('Default')));
+        const parts = [st];
+        if (ov.source) parts.push(`(${ov.source})`);
+        if (Array.isArray(ov.tierConfigs) && ov.tierConfigs.length) parts.push(`[${ov.tierConfigs.length} tiers]`);
+        return parts.join(' ');
+      },
+      isOverage: true,
     },
   ];
 
@@ -440,12 +511,15 @@ export default async function render(ctx, header) {
     h('a', { class: 'btn btn-secondary btn-sm', href: DOCS, target: '_blank', rel: 'noopener noreferrer' },
       t('Documentation'), ' ', icon('external', { size: 12 })));
 
+  const hasProjectOverage = state.configs.some((c) => c && c.overage && c.overage.source === 'project_overage_config');
   body.append(card({
     title: t('AI developer tools settings'),
     subtitle: t('Enablement, logging, security, web access, MCP and plugins per location.'),
     actions: settingsActions,
     flush: true,
-    source: `Discovery Engine DevToolsConfig (${data.apiVersion || 'v1alpha'})`,
+    source: hasProjectOverage
+      ? `Discovery Engine DevToolsConfig & ProjectOverageConfig (${data.apiVersion || 'v1alpha'})`
+      : `Discovery Engine DevToolsConfig (${data.apiVersion || 'v1alpha'})`,
     body: view.settingsHost,
   }));
 
@@ -737,6 +811,25 @@ function paintSettings(state, el) {
               onClick: () => openMcpModal(c),
             }));
         }
+        if (row.isOverage) {
+          const ov = (c && c.overage) || {};
+          const tiers = Array.isArray(ov.tierConfigs) ? ov.tierConfigs : [];
+          const srcBadge = overageSourceBadge(ov);
+          const tierBtn = tiers.length ? button({
+            label: t('{n} tier(s)', { n: fmt.int(tiers.length) }),
+            icon: 'code',
+            size: 'sm',
+            onClick: () => openOverageTiersModal(c),
+          }) : null;
+          if (srcBadge || tierBtn) {
+            return h('td', { class: 'fm-cell-td' },
+              h('div', { class: 'dt-overage-cell' },
+                h('div', { class: 'dt-overage-row' },
+                  badge(row.text(c), row.tone(c), { size: 'sm', dot: row.tone(c) !== 'neutral' }),
+                  tierBtn),
+                srcBadge));
+          }
+        }
         return h('td', { class: 'fm-cell-td' },
           badge(row.text(c), row.tone(c), { size: 'sm', dot: row.tone(c) !== 'neutral' }));
       })));
@@ -769,6 +862,6 @@ function exportSettingsCsv(state) {
   const columns = [
     { key: 'label', label: t('Setting') },
     { key: 'apiKey', label: t('Key') },
-  ].concat(configs.map((c) => ({ key: c.key, label: c.key, csv: (r) => r.text(c) })));
+  ].concat(configs.map((c) => ({ key: c.key, label: c.key, csv: (r) => (r.csv ? r.csv(c) : r.text(c)) })));
   downloadText(`ai-developer-tools-settings-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(columns, state.settingRows));
 }

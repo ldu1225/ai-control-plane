@@ -1927,6 +1927,11 @@ button.fm-cell:focus-visible { outline: 2px solid var(--focus); outline-offset: 
 }
 .quota-mini-tag.included { color: var(--success); background: var(--success-bg); border: 1px solid var(--success-border); }
 .quota-mini-tag.mixed { color: var(--warning); background: var(--warning-bg); border: 1px solid var(--warning-border); }
+.quota-mini-tag.regular { color: var(--info); background: var(--info-bg); border: 1px solid var(--info-border); }
+.quota-toggle-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.quota-toggle-note { font-size: var(--text-xs); color: var(--text-3); line-height: 1.45; }
+.dt-overage-cell { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.dt-overage-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .agy-user-cell { display: grid; gap: 4px; min-width: 0; }
 .agy-user-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }

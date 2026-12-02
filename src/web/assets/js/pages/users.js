@@ -24,7 +24,7 @@ function costBasisTag(basis) {
 
 function userCostCell(row, ccy, costField) {
   const q = extractQuota(row);
-  if (q && (q.isIncludedOnly || q.isMixed)) {
+  if (q && q.hasSplit) {
     return quotaCostCell(row, row.currency || ccy, { showSub: true, costField });
   }
   const val = row[costField];
@@ -62,13 +62,65 @@ function renderPage(ctx, body, d) {
   const users = d.users || [];
   const ccy = d.currency || 'USD';
   const userModels = Array.isArray(d.userModels) ? d.userModels : [];
+  let incTok = 0;
+  let incVal = 0;
+  let incBilled = 0;
+  let hasIncBilled = false;
+  let incWaived = 0;
+  let ovTok = 0;
+  let ovCost = 0;
+  let anyWaived = false;
+  let anyBilledReg = false;
+  users.forEach((u) => {
+    const q = extractQuota(u);
+    if (!q) return;
+    incTok += q.includedTokens;
+    ovTok += q.overageTokens;
+    if (q.hasIncluded) {
+      if (q.excludeIncludedQuota) anyWaived = true;
+      else anyBilledReg = true;
+    }
+    if (isNum(q.includedListValue)) incVal += q.includedListValue;
+    if (isNum(q.includedBilledCost)) { incBilled += q.includedBilledCost; hasIncBilled = true; }
+    if (isNum(q.includedWaivedCost)) incWaived += q.includedWaivedCost;
+    if (isNum(q.overageCost)) ovCost += q.overageCost;
+  });
+  let costKpiMeta = t('{n} model records', { n: fmt.int(userModels.length) });
+  let costKpiTip = null;
+  if (incTok > 0) {
+    if (anyWaived && !anyBilledReg) {
+      const savedVal = incWaived > 0 ? incWaived : incVal;
+      costKpiMeta = savedVal > 0
+        ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', {
+          tok: fmt.compact(incTok),
+          saved: fmt.currency(savedVal, ccy, { precise: true }),
+          ov: fmt.currency(ovCost, ccy, { precise: true }),
+        })
+        : t('Included {tok} ($0) \u00b7 Overage {ov}', {
+          tok: fmt.compact(incTok),
+          ov: fmt.currency(ovCost, ccy, { precise: true }),
+        });
+      costKpiTip = t('Overage-only mode: seat-included Regular Quota is waived ($0) and shown separately. Only billable Overage is included in Estimated cost.');
+    } else {
+      costKpiMeta = hasIncBilled
+        ? t('Regular {tok} ({inc}) \u00b7 Overage {ovTok} ({ov})', {
+          tok: fmt.compact(incTok),
+          inc: fmt.currency(incBilled, ccy, { precise: true }),
+          ovTok: fmt.compact(ovTok),
+          ov: fmt.currency(ovCost, ccy, { precise: true }),
+        })
+        : t('Regular {tok} \u00b7 Overage {ovTok}', { tok: fmt.compact(incTok), ovTok: fmt.compact(ovTok) });
+      costKpiTip = t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price.');
+    }
+  }
   body.append(h('div', { class: 'kpi-grid' },
     kpi({ label: t('Active users'), value: fmt.int(k.activeUsers), tip: t('People with activity on at least one surface in the period.') }),
     kpi({ label: t('Antigravity users'), value: fmt.int(k.antigravityUsers) }),
     kpi({
       label: t('Estimated cost'),
       value: isNum(k.estimatedCost) ? fmt.currency(k.estimatedCost, ccy, { precise: true }) : DASH,
-      meta: h('span', null, t('{n} model records', { n: fmt.int(userModels.length) })),
+      meta: h('span', null, costKpiMeta),
+      tip: costKpiTip,
       onClick: () => ctx.navigate('#/antigravity'),
     }),
     kpi({ label: t('Over cap'), value: fmt.int(k.overCap), meta: h('span', null, t('Against the active Antigravity cap policy')), onClick: () => ctx.navigate('#/antigravity') }),
