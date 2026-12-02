@@ -18,8 +18,10 @@ AI Control Plane now always uses the Caps API ([`gcp-ai-usage-caps-api`](https:/
 - Unchanged: billing-export FinOps (invoiced cost with credits and discounts, services, SKUs, spikes), Gemini Enterprise, Gemini Notebook, Model Armor, Gemini Platform agents and Agent Gateway, telemetry routing, AI Analyst, IAP, OAuth and password access, and the maintenance scheduler (`SERVICE_NAME-maintenance`).
 
 ### Added
-- Organization unit and project budget threshold alerts (D4) run as a maintenance task on the Caps API chargeback figures: once per threshold and month, recorded only after the webhook accepted the message (a failed delivery is retried on the next tick), skipped with a status note without the Caps API.
 
+- `GET /api/v1/governance/antigravity/usage`: read-only past Antigravity usage from Caps API `GET /v1/usage/users?surface=antigravity` with one of `month=YYYY-MM` (last 24 months), `start`/`end` (at most 366 days) or `days=N` (1-365, default 30). Antigravity Controls has a period selector (current cap period, last 30 days, last 90 days, one of the last 6 months) and, when the current period is empty, **View last 30 days** and **View YYYY-MM** (last month) buttons; the monthly report has **View YYYY-MM report**.
+- Antigravity Controls reads the last enforcement run (time, result, dry run) from the Caps API audit log (`GET /v1/audit-logs?action=caps.enforce`) for the enforcement and scheduler cards.
+- Organization unit and project budget threshold alerts (D4) run as a maintenance task on the Caps API chargeback figures: once per threshold and month, recorded only after the webhook accepted the message (a failed delivery is retried on the next tick), skipped with a status note without the Caps API.
 - `CAPS_API_BASE_URL` (flag `--caps-api-url`), required. Without it and the API key, the caps screens (Antigravity Controls status, rules, review, Run enforcement now, enforcement card and audit log; budgets; project caps; live chargeback months; access actions on the Users pages) answer HTTP 503 `caps_api_not_configured` with a remediation message. Overview, Users and Models keep working and show a `caps_api_not_configured` warning for the Antigravity part.
 - `CAPS_API_PROJECT` (flag `--caps-api-project`), optional: the deployment issues the key with the Caps API bootstrap key (`POST /v1/admin/api-keys` with the scopes above) into the Secret Manager secret `SERVICE_NAME-caps-api-key`, which is reused on re-runs; `ROTATE_CAPS_API_KEY=1` issues a new one. The secret is mounted as `CAPS_API_KEY`.
 - Deployment preflight: `GET /v1/health` and a key check with `GET /v1/caps/policy`.
@@ -43,6 +45,14 @@ AI Control Plane now always uses the Caps API ([`gcp-ai-usage-caps-api`](https:/
 
 - Existing deployments are not changed automatically. The deployment prints a notice that points to `scripts/acp_freeze_enforcement.sh --delete`.
 - Order: install the Caps API; freeze ACP enforcement with `scripts/acp_freeze_enforcement.sh --apply`; migrate with `scripts/migrate_acp_to_caps.py --apply`; deploy this release with `--caps-api-url` (and `--caps-api-project`); run `scripts/acp_freeze_enforcement.sh --apply --delete`; then remove the IAM bindings listed in README section 14.3.
+
+### Fixed
+
+- On the first day of a new settlement period, Antigravity Controls no longer shows a false "no Antigravity token usage logs" banner: log collection is judged over the last 30 days (`telemetryDetected`, `lastActivityAt`, `recentRequests`, `recentUsers`).
+- Times on Antigravity Controls (period, reset, last activity, last run) use the Caps policy reset time zone, matching the period boundaries the Caps API enforces.
+- The Antigravity monthly report and chargeback list only people with Antigravity usage; people who used only other services, including Gemini Enterprise rows with requests but no tokens, are left out.
+- The monthly report billing card no longer duplicates its table when the cost basis toggle is switched.
+- Policy & operations tab: the token price reads "Caps API price list · N models" instead of `US$0.00`, the usage source reads "Caps API" instead of `caps_api`, and the Caps policy gate details are translated in Korean.
 
 ## 2.2.1 — 2026-11-26
 

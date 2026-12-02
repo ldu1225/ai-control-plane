@@ -977,14 +977,16 @@ Antigravity 사용자별 사용량, 한도, 차단, 예외·검토 규칙, 집�
 
 | 화면, 버튼 | 동작 (Caps API 호출) |
 |---|---|
-| Antigravity 통제: 상태, 사용자별 사용량과 한도 | Caps API 정책(`GET /v1/caps/policy`), 사람별 행(`GET /v1/caps/users`), 사용량(`/v1/usage/*`)을 합쳐 상태, 사용률, 복원 시각을 표시 |
+| Antigravity 통제: 상태, 사용자별 사용량과 한도 | Caps API 정책(`GET /v1/caps/policy`), 사람별 행(`GET /v1/caps/users`), 사용량(`/v1/usage/*`)을 합쳐 상태, 사용률, 복원 시각을 표시. 사용 로그 수집 여부는 최근 30일(`GET /v1/usage/users?surface=antigravity`)로 판단하므로, 새 정산 기간 첫날처럼 이번 기간 사용량이 0이어도 "로그 없음" 경고를 띄우지 않고 마지막 활동 시각과 최근 30일 요청·사용자 수를 보여 줌 |
+| Antigravity 통제: 기간 선택(현재 정산 기간, 최근 30일, 최근 90일, 최근 6개월 중 월 선택) | 과거 기간은 Caps API `GET /v1/usage/users?surface=antigravity`를 그 기간으로 읽어 사람별·모델별 토큰, 요청 수, 정가 기준 추정 비용을 표시(읽기 전용, API는 최근 24개월까지). 이번 기간에 사용량이 없으면 **최근 30일 보기**, **`YYYY-MM` 보기**(지난달) 버튼을 보여 줌 |
+| Antigravity 통제: 마지막 집행 | Caps API 감사 로그 `GET /v1/audit-logs?action=caps.enforce`의 최신 항목(시각, 결과, 시험 실행 여부). 스케줄러 카드의 마지막 실행도 같은 값 |
 | 예외 규칙(항상 허용, 개별 한도, 항상 차단) | 허용·개별 한도: `PUT /v1/caps/users/{email}`(허용이면 차단 해제도). 항상 차단: 차단 규칙과 `POST /v1/users/{email}/block`. 삭제: `DELETE /v1/caps/users/{email}` 또는 `POST /v1/users/{email}/unblock` |
 | 사용자 화면의 Antigravity 허용, 차단 | 허용: 정산 기간 끝까지 허용 규칙과 차단 해제. 차단: 차단 규칙과 차단 |
 | 검토 대기열(D3) | 정지 승인: `POST /v1/users/{email}/block`(다음 초기화까지). 이번 기간 허용: 기간 끝까지 허용 규칙 |
 | 지금 집행 실행 | `POST /v1/caps/enforce`에 `dryRun: false`를 항상 명시(Caps API 기본값은 시험 실행) |
 | 집행 카드 | Caps API 정책(집행 방식, 차단 대상 서비스, 서지 가드), 프로젝트 한도, 이전 릴리스 엔진이 남긴 항목(예: 거부 정책 `ai-control-plane-caps`)이 있는지 |
 | 관리 감사 로그 | Caps API 감사 로그(`GET /v1/audit-logs`) |
-| 월간 사용 리포트 | Caps API 정산 장부(`GET /v1/billing/users`). 달의 경계는 Caps 정책의 정산 기간과 초기화 시간대를 따름 |
+| 월간 사용 리포트 | Caps API 정산 장부(`GET /v1/billing/users`). 달의 경계는 Caps 정책의 정산 기간과 초기화 시간대를 따름. Antigravity 사용 기록이 있는 사람만 싣고, 다른 서비스만 쓴 사람(예: 토큰 없이 요청 수만 있는 Gemini Enterprise 행)은 뺌. 그 달이 비어 있으면 **`YYYY-MM` 리포트 보기**(지난달) 버튼을 보여 줌 |
 | 정산 기간 미리 보기 | 편집 중인 값을 Caps 정책의 정산 기간 규칙과 초기화 시간대로 계산(데이터 조회 없음) |
 | 비용 정산 > 월 예산 | 조직 단위 예산(D4)은 AI Control Plane에 저장. 프로젝트 예산은 Caps 프로젝트 한도(`PUT /v1/caps/projects/{id}`)로 동기화: 알림 예산은 `notify`, 하드 캡은 **하드 캡 관리**(`governance.antigravity.spend_caps`)를 켰을 때만 `hard_cap` |
 | 비용 정산 > 프로젝트 하드 캡 | 조회 `GET /v1/caps/projects`, 적용 `PUT /v1/caps/projects/{id}`(`apply: true`), 해제 `POST /v1/caps/projects/{id}/lift` |
@@ -1013,6 +1015,8 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 - 사용자 화면의 접근 상태는 모두 Caps API 행에서 옵니다: `active`·`over_cap` → 허용, `suspended` 또는 기한이 있는 수동 차단 → 한도 정지, `block` → 차단, 행 없음 → 허용. Caps API를 읽지 못하면 `UNKNOWN`(사유 `CAPS_API_UNAVAILABLE`)입니다.
 - `GET /api/v1/health`에는 Caps API 점검과 `capsApi` 객체(`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`)가 있습니다. `GET /api/v1/bootstrap`은 마지막 점검 결과로 같은 객체를 줍니다.
 - Caps API는 자체 워크스페이스 시간대로 날짜만 셉니다. AI Control Plane의 `WORKSPACE_TIMEZONE`과 다르면 화면마다 경고하지 않고 상태 페이지에 한 번 표시합니다.
+- Antigravity 통제 화면의 정산 기간, 초기화 시각, 마지막 활동·집행 시각은 Caps 정책의 초기화 시간대(`reset_timezone`)로 표시합니다. 예를 들어 `Asia/Seoul`이면 초기화가 `00:00 KST`로 보입니다.
+- 토큰 단가는 Caps API 가격표(`GET /v1/pricing`)를 쓰며 정책 및 운영 탭에 "Caps API 가격표 · 모델 N개"로, 사용량 출처는 "Caps API"로 표시합니다.
 
 ### 8.7 이전 릴리스에서 없어진 것
 
@@ -1259,6 +1263,7 @@ bq update --time_partitioning_expiration 10368000 PROJECT_ID:ge_analytics.modela
 | Antigravity 사용자가 0명 | `inference_response` 로그가 프로젝트에 있는지(Antigravity for organizations), Caps API가 그 프로젝트의 사용량을 수집하는지(Caps API 문서). 개인 환경의 에이전트는 이 로그를 남기지 않습니다. |
 | 한도 화면이 `503 caps_api_not_configured` | `CAPS_API_BASE_URL`과 키 시크릿(`CAPS_API_KEY`)이 없습니다. Caps API를 설치하고 `--caps-api-url`(필요하면 `--caps-api-project`)로 다시 배포합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
 | Antigravity 상태가 모두 `UNKNOWN`(`CAPS_API_UNAVAILABLE`) | 상태 페이지의 Caps API 항목(연결, 버전)을 확인합니다. 키가 폐기되었거나 범위가 부족하면 401·403이 납니다. `ROTATE_CAPS_API_KEY=1`로 다시 배포하면 새 키를 발급합니다. |
+| 새 달(정산 기간) 첫날 Antigravity 화면이 비어 있음 | 정상입니다. 이번 정산 기간 사용량만 0이고, 로그 수집은 최근 30일 기준으로 판단합니다. 기간 선택에서 **최근 30일** 또는 지난달을 고르거나, 빈 화면의 **최근 30일 보기**·**`YYYY-MM` 보기**(지난달) 버튼을 누릅니다. 월간 리포트도 **`YYYY-MM` 리포트 보기**로 바로 이동합니다([8.3](#83-화면별-동작)). |
 | 상태 페이지에 Caps API 시간대 불일치 | Caps API는 자체 워크스페이스 시간대로 날짜를 셉니다. 두 시간대를 맞추거나, 날짜 경계가 다를 수 있음을 감안합니다. |
 | 정지·복원 시점이 예상과 다름 | 집행, 정산 기간, 복원은 Caps API가 합니다. Caps API의 집행 작업·스케줄러 상태와 감사 로그를 확인합니다(Caps API 문서). |
 | 배포가 이전 집행 리소스 안내를 출력함 | 이전 릴리스의 집행 스케줄러·작업, `SERVICE_NAME-agy-usage` 토픽·구독·싱크가 남아 있습니다. [14.3](#143-업그레이드)의 순서대로 `scripts/acp_freeze_enforcement.sh --delete`로 지웁니다. |
@@ -1490,6 +1495,7 @@ Git이 공개할 파일을 검사해 비밀 정보(개인 키, API 키, OAuth �
 | `GET /api/v1/users`, `/users/detail` | 로그인 | 사용자 목록과 상세(활동 기록이 없는 주소는 `part`를 지정해도 404, viewer에게는 조치 정보 없음) |
 | `POST /api/v1/users/access-action` | 관리자 | 전체 AI 접근 차단과 복원(Caps API 차단·해제) |
 | `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | 로그인 | Antigravity 한도 상태(검토 대기열, 정지, 예외 규칙), 월간 사용 리포트(Caps API 정산 장부), 집행 카드(Caps API 정책, 프로젝트 한도), 정산 기간 미리 보기 |
+| `GET /api/v1/governance/antigravity/usage` | 로그인 | Antigravity 과거 사용량(읽기 전용, Caps API `GET /v1/usage/users?surface=antigravity`). 매개변수는 하나만: `month=YYYY-MM`(최근 24개월), `start`·`end=YYYY-MM-DD`(최대 366일), `days=N`(1~365, 기본 30). 미래 날짜는 `400 bad_request`. 응답: `period`, `start`, `end`, `timezone`, `currency`, `usageSource`, `totals`, `users[]`(사람별 `byModel`) |
 | `GET /api/v1/governance/audit-log`, `GET /api/v1/governance/antigravity/agent-activity` | 로그인 | 감사 로그, 클라우드에서 에이전트가 실행한 작업 |
 | `POST /api/v1/governance/antigravity/user-action`, `/review`, `/exceptions`, `/exceptions/delete` | 관리자 | 개별 허용·차단, 검토 결정, 예외 규칙(모두 Caps API로) |
 | `POST /api/v1/governance/antigravity/enforce` | 관리자 | 지금 집행 실행(Caps API `POST /v1/caps/enforce`, `dryRun: false`). 스케줄러 OIDC 호출은 `410 Gone` |

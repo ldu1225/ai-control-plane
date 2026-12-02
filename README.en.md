@@ -983,14 +983,16 @@ Antigravity per-user usage, caps, blocks, review and exception rules and enforce
 
 | Screen, button | What happens (Caps API calls) |
 |---|---|
-| Antigravity Controls: status, usage and caps per user | Combines the Caps API policy (`GET /v1/caps/policy`), per-person rows (`GET /v1/caps/users`) and usage (`/v1/usage/*`) into the state, cap usage and restore time |
+| Antigravity Controls: status, usage and caps per user | Combines the Caps API policy (`GET /v1/caps/policy`), per-person rows (`GET /v1/caps/users`) and usage (`/v1/usage/*`) into the state, cap usage and restore time. Whether usage logs arrive is decided over the last 30 days (`GET /v1/usage/users?surface=antigravity`), so on the first day of a new settlement period, when this period's usage is still 0, the screen does not warn "no logs" and shows the last activity time and the requests and people of the last 30 days |
+| Antigravity Controls: period selector (current cap period, last 30 days, last 90 days, one of the last 6 months) | A past period reads Caps API `GET /v1/usage/users?surface=antigravity` for that period and shows tokens, requests and the list-price estimate per person and per model (read-only; the API accepts the last 24 months). When the current period has no usage, **View last 30 days** and **View YYYY-MM** (last month) buttons are shown |
+| Antigravity Controls: last enforcement | The newest entry of the Caps API audit log `GET /v1/audit-logs?action=caps.enforce` (time, result, dry run or not). The scheduler card's last run shows the same value |
 | Exception rules (always allow, individual limit, always block) | Allow and limit: `PUT /v1/caps/users/{email}` (allow also unblocks). Always block: a block rule and `POST /v1/users/{email}/block`. Delete: `DELETE /v1/caps/users/{email}` or `POST /v1/users/{email}/unblock` |
 | Allow and disallow Antigravity on the Users pages | Allow: an allow rule until the period ends, and an unblock. Disallow: a block rule and a block |
 | Review queue (D3) | Approve a suspension: `POST /v1/users/{email}/block` (until the next reset). Allow for this period: an allow rule until the period ends |
 | Run enforcement now | `POST /v1/caps/enforce`, always with an explicit `dryRun: false` (the Caps API defaults to a dry run) |
 | Enforcement card | The Caps API policy (enforcement method, blocked services, surge guard), project caps, and whether anything is left over from the engine of earlier releases (for example the deny policy `ai-control-plane-caps`) |
 | Admin audit log | The Caps API audit log (`GET /v1/audit-logs`) |
-| Monthly usage report | The Caps API billing ledger (`GET /v1/billing/users`). Month boundaries follow the Caps policy period and reset time zone |
+| Monthly usage report | The Caps API billing ledger (`GET /v1/billing/users`). Month boundaries follow the Caps policy period and reset time zone. Only people with Antigravity usage are listed; people who used only other services (for example Gemini Enterprise rows with requests but no tokens) are left out. When the month is empty, a **View YYYY-MM report** (last month) button is shown |
 | Settlement period preview | Computes the values being edited with the Caps policy period rules and reset time zone (no data read) |
 | Chargeback > Monthly budgets | Organization unit budgets (D4) are stored in AI Control Plane. Project budgets are synced to Caps project caps (`PUT /v1/caps/projects/{id}`): notify budgets as `notify`, hard caps as `hard_cap` only when **Manage hard caps** (`governance.antigravity.spend_caps`) is on |
 | Chargeback > Project hard caps | Read `GET /v1/caps/projects`, apply `PUT /v1/caps/projects/{id}` (`apply: true`), lift `POST /v1/caps/projects/{id}/lift` |
@@ -1019,6 +1021,8 @@ These three behaviors do not exist in the Caps API. AI Control Plane computes th
 - The access state on the Users pages comes from the Caps API rows for everyone: `active` and `over_cap` → allowed, `suspended` or a time-limited manual block → capped, `block` → blocked, no row → allowed. When the Caps API cannot be read, the state is `UNKNOWN` with reason `CAPS_API_UNAVAILABLE`.
 - `GET /api/v1/health` has a Caps API check and a `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`). `GET /api/v1/bootstrap` returns the same object from the last check.
 - The Caps API counts days (dates only) in its own workspace time zone. When it differs from the AI Control Plane `WORKSPACE_TIMEZONE`, the health page reports it once instead of every page warning about it.
+- Antigravity Controls shows the settlement period, the reset time and the last activity and enforcement times in the Caps policy reset time zone (`reset_timezone`). With `Asia/Seoul`, for example, the reset reads `00:00 KST`.
+- Token prices come from the Caps API price list (`GET /v1/pricing`); the Policy & operations tab shows "Caps API price list · N models", and the usage source reads "Caps API".
 
 ### 8.7 Removed since the previous release
 
@@ -1265,6 +1269,7 @@ The **Data sources** icon in the top bar shows the connection status and latency
 | 0 Antigravity users | Whether the `inference_response` log exists in the project (Antigravity for organizations), and whether the Caps API collects that project's usage (see the Caps API documentation). Agents in a personal setup do not write this log. |
 | Caps pages answer `503 caps_api_not_configured` | `CAPS_API_BASE_URL` and the key secret (`CAPS_API_KEY`) are missing. Install the Caps API and deploy again with `--caps-api-url` (and `--caps-api-project` if needed) ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
 | All Antigravity states are `UNKNOWN` (`CAPS_API_UNAVAILABLE`) | Check the Caps API item on the health page (connected, version). A revoked key or missing scope gives 401 or 403; deploying again with `ROTATE_CAPS_API_KEY=1` issues a new key. |
+| Antigravity Controls is empty on the first day of a new month (settlement period) | Expected. Only this period's usage is 0; log collection is judged over the last 30 days. Pick **Last 30 days** or last month in the period selector, or press **View last 30 days** or **View YYYY-MM** (last month) on the empty screen. The monthly report has **View YYYY-MM report** ([8.3](#83-what-each-screen-does)). |
 | The health page reports a Caps API time zone mismatch | The Caps API counts days in its own workspace time zone. Align the two time zones, or allow for different day boundaries. |
 | Suspensions or restores happen at unexpected times | The Caps API enforces, computes settlement periods and restores. Check the Caps API enforcer job and scheduler and its audit log (see the Caps API documentation). |
 | The deployment prints a notice about earlier enforcement resources | The enforcement scheduler and job, or the `SERVICE_NAME-agy-usage` topic, subscription and sinks of an earlier release still exist. Delete them with `scripts/acp_freeze_enforcement.sh --delete`, in the order of [14.3](#143-upgrading). |
@@ -1496,6 +1501,7 @@ It scans the files Git would publish and fails on secrets (private keys, API key
 | `GET /api/v1/users`, `/users/detail` | Signed in | User list and details (an address without any activity returns 404, also with `part`; viewers get no access actions) |
 | `POST /api/v1/users/access-action` | Admin | Block and restore all AI access (Caps API block and unblock) |
 | `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | Signed in | Antigravity cap status (review queue, suspensions, exception rules), monthly usage report (Caps API billing ledger), enforcement card (Caps API policy, project caps), settlement period preview |
+| `GET /api/v1/governance/antigravity/usage` | Signed in | Past Antigravity usage (read-only, Caps API `GET /v1/usage/users?surface=antigravity`). One of: `month=YYYY-MM` (last 24 months), `start` and `end=YYYY-MM-DD` (at most 366 days), `days=N` (1-365, default 30). Future dates answer `400 bad_request`. Response: `period`, `start`, `end`, `timezone`, `currency`, `usageSource`, `totals`, `users[]` (with `byModel` per person) |
 | `GET /api/v1/governance/audit-log`, `GET /api/v1/governance/antigravity/agent-activity` | Signed in | Audit log, agent activity in your cloud |
 | `POST /api/v1/governance/antigravity/user-action`, `/review`, `/exceptions`, `/exceptions/delete` | Admin | Individual allow and disallow, review decisions, exception rules (all through the Caps API) |
 | `POST /api/v1/governance/antigravity/enforce` | Admin | Run enforcement now (Caps API `POST /v1/caps/enforce`, `dryRun: false`). Scheduler OIDC calls get `410 Gone` |
