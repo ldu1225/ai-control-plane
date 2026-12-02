@@ -6,10 +6,10 @@ import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
 import { fmt, change, isNum, DASH, getTimezone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
-import { store, rangeParams, computeRange, recentMonths, monthRange, isAdmin, session } from '../core/state.js';
+import { store, on, rangeParams, computeRange, availableMonthsFor, monthRange, today, isAdmin, session } from '../core/state.js';
 import {
   card, kpi, kpiSkeleton, warningsNotice, errorState, skeleton, openDrawer, avatar, badge, statusBadge, dataTable,
-  confirmDialog, toast, button, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, chip, progress, requireAdmin,
+  confirmDialog, toast, button, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, dropdownSelect, chip, progress, requireAdmin,
 } from '../core/components.js';
 import { errorText, serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES } from '../core/charts.js';
@@ -325,66 +325,113 @@ const DRAWER_ROLLING_PRESETS = [
   ['90d', 'Last 90 days'],
 ];
 
-function buildDrawerPeriods(initialRange) {
+/**
+ * Builds grouped dropdown options (`By month` with only accumulated months + optional `Quick ranges`)
+ * shared by the User drawer, Model drawer, and Models & Tokens page header.
+ */
+export function buildPeriodGroups({ initialRange = null, scope = 'all', includeRolling = true, extraLeading = null } = {}) {
   const init = initialRange && initialRange.start && initialRange.end
     ? { start: initialRange.start, end: initialRange.end, key: initialRange.key || null }
     : { start: store.range.start, end: store.range.end, key: store.range.preset || null };
-  const months = recentMonths(6);
+  const curYm = today().slice(0, 7);
+  const months = availableMonthsFor(scope);
   let initKey = init.key || null;
   if (initKey === 'days:30') initKey = '30d';
   else if (initKey === 'days:90') initKey = '90d';
-  else if (initKey === 'mtd' && months[0]) initKey = `month:${months[0]}`;
-  else if (initKey === 'prev_month' && months[1]) initKey = `month:${months[1]}`;
+  else if (initKey === 'mtd') initKey = `month:${curYm}`;
+  else if (initKey === 'prev_month') {
+    const prev = computeRange('prev_month');
+    if (prev && prev.start) initKey = `month:${prev.start.slice(0, 7)}`;
+  }
 
-  const options = [];
-  if (initKey === 'cap') {
-    options.push({
+  const groups = [];
+  const leading = [];
+  if (extraLeading && extraLeading.value) leading.push(extraLeading);
+  if (initKey === 'cap' && !leading.some((o) => o.value === 'cap')) {
+    leading.push({
       value: 'cap',
-      label: `${t('Current cap period')} (${fmt.dateRange(init.start, init.end)})`,
+      label: t('Current cap period'),
+      shortLabel: `${t('Current cap period')} (${fmt.dateRange(init.start, init.end)})`,
+      desc: fmt.dateRange(init.start, init.end),
+      tag: t('Active'),
+      tagTone: 'accent',
       start: init.start,
       end: init.end,
     });
   }
-  months.forEach((ym, i) => {
-    const mr = monthRange(ym);
+  if (leading.length) groups.push({ label: null, items: leading });
+
+  const monthItems = [];
+  const seenMonths = new Set();
+  const pushMonth = (ym, fallbackRange = null) => {
+    if (!ym || seenMonths.has(ym)) return;
+    const mr = monthRange(ym) || fallbackRange;
     if (!mr) return;
-    options.push({
+    seenMonths.add(ym);
+    const isCur = ym === curYm;
+    monthItems.push({
       value: `month:${ym}`,
-      label: i === 0 ? `${ym} (${t('Month to date')})` : ym,
+      label: ym,
+      shortLabel: isCur ? `${ym} (${t('Month to date')})` : ym,
+      desc: fmt.dateRange(mr.start, mr.end),
+      tag: isCur ? t('In progress') : null,
+      tagTone: isCur ? 'accent' : null,
       start: mr.start,
       end: mr.end,
     });
-  });
-  if (initKey && initKey.startsWith('month:') && !options.some((o) => o.value === initKey)) {
-    options.push({ value: initKey, label: initKey.slice(6), start: init.start, end: init.end });
-  }
-  DRAWER_ROLLING_PRESETS.forEach(([key, label]) => {
-    const r = computeRange(key);
-    if (r) options.push({ value: key, label: t(label), start: r.start, end: r.end });
-  });
+  };
+  months.forEach((ym) => pushMonth(ym));
+  if (initKey && initKey.startsWith('month:')) pushMonth(initKey.slice(6), { start: init.start, end: init.end });
+  if (monthItems.length) groups.push({ label: t('By month'), items: monthItems });
 
-  let active = (initKey && options.find((o) => o.value === initKey))
-    || options.find((o) => o.start === init.start && o.end === init.end)
+  if (includeRolling) {
+    const rollingItems = [];
+    DRAWER_ROLLING_PRESETS.forEach(([key, label]) => {
+      const r = computeRange(key);
+      if (r) {
+        rollingItems.push({
+          value: key,
+          label: t(label),
+          shortLabel: t(label),
+          desc: fmt.dateRange(r.start, r.end),
+          start: r.start,
+          end: r.end,
+        });
+      }
+    });
+    if (rollingItems.length) groups.push({ label: t('Quick ranges'), items: rollingItems });
+  }
+
+  const flat = groups.flatMap((g) => g.items);
+  let active = (initKey && flat.find((o) => o.value === initKey))
+    || flat.find((o) => o.start === init.start && o.end === init.end)
     || null;
   if (!active) {
-    active = { value: 'custom', label: fmt.dateRange(init.start, init.end), start: init.start, end: init.end };
-    options.unshift(active);
+    active = {
+      value: 'custom',
+      label: fmt.dateRange(init.start, init.end),
+      shortLabel: fmt.dateRange(init.start, init.end),
+      desc: t('Custom range'),
+      start: init.start,
+      end: init.end,
+    };
+    groups.unshift({ label: null, items: [active] });
+    flat.unshift(active);
   }
-  return { options, active };
+  return { groups, options: flat, active };
 }
 
 /**
  * User details. `email` is the address of the row that was opened: it is shown at once and sent with the uid, so the
  * server does not have to resolve the uid against every user's activity first (it verifies that both match).
  * `range` optionally pins the initial window (for example, the Antigravity settlement period or selected month) instead
- * of the global top-bar range; a period selector inside the drawer lets the viewer switch months or rolling windows.
- * The details load as two parts at the same time and each part is shown as soon as it arrives: core (Antigravity
- * usage, models, costs and access) and activity (Gemini Enterprise, Gemini Notebook, Gemini Platform and Model Armor over
- * time, agents and files: the slowest query). Closing the drawer cancels what is still loading.
+ * of the global top-bar range; a branded period selector inside the drawer lets the viewer switch accumulated months or
+ * rolling windows. Closing the drawer cancels what is still loading.
  */
-export function openUserDrawer(uid, { onChanged, email, range } = {}) {
+export function openUserDrawer(uid, { onChanged, email, range, scope = null } = {}) {
   const known = typeof email === 'string' && email.includes('@') ? email.trim().toLowerCase() : null;
-  const periods = buildDrawerPeriods(range);
+  const monthScope = scope || (range && range.scope) || (range && range.key === 'cap' ? 'antigravity' : 'users');
+  let periods = buildPeriodGroups({ initialRange: range, scope: monthScope });
   let activeOpt = periods.active;
   const drawer = openDrawer({
     title: known || t('User details'),
@@ -403,7 +450,6 @@ export function openUserDrawer(uid, { onChanged, email, range } = {}) {
   };
   showAvatar(known);
   let controller = new AbortController();
-  drawer.dialog.addEventListener('close', () => controller.abort());
   const base = known ? { uid, email: known } : { uid };
   const data = {};
   const metas = {};
@@ -424,11 +470,24 @@ export function openUserDrawer(uid, { onChanged, email, range } = {}) {
     update();
   };
 
+  const unsubMonths = on('availableMonths', () => {
+    periods = buildPeriodGroups({
+      initialRange: { start: activeOpt.start, end: activeOpt.end, key: activeOpt.value },
+      scope: monthScope,
+    });
+    activeOpt = periods.active;
+    if (view) view.updatePeriods(periods.groups, activeOpt.value);
+  });
+  drawer.dialog.addEventListener('close', () => {
+    controller.abort();
+    unsubMonths();
+  });
+
   const update = () => {
     if (!drawer.dialog.isConnected) return;
     if (!view) {
       view = userDetailView(drawer, onChanged, fetchPart, {
-        periods: periods.options,
+        groups: periods.groups,
         getActiveKey: () => activeOpt.value,
         getRange: currentRange,
         onSelectPeriod: selectPeriod,
@@ -497,25 +556,30 @@ function userDetailView(drawer, onChanged, retry, periodCtrl) {
   const failed = (part, err) => card({ body: errorState(err, { compact: true, onRetry: () => retry(part) }) });
   const headBadges = h('div', { class: 'row wrap' });
   const rangeSpan = h('span', { class: 'cell-sub' });
-  const periodWrap = selectInput(
-    periodCtrl.periods.map((o) => ({ value: o.value, label: o.label })),
-    periodCtrl.getActiveKey(),
-    (v) => periodCtrl.onSelectPeriod(v),
-    { 'aria-label': t('Period') },
-  );
-  const periodSelectEl = periodWrap.querySelector('select');
+  const periodPicker = dropdownSelect({
+    groups: periodCtrl.groups,
+    value: periodCtrl.getActiveKey(),
+    onChange: (v) => periodCtrl.onSelectPeriod(v),
+    iconName: 'calendar',
+    ariaLabel: t('Period'),
+    compact: true,
+    align: 'end',
+  });
   mount(hosts.head, h('div', { class: 'row wrap drawer-head-row' },
     headBadges,
-    h('div', { class: 'drawer-range' }, periodWrap, rangeSpan)));
+    h('div', { class: 'drawer-range' }, periodPicker, rangeSpan)));
 
   const syncHeadRange = () => {
     const rng = periodCtrl.getRange();
-    if (periodSelectEl && periodSelectEl.value !== periodCtrl.getActiveKey()) periodSelectEl.value = periodCtrl.getActiveKey();
+    if (periodPicker.getValue() !== periodCtrl.getActiveKey()) periodPicker.setValue(periodCtrl.getActiveKey());
     rangeSpan.textContent = rangeText(rng);
     return rng;
   };
 
   return {
+    updatePeriods(groups, activeKey) {
+      periodPicker.setOptions({ groups }, activeKey);
+    },
     reset() {
       shown.core = null;
       shown.activity = null;

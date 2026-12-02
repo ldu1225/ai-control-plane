@@ -4227,6 +4227,20 @@ const KO = {
   "{a} denied principals per attachment point (limit {b}).": "부착 지점당 거부 주체 {a}명(한도 {b}명).",
   "Surge guard held automatic suspensions (>= {a} users and >= {b}% of population).": "급증 방지가 자동 정지를 보류했습니다({a}명 이상이면서 전체의 {b}% 이상).",
   "Surge guard passed (threshold: >= {a} users and >= {b}%).": "급증 방지 통과(기준: {a}명 이상이면서 {b}% 이상).",
+  "Options": "옵션",
+  "Select any model to inspect daily & cumulative usage trends.": "모델을 선택하면 일별·누적 사용량 및 비용 추이 그래프를 확인할 수 있습니다.",
+  "{v} / active day": "활성 일평균 {v}",
+  "Avg {v}/day": "일평균 {v}",
+  "Active days": "활성 일수",
+  "No usage recorded for this model in this period.": "이 기간에 기록된 모델 사용량이 없습니다.",
+  "Switch the period above to inspect another month or rolling window.": "상단 기간 선택기에서 다른 월이나 기간을 선택해 확인하세요.",
+  "Daily tokens": "일별 토큰",
+  "Cumulative": "누적 추이",
+  "Cumulative tokens": "누적 토큰",
+  "Cumulative cost": "누적 비용",
+  "Metric": "지표",
+  "Usage over time": "기간별 사용 추이",
+  "People using this model during {range}": "{range} 동안 이 모델을 사용한 사용자",
 };
 
 export default KO;

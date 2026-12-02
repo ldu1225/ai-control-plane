@@ -7,7 +7,7 @@ import { t, setLocale, getLocale } from './core/i18n.js';
 import { fmt, isNum, setTimezone, parseDate } from './core/format.js';
 import { api, setCsrfToken, setUnauthenticatedHandler, setForbiddenHandler, isAbort } from './core/api.js';
 import {
-  store, on, initState, setRange, setGranularity, setProject, setModel, isModuleEnabled, session, isAdmin, PRESETS, computeRange, recentMonths, monthRange, savePrefs,
+  store, on, initState, setRange, setGranularity, setProject, setModel, isModuleEnabled, session, isAdmin, PRESETS, computeRange, availableMonthsFor, setAvailableMonths, monthRange, savePrefs,
 } from './core/state.js';
 import {
   button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, chip, toast, initTooltips, statusBadge, errorState,
@@ -125,12 +125,26 @@ async function boot() {
   buildShell();
   window.addEventListener('hashchange', route);
   on('range', () => { updateRangeControl(); if (current.route && current.route.range) renderPage(); });
-  on('project', () => { renderWorkspaceChip(); });
+  on('project', () => { renderWorkspaceChip(); loadAvailableMonths(); });
   // The filter chip in page headers (components.js) asks the shell to show every connected project again.
   window.addEventListener('cp:clear-project', () => selectProject('all', connectedProjects(store.boot.workspace || {})));
   document.addEventListener('keydown', onGlobalKey);
   route();
   loadHealth(false);
+  loadAvailableMonths();
+}
+
+let monthsSeq = 0;
+
+async function loadAvailableMonths() {
+  const seq = ++monthsSeq;
+  try {
+    const params = store.project && store.project !== 'all' ? { project: store.project } : null;
+    const res = await api.get('/api/v1/system/available-months', params);
+    if (seq === monthsSeq && res && res.data) setAvailableMonths(res.data);
+  } catch (e) {
+    /* keep fallback to current month without alarming the user */
+  }
 }
 
 /* ------------------------------------------------------------------ shell */
@@ -446,6 +460,14 @@ function updateRangeControl() {
   mount(shell.rangeSlot, btn, gran);
 }
 
+function rangeMonthScope() {
+  const path = (current.route && current.route.path) || '';
+  if (path === 'models') return 'models';
+  if (path === 'users') return 'users';
+  if (path === 'antigravity' || path === 'chargeback') return 'antigravity';
+  return 'all';
+}
+
 function openRangePicker(anchor) {
   openPopover(anchor, (close) => {
     const startIn = h('input', { class: 'input', type: 'date', value: store.range.start, max: store.boot.workspace.today, 'aria-label': t('Start date') });
@@ -460,11 +482,15 @@ function openRangePicker(anchor) {
       close();
       setRange('custom', s, e);
     };
-    const months = recentMonths(6);
-    const selectMonth = (ym, idx) => {
+    const scope = rangeMonthScope();
+    const months = availableMonthsFor(scope);
+    const curYm = (store.boot && store.boot.workspace && store.boot.workspace.today || '').slice(0, 7);
+    const prevRng = computeRange('prev_month');
+    const prevYm = prevRng && prevRng.start ? prevRng.start.slice(0, 7) : '';
+    const selectMonth = (ym) => {
       close();
-      if (idx === 0) { setRange('mtd'); return; }
-      if (idx === 1) { setRange('prev_month'); return; }
+      if (ym === curYm) { setRange('mtd'); return; }
+      if (ym === prevYm) { setRange('prev_month'); return; }
       const mr = monthRange(ym);
       if (mr) setRange('custom', mr.start, mr.end);
     };
@@ -476,10 +502,10 @@ function openRangePicker(anchor) {
       })),
       h('div', { class: 'menu-sep' }),
       h('div', { class: 'menu-label' }, t('By month')),
-      h('div', { class: 'month-grid' }, months.map((ym, idx) => {
+      h('div', { class: 'month-grid' }, months.map((ym) => {
         const mr = monthRange(ym);
         const pressed = Boolean(mr && store.range.start === mr.start && store.range.end === mr.end);
-        return chip(ym, { pressed, onClick: () => selectMonth(ym, idx) });
+        return chip(ym, { pressed, onClick: () => selectMonth(ym) });
       })),
       h('div', { class: 'menu-sep' }),
       h('div', { class: 'menu-label' }, t('Custom range')),

@@ -580,10 +580,16 @@ def _view(ctx, month):
 
 
 def summary(ctx):
+    from . import activity_months
     month = parse_month((ctx.params or {}).get("month"), ctx)
     status, close_meta, data, _users, closes = _view(ctx, month)
+    cur = current_month(ctx)
+    active = set(activity_months.discover(ctx).get("antigravity") or ())
+    closed_months = {c.get("month") for c in closes if isinstance(c, dict) and MONTH_RE.fullmatch(c.get("month") or "")}
+    months = sorted((active | closed_months | {cur, month}) & {m for m in (active | closed_months | {cur, month}) if m <= cur},
+                    reverse=True)
     out = dict(data)
-    out.update({"month": month, "months": recent_months(ctx), "current": month == current_month(ctx),
+    out.update({"month": month, "months": months or [cur], "current": month == cur,
                 "status": status, "close": close_meta,
                 "closes": [_public_close(c) for c in reversed(closes)]})
     return out

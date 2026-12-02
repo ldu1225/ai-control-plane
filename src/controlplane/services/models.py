@@ -6,9 +6,11 @@ import datetime as dt
 import logging
 import re
 
-from .. import caps_client, timeutil
+from .. import caps_client, config, timeutil
 from ..cache import TTLCache
 from ..gcp import GcpError
+from ..httpkit import ApiError
+from ..security import uid_for
 from .base import (bucket_sql, money, range_params, ratio, to_float)
 from .billing import ai_clause, billing_fields, excluded_clause, is_excluded
 from . import caps_usage
@@ -30,14 +32,16 @@ PAREN_RE = re.compile(r"\(([^)]*)\)")
 DIGIT_RE = re.compile(r"\d")
 # Families that anchor a model name inside free-text billing SKU descriptions. Partner models of other
 # families are still recognized through their billing service name (see parse_sku). No versions are listed.
-FAMILIES = {"gemini", "gemma", "medgemma", "claude", "llama", "mistral", "mixtral", "codestral", "ministral",
-            "pixtral", "imagen", "veo", "chirp", "lyria", "jamba", "deepseek", "qwen", "gpt", "embedding"}
+FAMILIES = {"gemini", "gemma", "medgemma", "paligemma", "codegemma", "shieldgemma", "medlm",
+            "claude", "llama", "mistral", "mixtral", "codestral", "ministral", "pixtral",
+            "imagen", "veo", "chirp", "lyria", "jamba", "deepseek", "qwen", "gpt", "grok",
+            "command", "glm", "minimax", "kimi", "nova", "embedding"}
 # Media and speech model families billed per second, clip, image or minute rather than per token.
 NON_TOKEN_FAMILIES = frozenset({"imagen", "veo", "chirp", "lyria"})
 # Words that can directly follow the family word as the start of a model name (besides a version).
 TIERS = {"pro", "flash", "lite", "ultra", "nano", "omni", "sonnet", "opus", "haiku", "instant", "large", "medium",
-         "small", "fast", "oss", "live", "embedding", "native", "image", "tts", "hd", "clip", "coder", "maverick",
-         "scout"}
+         "small", "fast", "mini", "oss", "live", "embedding", "native", "image", "tts", "hd", "clip", "coder",
+         "maverick", "scout", "max", "plus", "turbo", "air", "vision", "reasoning"}
 # Words that end a model name: modality, measure, pricing dimension or connector.
 STOP_WORDS = {"text", "input", "output", "caching", "cached", "cache", "token", "tokens", "count", "predictions",
               "prediction", "generation", "generations", "characters", "character", "seconds", "second", "requests",
@@ -54,11 +58,24 @@ GENERIC_WORDS = {"generate", "content", "generatecontent", "bidi", "batch", "onl
                  "image", "audio", "video", "for", "the", "search", "query", "grounding", "request", "requests",
                  "live", "streaming", "stream", "api", "model", "models", "vertex", "ai", "garden", "a", "an",
                  "cloud", "tts", "speech",
-                 "anthropic", "google", "meta", "openai", "ai21", "labs", "nvidia", "partner", "maas"}
-ACRONYMS = {"tts": "TTS", "hd": "HD", "gpt": "GPT", "oss": "OSS", "ai": "AI", "api": "API"}
-VENDORS = {"gemini": "Google", "gemma": "Google", "imagen": "Google", "veo": "Google", "chirp": "Google",
-           "lyria": "Google", "claude": "Anthropic", "anthropic": "Anthropic", "llama": "Meta", "meta": "Meta",
-           "mistral": "Mistral AI", "mixtral": "Mistral AI", "codestral": "Mistral AI", "google": "Google"}
+                 "anthropic", "google", "meta", "openai", "ai21", "labs", "nvidia", "xai", "cohere", "alibaba",
+                 "zhipu", "moonshot", "partner", "maas"}
+ACRONYMS = {"tts": "TTS", "hd": "HD", "gpt": "GPT", "oss": "OSS", "ai": "AI", "api": "API", "glm": "GLM"}
+VENDORS = {"gemini": "Google", "gemma": "Google", "medgemma": "Google", "paligemma": "Google",
+           "codegemma": "Google", "shieldgemma": "Google", "medlm": "Google",
+           "imagen": "Google", "veo": "Google", "chirp": "Google", "lyria": "Google", "google": "Google",
+           "claude": "Anthropic", "anthropic": "Anthropic",
+           "llama": "Meta", "meta": "Meta",
+           "mistral": "Mistral AI", "mixtral": "Mistral AI", "codestral": "Mistral AI",
+           "ministral": "Mistral AI", "pixtral": "Mistral AI",
+           "grok": "xAI", "xai": "xAI",
+           "deepseek": "DeepSeek",
+           "qwen": "Alibaba Cloud",
+           "gpt": "OpenAI", "openai": "OpenAI",
+           "command": "Cohere", "cohere": "Cohere",
+           "glm": "Zhipu AI",
+           "minimax": "MiniMax",
+           "kimi": "Moonshot AI"}
 OTHER_MEASURES = ("images", "seconds", "characters", "requests", "other")
 NEW_MODEL_DAYS = 7
 
@@ -353,9 +370,9 @@ def usage_data(ctx, rng):
             entry = {"key": key, "name": name or display_from_key(key), "sources": set(), "billing": {},
                      "mon": None, "inv": None, "agy": {}, "skus": {}, "cost": 0.0, "costDaily": {},
                      "billingTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
-                     "billingTokenDaily": {}, "other": {}, "named": authoritative,
+                     "billingTokenDaily": {}, "billingTokenDailyByKind": {}, "other": {}, "named": authoritative,
                      "unmonitoredTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
-                     "unmonitoredDaily": {}, "logs": {}}
+                     "unmonitoredDaily": {}, "unmonitoredDailyByKind": {}, "logs": {}}
             models[key] = entry
         elif name and authoritative and not entry["named"]:
             entry["name"] = name
@@ -403,9 +420,15 @@ def usage_data(ctx, rng):
                         measure, "tokens")
                     entry["billingTokens"][slot] += amount
                     entry["billingTokenDaily"][day] = entry["billingTokenDaily"].get(day, 0.0) + amount
+                    b_dbk = entry["billingTokenDailyByKind"].setdefault(
+                        day, {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0})
+                    b_dbk[slot] += amount
                     if not _monitored_service(service):
                         entry["unmonitoredTokens"][slot] += amount
                         entry["unmonitoredDaily"][day] = entry["unmonitoredDaily"].get(day, 0.0) + amount
+                        u_dbk = entry["unmonitoredDailyByKind"].setdefault(
+                            day, {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0})
+                        u_dbk[slot] += amount
                 else:
                     entry["other"][measure] = entry["other"].get(measure, 0.0) + amount
         elif not ok:
@@ -451,9 +474,13 @@ def usage_data(ctx, rng):
             key = normalize_model_id(raw_id)
             entry = model(key, display_name_for_id(raw_id), authoritative=True)
             entry["sources"].add("monitoring")
-            cur = entry["inv"] or {"invocations": 0, "errors": 0}
+            cur = entry["inv"] or {"invocations": 0, "errors": 0, "daily": {}, "dailyErrors": {}}
             cur["invocations"] += inv["invocations"]
             cur["errors"] += inv["errors"]
+            for day, v in (inv.get("daily") or {}).items():
+                cur["daily"][day] = cur["daily"].get(day, 0) + v
+            for day, v in (inv.get("dailyErrors") or {}).items():
+                cur["dailyErrors"][day] = cur["dailyErrors"].get(day, 0) + v
             entry["inv"] = cur
     else:
         ctx.warn_error(label_inv, value, "Cloud Monitoring invocation metrics")
@@ -796,6 +823,224 @@ def usage(ctx):
     rng = ctx.range
     data = ctx.memo("models_usage", rng, lambda c: usage_data(c, rng))
     return build_usage(ctx, rng, data)
+
+
+def _daily_tokens_by_kind(entry):
+    """Per-day {"input", "output", "cached", "total"} token counts for one model entry."""
+    daily = {}
+
+    def add(day, inp=0, outp=0, cached=0, extra=0):
+        if day is None:
+            return
+        slot = daily.setdefault(day, {"input": 0, "output": 0, "cached": 0, "total": 0})
+        slot["input"] += int(inp or 0)
+        slot["output"] += int(outp or 0)
+        slot["cached"] += int(cached or 0)
+        slot["total"] += int((inp or 0) + (outp or 0) + (cached or 0) + (extra or 0))
+
+    if entry["mon"] is not None:
+        dbk_map = entry["mon"].get("dailyByKind") or {}
+        if dbk_map:
+            for day, dbk in dbk_map.items():
+                add(day, dbk.get("input", 0) + dbk.get("other", 0), dbk.get("output", 0), dbk.get("cached", 0))
+        else:
+            for day, v in (entry["mon"].get("daily") or {}).items():
+                add(day, extra=v)
+        for day, dbk in (entry.get("unmonitoredDailyByKind") or {}).items():
+            add(day, dbk.get("input", 0), dbk.get("output", 0), dbk.get("cached", 0), dbk.get("tokens", 0))
+    elif entry.get("logs"):
+        for day, slot in entry["logs"].items():
+            inp, outp, cached = slot.get("input", 0), slot.get("output", 0), slot.get("cached", 0)
+            rem = max(0, slot.get("total", 0) - inp - outp - cached)
+            add(day, inp, outp, cached, rem)
+        for day, dbk in (entry.get("unmonitoredDailyByKind") or {}).items():
+            add(day, dbk.get("input", 0), dbk.get("output", 0), dbk.get("cached", 0), dbk.get("tokens", 0))
+    else:
+        b_map = entry.get("billingTokenDailyByKind") or {}
+        if b_map:
+            for day, dbk in b_map.items():
+                add(day, dbk.get("input", 0), dbk.get("output", 0), dbk.get("cached", 0), dbk.get("tokens", 0))
+        else:
+            for day, v in (entry.get("billingTokenDaily") or {}).items():
+                add(day, extra=v)
+    for day, agy in (entry.get("agy") or {}).items():
+        prompt = agy.get("prompt", 0)
+        cand = agy.get("candidate", 0)
+        rem = max(0, agy.get("tokens", 0) - prompt - cand)
+        add(day, prompt, cand, 0, rem)
+    return daily
+
+
+def _cumulative(values, decimals=None):
+    out = []
+    acc = 0.0 if decimals is not None else 0
+    for v in values:
+        acc += v or 0
+        out.append(round(acc, decimals) if decimals is not None else int(acc))
+    return out
+
+
+def _model_top_users(ctx, rng, model_key):
+    """Per-user breakdown for one model from cached Caps API user rows, or None when Caps API is unavailable."""
+    if caps_client.client_for(ctx) is None:
+        return None
+    caps = caps_usage.user_rows(ctx, rng)
+    if caps is None:
+        return None
+    ccy = caps.get("currency") or "USD"
+    by_user = {}
+    for email, row in (caps.get("rows") or {}).items():
+        if "@" not in email:
+            continue
+        for m in (row.get("by_model") or ()):
+            if not isinstance(m, dict):
+                continue
+            if normalize_model_id(str(m.get("model") or "")) != model_key:
+                continue
+            rec = by_user.setdefault(email, {
+                "uid": uid_for(email), "email": email, "surfaces": set(),
+                "requests": 0, "tokens": 0, "promptTokens": 0, "outputTokens": 0, "cachedTokens": 0,
+                "cost": 0.0, "hasCost": False, "currency": ccy,
+            })
+            sf = caps_usage.SURFACES.get(str(m.get("surface") or "antigravity"))
+            if sf:
+                rec["surfaces"].add(sf)
+            rec["requests"] += int(m.get("requests") or 0)
+            rec["tokens"] += int(m.get("total_tokens") or 0)
+            rec["promptTokens"] += int(m.get("input_tokens") or 0)
+            rec["outputTokens"] += int(m.get("output_tokens") or 0)
+            rec["cachedTokens"] += int(m.get("cached_tokens") or 0)
+            est = m.get("estimated_cost")
+            if isinstance(est, (int, float)) and not isinstance(est, bool):
+                rec["cost"] += float(est)
+                rec["hasCost"] = True
+    out = []
+    for rec in by_user.values():
+        out.append({
+            "uid": rec["uid"], "email": rec["email"], "surfaces": sorted(rec["surfaces"]),
+            "requests": rec["requests"], "tokens": rec["tokens"],
+            "promptTokens": rec["promptTokens"], "outputTokens": rec["outputTokens"],
+            "cachedTokens": rec["cachedTokens"],
+            "cost": money(rec["cost"]) if rec["hasCost"] else None,
+            "currency": rec["currency"] if rec["hasCost"] else None,
+        })
+    out.sort(key=lambda r: (-(r["cost"] if r["cost"] is not None else -1.0), -r["tokens"], -r["requests"], r["email"]))
+    return out[:50]
+
+
+def detail(ctx):
+    """GET /api/v1/models/detail: full period metrics, daily/cumulative trends and top users for one model."""
+    raw = str((ctx.params or {}).get("model") or "").strip()
+    key = normalize_model_id(raw)
+    if not key or not config.MODEL_ID_RE.match(key):
+        raise ApiError("bad_request", "Parameter 'model' must be a valid model key.")
+    rng = ctx.range
+    data = ctx.memo("models_usage", rng, lambda c: usage_data(c, rng))
+    summary = build_usage(ctx, rng, data)
+    entries = data.get("models") or {}
+    entry = entries.get(key)
+    item = next((m for m in (summary.get("models") or ()) if m["key"] == key), None)
+    status = data["status"]
+    any_tokens = bool(status["monitoring"] or status["billing"] or status["agy"] or status.get("logs"))
+    estimate_mode = bool(not status["billing"] and any_tokens)
+    has_cost = bool(status["billing"] or estimate_mode)
+    disabled = set((ctx.settings.get("model_catalog") or {}).get("disabled_models") or ())
+    if item is None:
+        name = display_from_key(key)
+        item = {
+            "key": key, "name": name, "vendor": vendor_for(name),
+            "enabled": key not in disabled, "isNew": False, "sources": [],
+            "tokens": {"input": 0, "output": 0, "cached": 0, "total": 0} if any_tokens
+            else {"input": None, "output": None, "cached": None, "total": None},
+            "invocations": 0 if status["invocations"] else None,
+            "errorRate": None, "otherUsage": [],
+            "cost": 0.0 if has_cost else None, "costEstimated": estimate_mode,
+            "share": 0.0 if has_cost else None, "skus": [],
+        }
+
+    daily_tok = _daily_tokens_by_kind(entry) if entry is not None else {}
+    inp_vals = timeutil.fold(rng, [(d, v["input"]) for d, v in daily_tok.items()], int)
+    out_vals = timeutil.fold(rng, [(d, v["output"]) for d, v in daily_tok.items()], int)
+    cac_vals = timeutil.fold(rng, [(d, v["cached"]) for d, v in daily_tok.items()], int)
+    tot_vals = timeutil.fold(rng, [(d, v["total"]) for d, v in daily_tok.items()], int)
+    has_split = any(inp_vals) or any(out_vals) or any(cac_vals)
+    token_series = ([
+        timeutil.series("input", "Input tokens", inp_vals),
+        timeutil.series("output", "Output tokens", out_vals),
+        timeutil.series("cached", "Cached tokens", cac_vals),
+    ] if (has_split or not any(tot_vals)) else [
+        timeutil.series("total", "Total tokens", tot_vals),
+    ])
+    token_trend = timeutil.timeline(rng, token_series) if any_tokens else None
+    cum_token_trend = timeutil.timeline(rng, [
+        timeutil.series("cumulative_tokens", "Cumulative tokens", _cumulative(tot_vals)),
+    ]) if any_tokens else None
+
+    cost_daily = {}
+    if entry is not None:
+        if status["billing"]:
+            cost_daily = entry["costDaily"]
+        elif estimate_mode and not is_non_token_model(key):
+            from . import pricing_sync
+            rates_map, _est_ccy, _est_fx = pricing_sync.effective_token_rates(ctx)
+            _, rate_info = pricing_sync.lookup_model_rate(rates_map, key, pricing_sync.model_aliases(ctx))
+            _, cost_daily = _estimated_model_cost(entry, rate_info)
+    cost_vals = [round(v, 4) for v in timeutil.fold(rng, list(cost_daily.items()))] if has_cost else []
+    cost_trend = timeutil.timeline(rng, [
+        timeutil.series("cost", "Cost", cost_vals),
+    ]) if has_cost else None
+    cum_cost_trend = timeutil.timeline(rng, [
+        timeutil.series("cumulative_cost", "Cumulative cost", _cumulative(cost_vals, decimals=4)),
+    ]) if has_cost else None
+
+    inv_trend = None
+    inv_daily = (entry.get("inv") or {}).get("daily") if entry is not None else None
+    err_daily = (entry.get("inv") or {}).get("dailyErrors") if entry is not None else None
+    if status["invocations"] and (inv_daily or (entry is not None and entry.get("inv"))):
+        inv_vals = timeutil.fold(rng, list((inv_daily or {}).items()), int)
+        err_vals = timeutil.fold(rng, list((err_daily or {}).items()), int)
+        inv_trend = timeutil.timeline(rng, [
+            timeutil.series("invocations", "Invocations", inv_vals),
+            timeutil.series("errors", "Errors", err_vals),
+        ])
+
+    active_days_set = (
+        {d for d, v in daily_tok.items() if v.get("total")}
+        | {d for d, v in cost_daily.items() if v}
+        | {d for d, v in (inv_daily or {}).items() if v}
+    )
+    active_days = len(active_days_set)
+    tok_total = (item.get("tokens") or {}).get("total")
+    cost_total = item.get("cost")
+    has_usage = bool(
+        (tok_total or 0) > 0
+        or (cost_total or 0) > 0
+        or (item.get("invocations") or 0) > 0
+        or bool(item.get("otherUsage"))
+        or bool(item.get("skus"))
+    )
+    return {
+        "model": item,
+        "hasUsage": has_usage,
+        "currency": summary["currency"],
+        "costSource": summary["costSource"],
+        "tokenSource": summary["tokenSource"],
+        "range": {"start": rng.start.isoformat(), "end": rng.end.isoformat(), "granularity": rng.granularity},
+        "pace": {
+            "activeDays": active_days,
+            "periodDays": rng.days,
+            "dailyAvgTokens": int(round(tok_total / active_days)) if (tok_total and active_days) else None,
+            "dailyAvgCost": money(cost_total / active_days) if (cost_total is not None and active_days) else None,
+        },
+        "trends": {
+            "tokens": token_trend,
+            "cumulativeTokens": cum_token_trend,
+            "cost": cost_trend,
+            "cumulativeCost": cum_cost_trend,
+            "invocations": inv_trend,
+        },
+        "topUsers": _model_top_users(ctx, rng, key),
+    }
 
 
 def catalog(ctx):

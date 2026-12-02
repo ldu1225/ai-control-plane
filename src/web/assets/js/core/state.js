@@ -16,6 +16,7 @@ export const store = {
   locale: 'en',
   sidebarCollapsed: false,
   lastUpdated: null,
+  availableMonths: null,
 };
 
 export function on(event, fn) {
@@ -91,6 +92,36 @@ export function recentMonths(count = 6, anchor = today()) {
     if (m === 0) { m = 12; y -= 1; }
   }
   return out;
+}
+
+const YM_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/** Stores accumulated YYYY-MM lists returned by GET /api/v1/system/available-months and notifies listeners. */
+export function setAvailableMonths(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  const clean = (arr) => (Array.isArray(arr) ? arr.filter((m) => typeof m === 'string' && YM_RE.test(m)) : []);
+  store.availableMonths = {
+    all: clean(payload.all),
+    models: clean(payload.models),
+    users: clean(payload.users),
+    antigravity: clean(payload.antigravity),
+  };
+  emit('availableMonths', store.availableMonths);
+}
+
+/**
+ * Accumulated YYYY-MM months (newest first) for `scope` ('all' | 'models' | 'users' | 'antigravity').
+ * Never invents empty historical months; falls back only to the current calendar month while loading.
+ */
+export function availableMonthsFor(scope = 'all', anchor = today()) {
+  const cur = String(anchor || isoDate(new Date())).slice(0, 7);
+  const map = store.availableMonths;
+  const raw = map && Array.isArray(map[scope]) && map[scope].length
+    ? map[scope]
+    : (map && Array.isArray(map.all) && map.all.length ? map.all : null);
+  if (!raw || !raw.length) return YM_RE.test(cur) ? [cur] : [];
+  const valid = [...new Set(raw.filter((m) => YM_RE.test(m) && (!YM_RE.test(cur) || m <= cur)))].sort().reverse();
+  return valid.length ? valid : (YM_RE.test(cur) ? [cur] : []);
 }
 
 /** Calendar date range { start, end } for YYYY-MM (clamped to `anchor` for the current month). */

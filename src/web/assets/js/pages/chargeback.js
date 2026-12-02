@@ -13,7 +13,7 @@ import { fmt, isNum, DASH } from '../core/format.js';
 import { api, ApiError, isAbort } from '../core/api.js';
 import { isAdmin, today, monthRange, store } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, badge, button, banner, chip, segmented, selectInput, stat, kv, listCell, userCell,
+  pageHeader, kpi, card, dataTable, badge, button, banner, chip, segmented, selectInput, dropdownSelect, stat, kv, listCell, userCell,
   principalCell, emptyState, load, warningsNotice, confirmDialog, toast, setBusy, requireAdmin,
   tabs, progress, textInput, errorState, skeleton, openModal,
 } from '../core/components.js';
@@ -783,17 +783,30 @@ function monthSelect(ctx, d) {
     months.sort().reverse();
   }
   if (!months.length) return null;
-  // The list starts with the running month (current + 12 previous, newest first).
   const running = d.current ? d.month : (listed[0] || null);
   const closedMonths = new Set((Array.isArray(d.closes) ? d.closes : []).map((c) => c && c.month));
-  const label = (m) => {
-    if (m === running) return `${monthName(m)} \u00b7 ${t('In progress')}`;
-    if (closedMonths.has(m)) return `${monthName(m)} \u00b7 ${t('Closed')}`;
-    return monthName(m);
-  };
-  return selectInput(months.map((m) => ({ value: m, label: label(m) })), d.month, (v) => {
-    if (MONTH_RE.test(v) && v !== d.month) ctx.navigate(`#/chargeback?month=${v}`);
-  }, { 'aria-label': t('Month') });
+  const items = months.map((m) => {
+    const mr = monthRange(m);
+    const isRun = m === running;
+    const isClosed = closedMonths.has(m);
+    return {
+      value: m,
+      label: monthName(m),
+      shortLabel: isRun ? `${monthName(m)} \u00b7 ${t('In progress')}` : (isClosed ? `${monthName(m)} \u00b7 ${t('Closed')}` : monthName(m)),
+      desc: mr ? fmt.dateRange(mr.start, mr.end) : null,
+      tag: isRun ? t('In progress') : (isClosed ? t('Closed') : null),
+      tagTone: isRun ? 'accent' : (isClosed ? 'success' : null),
+    };
+  });
+  return dropdownSelect({
+    items,
+    value: d.month,
+    onChange: (v) => { if (MONTH_RE.test(v) && v !== d.month) ctx.navigate(`#/chargeback?month=${v}`); },
+    iconName: 'calendar',
+    ariaLabel: t('Month'),
+    compact: true,
+    align: 'end',
+  });
 }
 
 function statusChip(d) {
@@ -1253,7 +1266,8 @@ function breakdownCard(ctx, d, orgEmpty) {
           emptyText: t('No per-user model usage was recorded in this window.'),
           onRowClick: (r) => r.uid && openUserDrawer(r.uid, {
             email: r.kind === 'workforce' ? null : r.person,
-            range: monthRange(month) ? { ...monthRange(month), key: `month:${month}` } : null,
+            range: monthRange(month) ? { ...monthRange(month), key: `month:${month}`, scope: 'antigravity' } : null,
+            scope: 'antigravity',
           }),
         }));
       return;
@@ -1270,7 +1284,8 @@ function breakdownCard(ctx, d, orgEmpty) {
         emptyText: state.unassignedOnly ? t('Everyone with usage belongs to an organization unit.') : t('No usage by people in this month.'),
         onRowClick: (r) => r.uid && openUserDrawer(r.uid, {
           email: r.kind === 'workforce' ? null : r.person,
-          range: monthRange(month) ? { ...monthRange(month), key: `month:${month}` } : null,
+          range: monthRange(month) ? { ...monthRange(month), key: `month:${month}`, scope: 'antigravity' } : null,
+          scope: 'antigravity',
         }),
       }));
   };

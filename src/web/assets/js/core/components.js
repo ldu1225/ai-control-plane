@@ -319,7 +319,132 @@ export function tabs(items, active, onChange) {
 export function selectInput(options, value, onChange, attrs = {}) {
   const sel = h('select', { class: 'select', ...attrs, onchange: (e) => onChange && onChange(e.target.value) },
     options.map((o) => h('option', { value: o.value, selected: o.value === value ? true : null }, o.label)));
-  return h('span', { class: 'select-wrap' }, sel, h('span', { class: 'chev' }, icon('chevron-down', { size: 14 })));
+  return h('span', { class: 'select-wrap' }, sel, h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: 14 })));
+}
+
+/**
+ * Branded dropdown listbox matching the app's top-bar control and popover look & feel across every browser
+ * (including inside modal drawers). Supports flat `items` or titled `groups`, optional leading icon, secondary
+ * option descriptions, status pills, keyboard navigation (ArrowUp/ArrowDown/Home/End/Escape), and live option updates.
+ */
+export function dropdownSelect({
+  items = null,
+  groups = null,
+  value = '',
+  onChange,
+  iconName = null,
+  ariaLabel = null,
+  compact = false,
+  align = 'end',
+  disabled = false,
+  cls = null,
+} = {}) {
+  let curValue = value;
+  let curGroups = [];
+
+  const normalize = (cfg) => {
+    if (Array.isArray(cfg.groups) && cfg.groups.length) {
+      return cfg.groups
+        .filter((g) => g && Array.isArray(g.items) && g.items.length)
+        .map((g) => ({ label: g.label || null, items: g.items.filter(Boolean) }));
+    }
+    const list = Array.isArray(cfg.items) ? cfg.items.filter(Boolean) : [];
+    return list.length ? [{ label: null, items: list }] : [];
+  };
+
+  const allItems = () => curGroups.flatMap((g) => g.items);
+  const findItem = (v) => allItems().find((it) => it.value === v) || allItems()[0] || null;
+
+  const labelEl = h('span', { class: 'select-trigger-label' });
+  const btn = h('button', {
+    type: 'button',
+    class: ['select-trigger', compact ? 'compact' : '', cls || ''],
+    'aria-haspopup': 'listbox',
+    'aria-expanded': 'false',
+    'aria-label': ariaLabel || null,
+    disabled: disabled || null,
+  },
+  iconName ? h('span', { class: 'select-trigger-icon', 'aria-hidden': 'true' }, icon(iconName, { size: compact ? 13 : 14 })) : null,
+  labelEl,
+  h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: compact ? 12 : 13 })));
+
+  const syncLabel = () => {
+    const active = findItem(curValue);
+    if (active) curValue = active.value;
+    const text = active ? (active.shortLabel || active.label) : DASH;
+    labelEl.textContent = text;
+    btn.title = active && active.desc ? `${active.label} \u00b7 ${active.desc}` : text;
+  };
+
+  curGroups = normalize({ items, groups });
+  syncLabel();
+
+  btn.addEventListener('click', () => {
+    if (btn.disabled) return;
+    const width = Math.max(btn.offsetWidth || 0, 220);
+    openPopover(btn, (close) => {
+      const listEl = h('div', { class: 'select-listbox', role: 'listbox', 'aria-label': ariaLabel || t('Options') });
+      const optBtns = [];
+      curGroups.forEach((group, gi) => {
+        if (gi > 0) listEl.append(h('div', { class: 'menu-sep', role: 'separator' }));
+        if (group.label) listEl.append(h('div', { class: 'menu-label', role: 'presentation' }, group.label));
+        group.items.forEach((it) => {
+          const selected = it.value === curValue;
+          const optBtn = h('button', {
+            type: 'button',
+            class: ['select-opt', selected ? 'is-selected' : ''],
+            role: 'option',
+            'aria-selected': selected ? 'true' : 'false',
+            tabindex: selected ? '0' : '-1',
+            onclick: () => {
+              const changed = it.value !== curValue;
+              curValue = it.value;
+              syncLabel();
+              close();
+              btn.focus();
+              if (changed && onChange) onChange(curValue, it);
+            },
+          },
+          h('span', { class: 'select-opt-main' },
+            h('span', { class: 'select-opt-row' },
+              h('span', { class: 'select-opt-label' }, it.label),
+              it.tag ? h('span', { class: ['select-opt-tag', it.tagTone ? `tone-${it.tagTone}` : ''] }, it.tag) : null),
+            it.desc ? h('span', { class: 'select-opt-desc' }, it.desc) : null),
+          h('span', { class: 'select-opt-check', 'aria-hidden': 'true' }, selected ? icon('check', { size: 14 }) : null));
+          optBtns.push(optBtn);
+          listEl.append(optBtn);
+        });
+      });
+
+      listEl.addEventListener('keydown', (e) => {
+        if (!optBtns.length) return;
+        const idx = optBtns.indexOf(document.activeElement);
+        let next = -1;
+        if (e.key === 'ArrowDown') next = idx < 0 ? 0 : (idx + 1) % optBtns.length;
+        else if (e.key === 'ArrowUp') next = idx < 0 ? optBtns.length - 1 : (idx - 1 + optBtns.length) % optBtns.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = optBtns.length - 1;
+        else return;
+        e.preventDefault();
+        optBtns.forEach((b, i) => b.setAttribute('tabindex', i === next ? '0' : '-1'));
+        optBtns[next].focus();
+      });
+
+      return listEl;
+    }, { align, cls: 'select-popover', minWidth: width, role: 'presentation', focusSelected: true });
+  });
+
+  btn.getValue = () => curValue;
+  btn.setValue = (nextVal) => {
+    curValue = nextVal;
+    syncLabel();
+  };
+  btn.setOptions = (nextCfg, nextVal = undefined) => {
+    curGroups = normalize(nextCfg || {});
+    if (nextVal !== undefined) curValue = nextVal;
+    syncLabel();
+  };
+  return btn;
 }
 
 export function switchInput({ checked, onChange, disabled, label, id }) {
@@ -741,10 +866,11 @@ export function closePopover() {
 }
 
 /** Anchored popover menu using the Popover API when available, with a manual fallback. */
-export function openPopover(anchor, build, { align = 'end', wide = false } = {}) {
+export function openPopover(anchor, build, { align = 'end', wide = false, cls = null, minWidth = 0, role = 'dialog', focusSelected = false } = {}) {
   if (lastClosed.anchor === anchor && Date.now() - lastClosed.at < 250) return null;
   closePopover();
-  const pop = h('div', { class: ['popover', wide ? 'wide' : ''], role: 'dialog' });
+  const pop = h('div', { class: ['popover', wide ? 'wide' : '', cls || ''], role: role || null });
+  if (minWidth > 0) pop.style.setProperty('min-width', `${Math.round(minWidth)}px`);
   const native = typeof pop.showPopover === 'function';
   let closed = false;
   const cleanup = () => {
@@ -792,8 +918,9 @@ export function openPopover(anchor, build, { align = 'end', wide = false } = {})
   anchor.setAttribute('aria-expanded', 'true');
   reposition();
   activePopover = close;
-  const first = pop.querySelector('button, input, select, [tabindex="0"]');
-  if (first) setTimeout(() => first.focus(), 0);
+  const target = (focusSelected && pop.querySelector('[aria-selected="true"]'))
+    || pop.querySelector('button, input, select, [tabindex="0"]');
+  if (target) setTimeout(() => { target.focus(); if (focusSelected) target.scrollIntoView({ block: 'nearest' }); }, 0);
   return close;
 }
 

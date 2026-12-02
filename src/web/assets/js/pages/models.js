@@ -4,15 +4,16 @@
 import { h, append, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
-import { api } from '../core/api.js';
-import { isAdmin } from '../core/state.js';
+import { api, isAbort } from '../core/api.js';
+import { store, on, isAdmin, setRange, rangeParams, computeRange, monthRange, today } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, badge, button, banner, segmented, openDrawer, openModal, switchInput, toast, progress, stat, chip, setBusy,
-  tagMatrix, tagLegend, warningsNotice, listCell,
+  pageHeader, kpi, card, dataTable, badge, button, banner, segmented, dropdownSelect, openDrawer, openModal,
+  switchInput, toast, progress, stat, chip, setBusy, tagMatrix, tagLegend, warningsNotice, listCell, skeleton,
+  errorState, emptyState, userCell,
 } from '../core/components.js';
 import { errorText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES } from '../core/charts.js';
-import { pageFlow, fetchRange, rangeText, chartCard, mountCharts } from './_shared.js';
+import { pageFlow, fetchRange, rangeText, chartCard, mountCharts, buildPeriodGroups, openUserDrawer, surfaceMatrix, surfaceLegend } from './_shared.js';
 
 const SOURCE_LABELS = { billing: 'Billing', monitoring: 'Monitoring', antigravity: 'Antigravity', logs: 'Usage logs (Caps API)' };
 const sourceItems = () => [
@@ -25,19 +26,56 @@ const MEASURE_LABELS = {
   images: 'Images', seconds: 'Seconds', characters: 'Characters', requests: 'Requests', other: 'Other',
 };
 
+function applyModelPeriod(nextKey) {
+  if (['7d', '14d', '30d', '90d'].includes(nextKey)) {
+    setRange(nextKey);
+    return;
+  }
+  if (nextKey.startsWith('month:')) {
+    const ym = nextKey.slice(6);
+    const curYm = today().slice(0, 7);
+    const prevRng = computeRange('prev_month');
+    const prevYm = prevRng && prevRng.start ? prevRng.start.slice(0, 7) : '';
+    if (ym === curYm) { setRange('mtd'); return; }
+    if (ym === prevYm) { setRange('prev_month'); return; }
+    const mr = monthRange(ym);
+    if (mr) setRange('custom', mr.start, mr.end);
+  }
+}
+
 export default async function render(ctx) {
-  const actions = button({ label: isAdmin() ? t('Manage catalog') : t('View catalog'), icon: 'sliders', onClick: () => openCatalog(ctx) });
+  const buildHeaderPeriods = () => buildPeriodGroups({
+    initialRange: { start: store.range.start, end: store.range.end, key: store.range.preset },
+    scope: 'models',
+  });
+  let hdrPeriods = buildHeaderPeriods();
+  const periodPicker = dropdownSelect({
+    groups: hdrPeriods.groups,
+    value: hdrPeriods.active.value,
+    onChange: (v) => applyModelPeriod(v),
+    iconName: 'calendar',
+    ariaLabel: t('Period'),
+    align: 'end',
+  });
+  const unsubMonths = on('availableMonths', () => {
+    hdrPeriods = buildHeaderPeriods();
+    periodPicker.setOptions({ groups: hdrPeriods.groups }, hdrPeriods.active.value);
+  });
+  const actions = h('div', { class: 'row wrap' },
+    periodPicker,
+    button({ label: isAdmin() ? t('Manage catalog') : t('View catalog'), icon: 'sliders', onClick: () => openCatalog(ctx) }));
   const header = pageHeader({
     title: t('Models & Tokens'),
     desc: t('Every model discovered in billing, Cloud Monitoring and Antigravity telemetry. New model series are detected and tracked automatically.'),
     actions,
   });
-  return pageFlow(ctx, {
+  await pageFlow(ctx, {
     header,
     kpiCount: 6,
     fetcher: () => fetchRange(ctx, '/api/v1/models/usage'),
     render: (body, d) => renderPage(ctx, body, d),
   });
+  return () => unsubMonths();
 }
 
 function renderPage(ctx, body, d) {
@@ -105,9 +143,10 @@ function renderPage(ctx, body, d) {
   mountCharts(row, [trendCard, shareCard]);
 
   const maxCost = Math.max(...enabled.map((m) => m.cost || 0), 0) || 1;
+  const pageRange = { start: store.range.start, end: store.range.end, key: store.range.preset };
   body.append(card({
     title: t('Model catalog usage'),
-    subtitle: t('Disabled models are listed for reference and excluded from totals.'),
+    subtitle: `${rangeText()} \u00b7 ${t('Select any model to inspect daily & cumulative usage trends.')}`,
     flush: true,
     body: dataTable({
       columns: [
@@ -128,7 +167,7 @@ function renderPage(ctx, body, d) {
         { key: 'cost', label: t('Cost'), align: 'num', render: (m) => h('div', { class: 'share-cell' }, progress((m.cost || 0) / maxCost), h('span', null, fmt.currency(m.cost, ccy))), value: (m) => m.cost || 0, csv: (m) => m.cost },
       ],
       rows: d.models === null ? null : models, pageSize: 15, exportName: 'model-usage', initialSort: { key: 'total', dir: 'desc' },
-      onRowClick: (m) => openModelDrawer(m, d),
+      onRowClick: (m) => openModelDrawer(m, { range: pageRange }),
     }),
   }));
   if (Array.isArray(d.products) && d.products.length) {
@@ -156,40 +195,205 @@ function tokenSourceLabel(src) {
   return { monitoring: t('Cloud Monitoring'), billing: t('Cloud Billing export'), mixed: t('Cloud Monitoring and Billing export'), logs: t('Usage logs (Caps API)') }[src] || t('Cloud Billing export');
 }
 
-function openModelDrawer(m, d) {
-  const ccy = d.currency || 'USD';
-  openDrawer({
-    title: m.name,
-    subtitle: `${m.vendor || t('Partner')} \u00b7 ${m.key}`,
-    width: 860,
-    content: (body) => {
-      const tk = m.tokens || {};
-      append(body, [
-        h('div', { class: 'row wrap' }, m.enabled ? badge(t('Tracking enabled'), 'success', { dot: true }) : badge(t('Tracking disabled'), 'neutral'), m.isNew ? badge(t('New'), 'accent') : null, (m.sources || []).map((s) => chip(t(SOURCE_LABELS[s] || s)))),
-        h('div', { class: 'stat-row' },
-          stat(t('Input tokens'), fmt.compact(tk.input)),
-          stat(t('Output tokens'), fmt.compact(tk.output)),
-          stat(t('Cached tokens'), fmt.compact(tk.cached)),
-          stat(t('Total tokens'), fmt.compact(tk.total)),
-          stat(t('Invocations'), fmt.compact(m.invocations), isNum(m.errorRate) ? t('{p} errors', { p: fmt.pct(m.errorRate, 2) }) : null),
-          stat(t('Cost'), fmt.currency(m.cost, ccy), isNum(m.share) ? t('{p} of model spend', { p: fmt.pct(m.share) }) : null)),
-      ]);
-      if (m.otherUsage && m.otherUsage.length) {
-        append(body, [card({ title: t('Other usage units'), body: h('div', { class: 'chips' }, m.otherUsage.map((u) => chip(`${fmt.compact(u.amount)} ${u.unit}`))) })]);
+function seriesHasData(tl) {
+  return Boolean(tl && Array.isArray(tl.series) && tl.series.some((sr) => (sr.values || []).some((v) => isNum(v) && v > 0)));
+}
+
+function openModelDrawer(initialModel, { range } = {}) {
+  let periods = buildPeriodGroups({ initialRange: range, scope: 'models' });
+  let activeOpt = periods.active;
+  let controller = new AbortController();
+  let chartMode = null;
+
+  const drawer = openDrawer({
+    title: initialModel.name || initialModel.key,
+    subtitle: `${initialModel.vendor || t('Partner')} \u00b7 ${initialModel.key}`,
+    width: 880,
+    content: () => {},
+  });
+
+  const headBadges = h('div', { class: 'row wrap' });
+  const rangeSpan = h('span', { class: 'cell-sub' });
+  const contentHost = h('div', { class: 'drawer-section' });
+  const currentRange = () => ({ start: activeOpt.start, end: activeOpt.end });
+
+  const periodPicker = dropdownSelect({
+    groups: periods.groups,
+    value: activeOpt.value,
+    onChange: (nextKey) => {
+      const next = periods.options.find((o) => o.value === nextKey);
+      if (!next || next.value === activeOpt.value) return;
+      activeOpt = next;
+      fetchDetail();
+    },
+    iconName: 'calendar',
+    ariaLabel: t('Period'),
+    compact: true,
+    align: 'end',
+  });
+
+  mount(drawer.body,
+    h('div', { class: 'row wrap drawer-head-row' },
+      headBadges,
+      h('div', { class: 'drawer-range' }, periodPicker, rangeSpan)),
+    contentHost);
+
+  const unsubMonths = on('availableMonths', () => {
+    periods = buildPeriodGroups({
+      initialRange: { start: activeOpt.start, end: activeOpt.end, key: activeOpt.value },
+      scope: 'models',
+    });
+    activeOpt = periods.active;
+    periodPicker.setOptions({ groups: periods.groups }, activeOpt.value);
+  });
+  drawer.dialog.addEventListener('close', () => {
+    controller.abort();
+    unsubMonths();
+  });
+
+  const renderHead = (m) => {
+    mount(headBadges,
+      m.enabled ? badge(t('Tracking enabled'), 'success', { dot: true }) : badge(t('Tracking disabled'), 'neutral'),
+      m.isNew ? badge(t('New'), 'accent') : null,
+      ...(m.sources || []).map((s) => chip(t(SOURCE_LABELS[s] || s))));
+    rangeSpan.textContent = rangeText(currentRange());
+  };
+
+  const renderDetail = (d, warnings) => {
+    const m = d.model || initialModel;
+    const ccy = d.currency || 'USD';
+    const tk = m.tokens || {};
+    const pace = d.pace || {};
+    const tr = d.trends || {};
+    const rng = currentRange();
+    renderHead(m);
+
+    const blocks = [];
+    const notice = warningsNotice(warnings);
+    if (notice) blocks.push(notice);
+
+    const avgSub = isNum(pace.dailyAvgTokens)
+      ? t('{v} / active day', { v: fmt.compact(pace.dailyAvgTokens) })
+      : (isNum(pace.dailyAvgCost) ? t('{v} / active day', { v: fmt.currency(pace.dailyAvgCost, ccy) }) : null);
+    blocks.push(h('div', { class: 'stat-row' },
+      stat(t('Input tokens'), fmt.compact(tk.input)),
+      stat(t('Output tokens'), fmt.compact(tk.output)),
+      stat(t('Cached tokens'), fmt.compact(tk.cached)),
+      stat(t('Total tokens'), fmt.compact(tk.total), isNum(pace.dailyAvgTokens) ? t('Avg {v}/day', { v: fmt.compact(pace.dailyAvgTokens) }) : null),
+      stat(t('Invocations'), fmt.compact(m.invocations), isNum(m.errorRate) ? t('{p} errors', { p: fmt.pct(m.errorRate, 2) }) : null),
+      stat(t('Cost'), fmt.currency(m.cost, ccy), isNum(m.share) ? t('{p} of model spend', { p: fmt.pct(m.share) }) : null),
+      stat(t('Active days'), isNum(pace.activeDays) && isNum(pace.periodDays) ? `${fmt.int(pace.activeDays)} / ${fmt.int(pace.periodDays)}` : DASH, avgSub)));
+
+    if (!d.hasUsage) {
+      blocks.push(card({
+        body: emptyState({
+          icon: 'bar-chart', compact: true,
+          title: t('No usage recorded for this model in this period.'),
+          body: t('Switch the period above to inspect another month or rolling window.'),
+        }),
+      }));
+    } else {
+      const hasTok = seriesHasData(tr.tokens);
+      const hasCost = seriesHasData(tr.cost);
+      const hasCumTok = seriesHasData(tr.cumulativeTokens);
+      const hasCumCost = seriesHasData(tr.cumulativeCost);
+      const hasInv = seriesHasData(tr.invocations);
+
+      const modeOpts = [];
+      if (hasTok) modeOpts.push({ value: 'tokens', label: t('Daily tokens') });
+      if (hasCumTok || hasCumCost) modeOpts.push({ value: 'cumulative', label: t('Cumulative') });
+      if (hasCost) modeOpts.push({ value: 'cost', label: t('Daily cost') });
+      if (hasInv) modeOpts.push({ value: 'invocations', label: t('Invocations') });
+
+      if (modeOpts.length) {
+        if (!chartMode || !modeOpts.some((o) => o.value === chartMode)) {
+          chartMode = hasTok ? 'tokens' : (hasCost ? 'cost' : modeOpts[0].value);
+        }
+        const chartHost = h('div');
+        const drawChart = () => {
+          if (chartMode === 'tokens') {
+            const tl = tr.tokens;
+            const costSr = tr.cost && (tr.cost.series || [])[0];
+            const palette = { input: TONES.info, output: TONES.violet, cached: TONES.teal, total: TONES.violet };
+            const labels = { input: t('Input tokens'), output: t('Output tokens'), cached: t('Cached tokens'), total: t('Total tokens') };
+            barChart(chartHost, {
+              buckets: tl.buckets, granularity: tl.granularity, height: 240, stacked: true,
+              series: (tl.series || []).map((sr) => ({ key: sr.key, name: labels[sr.key] || sr.name, values: sr.values, color: palette[sr.key] || TONES.violet })),
+              yFormat: fmt.compact, valueFormat: fmt.compact,
+              tooltipExtra: costSr ? (i) => (isNum(costSr.values[i]) && costSr.values[i] > 0 ? [{ name: t('Cost'), color: TONES.warning, value: fmt.currency(costSr.values[i], ccy) }] : null) : null,
+            });
+          } else if (chartMode === 'cumulative') {
+            const useTokens = hasCumTok;
+            const tl = useTokens ? tr.cumulativeTokens : tr.cumulativeCost;
+            const sr = (tl.series || [])[0] || { key: 'cum', values: [] };
+            const costCumSr = useTokens && tr.cumulativeCost && (tr.cumulativeCost.series || [])[0];
+            lineChart(chartHost, {
+              buckets: tl.buckets, granularity: tl.granularity, height: 240, dots: tl.buckets.length <= 31,
+              series: [{ key: sr.key, name: useTokens ? t('Cumulative tokens') : t('Cumulative cost'), values: sr.values, color: useTokens ? TONES.violet : TONES.teal }],
+              yFormat: useTokens ? fmt.compact : (v) => fmt.currency(v, ccy, { compact: true }),
+              valueFormat: useTokens ? fmt.compact : (v) => fmt.currency(v, ccy),
+              tooltipExtra: costCumSr ? (i) => (isNum(costCumSr.values[i]) ? [{ name: t('Cumulative cost'), color: TONES.teal, value: fmt.currency(costCumSr.values[i], ccy) }] : null) : null,
+            });
+          } else if (chartMode === 'cost') {
+            const tl = tr.cost;
+            const sr = (tl.series || [])[0] || { key: 'cost', values: [] };
+            barChart(chartHost, {
+              buckets: tl.buckets, granularity: tl.granularity, height: 240,
+              series: [{ key: 'cost', name: t('Cost'), values: sr.values, color: TONES.teal }],
+              yFormat: (v) => fmt.currency(v, ccy, { compact: true }),
+              valueFormat: (v) => fmt.currency(v, ccy),
+            });
+          } else if (chartMode === 'invocations') {
+            const tl = tr.invocations;
+            const palette = { invocations: TONES.info, errors: TONES.danger };
+            const labels = { invocations: t('Invocations'), errors: t('Errors') };
+            barChart(chartHost, {
+              buckets: tl.buckets, granularity: tl.granularity, height: 240,
+              series: (tl.series || []).map((sr) => ({ key: sr.key, name: labels[sr.key] || sr.name, values: sr.values, color: palette[sr.key] || TONES.info })),
+              yFormat: fmt.compact, valueFormat: fmt.int, integer: true,
+            });
+          }
+        };
+        const modeSeg = modeOpts.length > 1
+          ? segmented(modeOpts, chartMode, (v) => { chartMode = v; drawChart(); }, { label: t('Metric') })
+          : null;
+        blocks.push(card({
+          title: t('Usage over time'),
+          subtitle: rangeText(rng),
+          actions: modeSeg,
+          source: tokenSourceLabel(d.tokenSource),
+          body: chartHost,
+        }));
+        requestAnimationFrame(drawChart);
       }
-      const sr = d.tokenTrend && (d.tokenTrend.series || []).find((x) => x.key === m.key);
-      const sc = d.costTrend && (d.costTrend.series || []).find((x) => x.key === m.key);
-      if (sr || sc) {
-        const host = h('div');
-        append(body, [card({ title: t('Daily trend'), subtitle: rangeText(), body: host })]);
-        requestAnimationFrame(() => barChart(host, {
-          buckets: (d.tokenTrend || d.costTrend).buckets, granularity: (d.tokenTrend || d.costTrend).granularity, height: 210,
-          series: [{ key: 'tokens', name: t('Tokens'), values: sr ? sr.values : [], color: TONES.violet }],
-          valueFormat: fmt.compact,
-          tooltipExtra: sc ? (i) => [{ name: t('Cost'), color: TONES.teal, value: fmt.currency(sc.values[i] || 0, ccy) }] : null,
+
+      if (m.otherUsage && m.otherUsage.length) {
+        blocks.push(card({
+          title: t('Other usage units'),
+          body: h('div', { class: 'chips' }, m.otherUsage.map((u) => chip(`${fmt.compact(u.amount)} ${u.unit}`))),
         }));
       }
-      append(body, [card({
+
+      if (Array.isArray(d.topUsers) && d.topUsers.length) {
+        blocks.push(card({
+          title: t('Top users'),
+          subtitle: t('People using this model during {range}', { range: fmt.dateRange(rng.start, rng.end) }),
+          flush: true,
+          body: dataTable({
+            columns: [
+              { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
+              { key: 'surfaces', label: t('Surfaces'), title: surfaceLegend(), sortable: false, render: (u) => surfaceMatrix(u.surfaces), csv: (u) => (u.surfaces || []).join('|') },
+              { key: 'requests', label: t('Requests'), align: 'num', format: fmt.int },
+              { key: 'tokens', label: t('Total tokens'), align: 'num', render: (u) => h('span', { class: 'fw-600' }, fmt.compact(u.tokens)), value: (u) => u.tokens || 0 },
+              { key: 'cost', label: t('Estimated cost'), align: 'num', render: (u) => (isNum(u.cost) ? fmt.currency(u.cost, u.currency || ccy, { precise: true }) : DASH), value: (u) => u.cost || 0 },
+            ],
+            rows: d.topUsers, pageSize: 8, searchable: d.topUsers.length > 8, exportName: `users-${m.key}`, initialSort: { key: 'tokens', dir: 'desc' },
+            onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: { ...rng, key: activeOpt.value }, scope: 'users' }),
+          }),
+        }));
+      }
+
+      blocks.push(card({
         title: t('Billing SKUs'), subtitle: t('Raw SKUs grouped into this model'), flush: true,
         body: dataTable({
           columns: [
@@ -201,9 +405,32 @@ function openModelDrawer(m, d) {
           rows: m.skus || [], pageSize: 12, searchable: (m.skus || []).length > 8, exportName: `skus-${m.key}`, initialSort: { key: 'cost', dir: 'desc' },
           emptyText: t('No billing SKUs were mapped to this model in the period.'),
         }),
-      })]);
-    },
-  });
+      }));
+    }
+
+    mount(contentHost, blocks);
+  };
+
+  function fetchDetail() {
+    controller.abort();
+    controller = new AbortController();
+    const reqController = controller;
+    const rng = currentRange();
+    renderHead(initialModel);
+    mount(contentHost, skeleton('lines'), skeleton('block'));
+    api.get('/api/v1/models/detail', rangeParams({ model: initialModel.key, start: rng.start, end: rng.end }), { signal: reqController.signal })
+      .then((res) => {
+        if (reqController !== controller || !drawer.dialog.isConnected) return;
+        renderDetail(res.data || {}, res.meta && res.meta.warnings);
+      })
+      .catch((err) => {
+        if (isAbort(err) || reqController !== controller || !drawer.dialog.isConnected) return;
+        mount(contentHost, card({ body: errorState(err, { onRetry: () => fetchDetail() }) }));
+      });
+  }
+
+  fetchDetail();
+  return drawer;
 }
 
 async function openCatalog(ctx) {
@@ -234,6 +461,7 @@ async function openCatalog(ctx) {
   const state = new Map((models || []).map((x) => [x.key, Boolean(x.enabled)]));
   let autoEnable = Boolean(catalog.autoEnableNewModels);
   const autoSwitch = switchInput({ checked: autoEnable, disabled: !admin, label: t('Automatically enable new models'), onChange: (v) => { autoEnable = v; } });
+  const stopRowClick = (el) => { el.addEventListener('click', (e) => e.stopPropagation()); return el; };
   mount(m.body,
     warningsNotice(warnings),
     h('div', { class: 'card' },
@@ -251,11 +479,12 @@ async function openCatalog(ctx) {
         { key: 'sources', label: t('Sources'), title: tagLegend(sourceItems()), sortable: false, render: (x) => tagMatrix(sourceItems(), x.sources, { on: t('Reported'), off: t('Not reported') }) },
         {
           key: 'enabled', label: t('Tracked'), align: 'center', value: (x) => (state.get(x.key) ? 1 : 0),
-          render: (x) => switchInput({ checked: state.get(x.key), disabled: !admin, label: x.name, onChange: (v) => state.set(x.key, v) }),
+          render: (x) => stopRowClick(switchInput({ checked: state.get(x.key), disabled: !admin, label: x.name, onChange: (v) => state.set(x.key, v) })),
         },
       ],
       rows: models, pageSize: 12, initialSort: { key: 'name', dir: 'asc' },
       emptyText: t('No models were discovered in the last 90 days.'),
+      onRowClick: (x) => { m.close(); openModelDrawer(x, { range: { start: store.range.start, end: store.range.end, key: store.range.preset } }); },
     }) : banner({ tone: 'warning', title: t('Model list unavailable'), text: t('The model sources could not be read, so per-model tracking cannot be changed right now. Existing choices are preserved.') }));
   const save = button({ label: t('Save catalog'), variant: 'primary', disabled: !admin });
   const cancel = button({ label: admin ? t('Cancel') : t('Close'), onClick: () => m.close() });

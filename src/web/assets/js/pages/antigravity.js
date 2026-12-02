@@ -9,9 +9,9 @@ import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH, getTimezone, isoDateInZone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
-import { isAdmin, rangeParams, recentMonths, monthRange, today, store } from '../core/state.js';
+import { isAdmin, on, rangeParams, availableMonthsFor, monthRange, today, store } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, badge, statusBadge, button, banner, segmented, selectInput, tabs, progress, userCell, confirmDialog, openModal,
+  pageHeader, kpi, card, dataTable, badge, statusBadge, button, banner, segmented, selectInput, dropdownSelect, tabs, progress, userCell, confirmDialog, openModal,
   toast, setBusy, field, textInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin,
 } from '../core/components.js';
 import { abortReasonText, errorText, serverText } from '../core/messages.js';
@@ -548,14 +548,48 @@ function renderStatus(ctx, body, s, hooks) {
     },
     { key: 'state', label: t('Status'), render: (u) => userStatusCell(u, ctx, s), value: (u) => u.state || '' },
   ];
-  const months = monthOptions(6);
-  const prevMonth = months[1] || null;
-  const periodOptions = [
-    { value: 'current', label: t('Current cap period') },
-    { value: 'days:30', label: t('Last 30 days') },
-    { value: 'days:90', label: t('Last 90 days') },
-    ...months.map((m) => ({ value: `month:${m}`, label: m })),
-  ];
+  const buildAgyPeriodGroups = () => {
+    const ms = availableMonthsFor('antigravity');
+    const curYm = today().slice(0, 7);
+    const groups = [{
+      label: null,
+      items: [{
+        value: 'current',
+        label: t('Current cap period'),
+        shortLabel: t('Current cap period'),
+        desc: capPeriodText(policy) || null,
+        tag: t('Active'),
+        tagTone: 'accent',
+      }],
+    }];
+    if (ms.length) {
+      groups.push({
+        label: t('By month'),
+        items: ms.map((m) => {
+          const mr = monthRange(m);
+          const isCur = m === curYm;
+          return {
+            value: `month:${m}`,
+            label: m,
+            shortLabel: isCur ? `${m} (${t('Month to date')})` : m,
+            desc: mr ? fmt.dateRange(mr.start, mr.end) : null,
+            tag: isCur ? t('In progress') : null,
+            tagTone: isCur ? 'accent' : null,
+          };
+        }),
+      });
+    }
+    groups.push({
+      label: t('Quick ranges'),
+      items: [
+        { value: 'days:30', label: t('Last 30 days'), shortLabel: t('Last 30 days') },
+        { value: 'days:90', label: t('Last 90 days'), shortLabel: t('Last 90 days') },
+      ],
+    });
+    return { groups, months: ms };
+  };
+  let agyPeriods = buildAgyPeriodGroups();
+  let prevMonth = agyPeriods.months[1] || null;
   const peopleState = { period: 'current', view: 'user', user: 'all', model: 'all' };
   const historyCache = new Map();
   let historySeq = 0;
@@ -574,8 +608,7 @@ function renderStatus(ctx, body, s, hooks) {
     peopleState.period = next;
     peopleState.user = 'all';
     peopleState.model = 'all';
-    const selEl = periodSel && periodSel.querySelector('select');
-    if (selEl && selEl.value !== next) selEl.value = next;
+    if (periodSel && periodSel.getValue && periodSel.getValue() !== next) periodSel.setValue(next);
     renderPeopleCard();
   };
 
@@ -631,7 +664,7 @@ function renderStatus(ctx, body, s, hooks) {
           cost: money(totals.estimatedCost, histCcy),
         })))) : null;
     const exportBase = `antigravity-usage-${d.period || peopleState.period.replace(':', '-')}`;
-    const histRange = d.start && d.end ? { start: d.start, end: d.end, key: peopleState.period } : null;
+    const histRange = d.start && d.end ? { start: d.start, end: d.end, key: peopleState.period, scope: 'antigravity' } : null;
     let content;
     if (!rows.length) {
       content = emptyState({
@@ -654,7 +687,7 @@ function renderStatus(ctx, body, s, hooks) {
         rows, pageSize: 15, exportName: exportBase,
         initialSort: { key: 'tokens', dir: 'desc' },
         emptyText: t('No Antigravity usage was recorded in this period.'),
-        onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: histRange, onChanged: () => ctx.rerender() }),
+        onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: histRange, scope: 'antigravity', onChanged: () => ctx.rerender() }),
       });
     }
     mount(peopleHost, notice ? h('div', { class: 'card-body flush-top' }, notice) : null, summaryBar, content);
@@ -735,10 +768,24 @@ function renderStatus(ctx, body, s, hooks) {
       initialSort: credit ? { key: 'paidMonth', dir: 'desc' } : { key: 'estimatedCost', dir: 'desc' },
       emptyText: t('No Antigravity usage was recorded in this window.'),
       unavailableText: t('Usage and IAM data could not be read, so the user population is unknown.'),
-      onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: curRange, onChanged: () => ctx.rerender() }),
+      onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: curRange, scope: 'antigravity', onChanged: () => ctx.rerender() }),
     }));
   }
-  periodSel = selectInput(periodOptions, peopleState.period, (v) => selectPeriod(v), { 'aria-label': t('Period') });
+  periodSel = dropdownSelect({
+    groups: agyPeriods.groups,
+    value: peopleState.period,
+    onChange: (v) => selectPeriod(v),
+    iconName: 'calendar',
+    ariaLabel: t('Period'),
+    compact: true,
+    align: 'end',
+  });
+  const unsubPeopleMonths = on('availableMonths', () => {
+    agyPeriods = buildAgyPeriodGroups();
+    prevMonth = agyPeriods.months[1] || null;
+    periodSel.setOptions({ groups: agyPeriods.groups }, peopleState.period);
+  });
+  if (ctx.signal) ctx.signal.addEventListener('abort', () => unsubPeopleMonths(), { once: true });
   const peopleToggle = segmented(
     [{ value: 'user', label: t('By user') }, { value: 'models', label: t('By user & model') }],
     'user', (v) => { peopleState.view = v; renderPeopleCard(); }, { label: t('View by') });
@@ -936,7 +983,7 @@ function capDrawerRange(policy) {
   if (!start) return null;
   const endRaw = isoDateInZone(policy.windowEnd, tz) || today();
   const end = endRaw && endRaw >= start ? endRaw : start;
-  return { start, end, key: 'cap' };
+  return { start, end, key: 'cap', scope: 'antigravity' };
 }
 
 function userModelBreakdownTable(ctx, allRows, { state, onFilter, ccy, showCreditTag, exportName, drawerRange = null }) {
@@ -995,22 +1042,51 @@ function userModelBreakdownTable(ctx, allRows, { state, onFilter, ccy, showCredi
       initialSort: { key: 'cost', dir: 'desc' },
       toolbar,
       emptyText: t('No per-user model usage was recorded in this window.'),
-      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, range: drawerRange, onChanged: () => ctx.rerender() }),
+      onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, range: drawerRange, scope: 'antigravity', onChanged: () => ctx.rerender() }),
     }));
 }
 
 /* ------------------------------------------------------------------ monthly usage report (chargeback) */
 
-function monthOptions(count = 6) {
-  return recentMonths(count);
+function monthOptions() {
+  return availableMonthsFor('antigravity');
 }
 
 function billingReportCard(ctx) {
-  const months = monthOptions();
+  let months = monthOptions();
   const state = { month: months[0], credit: true, view: 'user', user: 'all', model: 'all' };
   let lastRes = null;
   const host = h('div');
-  const monthSel = selectInput(months.map((m) => ({ value: m, label: m })), state.month, (v) => { state.month = v; refresh(); }, { 'aria-label': t('Month') });
+  const buildMonthItems = (list) => {
+    const curYm = today().slice(0, 7);
+    return list.map((m) => {
+      const mr = monthRange(m);
+      const isCur = m === curYm;
+      return {
+        value: m,
+        label: m,
+        shortLabel: isCur ? `${m} (${t('Month to date')})` : m,
+        desc: mr ? fmt.dateRange(mr.start, mr.end) : null,
+        tag: isCur ? t('In progress') : null,
+        tagTone: isCur ? 'accent' : null,
+      };
+    });
+  };
+  const monthSel = dropdownSelect({
+    items: buildMonthItems(months),
+    value: state.month,
+    onChange: (v) => { state.month = v; refresh(); },
+    iconName: 'calendar',
+    ariaLabel: t('Month'),
+    compact: true,
+    align: 'end',
+  });
+  const unsubReportMonths = on('availableMonths', () => {
+    months = monthOptions();
+    if (!months.includes(state.month) && months.length) months = [state.month, ...months];
+    monthSel.setOptions({ items: buildMonthItems(months) }, state.month);
+  });
+  if (ctx.signal) ctx.signal.addEventListener('abort', () => unsubReportMonths(), { once: true });
   const creditSeg = segmented([{ value: 'yes', label: t('Deduct credit') }, { value: 'no', label: t('Full amount') }], 'yes', (v) => { state.credit = v === 'yes'; renderBody(); });
   const viewSeg = segmented([{ value: 'user', label: t('By user') }, { value: 'models', label: t('By user & model') }], 'user', (v) => { state.view = v; renderBody(); }, { label: t('View by') });
   const out = card({
@@ -1030,7 +1106,7 @@ function billingReportCard(ctx) {
     const creditCaps = r.capModel === 'credit_budget';
     const ym = r.month || state.month;
     const mr = monthRange(ym);
-    const reportRange = mr ? { ...mr, key: `month:${ym}` } : null;
+    const reportRange = mr ? { ...mr, key: `month:${ym}`, scope: 'antigravity' } : null;
     let content;
     if (!rows.length) {
       const prev = state.month === months[0] && months[1] ? months[1] : null;
@@ -1042,8 +1118,7 @@ function billingReportCard(ctx) {
           label: t('View {month} report', { month: prev }), size: 'sm', variant: 'primary',
           onClick: () => {
             state.month = prev;
-            const selEl = monthSel.querySelector('select');
-            if (selEl) selEl.value = prev;
+            monthSel.setValue(prev);
             refresh();
           },
         }) : null,

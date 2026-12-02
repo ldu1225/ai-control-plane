@@ -5,8 +5,10 @@ from __future__ import annotations
 from ..schema import expr
 
 AI_SERVICE_RE = (r"(?i)(vertex ai|agent platform|gemini|generative|text-to-speech|speech-to-text|"
-                 r"cloud speech|anthropic|claude|model garden|llama|mistral|ai platform)")
-AI_SKU_RE = r"(?i)(gemini|claude|llama|mistral|gemma|imagen|veo|chirp|lyria|token)"
+                 r"cloud speech|anthropic|claude|model garden|llama|mistral|ai platform|"
+                 r"grok|xai|deepseek|qwen|openai|ai21|jamba|cohere|glm|minimax|kimi)")
+AI_SKU_RE = (r"(?i)(gemini|claude|llama|mistral|mixtral|codestral|gemma|imagen|veo|chirp|lyria|token|"
+             r"grok|deepseek|qwen|gpt|jamba|command|glm|minimax|kimi)")
 INFRA_SKU_RE = (r"(?i)(data index|reasoningengine|reasoning engine|agent engine|vertex ai search|vcpu|memory|"
                 r"storage|training|endpoint|node hour)")
 

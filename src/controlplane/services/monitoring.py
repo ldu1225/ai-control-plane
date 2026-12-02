@@ -119,7 +119,7 @@ def token_counts(ctx, start, end):
 
 
 def invocation_counts(ctx, start, end):
-    """Returns {model_user_id: {"invocations": n, "errors": n, "daily": {day: n}}}."""
+    """Returns {model_user_id: {"invocations": n, "errors": n, "daily": {day: n}, "dailyErrors": {day: n}}}."""
     series = time_series(ctx, INVOCATION_METRIC, ["resource.label.model_user_id", "metric.label.response_code"],
                          start, end)
     out = {}
@@ -128,13 +128,28 @@ def invocation_counts(ctx, start, end):
         if not model:
             continue
         code = str(labels.get("metric.label.response_code") or "")
-        entry = out.setdefault(model, {"invocations": 0, "errors": 0, "daily": {}})
+        entry = out.setdefault(model, {"invocations": 0, "errors": 0, "daily": {}, "dailyErrors": {}})
         for day, value in points:
             entry["invocations"] += value
             entry["daily"][day] = entry["daily"].get(day, 0) + value
             if not code.startswith("2"):
                 entry["errors"] += value
+                entry["dailyErrors"][day] = entry["dailyErrors"].get(day, 0) + value
     return out
+
+
+def active_months(ctx, days=180):
+    """Set of YYYY-MM strings with non-zero Gemini Platform token metrics in Cloud Monitoring (1 reduced series)."""
+    from .. import timeutil
+    today = timeutil.today_in(ctx.tz_name)
+    rng = timeutil.DateRange(today - dt.timedelta(days=max(30, int(days)) - 1), today, "day", ctx.tz_name)
+    series = time_series(ctx, TOKEN_METRIC, [], rng.start_ts(), rng.end_ts(), max_pages=2)
+    months = set()
+    for _labels, points in series:
+        for day, value in points:
+            if value and value > 0:
+                months.add(day.strftime("%Y-%m"))
+    return months
 
 
 # ---------------------------------------------------------------------------

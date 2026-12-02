@@ -65,6 +65,7 @@ _route("POST", "/api/v1/access/iap/sync", access.sync_iap, admin=True, mask=Fals
 _route("POST", "/api/v1/access/oauth", access.connect_oauth, admin=True, handler=True, mask=False)
 _route("POST", "/api/v1/access/oauth/delete", access.disconnect_oauth, admin=True, mask=False)
 _route("GET", "/api/v1/health", system.health)
+_route("GET", "/api/v1/system/available-months", system.available_months, cache=True, ttl=1800)
 # Viewers get the read-only settings view (deployment identifiers hidden, storage details reduced).
 _route("GET", "/api/v1/settings", system.settings_get, mask=False, viewer_view=system.settings_viewer_view)
 _route("POST", "/api/v1/settings", system.settings_post, admin=True, mask=False)
@@ -92,6 +93,7 @@ _route("GET", "/api/v1/gemini-enterprise/dev-tools", ge_features.dev_tools_inven
        cache=True, ttl=60, refreshable=True)
 _route("GET", "/api/v1/notebooklm/summary", notebooklm.summary, module="notebooklm", range=True, cache=True)
 _route("GET", "/api/v1/models/usage", models.usage, module="model_usage", range=True, cache=True)
+_route("GET", "/api/v1/models/detail", models.detail, module="model_usage", range=True, cache=True)
 _route("GET", "/api/v1/models/catalog", models.catalog, module="model_usage", cache=True)
 _route("GET", "/api/v1/agent-platform/gateway", gateway.summary, module="agent_gateway", range=True, cache=True,
        mask={"ips": ("callerIp",)})

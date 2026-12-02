@@ -168,6 +168,12 @@ def session(ctx, handler):
     return {"session": obj}, [("Set-Cookie", cookie)]
 
 
+def available_months(ctx):
+    """GET /api/v1/system/available-months: accumulated YYYY-MM months per telemetry scope."""
+    from . import activity_months
+    return activity_months.discover(ctx)
+
+
 # ---------------------------------------------------------------------------
 # Health
 # ---------------------------------------------------------------------------

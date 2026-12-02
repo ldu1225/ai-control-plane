@@ -556,5 +556,66 @@ class EnvironmentListOverrideTest(unittest.TestCase):
         self.assertEqual(layer["branding"]["default_locale"], "ko")
 
 
+class PartnerModelAndDetailTest(unittest.TestCase):
+    def test_partner_model_families_and_vendors(self):
+        cases = {
+            "Grok 4 Text Input Tokens": ("grok-4", "xAI"),
+            "Grok 3 Mini Fast Output Tokens": ("grok-3-mini-fast", "xAI"),
+            "DeepSeek V3.2 Input Tokens": ("deepseek-v3.2", "DeepSeek"),
+            "Qwen 3 Coder Output Tokens": ("qwen-3-coder", "Alibaba Cloud"),
+            "GLM 4.5 Text Output Tokens": ("glm-4.5", "Zhipu AI"),
+            "MiniMax 2.5 Text Input Tokens": ("minimax-2.5", "MiniMax"),
+            "Kimi 2 Text Output Tokens": ("kimi-2", "Moonshot AI"),
+            "Command 2 Large Input Tokens": ("command-2-large", "Cohere"),
+            "GPT OSS 120B Output Tokens": ("gpt-oss-120b", "OpenAI"),
+        }
+        for sku, (expected_key, expected_vendor) in cases.items():
+            info = models.parse_sku(sku, "Vertex AI")
+            self.assertIsNotNone(info, sku)
+            self.assertEqual(info["key"], expected_key, sku)
+            self.assertEqual(models.vendor_for(info["name"]), expected_vendor, sku)
+
+    def test_detail_daily_and_cumulative_trends(self):
+        from controlplane import timeutil
+        rng = timeutil.parse_range({"start": "2026-10-18", "end": "2026-10-19"}, "UTC", 14)
+        ctx = support.FakeCtx()
+        ctx.range = rng
+        ctx.params = {"model": "gemini-3.8-flash"}
+        ctx.billing_source = lambda: _Src()
+        denied = GcpError("denied", status=403)
+        with mock.patch.object(monitoring, "token_counts", side_effect=denied), \
+                mock.patch.object(monitoring, "invocation_counts", side_effect=denied), \
+                mock.patch.object(models, "billing_rows", return_value=BILLING_ROWS):
+            out = models.detail(ctx)
+        self.assertTrue(out["hasUsage"])
+        self.assertEqual(out["model"]["key"], "gemini-3.8-flash")
+        self.assertEqual(out["pace"]["activeDays"], 2)
+        self.assertEqual(out["pace"]["periodDays"], 2)
+        tok_series = {s["key"]: s["values"] for s in out["trends"]["tokens"]["series"]}
+        self.assertEqual(tok_series["input"], [1000000, 0])
+        self.assertEqual(tok_series["output"], [0, 200000])
+        cum_tok = out["trends"]["cumulativeTokens"]["series"][0]["values"]
+        self.assertEqual(cum_tok, [1000000, 1200000])
+        cum_cost = out["trends"]["cumulativeCost"]["series"][0]["values"]
+        self.assertEqual(cum_cost, [0.3, 0.8])
+
+    def test_detail_zero_usage_month_returns_empty_stub(self):
+        from controlplane import timeutil
+        rng = timeutil.parse_range({"start": "2026-10-18", "end": "2026-10-19"}, "UTC", 14)
+        ctx = support.FakeCtx()
+        ctx.range = rng
+        ctx.params = {"model": "grok-4"}
+        ctx.billing_source = lambda: _Src()
+        denied = GcpError("denied", status=403)
+        with mock.patch.object(monitoring, "token_counts", side_effect=denied), \
+                mock.patch.object(monitoring, "invocation_counts", side_effect=denied), \
+                mock.patch.object(models, "billing_rows", return_value=BILLING_ROWS):
+            out = models.detail(ctx)
+        self.assertFalse(out["hasUsage"])
+        self.assertEqual(out["model"]["vendor"], "xAI")
+        self.assertEqual(out["pace"]["activeDays"], 0)
+        self.assertEqual(out["trends"]["cumulativeTokens"]["series"][0]["values"], [0, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
