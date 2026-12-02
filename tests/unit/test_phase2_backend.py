@@ -248,14 +248,47 @@ class GroupPriorityAndIamDiscoveryTest(Phase2CapsBase):
         self.assertEqual(bob_row["effectiveSource"], "policy")
         self.assertEqual(bob_row["comparedToDefault"], "same")
 
-        # Reconciliation surfaced on write
+        # Reconciliation surfaced from real Caps API "enforcement" key on all group mutations
+        self.assertEqual(
+            caps_groups._reconcile_summary({"object": "group_cap_rule", "enforcement": {"executed": True, "applied": True}}),
+            {"executed": True, "applied": True},
+        )
         saved = caps_groups.save_group_cap(self.ctx(body={
             "id": "vip-eng",
             "capRule": {"type": "limit", "pool": "per_member", "scope": "per_project",
                         "projectCaps": {"demo-project": {"costCap": 250.0}}, "reconcile": True},
         }))
-        self.assertEqual(saved["reconciliation"]["reconciled"], True)
+        self.assertEqual(saved["reconciliation"]["executed"], True)
+        self.assertEqual(saved["reconciliation"]["applied"], True)
         self.assertEqual(saved["capRule"]["projectCaps"]["demo-project"]["costCap"], 250.0)
+
+        upd_m = caps_groups.update_members(self.ctx(body={"id": "vip-eng", "target": "members", "add": [CAROL]}))
+        self.assertEqual(upd_m["reconciliation"]["executed"], True)
+        self.assertEqual(upd_m["reconciliation"]["applied"], True)
+
+        upd_g = caps_groups.save_group(self.ctx(body={"id": "vip-eng", "update": True, "name": "VIP Engineering",
+                                                      "priority": 10}))
+        self.assertEqual(upd_g["reconciliation"]["executed"], True)
+
+        del_g = caps_groups.delete_group(self.ctx(body={"id": "vip-eng"}))
+        self.assertEqual(del_g["reconciliation"]["executed"], True)
+
+    def test_single_user_iam_preserves_explicit_zero_unlimited_cap_override(self):
+        # Global cost_cap=100.0; group sets explicit 0.0 (unlimited) which Caps API serializes as null in row["limit"].
+        self.state.group_caps["vip-eng"] = {
+            "type": "limit", "pool": "per_member", "cost_cap": 0.0, "token_cap": 0, "request_cap": 0,
+            "note": "Unlimited VIP",
+        }
+        status = caps_governance.status(self.ctx())
+        alice_status = next(u for u in status["users"] if u["email"] == ALICE)
+        self.assertEqual(alice_status["caps"]["costCap"], 0.0)
+        self.assertEqual(alice_status["comparedToDefault"], "raised")
+
+        detail = users.detail(self.ctx(params={"uid": uid_for(ALICE), "email": ALICE, "part": "core"}))
+        self.assertEqual(detail["iam"]["caps"]["costCap"], 0.0)
+        self.assertEqual(detail["iam"]["caps"]["tokenCap"], 0)
+        self.assertEqual(detail["iam"]["caps"]["requestCap"], 0)
+        self.assertEqual(detail["iam"]["comparedToDefault"], "raised")
 
     def test_discover_iam_groups_isolates_403_and_marks_already_managed(self):
         class FakeIamGcp:
@@ -288,6 +321,59 @@ class GroupPriorityAndIamDiscoveryTest(Phase2CapsBase):
                          ["roles/aiplatform.user", "roles/discoveryengine.agentspaceUser", "roles/viewer"])
         self.assertFalse(by_email["data-team@example.com"]["alreadyManaged"])
         self.assertIsNone(by_email["data-team@example.com"]["groupId"])
+
+
+class Phase2RealLegacyV1412Http200Test(Phase2CapsBase):
+    """Real legacy Caps API v1.4.12 (60ac5f9): single-user endpoints return HTTP 200 WITHOUT v1.5.0 fields
+    (no effective_source / matched_group_* / compared_to_default / quota_breakdown)."""
+    LEGACY = True
+
+    def setUp(self):
+        super().setUp()
+        # Real v1.4.12 exposes single-user GETs (HTTP 200), just without v1.5.0 additive fields.
+        self.state.single_user_enabled = True
+
+    def test_v1412_http200_upgrades_group_meta_and_enriches_project_quota_list_value(self):
+        # Group is type="allow" with name="VIP Engineering", priority=10 -> must NOT stay placeholder name/100/"same".
+        self.state.group_caps["vip-eng"] = {
+            "type": "allow", "pool": "per_member", "note": "Exempt VIP",
+        }
+        out = users.detail(self.ctx(params={"uid": uid_for(ALICE), "email": ALICE, "part": "core"}))
+        # Defect #3: real group name, priority, and exempt comparedToDefault derived from /v1/users/{email}/groups
+        self.assertEqual(out["iam"]["effectiveSource"], "group")
+        self.assertEqual(out["iam"]["matchedGroupId"], "vip-eng")
+        self.assertEqual(out["iam"]["matchedGroupName"], "VIP Engineering")
+        self.assertEqual(out["iam"]["matchedGroupPriority"], 10)
+        self.assertEqual(out["iam"]["comparedToDefault"], "exempt")
+        self.assertEqual(out["groupsInfo"]["source"], "caps_api")
+        self.assertEqual(out["groupsInfo"]["matchedGroupName"], "VIP Engineering")
+        self.assertEqual(out["groupsInfo"]["matchedGroupPriority"], 10)
+        self.assertEqual(out["groupsInfo"]["comparedToDefault"], "exempt")
+
+        # Defect #4: projectsBreakdown[].quotaBreakdown.includedListValue enriched from /v1/pricing
+        # demo-project has 800 input + 200 output included_quota tokens on gemini-3.8-flash (0.3/M in, 2.5/M out)
+        # -> (800 * 0.3 + 200 * 2.5) / 1e6 = 0.00074 USD
+        pb = out["projectsBreakdown"]
+        self.assertEqual(pb["source"], "caps_api")
+        by_p = {p["project"]: p for p in pb["projects"]}
+        dp_qb = by_p["demo-project"]["quotaBreakdown"]
+        self.assertEqual(dp_qb["includedTokens"], 1000)
+        self.assertAlmostEqual(dp_qb["includedListValue"], 0.00074, places=6)
+        self.assertFalse(dp_qb["includedListPartial"])
+        self.assertAlmostEqual(pb["quotaBreakdown"]["includedListValue"], 0.00074, places=6)
+
+    def test_v1412_http200_explicit_zero_unlimited_cap_derives_raised(self):
+        # Defect #2 + #3 combined on real v1.4.12 HTTP 200
+        self.state.group_caps["vip-eng"] = {
+            "type": "limit", "pool": "per_member", "cost_cap": 0.0, "token_cap": 0, "request_cap": 0,
+            "note": "Unlimited VIP",
+        }
+        out = users.detail(self.ctx(params={"uid": uid_for(ALICE), "email": ALICE, "part": "core"}))
+        self.assertEqual(out["iam"]["caps"]["costCap"], 0.0)
+        self.assertEqual(out["iam"]["matchedGroupName"], "VIP Engineering")
+        self.assertEqual(out["iam"]["matchedGroupPriority"], 10)
+        self.assertEqual(out["iam"]["comparedToDefault"], "raised")
+        self.assertEqual(out["groupsInfo"]["comparedToDefault"], "raised")
 
 
 class MultiProjectDiscoveryAndDisplayNameTest(unittest.TestCase):

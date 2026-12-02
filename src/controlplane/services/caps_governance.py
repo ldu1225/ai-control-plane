@@ -977,7 +977,7 @@ def derive_policy_source_meta(row, groups_by_id=None, policy=None, exc=None, sta
     cmp_def = row.get("compared_to_default")
     if cmp_def not in ("raised", "lowered", "same", "exempt", "blocked", "mixed"):
         ginfo = groups_by_id.get(mg_id) if (mg_id and isinstance(groups_by_id, dict)) else None
-        grule_type = ((ginfo or {}).get("capRule") or {}).get("type")
+        grule_type = ((ginfo or {}).get("capRule") or {}).get("type") or (ginfo or {}).get("ruleType")
         if state == BLOCKED or (exc and exc.get("type") == "block") or (eff_src == "group" and (
             bs.startswith("group:") or grule_type == "block" or (ginfo or {}).get("blocked")
         )):
@@ -1895,10 +1895,17 @@ def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, pr
     mirror = _mirror(ctx, now)
     exc = exception_of(email, row, mirror)
     state = caps_state(row)
-    limit = row.get("limit") if isinstance(row.get("limit"), dict) else {}
-    tcap = to_int(limit.get("token_cap")) if limit.get("token_cap") is not None else to_int(p.get("token_cap"))
-    rcap = to_int(limit.get("request_cap")) if limit.get("request_cap") is not None else to_int(p.get("request_cap"))
-    ccap = float(limit.get("cost_cap")) if limit.get("cost_cap") is not None else float(p.get("cost_cap") or 0.0)
+    raw_limit = row.get("limit")
+    if isinstance(raw_limit, dict):
+        # Caps API serializes an explicit 0 (unlimited) override as null inside row["limit"]: keep 0 / 0.0
+        # (matching compute_status) rather than falling back to the global policy.
+        tcap = to_int(raw_limit.get("token_cap"))
+        rcap = to_int(raw_limit.get("request_cap"))
+        ccap = float(raw_limit.get("cost_cap") or 0.0)
+    else:
+        tcap = to_int(p.get("token_cap"))
+        rcap = to_int(p.get("request_cap"))
+        ccap = float(p.get("cost_cap") or 0.0)
     cap_limits = {"tokenCap": tcap, "requestCap": rcap, "costCap": ccap}
     rule_source = str(row.get("rule_source") or "").strip() or ("user" if exc else "policy")
     block_source = row.get("block_source")
@@ -1985,7 +1992,8 @@ def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, pr
         or row.get("status") in ("blocked", "suspended", "over_cap")
         or bool(block_source) or bool(g_list) or bool(row.get("groups")) or bool(row_projects)
     )
-    return {"iamState": iam_state, "policy": policy_out, "readable": True, "traced": traced, "capRow": row}
+    return {"iamState": iam_state, "policy": policy_out, "capsPolicy": p, "readable": True, "traced": traced,
+            "capRow": row}
 
 
 def _mirror_put(ctx, item, required=False):

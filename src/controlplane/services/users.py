@@ -809,6 +809,7 @@ def _detail_iam(ctx, email, iam_result):
 
 def _detail_iam_from_single(ctx, email, single, groups_info=None, models_all=None, caps_row_detail=None):
     """Formats the drawer's iam object from caps_governance.single_user_iam without scanning all users."""
+    from . import caps_governance
     blocked_map = _blocked_map(ctx)
     iam_state = dict(single.get("iamState") or {"state": "UNKNOWN", "reason": None})
     ai_block = _ai_block_status(email, blocked_map)
@@ -819,8 +820,31 @@ def _detail_iam_from_single(ctx, email, single, groups_info=None, models_all=Non
             iam_state["groups"] = list(groups_info["groups"])
         if groups_info.get("sharedPools") and not iam_state.get("groupPools"):
             iam_state["groupPools"] = list(groups_info["sharedPools"])
+        # On real legacy Caps API v1.4.12 (HTTP 200 without v1.5.0 fields), single_user_iam ran in parallel
+        # with placeholder group stubs; re-derive policy metadata now using the rich groups_info["groups"].
+        cap_row = single.get("capRow") if isinstance(single.get("capRow"), dict) else {}
+        lacks_native = (
+            cap_row.get("effective_source") not in ("user", "group", "policy")
+            or not cap_row.get("matched_group_name")
+            or cap_row.get("matched_group_priority") is None
+            or cap_row.get("compared_to_default") not in ("raised", "lowered", "same", "exempt", "blocked", "mixed")
+        )
+        if lacks_native and groups_info.get("groups"):
+            groups_by_id = {g["id"]: g for g in groups_info["groups"] if isinstance(g, dict) and g.get("id")}
+            derived = caps_governance.derive_policy_source_meta(
+                cap_row,
+                groups_by_id=groups_by_id,
+                policy=single.get("capsPolicy") or {},
+                exc=iam_state.get("exception"),
+                state=iam_state.get("state"),
+                rule_source=iam_state.get("ruleSource"),
+                block_source=iam_state.get("blockSource"),
+                cap_limits=iam_state.get("caps"),
+                credit=False,
+            )
+            iam_state.update(derived)
         for k in ("effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault"):
-            if groups_info.get(k) is not None and iam_state.get(k) is None:
+            if groups_info.get(k) is not None:
                 iam_state[k] = groups_info[k]
     if iam_state.get("quotaBreakdown") is None and models_all:
         agy_models = [m for m in models_all if m.get("surface") == "antigravity"]
@@ -836,6 +860,12 @@ def _detail_iam_from_single(ctx, email, single, groups_info=None, models_all=Non
     return iam_out, blocked_map, bindings, bool(single.get("traced"))
 
 
+def _needs_price_enrichment(qb):
+    if qb is None:
+        return True
+    return isinstance(qb, dict) and to_int(qb.get("includedTokens")) > 0 and qb.get("includedListValue") is None
+
+
 def _projects_breakdown(caps_projects, iam_out, price_map, currency):
     """Normalizes per-project breakdown for User Drawer, falling back to iam.projects on legacy Caps API v1.4.12."""
     if isinstance(caps_projects, dict):
@@ -843,8 +873,9 @@ def _projects_breakdown(caps_projects, iam_out, price_map, currency):
         out["source"] = "caps_api"
         if price_map and isinstance(out.get("projects"), list):
             enriched = []
+            any_enriched = False
             for entry in out["projects"]:
-                if isinstance(entry, dict) and entry.get("quotaBreakdown") is None and entry.get("models"):
+                if isinstance(entry, dict) and _needs_price_enrichment(entry.get("quotaBreakdown")) and entry.get("models"):
                     m_entries = caps_usage.model_entries(
                         {"by_model": entry["models"]}, (), out.get("currency") or currency, price_map=price_map,
                     )
@@ -852,9 +883,10 @@ def _projects_breakdown(caps_projects, iam_out, price_map, currency):
                         entry = dict(entry, quotaBreakdown=caps_usage.summarize_quota(
                             m_entries, fallback_cost=entry.get("estimatedCost"),
                         ))
+                        any_enriched = True
                 enriched.append(entry)
             out["projects"] = enriched
-            if out.get("quotaBreakdown") is None:
+            if any_enriched or _needs_price_enrichment(out.get("quotaBreakdown")):
                 qbs = [e["quotaBreakdown"] for e in enriched if isinstance(e, dict) and isinstance(e.get("quotaBreakdown"), dict)]
                 if qbs:
                     out["quotaBreakdown"] = caps_usage.merge_quota_breakdowns(qbs)

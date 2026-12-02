@@ -685,11 +685,11 @@ def _reconcile_summary(res):
     """Extracts immediate reconciliation outcome from a Caps API v1.5.0 group write response, or None on legacy."""
     if not isinstance(res, dict):
         return None
-    for key in ("reconciliation", "reconcile", "limit_reconciliation"):
+    for key in ("enforcement", "reconciliation", "reconcile", "limit_reconciliation"):
         val = res.get(key)
         if isinstance(val, dict):
             return val
-    keys = ("reconciled", "suspended", "restored", "blocked", "unblocked", "affected", "deferred")
+    keys = ("reconciled", "executed", "applied", "suspended", "restored", "blocked", "unblocked", "affected", "deferred")
     found = {k: res[k] for k in keys if k in res}
     return found or None
 
@@ -1017,13 +1017,14 @@ def update_members(ctx):
         res = _fw_call(fw, "POST", template, gid, payload)
     except CapsApiError as err:
         raise fw.fail("group_members", gid, err, {"kind": target})
+    reconciliation = _reconcile_summary(res)
     caps_governance.after_write(ctx)
     run = caps_governance.request_enforcement(ctx) if caps_governance._auto_mode(ctx) else None
     audited = fw.audit("group_members", {"result": "success", "target": gid, "kind": target,
                                          "added": len(add_list), "removed": len(remove_list), "mode": "caps_api",
                                          "run": (run or {}).get("via")})
     return {"group": _public_group(res, mode="caps_api") if isinstance(res, dict) and res.get("id") else None,
-            "result": res, "mode": "caps_api", "run": run, "auditLogged": audited}
+            "result": res, "mode": "caps_api", "reconciliation": reconciliation, "run": run, "auditLogged": audited}
 
 
 def sync_group(ctx):

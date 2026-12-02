@@ -1157,13 +1157,19 @@ def start_fake_caps(state=None):
                         if k in body:
                             g[k] = body[k]
                     self._audit("group.updated", gid, {"priority": g.get("priority")})
-                    self._send(200, state.group_view(gid))
+                    resp = state.group_view(gid)
+                    if not state.legacy_v1412:
+                        resp["enforcement"] = {"executed": True, "applied": True, "suspended": [], "restored": []}
+                    self._send(200, resp)
                 else:
                     state.groups.pop(gid, None)
                     state.group_caps.pop(gid, None)
                     state.group_blocks.pop(gid, None)
                     self._audit("group.deleted", gid)
-                    self._send(200, {"id": gid, "deleted": True})
+                    resp = {"id": gid, "deleted": True}
+                    if not state.legacy_v1412:
+                        resp["enforcement"] = {"executed": True, "applied": True, "suspended": [], "restored": []}
+                    self._send(200, resp)
             elif path.startswith("/v1/groups/") and len(parts) == 5 and method == "POST":
                 gid, sub = parts[3], parts[4]
                 if not state.groups_enabled or gid not in state.groups:
@@ -1175,14 +1181,20 @@ def start_fake_caps(state=None):
                     cur -= {m.lower() for m in (body.get("remove") or ())}
                     g["members"] = sorted(cur)
                     self._audit("group.membership_changed", gid)
-                    self._send(200, state.group_view(gid))
+                    resp = state.group_view(gid)
+                    if not state.legacy_v1412:
+                        resp["enforcement"] = {"executed": True, "applied": True, "suspended": [], "restored": []}
+                    self._send(200, resp)
                 elif sub == "exclusions":
                     g = state.groups[gid]
                     cur = set(g.get("excluded") or ())
                     cur |= {m.lower() for m in (body.get("add") or ())}
                     cur -= {m.lower() for m in (body.get("remove") or ())}
                     g["excluded"] = sorted(cur)
-                    self._send(200, state.group_view(gid))
+                    resp = state.group_view(gid)
+                    if not state.legacy_v1412:
+                        resp["enforcement"] = {"executed": True, "applied": True, "suspended": [], "restored": []}
+                    self._send(200, resp)
                 elif sub == "sync":
                     g = state.groups[gid]
                     gg = g.get("google_group")
@@ -1238,7 +1250,8 @@ def start_fake_caps(state=None):
                     self._audit("caps.group.updated", gid, {"type": rule["type"], "pool": rule["pool"]})
                     resp = {"object": "group_cap_rule", "group": gid, "rule": rule}
                     if not state.legacy_v1412:
-                        resp["reconciliation"] = {"reconciled": bool(reconcile_flag), "suspended": [], "restored": []}
+                        resp["enforcement"] = {"executed": bool(reconcile_flag), "applied": bool(reconcile_flag),
+                                               "suspended": [], "restored": []}
                     self._send(200, resp)
                 elif gid not in state.group_caps:
                     self._error(404, "not_found", "No group cap rule configured.")
@@ -1247,7 +1260,7 @@ def start_fake_caps(state=None):
                     self._audit("caps.group.deleted", gid)
                     resp = {"group": gid, "deleted": True}
                     if not state.legacy_v1412:
-                        resp["reconciliation"] = {"reconciled": True, "suspended": [], "restored": []}
+                        resp["enforcement"] = {"executed": True, "applied": True, "suspended": [], "restored": []}
                     self._send(200, resp)
             elif path.startswith("/v1/caps/projects/") and path.endswith("/lift") and method == "POST":
                 project = parts[4]
