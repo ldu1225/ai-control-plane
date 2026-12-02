@@ -4700,6 +4700,11 @@ const KO = {
   "Vertex request logging enabled ({a})": "Vertex 요청 로깅 활성화됨 ({a})",
   "Vertex request logging is {a}.": "Vertex 요청 로깅 상태: {a}",
   "Vertex request logging state could not be read.": "Vertex 요청 로깅 상태를 읽지 못했습니다.",
+  "Group project cap": "그룹 프로젝트 한도",
+  "User project cap": "사용자 프로젝트 한도",
+  "Project default": "프로젝트 기본 한도",
+  "Per-project scope": "프로젝트별 범위",
+  "Propagating": "전파 중",
 };
 
 export default KO;

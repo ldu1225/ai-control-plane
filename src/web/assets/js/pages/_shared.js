@@ -1417,10 +1417,14 @@ const ACTION_LABELS = {
   'api_key.revoked': 'API key revoked',
 };
 
-/** Human-readable label for a user's effective cap rule source (`user`, `group:<id>`, `policy`). */
+/** Human-readable label for a user's effective cap rule or per-project limit source. */
 export function ruleSourceLabel(ruleSource, groups = []) {
   const rs = String(ruleSource || '').trim();
   if (rs === 'user') return t('Individual');
+  if (rs === 'group_project_cap') return t('Group project cap');
+  if (rs === 'user_project_cap') return t('User project cap');
+  if (rs === 'project_default') return t('Project default');
+  if (rs === 'per_project_scope') return t('Per-project scope');
   if (rs.startsWith('group:')) {
     const gid = rs.slice(6);
     const match = (groups || []).find((g) => (typeof g === 'string' ? g === gid : g && g.id === gid));
@@ -1690,13 +1694,17 @@ function userProjectsCard(d) {
   const pb = d && d.projectsBreakdown;
   if (!pb || !Array.isArray(pb.projects) || !pb.projects.length) return null;
   const ccy = pb.currency || (d.iam && d.iam.currency) || 'USD';
+  const knownGroups = (d.groupsInfo && Array.isArray(d.groupsInfo.groups) && d.groupsInfo.groups.length)
+    ? d.groupsInfo.groups
+    : ((d.iam && Array.isArray(d.iam.groups)) ? d.iam.groups : []);
   const rows = pb.projects.map((p) => {
     const cap = p.cap && typeof p.cap === 'object' ? p.cap : {};
     const limit = p.limit || cap.limit || null;
     const utilPct = isNum(p.utilizationPct) ? p.utilizationPct : (isNum(cap.utilizationPct) ? cap.utilizationPct : null);
     const overCap = Boolean(p.overCap || cap.overCap);
     const reasons = p.overCapReasons || cap.overCapReasons || [];
-    const enfStatus = p.enforcementStatus || cap.enforcementStatus || p.status || cap.status || null;
+    const rawEnf = p.enforcementStatus || cap.enforcementStatus || null;
+    const rawStatus = p.status || cap.status || null;
     const blockedServices = p.blockedServices || cap.blockedServices || [];
     return {
       ...p,
@@ -1704,7 +1712,8 @@ function userProjectsCard(d) {
       utilPct,
       overCap,
       overCapReasons: reasons,
-      enforcementStatus: enfStatus,
+      enforcementStatus: rawEnf,
+      capStatus: rawStatus,
       blockedServices,
     };
   });
@@ -1737,7 +1746,7 @@ function userProjectsCard(d) {
           key: 'limit', label: t('Cap limit'), align: 'num', sortable: false,
           render: (p) => h('div', { class: 'cell-stack', style: 'align-items:flex-end' },
             h('span', { class: 'tabular' }, formatProjectCapLimit(p.limit, ccy)),
-            p.limit && p.limit.source ? h('span', { class: 'cell-sub' }, ruleSourceLabel(p.limit.source)) : null),
+            p.limit && p.limit.source ? h('span', { class: 'cell-sub' }, ruleSourceLabel(p.limit.source, knownGroups)) : null),
         },
         {
           key: 'utilPct', label: t('Utilization'), align: 'num',
@@ -1754,18 +1763,31 @@ function userProjectsCard(d) {
           render: (p) => {
             const blocked = Array.isArray(p.blockedServices) && p.blockedServices.length;
             const reasonsText = (p.overCapReasons || []).map((r) => t(CAP_REASON_LABELS[r] || r)).join(', ');
+            const activeEnf = p.enforcementStatus && p.enforcementStatus !== 'none' ? p.enforcementStatus : null;
+            const st = p.capStatus && p.capStatus !== 'none' ? p.capStatus : null;
             let pill;
-            if (blocked) {
-              pill = badge(t('Blocked'), 'danger', { size: 'sm', dot: true, title: p.blockedServices.join(', ') });
-            } else if (p.overCap) {
+            let sub = null;
+            if (blocked || st === 'blocked') {
+              pill = badge(t('Blocked'), 'danger', { size: 'sm', dot: true, title: blocked ? p.blockedServices.join(', ') : null });
+            } else if (st === 'suspended') {
+              pill = statusBadge('suspended', { size: 'sm' });
+              if (activeEnf && activeEnf !== 'suspended') sub = statusBadge(activeEnf, { size: 'sm' });
+            } else if (activeEnf === 'enforced' || activeEnf === 'propagating') {
+              pill = statusBadge(activeEnf, { size: 'sm' });
+              if (reasonsText) pill.title = reasonsText;
+            } else if (p.overCap || st === 'over_cap') {
               pill = badge(t('Over cap'), 'warning', { size: 'sm', dot: true, title: reasonsText || null });
-            } else if (p.enforcementStatus) {
-              pill = statusBadge(p.enforcementStatus, { size: 'sm' });
+              if (activeEnf === 'notify_only') sub = h('span', { class: 'cell-sub' }, t('Notify only'));
+            } else if (activeEnf) {
+              pill = statusBadge(activeEnf, { size: 'sm' });
+            } else if (st && st !== 'active' && st !== 'ok' && st !== 'within_cap') {
+              pill = statusBadge(st, { size: 'sm' });
             } else {
               pill = badge(t('Within cap'), 'success', { size: 'sm', dot: true });
             }
             return h('div', { class: 'cell-stack' },
               pill,
+              sub,
               blocked ? h('span', { class: 'cell-sub cell-mono' }, p.blockedServices.join(', ')) : null);
           },
         },

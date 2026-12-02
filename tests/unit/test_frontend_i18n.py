@@ -81,6 +81,7 @@ class FrontendHygieneTest(unittest.TestCase):
         keys = set(_extract_ko_keys(KO_PATH.read_text(encoding="utf-8")))
         str_re = re.compile(r"(['\"])((?:\\.|(?!\1)[^\n])*)\1")
         maps = {
+            "core/components.js": ("STATUS_TONES",),
             "pages/antigravity.js": ("GATE_TEXT", "REASON_LABELS", "TRIGGER_LABELS", "RULE_HINTS", "PRICE_SOURCE_LABELS", "PERIODS", "WEEKDAYS"),
             "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS", "COMPARED_TO_DEFAULT_LABELS"),
             "pages/gemini_features.js": ("GROUPS", "FEATURES", "MODEL_GROUPS", "STATE_LABELS", "MODEL_STATE_LABELS",
@@ -277,6 +278,18 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertIn("budgetMetaPills", chargeback)
         self.assertIn("item.services", chargeback)
         self.assertIn("item.exceptions", chargeback)
+
+        # QA #50 regressions: Caps API v1.5 statuses, healthy enforcementStatus="none", per-project limit sources, reconciliation shapes.
+        comps = (JS_ROOT / "core" / "components.js").read_text(encoding="utf-8")
+        for st_key in ("over_cap:", "suspended:", "enforced:", "propagating:", "notify_only:"):
+            self.assertIn(st_key, comps, f"Missing STATUS_TONES entry {st_key!r} in components.js")
+        self.assertIn("p.enforcementStatus !== 'none'", shared)
+        for src_key in ("'group_project_cap'", "'user_project_cap'", "'project_default'", "'per_project_scope'"):
+            self.assertIn(src_key, shared, f"Missing ruleSourceLabel mapping {src_key} in _shared.js")
+        self.assertIn("rec.applied", agy)
+        self.assertIn("rec.executed", agy)
+        self.assertIn("plan && plan.suspend", agy)
+        self.assertIn("Array.isArray(v)", agy)
 
 
 if __name__ == "__main__":

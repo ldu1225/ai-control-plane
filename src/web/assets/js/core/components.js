@@ -1068,6 +1068,11 @@ const STATUS_TONES = {
   dry_run: ['Dry run', 'info'],
   applied: ['Applied', 'success'],
   skipped: ['Skipped', 'neutral'],
+  over_cap: ['Over cap', 'warning'],
+  suspended: ['Suspended', 'danger'],
+  enforced: ['Enforced', 'danger'],
+  propagating: ['Propagating', 'info'],
+  notify_only: ['Notify only', 'info'],
 };
 
 export function statusBadge(status, { size } = {}) {

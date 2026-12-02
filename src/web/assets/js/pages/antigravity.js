@@ -186,12 +186,23 @@ function reconciliationNote(rec, run) {
   if (rec.error) {
     return t('Saved, but immediate reconciliation reported a notice: {err}', { err: serverText(rec.error) });
   }
-  const susp = isNum(rec.suspended) ? rec.suspended : (isNum(rec.blocked) ? rec.blocked : 0);
-  const rest = isNum(rec.restored) ? rec.restored : (isNum(rec.unblocked) ? rec.unblocked : 0);
+  const countOf = (v) => (Array.isArray(v) ? v.length : (isNum(v) ? v : 0));
+  const plan = rec.plan && typeof rec.plan === 'object' ? rec.plan : null;
+  const susp = countOf(rec.suspended) || countOf(rec.blocked) || countOf(plan && plan.suspend) || countOf(plan && plan.block);
+  const rest = countOf(rec.restored) || countOf(rec.unblocked) || countOf(plan && plan.restore);
   if (susp > 0 || rest > 0) {
     return t('Reconciled immediately: {s} suspended \u00b7 {r} restored.', { s: fmt.int(susp), r: fmt.int(rest) });
   }
-  if (rec.triggered || rec.enforced || rec.reconciled || rec.status === 'applied' || rec.status === 'triggered') {
+  const doneStatuses = new Set(['applied', 'triggered', 'success', 'job_started']);
+  if (
+    rec.applied
+    || rec.executed
+    || rec.triggered
+    || rec.enforced
+    || rec.reconciled
+    || doneStatuses.has(rec.status)
+    || doneStatuses.has(rec.result)
+  ) {
     return base || t('Reconciliation triggered immediately in the Caps API.');
   }
   return base;
