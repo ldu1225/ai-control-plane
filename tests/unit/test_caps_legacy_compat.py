@@ -323,10 +323,10 @@ class LegacyV1412CompatTest(_CapsCompatBase):
         self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
 
     def test_legacy_v1412_project_caps_preserve_services_exceptions_and_currency(self):
-        # Pre-existing custom project cap in Caps API v1.4.12
+        # Pre-existing custom project cap in Caps API v1.4.12 with non-USD currency (KRW: monthly_usd=None, amount=500.0)
         self.state.project_caps["hub-proj"] = {
             "project_id": "hub-proj",
-            "monthly_usd": 500.0,
+            "monthly_usd": None,
             "amount": 500.0,
             "currency": "KRW",
             "action": "hard_cap",
@@ -339,15 +339,21 @@ class LegacyV1412CompatTest(_CapsCompatBase):
                                         "action": "hard_cap"}]}, settings=s)
         caps_budgets.save_budgets(ctx)
         saved = self.state.project_caps["hub-proj"]
-        self.assertEqual(saved["monthly_usd"], 750.0)
+        self.assertIsNone(saved["monthly_usd"])
+        self.assertEqual(saved["amount"], 750.0)
         self.assertEqual(saved["services"], ["antigravity"])
         self.assertEqual(saved["exceptions"], ["vip@example.com", "svc@proj.iam.gserviceaccount.com"])
         self.assertEqual(saved["currency"], "KRW")
+        put_writes = [b for m, p, b in self.state.writes if m == "PUT" and p == "/v1/caps/projects/hub-proj"]
+        self.assertEqual(put_writes[-1].get("amount"), 750.0)
+        self.assertEqual(put_writes[-1].get("currency"), "KRW")
+        self.assertNotIn("monthly_usd", put_writes[-1])
 
-        # apply_spend_caps MUST also preserve services/exceptions/currency!
+        # apply_spend_caps MUST also send amount+currency and preserve services/exceptions!
         ctx2 = self.ctx(body={"dryRun": False}, settings=s)
         caps_budgets.apply_spend_caps(ctx2)
         applied = self.state.project_caps["hub-proj"]
+        self.assertEqual(applied["amount"], 750.0)
         self.assertEqual(applied["services"], ["antigravity"])
         self.assertEqual(applied["exceptions"], ["vip@example.com", "svc@proj.iam.gserviceaccount.com"])
         self.assertEqual(applied["currency"], "KRW")
@@ -360,6 +366,29 @@ class LegacyV1412CompatTest(_CapsCompatBase):
         overridden = self.state.project_caps["hub-proj"]
         self.assertEqual(overridden["services"], ["antigravity", "gemini_platform"])
         self.assertEqual(overridden["exceptions"], [])
+
+    def test_legacy_v1412_chargeback_populates_quota_breakdown_and_cost_basis(self):
+        self.state.atoms.extend([
+            fact(ALICE, "antigravity", "gemini-3.8-flash", "2026-11-10T05:00:00Z",
+                 requests=50, input_tokens=20_000_000, output_tokens=4_000_000,
+                 project="hub-proj", traffic="included_quota"),
+            fact(BOB, "antigravity", "gemini-3.8-flash", "2026-11-10T06:00:00Z",
+                 requests=20, input_tokens=10_000_000, output_tokens=2_000_000,
+                 project="hub-proj", traffic="included_quota"),
+            fact(BOB, "antigravity", "gemini-3.8-flash", "2026-11-11T06:00:00Z",
+                 requests=10, input_tokens=0, output_tokens=4_000_000,
+                 project="hub-proj", traffic="overage"),
+        ])
+        report = caps_chargeback.billing_report(self.ctx(), "2026-11")
+        by_email = {u["email"]: u for u in report["users"]}
+        self.assertEqual(by_email[ALICE]["costBasis"], "included_quota")
+        self.assertIsNotNone(by_email[ALICE]["quotaBreakdown"])
+        self.assertAlmostEqual(by_email[ALICE]["quotaBreakdown"]["includedListValue"], 16.0, places=4)
+        self.assertEqual(by_email[BOB]["costBasis"], "mixed")
+        self.assertAlmostEqual(by_email[BOB]["quotaBreakdown"]["includedListValue"], 8.0, places=4)
+        self.assertAlmostEqual(by_email[BOB]["quotaBreakdown"]["overageCost"], 10.0, places=4)
+        self.assertIsNotNone(report["totals"].get("quotaBreakdown"))
+        self.assertAlmostEqual(report["totals"]["quotaBreakdown"]["includedListValue"], 24.0, places=4)
 
     def test_legacy_v1412_users_list_and_detail_populate_included_list_value_standalone(self):
         # Do NOT call caps_governance.status() first — users.py must fetch price_map itself!
@@ -512,6 +541,18 @@ class ChargebackV150SurfaceScopeTest(_CapsCompatBase):
         # Clean server-side scoping emits no scope_filtered warning and makes no extra /v1/usage/users call
         self.assertFalse(any(w["code"] == "scope_filtered" for w in ctx.warnings))
         self.assertEqual(self.state.count("GET", "/v1/usage/users"), 0)
+
+    def test_v150_billing_propagates_included_quota_cost_basis(self):
+        self.state.policy["exclude_included_quota"] = True
+        self.state.atoms.append(fact(
+            ALICE, "antigravity", "gemini-3.8-flash", "2026-11-10T05:00:00Z",
+            requests=50, input_tokens=20_000_000, output_tokens=4_000_000,
+            project="proj-agy", traffic="included_quota",
+        ))
+        report = caps_chargeback.billing_report(self.ctx(), "2026-11")
+        self.assertEqual(report["costBasis"], "included_quota")
+        self.assertEqual(report["users"][0]["costBasis"], "included_quota")
+        self.assertAlmostEqual(report["users"][0]["quotaBreakdown"]["includedWaivedCost"], 16.0, places=4)
 
 
 class MergeQuotaBreakdownsEdgeCaseTest(unittest.TestCase):

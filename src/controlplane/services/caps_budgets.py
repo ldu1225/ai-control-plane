@@ -96,10 +96,18 @@ def _explicit_project_extras(raw_nodes):
 
 def _project_cap_body(amount, action, existing=None, explicit=None, apply=False, dry_run=False):
     """Builds a PUT /v1/caps/projects/{project_id} body while preserving existing `services`, `exceptions`, and
-    `currency` so budget saves / spend-cap applies never wipe custom project cap rules on legacy or current Caps API."""
-    body = {"monthly_usd": amount, "action": action, "apply": bool(apply), "dryRun": bool(dry_run)}
+    `currency` so budget saves / spend-cap applies never wipe custom project cap rules on legacy or current Caps API.
+    For non-USD currencies, sends `amount` + `currency` (Caps API rejects `monthly_usd`-only when currency != USD)."""
     existing = existing if isinstance(existing, dict) else {}
     explicit = explicit if isinstance(explicit, dict) else {}
+    ccy = str(existing.get("currency") or "").strip().upper()
+    valid_ccy = len(ccy) == 3 and ccy.isalpha()
+    if valid_ccy and ccy != "USD":
+        body = {"amount": amount, "currency": ccy, "action": action, "apply": bool(apply), "dryRun": bool(dry_run)}
+    else:
+        body = {"monthly_usd": amount, "action": action, "apply": bool(apply), "dryRun": bool(dry_run)}
+        if valid_ccy:
+            body["currency"] = ccy
     if "services" in explicit:
         body["services"] = list(explicit["services"])
     else:
@@ -110,9 +118,6 @@ def _project_cap_body(amount, action, existing=None, explicit=None, apply=False,
         body["exceptions"] = list(explicit["exceptions"])
     elif isinstance(existing.get("exceptions"), list):
         body["exceptions"] = _clean_str_list(existing.get("exceptions")) or []
-    ccy = str(existing.get("currency") or "").strip().upper()
-    if len(ccy) == 3 and ccy.isalpha():
-        body["currency"] = ccy
     return body
 
 

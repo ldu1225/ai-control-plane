@@ -242,6 +242,23 @@ def billing_report(ctx, month, project=None):
                     break
     legacy_agy_usage = _legacy_agy_project_usage(client, month, project=project) if need_legacy_proj else {}
 
+    # On legacy Caps API v1.4.12 (no item["quota_breakdown"]), fetch cached unit prices only if needed to estimate
+    # includedListValue from by_traffic/cost_basis.
+    need_pmap = any(
+        not isinstance(item.get("quota_breakdown"), dict)
+        and any(
+            isinstance(m, dict)
+            and str(m.get("surface") or SURFACE) == SURFACE
+            and (
+                isinstance((m.get("by_traffic") or {}).get("included_quota"), dict)
+                or str(m.get("cost_basis") or "").strip().lower() in ("included_quota", "mixed")
+            )
+            for m in (item.get("by_model") or ())
+        )
+        for item in raw_items
+    )
+    pmap = caps_usage.price_map(ctx) if need_pmap else {}
+
     rows, other_people, charged_elsewhere = [], 0, 0
     totals = {"requests": 0, "tokens": 0, "promptTokens": 0, "cachedTokens": 0, "outputTokens": 0, "cost": 0.0,
               "chargeable": 0.0}
@@ -286,14 +303,21 @@ def billing_report(ctx, month, project=None):
                      "cost": _num(m.get("estimated_cost")), "costPartial": bool(m.get("cost_partial")),
                      "costBasis": caps_usage.cost_basis(m.get("cost_basis"))} for m in agy]
         raw_qb = item.get("quota_breakdown")
-        qb = caps_usage.normalize_caps_quota_breakdown(raw_qb, model_rows=by_model) if isinstance(raw_qb, dict) else None
+        if isinstance(raw_qb, dict):
+            qb = caps_usage.normalize_caps_quota_breakdown(raw_qb, model_rows=by_model)
+        elif agy:
+            enriched = caps_usage.model_entries({"by_model": agy}, (), currency, price_map=pmap)
+            qb = caps_usage.summarize_quota(enriched, fallback_cost=cost)
+        else:
+            qb = None
         if qb is not None:
             user_qbs.append(qb)
+        row_basis = qb["costBasis"] if (qb is not None and qb.get("costBasis")) else "list_price"
         rows.append({"uid": uid_for(email), "email": email, "requests": requests, "tokens": tokens,
                      "promptTokens": prompt, "cachedTokens": cached, "outputTokens": output,
                      "cost": cost, "costPartial": bool(item.get("cost_partial")), "credit": credit,
                      "chargeable": chargeable, "byModel": by_model, "byProject": by_project, "last": None,
-                     "creditSource": "caps_api", "tier": None, "costBasis": "list_price",
+                     "creditSource": "caps_api", "tier": None, "costBasis": row_basis,
                      "quotaBreakdown": qb})
         for key, value in (("requests", requests), ("tokens", tokens), ("promptTokens", prompt),
                            ("cachedTokens", cached), ("outputTokens", output)):
@@ -326,9 +350,10 @@ def billing_report(ctx, month, project=None):
         ctx.warn(caps_usage.source_label(BILLING_PATH), "scope_filtered",
                  "Chargeback covers Antigravity only; Gemini Platform or Gemini Enterprise usage of %d person(s) is "
                  "not included." % other_people)
+    top_basis = top_qb["costBasis"] if (top_qb is not None and top_qb.get("costBasis")) else "list_price"
     return {"month": data.get("month") or month, "complete": bool(data.get("complete")), "currency": currency,
             "usageSource": caps_governance.SOURCE, "allocationMode": data.get("allocation_mode"),
-            "costBasis": "list_price", "users": rows, "totals": totals}
+            "costBasis": top_basis, "users": rows, "totals": totals}
 
 
 def governance_billing_report(ctx):

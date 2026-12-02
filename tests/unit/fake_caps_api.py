@@ -1007,6 +1007,22 @@ def start_fake_caps(state=None):
             elif path.startswith("/v1/caps/projects/") and method in ("PUT", "DELETE"):
                 project = parts[4]
                 if method == "PUT":
+                    # Mirror real spend_caps.py:954-965 strict currency/amount validation.
+                    raw_cur = body.get("currency")
+                    if raw_cur is None:
+                        ccy, field_name = "USD", "monthly_usd"
+                        raw_amt = body.get("monthly_usd", body.get("amount"))
+                    else:
+                        ccy = str(raw_cur).strip().upper() if isinstance(raw_cur, str) else ""
+                        if len(ccy) != 3 or not ccy.isalpha():
+                            self._error(400, "bad_request", "Field 'currency' must be an ISO 4217 code such as USD or KRW.")
+                            return
+                        field_name = "amount"
+                        raw_amt = body.get("amount", body.get("monthly_usd") if ccy == "USD" else None)
+                    if isinstance(raw_amt, bool) or not isinstance(raw_amt, (int, float)) or not (0 <= raw_amt <= 1e9):
+                        self._error(400, "bad_request", "Field '%s' must be a number between 0 and 1e9." % field_name)
+                        return
+                    amount = float(raw_amt)
                     prev = state.project_caps.get(project) or {}
                     if state.legacy_v1412:
                         # Legacy Caps API v1.4.12 resets services/exceptions when omitted from PUT body!
@@ -1014,7 +1030,6 @@ def start_fake_caps(state=None):
                             "antigravity", "gemini_platform", "gemini_enterprise"
                         ]
                         excs = list(body["exceptions"]) if body.get("exceptions") is not None else []
-                        ccy = body.get("currency") or "USD"
                     else:
                         svcs = list(body["services"]) if body.get("services") is not None else list(
                             prev.get("services") or ["antigravity", "gemini_platform", "gemini_enterprise"]
@@ -1022,11 +1037,10 @@ def start_fake_caps(state=None):
                         excs = list(body["exceptions"]) if body.get("exceptions") is not None else list(
                             prev.get("exceptions") or []
                         )
-                        ccy = body.get("currency") or prev.get("currency") or "USD"
                     state.project_caps[project] = {
                         "project_id": project,
-                        "monthly_usd": body.get("monthly_usd"),
-                        "amount": body.get("monthly_usd"),
+                        "monthly_usd": amount if ccy == "USD" else None,
+                        "amount": amount,
                         "currency": ccy,
                         "action": body.get("action") or "hard_cap",
                         "services": svcs,
