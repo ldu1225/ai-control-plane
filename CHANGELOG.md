@@ -10,6 +10,7 @@ Fixes from the full end-to-end review after the Caps API migration. Use it with 
 
 - Chargeback and the Antigravity monthly report no longer show a wrong "set metered_surfaces to antigravity" warning for people whose only other usage is unpriced (for example Gemini Enterprise rows with zero tokens). The advice appears only when the Caps API actually prices other surfaces; the sentences are pluralized and translated.
 - A Cloud Scheduler call left by an older deployment to `POST /api/v1/governance/antigravity/enforce` now gets 410 Gone even when the Caps API is not configured (it got 503).
+- Cost & FinOps (unit price list) and the model usage SKU breakdown show "Gemini Platform" instead of the former service names that Cloud Billing data still carries.
 - The monthly budgets warning no longer says that saving syncs caps that exist only in the Caps API.
 - `deploy.sh` explains a missing `CAPS_API_BASE_URL` on a machine without saved settings (pass `--caps-api-url` and `--caps-api-project`), in English and Korean.
 - Korean UI: Caps API error messages, health check details, dry-run gate details, audit action names (Overview and Antigravity audit tables now show labels, raw ids in a tooltip), the chart series "Other" and the About tagline are translated. Copy that still described the retired marker roles now describes the Caps API deny policy.

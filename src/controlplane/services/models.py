@@ -680,7 +680,7 @@ def build_usage(ctx, rng, data=None):
             token_sources.add(tsource)
         if status["billing"]:
             cost = round(entry["cost"], 6)
-            skus_out = sorted(({"sku": sku, "service": service, "measure": measure, "unit": unit,
+            skus_out = sorted(({"sku": sku, "service": display_service(service), "measure": measure, "unit": unit,
                                 "amount": round(v["amount"], 3), "cost": money(v["cost"])}
                                for (sku, service, measure, unit), v in entry["skus"].items()),
                               key=lambda s: -(s["cost"] or 0))
@@ -815,3 +815,14 @@ def catalog(ctx):
     return {"models": out if sourced else None,
             "autoEnableNewModels": bool(cat.get("auto_enable_new_models", True)),
             "excludedSkuPatterns": list(cat.get("excluded_sku_patterns") or [])}
+
+
+_FORMER_PLATFORM_NAMES = ("vertex ai", "agent platform", "gemini enterprise agent platform", "gemini platform")
+
+
+def display_service(name):
+    """Cloud Billing service names as shown to people: billing rows and the Billing Catalog still carry the former
+    names of Gemini Platform ("Vertex AI", "Agent Platform"); the UI shows the current name."""
+    if isinstance(name, str) and name.strip().lower() in _FORMER_PLATFORM_NAMES:
+        return "Gemini Platform"
+    return name

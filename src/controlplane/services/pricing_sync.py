@@ -1108,7 +1108,7 @@ def format_pricing_response(state, settings, new_alerts_count=0, currency=None):
             "key": u.get("key") or "",
             "category": u.get("category") or "Media",
             "label": u.get("label") or "",
-            "service": u.get("service") or "",
+            "service": models.display_service(u.get("service")) or "",
             "unit": u.get("unit") or "unit",
             "source": u.get("source") or "cloud_billing_catalog",
             "usdPrice": u_usd,
