@@ -50,6 +50,9 @@ AI Control Plane runs as a Cloud Run service inside your own Google Cloud projec
 
 AI Control Plane leaves per-user usage, caps, blocks and enforcement to the **Caps API** ([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api)). **Install the Caps API first, separately**, then install AI Control Plane and pass it the Caps API URL. Run in Cloud Shell or a macOS/Linux terminal.
 
+> [!TIP]
+> New to this? Start with the Caps API [quickstart guide](https://github.com/ldu1225/gcp-ai-usage-caps-api/blob/main/docs/quickstart.md) (Korean, with an English summary): which project to use as the hub, prerequisites (permissions, billing, Antigravity metadata logging), installing the Caps API, connecting this dashboard and the customer console each with its own key, and a 5-minute check.
+
 ```bash
 # 1. Install the Caps API (primary project). Granting the organization roles for IAM Deny blocks needs an organization administrator.
 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \

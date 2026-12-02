@@ -50,6 +50,9 @@ AI Control Plane은 고객의 Google Cloud 프로젝트 안에 Cloud Run 서비�
 
 AI Control Plane은 사용자별 사용량, 한도, 차단, 집행을 **Caps API**([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api))에 맡깁니다. 그래서 **Caps API를 먼저 따로 설치**하고, 그 주소를 넘겨 AI Control Plane을 설치합니다. Cloud Shell 또는 macOS/Linux 터미널에서 실행합니다.
 
+> [!TIP]
+> 처음이라면 Caps API 저장소의 [빠른 시작 가이드](https://github.com/ldu1225/gcp-ai-usage-caps-api/blob/main/docs/quickstart.md)를 먼저 보세요. 어떤 프로젝트를 허브로 둘지, 사전 준비(권한, 결제, Antigravity 메타데이터 로깅), Caps API 설치, 이 대시보드와 고객용 콘솔에 각각 전용 키로 연결하는 방법, 5분 동작 확인까지 순서대로 안내합니다.
+
 ```bash
 # 1. Caps API 설치 (대표 프로젝트). IAM Deny 차단에 필요한 조직 역할은 조직 관리자 권한으로 부여합니다.
 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
