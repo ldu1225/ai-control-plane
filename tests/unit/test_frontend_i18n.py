@@ -291,6 +291,13 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertIn("plan && plan.suspend", agy)
         self.assertIn("Array.isArray(v)", agy)
 
+        # Live edge-case regression (#62): zero-token failed calls with overageRequests > 0 and overageCost == 0
+        # must NOT falsely trigger Regular + Overage / orange overage dot when included tokens exist.
+        extract_fn = shared.split("export function extractQuota(", 1)[1].split("\nexport function ", 1)[0]
+        self.assertIn("explicitOvCost", extract_fn)
+        self.assertNotIn("const hasOverageTraffic = ovTok > 0 || ovReqs > 0;", extract_fn)
+        self.assertIn("ovReqs > 0 && incTok === 0", extract_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

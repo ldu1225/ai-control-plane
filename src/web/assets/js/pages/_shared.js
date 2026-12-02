@@ -210,11 +210,13 @@ export function extractQuota(obj) {
   const ovTok = isNum(ovObj && ovObj.tokens) ? ovObj.tokens : (isNum(qb.overageTokens) ? qb.overageTokens : 0);
   const ovListVal = isNum(ovObj && ovObj.listValue) ? ovObj.listValue : (isNum(qb.overageListValue) ? qb.overageListValue : null);
   const fallbackCost = isNum(obj.estimatedCost) ? obj.estimatedCost : (isNum(obj.cost) ? obj.cost : null);
-  const ovCost = isNum(ovObj && ovObj.billedCost) ? ovObj.billedCost : (isNum(qb.overageCost) ? qb.overageCost : fallbackCost);
+  const explicitOvCost = isNum(ovObj && ovObj.billedCost) ? ovObj.billedCost : (isNum(qb.overageCost) ? qb.overageCost : null);
 
   const basis = obj.costBasis || qb.costBasis || null;
   const hasIncluded = incTok > 0 || incReqs > 0;
-  const hasOverageTraffic = ovTok > 0 || ovReqs > 0;
+  const hasOverageTraffic = ovTok > 0
+    || (isNum(explicitOvCost) && explicitOvCost > 0)
+    || (ovReqs > 0 && incTok === 0 && !(isNum(incVal) && incVal > 0));
 
   let excludeIncludedQuota;
   if (typeof qb.excludeIncludedQuota === 'boolean') {
@@ -233,6 +235,9 @@ export function extractQuota(obj) {
     );
   }
   const mode = excludeIncludedQuota ? 'overage_only' : 'bill_all';
+  const ovCost = isNum(explicitOvCost)
+    ? explicitOvCost
+    : ((excludeIncludedQuota || hasOverageTraffic) ? fallbackCost : 0);
   const hasOverage = hasOverageTraffic || (hasIncluded && excludeIncludedQuota && isNum(ovCost) && ovCost > 0);
 
   const incBilled = isNum(incBilledRaw)
