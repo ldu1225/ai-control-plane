@@ -50,6 +50,10 @@ API_VERSION = "v1"
 ALPHA_VERSION = "v1alpha"
 WIDGET_CONFIG_ID = "default_search_widget_config"
 PROJECT_NUMBER_TTL = 3600
+DISABLED_API_TTL = 600
+# Discovery Engine v1alpha `projectOverageConfig` is restricted to internal labels (404 across projects); disabled by
+# default so dev-tools inventory does not fan out dead 404 calls + CRM project-number lookups across every project.
+ENABLE_PROJECT_OVERAGE_PROBE = False
 _PROJECT_NUM_RE = re.compile(r"^projects/([0-9]+)(?:/|\Z)")
 
 ON, OFF = "FEATURE_STATE_ON", "FEATURE_STATE_OFF"
@@ -140,6 +144,39 @@ def _api_disabled(err):
         return True
     return kind == "denied" and (
         "SERVICE_DISABLED" in text or "has not been used in project" in text or "it is disabled" in text)
+
+
+def _de_disabled_key(project, location):
+    return ("de_disabled", project, location)
+
+
+def _is_de_disabled(ctx, project, location):
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is None or not hasattr(cache, "get"):
+        return False
+    hit, val = cache.get(_de_disabled_key(project, location))
+    return bool(hit and val)
+
+
+def _mark_de_disabled(ctx, project, location):
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is None or not hasattr(cache, "set"):
+        return
+    try:
+        cache.set(_de_disabled_key(project, location), True, DISABLED_API_TTL, stale_ttl=0)
+    except TypeError:
+        cache.set(_de_disabled_key(project, location), True, DISABLED_API_TTL)
+
+
+def _maybe_clear_disabled(ctx):
+    if str((getattr(ctx, "params", None) or {}).get("refresh") or "").lower() not in ("1", "true"):
+        return
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None and hasattr(cache, "clear"):
+        cache.clear("de_disabled")
+    gcp = getattr(ctx, "gcp", None)
+    if gcp is not None and hasattr(gcp, "clear_negative_cache"):
+        gcp.clear_negative_cache()
 
 
 def _clean_features(raw):
@@ -271,11 +308,11 @@ def _enrich_widget_models(ctx, apps):
     admin_locs = set()
     for app in targets:
         url = _widget_config_url(app["location"], app["_name"])
-        tasks[("user", app["key"])] = (lambda u=url: ctx.rest("GET", u, timeout=10))
+        tasks[("user", app["key"])] = (lambda u=url: ctx.rest("GET", u, timeout=10, quiet_statuses=(404,)))
         if app["location"] not in admin_locs:
             admin_locs.add(app["location"])
             tasks[("admin", app["location"])] = (
-                lambda u=url: ctx.rest("GET", u, params={"modelInfoView": "ADMIN"}, timeout=10)
+                lambda u=url: ctx.rest("GET", u, params={"modelInfoView": "ADMIN"}, timeout=10, quiet_statuses=(404,))
             )
     outcomes = ctx.run(tasks)
     meta = {}
@@ -336,20 +373,26 @@ def inventory(ctx):
     model ID set or resolved on any app; resolvedModelMeta: live display metadata from WidgetConfig;
     availableModels: authoritative Gemini Enterprise model catalog from WidgetConfig (modelInfoView=ADMIN);
     otherEngines: engines that are not Gemini Enterprise apps (search-only apps); complete: every list was read."""
+    _maybe_clear_disabled(ctx)
     projects = list(getattr(ctx, "projects", None) or [ctx.project])
     locations = discovery_locations(ctx)
     tasks = {}
+    apps, keys, model_keys, other, read, complete = [], set(), set(), 0, 0, True
     for project in projects:
         for location in locations:
+            if _is_de_disabled(ctx, project, location):
+                read += 1
+                continue
             tasks[(project, location)] = (lambda u=_engines_url(project, location): ctx.gcp.paginate(
                 u, quota_project=ctx.quota_project, items_key="engines", page_size=100,
                 max_pages=MAX_ENGINE_PAGES))
-    apps, keys, model_keys, other, read, complete = [], set(), set(), 0, 0, True
     unreadable = {}  # linked project -> locations whose list failed
     for (project, location), (ok, value) in sorted(ctx.run(tasks).items()):
         if not ok:
             # A project without Gemini Enterprise in this location, or without the Discovery Engine API, has no apps.
             if isinstance(value, GcpError) and (value.kind == "not_found" or _api_disabled(value)):
+                if _api_disabled(value):
+                    _mark_de_disabled(ctx, project, location)
                 read += 1
                 continue
             complete = False
@@ -894,7 +937,7 @@ def _enrich_project_overage_configs(ctx, configs):
         if not pnum:
             continue
         url = _project_overage_url(pnum, cfg["location"])
-        ov_tasks[cfg["key"]] = (lambda u=url: ctx.rest("GET", u, timeout=15))
+        ov_tasks[cfg["key"]] = (lambda u=url: ctx.rest("GET", u, timeout=15, quiet_statuses=(404,)))
     if not ov_tasks:
         return
     by_key = {cfg["key"]: cfg for cfg in configs}
@@ -917,19 +960,25 @@ def dev_tools_inventory(ctx):
     `devToolsConfig.overageConfig`) for every selected project and location (global, us, eu, and any configured
     Discovery Engine locations). Returns live AI Developer Tools settings and Antigravity authorized models per
     (project, location)."""
+    _maybe_clear_disabled(ctx)
     projects = list(getattr(ctx, "projects", None) or [ctx.project])
     locations = _dev_tools_locations(ctx)
     tasks = {}
+    configs, observed_models, observed_3p, read, complete = [], set(), set(), 0, True
     for project in projects:
         for location in locations:
+            if _is_de_disabled(ctx, project, location):
+                read += 1
+                continue
             url = _dev_tools_url(project, location)
-            tasks[(project, location)] = (lambda u=url: ctx.rest("GET", u, timeout=15))
+            tasks[(project, location)] = (lambda u=url: ctx.rest("GET", u, timeout=15, quiet_statuses=(400, 404)))
 
-    configs, observed_models, observed_3p, read, complete = [], set(), set(), 0, True
     unreadable = {}
     for (project, location), (ok, value) in sorted(ctx.run(tasks).items()):
         if not ok:
             if isinstance(value, GcpError) and (value.kind == "not_found" or _api_disabled(value)):
+                if _api_disabled(value):
+                    _mark_de_disabled(ctx, project, location)
                 read += 1
                 continue
             complete = False
@@ -947,7 +996,8 @@ def dev_tools_inventory(ctx):
         observed_models.update(parsed["models"]["allowedModels"])
         observed_3p.update(parsed["models"]["allowedThirdPartyModels"])
 
-    _enrich_project_overage_configs(ctx, configs)
+    if ENABLE_PROJECT_OVERAGE_PROBE:
+        _enrich_project_overage_configs(ctx, configs)
 
     if unreadable:
         ctx.warn(

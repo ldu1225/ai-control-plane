@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
 import logging
 import re
@@ -16,6 +17,9 @@ from .gemini_enterprise import AGENT_NAMES_CTE, act_ctes, agent_label
 from .notebooklm import audit_fields
 
 LOG = logging.getLogger("controlplane.agents")
+
+_NO_SOURCE = object()
+_SRC_ERR = object()
 
 ENGINE_NAME_RE = re.compile(r"^projects/[A-Za-z0-9\-]+/locations/[a-z0-9\-]+/collections/[A-Za-z0-9_\-]+/engines/"
                             r"[A-Za-z0-9_\-]+$")
@@ -93,25 +97,55 @@ def _engine_agents(ctx, location, engine_name, warn=True):
     out = []
     assistants, _ = ctx.gcp.paginate("%s/v1alpha/%s/assistants" % (host, engine_name),
                                      quota_project=ctx.quota_project, items_key="assistants", max_pages=3)
+    valid = []
     for assistant in assistants:
         name = (assistant or {}).get("name") or ""
         if not ASSISTANT_NAME_RE.match(name):
             continue
+        valid.append((name, assistant))
+    if len(valid) <= 1:
+        for name, assistant in valid:
+            out.append(("assistant", assistant))
+            try:
+                agents, _ = ctx.gcp.paginate("%s/v1alpha/%s/agents" % (host, name), quota_project=ctx.quota_project,
+                                             items_key="agents", page_size=100, max_pages=5)
+            except GcpError as err:
+                if warn:
+                    ctx.warn_error("api:discoveryengine.agents", err, "Discovery Engine agents")
+                continue
+            for agent in agents:
+                if isinstance(agent, dict) and agent.get("name"):
+                    out.append(("agent", agent))
+        return out
+
+    def _fetch_one(asst_name):
+        return ctx.gcp.paginate("%s/v1alpha/%s/agents" % (host, asst_name), quota_project=ctx.quota_project,
+                                items_key="agents", page_size=100, max_pages=5)
+
+    fetched = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(valid)), thread_name_prefix="cp-de-asst") as pool:
+        futs = {pool.submit(_fetch_one, name): name for name, _ in valid}
+        for fut in concurrent.futures.as_completed(futs):
+            name = futs[fut]
+            try:
+                fetched[name] = (True, fut.result()[0])
+            except GcpError as err:
+                fetched[name] = (False, err)
+    for name, assistant in valid:
         out.append(("assistant", assistant))
-        try:
-            agents, _ = ctx.gcp.paginate("%s/v1alpha/%s/agents" % (host, name), quota_project=ctx.quota_project,
-                                         items_key="agents", page_size=100, max_pages=5)
-        except GcpError as err:
-            if warn:
-                ctx.warn_error("api:discoveryengine.agents", err, "Discovery Engine agents")
+        ok, payload = fetched.get(name, (False, None))
+        if not ok:
+            if warn and isinstance(payload, GcpError):
+                ctx.warn_error("api:discoveryengine.agents", payload, "Discovery Engine agents")
             continue
-        for agent in agents:
+        for agent in payload or ():
             if isinstance(agent, dict) and agent.get("name"):
                 out.append(("agent", agent))
     return out
 
 
 def discovery_agents(ctx):
+    from . import ge_features
     locations = ctx.ws.get("discovery_engine_locations") or []
     projects = getattr(ctx, "projects", None) or [ctx.project]
     found = []
@@ -120,6 +154,8 @@ def discovery_agents(ctx):
     for project in projects:
         for location in locations:
             if not config.LOCATION_RE.match(location or ""):
+                continue
+            if ge_features._is_de_disabled(ctx, project, location):
                 continue
             url = "%s/v1alpha/projects/%s/locations/%s/collections/default_collection/engines" % (
                 de_host(location), project, location)
@@ -131,6 +167,8 @@ def discovery_agents(ctx):
     for (project, location), (ok, value) in loc_res.items():
         is_primary = project == ctx.project
         if not ok:
+            if isinstance(value, GcpError) and ge_features._api_disabled(value):
+                ge_features._mark_de_disabled(ctx, project, location)
             if is_primary:
                 ctx.warn_error("api:discoveryengine.engines", value, "Discovery Engine in %s" % location)
             continue
@@ -260,43 +298,63 @@ def _status(days_idle, thresholds):
     return "active"
 
 
+def _run_audit_task(ctx, logical, fn):
+    src = ctx.audit_source(logical)
+    if not src:
+        return _NO_SOURCE, None
+    try:
+        return fn(src), src.label
+    except Exception as err:  # pylint: disable=broad-except
+        return (_SRC_ERR, err), src.label
+
+
 def registry_data(ctx, rng):
     lifecycle = ctx.settings["agent_lifecycle"]
     thresholds = {"idleDays": int(lifecycle["idle_days"]), "deprecationDays": int(lifecycle["deprecation_days"])}
-    asrc = ctx.audit_source(GE_ACTIVITY)
-    dsrc = ctx.audit_source(AUDIT_DATA_ACCESS)
-    acsrc = ctx.audit_source(AUDIT_ACTIVITY)
     tasks = {
         "engines": lambda: ctx.memo("reasoning_engines", "all", reasoning_engines, ttl=300),
         "de": lambda: ctx.memo("discovery_agents", "all", discovery_agents, ttl=300),
+        "activity": lambda: _run_audit_task(ctx, GE_ACTIVITY, lambda s: activity_calls(ctx, rng, s)),
+        "engine_calls": lambda: _run_audit_task(ctx, AUDIT_DATA_ACCESS, lambda s: engine_calls(ctx, rng, s)),
+        "created": lambda: _run_audit_task(ctx, AUDIT_ACTIVITY, lambda s: creation_events(ctx, rng, s)),
     }
-    if asrc:
-        tasks["activity"] = lambda: activity_calls(ctx, rng, asrc)
-    if dsrc:
-        tasks["engine_calls"] = lambda: engine_calls(ctx, rng, dsrc)
-    if acsrc:
-        tasks["created"] = lambda: creation_events(ctx, rng, acsrc)
     res = ctx.run(tasks)
 
     succeeded = set()
 
-    def take(name, default, label, what):
+    def take(name, default, what):
         if name not in res:
             return default
         ok, value = res[name]
         if ok:
             succeeded.add(name)
-            if label:
-                ctx.add_source(label)
             return value
-        ctx.warn_error(label or "api", value, what)
+        ctx.warn_error("api", value, what)
         return default
 
-    engines, engine_ok = take("engines", ([], 0), None, "Agent Engine (Gemini Platform)")
-    de_items, de_ok = take("de", ([], 0), None, "Discovery Engine")
-    activity = take("activity", {}, asrc.label if asrc else None, "Gemini Enterprise activity logs")
-    ecalls = take("engine_calls", {}, dsrc.label if dsrc else None, "Cloud Audit data access logs")
-    created = take("created", [], acsrc.label if acsrc else None, "Cloud Audit activity logs")
+    def take_audit(name, default, what):
+        if name not in res:
+            return default
+        ok, value = res[name]
+        if not ok:
+            ctx.warn_error("api", value, what)
+            return default
+        payload, label = value
+        if payload is _NO_SOURCE:
+            return default
+        if isinstance(payload, tuple) and len(payload) == 2 and payload[0] is _SRC_ERR:
+            ctx.warn_error(label or "api", payload[1], what)
+            return default
+        succeeded.add(name)
+        if label:
+            ctx.add_source(label)
+        return payload
+
+    engines, engine_ok = take("engines", ([], 0), "Agent Engine (Gemini Platform)")
+    de_items, de_ok = take("de", ([], 0), "Discovery Engine")
+    activity = take_audit("activity", {}, "Gemini Enterprise activity logs")
+    ecalls = take_audit("engine_calls", {}, "Cloud Audit data access logs")
+    created = take_audit("created", [], "Cloud Audit activity logs")
     available = bool(engine_ok or de_ok or "activity" in succeeded)
     creation_available = "created" in succeeded
     activity_ok = "activity" in succeeded
@@ -455,6 +513,49 @@ def identity_usage(ctx, rng):
     return rows
 
 
+def _deployments_engine_info(ctx, rng):
+    """Returns only the reasoning engines + engine_calls subset deployments() needs, avoiding Discovery Engine,
+    GE activity, and 400-day creation_events scans unless registry_data(rng) is already warm in cache."""
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None and hasattr(cache, "get"):
+        m_key = ("memo", "registry_data", ctx.version, ctx.selected_project, rng)
+        hit, cached = cache.get(m_key)
+        if hit and isinstance(cached, tuple) and cached and isinstance(cached[0], dict):
+            reg = cached[0]
+            for s in (cached[2] if len(cached) > 2 and cached[2] else ()):
+                if s.startswith("api:aiplatform") or AUDIT_DATA_ACCESS in s:
+                    ctx.add_source(s)
+            return reg
+    sub = ctx.run({
+        "engines": lambda: ctx.memo("reasoning_engines", "all", reasoning_engines, ttl=300),
+        "engine_calls": lambda: _run_audit_task(ctx, AUDIT_DATA_ACCESS, lambda s: engine_calls(ctx, rng, s)),
+    })
+    ok_e, val_e = sub["engines"]
+    if ok_e:
+        engines, engine_ok = val_e
+    else:
+        ctx.warn_error("api:aiplatform.reasoningEngines", val_e, "Agent Engine (Gemini Platform)")
+        engines, engine_ok = [], 0
+    ecalls, calls_ok = {}, False
+    ok_c, val_c = sub["engine_calls"]
+    if ok_c:
+        payload, label = val_c
+        if payload is _NO_SOURCE:
+            pass
+        elif isinstance(payload, tuple) and len(payload) == 2 and payload[0] is _SRC_ERR:
+            ctx.warn_error(label or "bigquery:%s.%s" % (ctx.audit_dataset, AUDIT_DATA_ACCESS), payload[1],
+                           "Cloud Audit data access logs")
+        else:
+            ecalls = payload
+            calls_ok = True
+            if label:
+                ctx.add_source(label)
+    else:
+        ctx.warn_error("bigquery:%s.%s" % (ctx.audit_dataset, AUDIT_DATA_ACCESS), val_c, "Cloud Audit data access logs")
+    return {"engines": engines, "engineCalls": ecalls, "enginesAvailable": bool(engine_ok),
+            "engineCallsAvailable": calls_ok}
+
+
 def deployments(ctx):
     rng = ctx.range
     from . import models as models_service
@@ -462,7 +563,7 @@ def deployments(ctx):
                     "invocations": {"value": None, "previous": None}, "runtimeCost": None},
            "deployments": None, "identityUsage": None, "attributionNote": ATTRIBUTION_NOTE}
     res = ctx.run_composite({
-        "registry": lambda: ctx.memo("registry_data", rng, lambda c: registry_data(c, rng)),
+        "registry": lambda: _deployments_engine_info(ctx, rng),
         "costs": lambda: runtime_costs(ctx, rng),
         "identity": lambda: identity_usage(ctx, rng),
         "models": lambda: ctx.memo("models_usage", rng, lambda c: models_service.usage_data(c, rng))})

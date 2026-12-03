@@ -243,17 +243,28 @@ def run_health(ctx):
         locs = [loc for loc in (s["workspace"].get("discovery_engine_locations") or ["global"])
                 if config.LOCATION_RE.match(loc or "")] or ["global"]
         total, ok_locs, last_err = 0, [], None
-        for loc in locs:
+        if len(locs) <= 1:
+            loc = locs[0]
             url = "%s/v1alpha/projects/%s/locations/%s/licenseConfigs" % (discovery_host(loc), ctx.project, loc)
-            try:
-                data = ctx.rest("GET", url)
-            except GcpError as err:
-                last_err = err
-                continue
+            data = ctx.rest("GET", url)
             ok_locs.append(loc)
             total += len(data.get("licenseConfigs") or [])
-        if not ok_locs and last_err is not None:
-            raise last_err
+        else:
+            loc_res = ctx.run({
+                loc: (lambda where=loc: ctx.rest(
+                    "GET", "%s/v1alpha/projects/%s/locations/%s/licenseConfigs" % (
+                        discovery_host(where), ctx.project, where)))
+                for loc in locs
+            })
+            for loc in locs:
+                ok, val = loc_res[loc]
+                if not ok:
+                    last_err = val
+                    continue
+                ok_locs.append(loc)
+                total += len((val or {}).get("licenseConfigs") or [])
+            if not ok_locs and last_err is not None:
+                raise last_err
         suffix = " (%s)" % ", ".join(ok_locs) if ok_locs != ["global"] else ""
         return "ok", "%d license configuration(s) found%s" % (total, suffix)
 
@@ -289,8 +300,13 @@ def run_health(ctx):
         if not configured:
             return unconfigured
         from .governance import get_policy, permission_status
-        get_policy(ctx)
-        perms = permission_status(ctx)
+        iam_res = ctx.run({"policy": lambda: get_policy(ctx), "perms": lambda: permission_status(ctx)})
+        ok_p, pol = iam_res["policy"]
+        if not ok_p:
+            raise pol
+        ok_perm, perms = iam_res["perms"]
+        if not ok_perm:
+            raise perms
         missing = [p for p, ok in perms.items() if ok is False]
         if missing:
             return "warning", "Policy readable; missing: %s" % ", ".join(missing)
@@ -329,9 +345,14 @@ def run_health(ctx):
                 return "error", "The default model %s is not available in %s." % (model, s["ai_engine"]["location"])
             return "error", "The AI engine is temporarily unavailable."
 
+    caps_status_holder = {"value": None}
+
     def caps_api():
         from . import caps_governance
         status = caps_governance.caps_api_status(ctx)
+        caps_status_holder["value"] = {
+            key: status.get(key) for key in ("configured", "reachable", "version", "timezone", "timezoneMismatch")
+        }
         if not status["configured"]:
             return "error", ("Not configured: usage caps, blocks and Antigravity usage need the Caps API. Set "
                              "CAPS_API_BASE_URL and the API key secret (CAPS_API_KEY).")
@@ -390,7 +411,8 @@ def run_health(ctx):
         ok, value = res[cid]
         out.append(value if ok else {"id": cid, "label": label, "status": "error",
                                      "detail": "The check failed unexpectedly.", "latencyMs": 0})
-    return {"checks": out, "capsApi": _caps_status(ctx), "vertexLogging": vl_result["value"]}
+    return {"checks": out, "capsApi": caps_status_holder["value"] or _caps_status(ctx, probe=False),
+            "vertexLogging": vl_result["value"]}
 
 
 def health(ctx):
@@ -399,6 +421,9 @@ def health(ctx):
     if refresh:
         ctx.app.limiter.check(ctx.identity.rate_key, "refresh")
         ctx.app.cache.delete(key)
+        gcp = getattr(ctx, "gcp", None)
+        if gcp is not None and hasattr(gcp, "clear_negative_cache"):
+            gcp.clear_negative_cache()
     value, cached = ctx.app.cache.get_or_compute(key, HEALTH_TTL, lambda: run_health(ctx))
     return value
 

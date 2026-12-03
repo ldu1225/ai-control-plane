@@ -23,6 +23,7 @@ import datetime as dt
 import logging
 import os
 import threading
+import time
 
 from ..httpkit import now_iso
 from ..settings_store import aux_docs
@@ -44,6 +45,10 @@ MARKERS_PENDING_SECONDS = 600
 CAPS_CREDIT_SECONDS = 900
 # Budget threshold alerts (budget_alerts.run): how often they are checked when the last check succeeded.
 BUDGET_ALERT_SECONDS = 900
+# Non-blocking background cache warm-up for hot routes (/available-months, /overview/summary).
+WARMUP_MIN_SECONDS = 240
+_WARMUP_LOCK = threading.Lock()
+_WARMUP_STATE = {}  # id(app) -> {"running": bool, "lastAt": float}
 
 
 def _now():
@@ -204,11 +209,88 @@ def _budget_alerts(app, settings, actor, trigger, out):
         _finish(app, "budget_alerts", False, error=type(err).__name__)
 
 
+def _warm_hot_caches(app, settings, version, actor):
+    """Best-effort warm-up of hot summary route caches (/available-months, /overview/summary). Never raises."""
+    from .. import timeutil
+    from ..security import Identity
+    from . import activity_months, overview
+    from .base import Ctx, TRANSIENT_CODES
+
+    cache = getattr(app, "cache", None)
+    if cache is None or not hasattr(cache, "set"):
+        return
+    identity = Identity(actor, "admin", "scheduler", "warmup:%s" % actor)
+
+    # 1. Warm /api/v1/system/available-months (ttl=1800)
+    try:
+        m_key = ("route", "/api/v1/system/available-months", None, (), version)
+        hit, _ = cache.get(m_key)
+        if not hit:
+            m_ctx = Ctx(app, settings, version, identity, params={}, body={})
+            m_data = activity_months.discover(m_ctx)
+            if not any(w["code"] in TRANSIENT_CODES for w in m_ctx.warnings):
+                cache.set(m_key, {"data": m_data, "warnings": list(m_ctx.warnings),
+                                  "sources": sorted(m_ctx.sources), "generatedAt": now_iso()}, 1800)
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("cache warm-up skipped for available-months: %s", type(err).__name__)
+
+    # 2. Warm default-range /api/v1/overview/summary (also warms models_usage, licenses, registry, CapsClient)
+    if (settings.get("modules") or {}).get("overview", True):
+        try:
+            ws = settings.get("workspace") or {}
+            rng = timeutil.parse_range({}, ws.get("timezone") or "UTC", ws.get("default_range_days") or 14)
+            window = (rng.start.isoformat(), rng.end.isoformat(), rng.granularity, rng.tz_name)
+            o_key = ("route", "/api/v1/overview/summary", window, (), version)
+            hit, _ = cache.get(o_key)
+            if not hit:
+                ttl = int((settings.get("server") or {}).get("cache_ttl_seconds") or 120)
+                if ttl > 0:
+                    o_ctx = Ctx(app, settings, version, identity, params={}, body={}, rng=rng)
+                    o_data = overview.summary(o_ctx)
+                    if not any(w["code"] in TRANSIENT_CODES for w in o_ctx.warnings):
+                        cache.set(o_key, {"data": o_data, "warnings": list(o_ctx.warnings),
+                                          "sources": sorted(o_ctx.sources), "generatedAt": now_iso()}, ttl)
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.debug("cache warm-up skipped for overview/summary: %s", type(err).__name__)
+
+
+def _trigger_cache_warmup(app, settings, version, actor):
+    """Spawns a single-flight non-blocking daemon thread to warm hot caches when running on a live app."""
+    gcp = getattr(app, "gcp", None)
+    if (gcp is None or not hasattr(gcp, "run_parallel") or getattr(app, "registry", None) is None
+            or getattr(app, "cache", None) is None):
+        return False
+    now = time.monotonic()
+    app_key = id(app)
+    with _WARMUP_LOCK:
+        state = _WARMUP_STATE.get(app_key)
+        if state and (state.get("running") or (now - state.get("lastAt", 0.0)) < WARMUP_MIN_SECONDS):
+            return False
+        if len(_WARMUP_STATE) > 64:
+            _WARMUP_STATE.clear()
+        _WARMUP_STATE[app_key] = {"running": True, "lastAt": now}
+
+    def _run():
+        try:
+            _warm_hot_caches(app, settings, version, actor)
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.debug("cache warm-up failed: %s", type(err).__name__)
+        finally:
+            with _WARMUP_LOCK:
+                rec = _WARMUP_STATE.get(app_key)
+                if rec is not None:
+                    rec["running"] = False
+                    rec["lastAt"] = time.monotonic()
+
+    threading.Thread(target=_run, name="cp-cache-warmup", daemon=True).start()
+    return True
+
+
 def tick(app, actor="system:maintenance", trigger="scheduled"):
     """Runs every task that is due. Returns {task: summary or error}."""
     from . import pricing_sync, telemetry, telemetry_routing
     from .. import config
-    settings, _ = app.settings.snapshot()
+    settings, version = app.settings.snapshot()
     out = {}
     if not config.workspace_configured(settings):
         return {"skipped": "workspace not configured"}
@@ -234,6 +316,7 @@ def tick(app, actor="system:maintenance", trigger="scheduled"):
     _budget_alerts(app, settings, actor, trigger, out)
 
     if not (settings.get("modules") or {}).get("telemetry", True):
+        _trigger_cache_warmup(app, settings, version, actor)
         return out
 
     # 2. Periodic telemetry discovery snapshot (all projects + Gemini source profiling) so opening Telemetry Extensions
@@ -274,6 +357,7 @@ def tick(app, actor="system:maintenance", trigger="scheduled"):
 
     state, _ = aux_docs(app).load(telemetry_routing.STATE_DOC)
     if not state.get("routes"):
+        _trigger_cache_warmup(app, settings, version, actor)
         return out
 
     # 3. Daily route upkeep after the price check: retention and group following.
@@ -301,6 +385,7 @@ def tick(app, actor="system:maintenance", trigger="scheduled"):
             LOG.warning("telemetry route enforcement failed: %s", type(err).__name__)
             out[task] = {"error": type(err).__name__}
             _finish(app, task, False, error=type(err).__name__)
+    _trigger_cache_warmup(app, settings, version, actor)
     return out
 
 

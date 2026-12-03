@@ -140,6 +140,35 @@ class LayerMergeTest(unittest.TestCase):
         self.assertEqual(config.billing_project(settings), "real-project")
         self.assertEqual(config.quota_project(settings), "real-project")
 
+    def test_all_governance_and_model_defaults_are_unlimited(self):
+        """Shipped defaults and config.yaml must never silently activate user, project, group, or model caps."""
+        ag = config.DEFAULTS["governance"]["antigravity"]
+        self.assertEqual(ag["token_cap"], 0)
+        self.assertEqual(ag["request_cap"], 0)
+        self.assertEqual(ag["cost_cap"], 0.0)
+        self.assertEqual(ag["paid_budget_month"], -1.0)
+        self.assertEqual(ag["org_paid_budget_month"], -1.0)
+        self.assertEqual(ag["cap_model"], "")
+        self.assertEqual(ag["enforcement_mode"], "manual")
+        self.assertFalse(ag["spend_caps"])
+        self.assertFalse(ag["deny_ge_app"])
+        self.assertFalse(ag["deny_agent_platform"])
+        self.assertEqual(config.DEFAULTS["model_catalog"]["disabled_models"], [])
+        self.assertTrue(config.DEFAULTS["model_catalog"]["auto_enable_new_models"])
+        self.assertEqual(config.DEFAULTS["caps_api"]["swr_ttl_seconds"], 600)
+
+        # Shipped config.yaml loaded with clean environment must also keep all caps unlimited.
+        base_cfg, _ = config.load_base_settings({})
+        ag_file = base_cfg["governance"]["antigravity"]
+        self.assertEqual(ag_file["token_cap"], 0)
+        self.assertEqual(ag_file["request_cap"], 0)
+        self.assertEqual(ag_file["cost_cap"], 0.0)
+        self.assertEqual(ag_file["paid_budget_month"], -1.0)
+        self.assertEqual(ag_file["org_paid_budget_month"], -1.0)
+        self.assertEqual(ag_file["enforcement_mode"], "manual")
+        self.assertFalse(ag_file["spend_caps"])
+        self.assertEqual(base_cfg["model_catalog"]["disabled_models"], [])
+
 
 class SettingsUpdateTest(unittest.TestCase):
     def setUp(self):

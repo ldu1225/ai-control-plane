@@ -7,14 +7,16 @@ import logging
 from .. import caps_client, timeutil
 from ..gcp import GcpError
 from ..security import uid_for
-from .base import (ARMOR_OPS, AUDIT_DATA_ACCESS, bucket_values, iso, to_int)
+from .base import (ARMOR_OPS, AUDIT_DATA_ACCESS, bucket_values, iso, parse_rfc3339, to_float, to_int)
 from . import agents as agents_service
+from . import billing as billing_service
 from . import caps_usage
 from . import finops as finops_service
 from . import gemini_enterprise as ge_service
 from . import governance
 from . import model_armor as armor_service
 from . import models as models_service
+from . import monitoring
 from . import notebooklm as nb_service
 
 LOG = logging.getLogger("controlplane.overview")
@@ -26,26 +28,236 @@ def _kpi(value=None, previous=None, disabled=False, **extra):
     return item
 
 
+def _prev_caps_facts(ctx, prev):
+    """Single deduplicated Caps API /v1/usage/facts read for the previous period.
+
+    Uses day granularity when `prev` exceeds 31 days (1 RPC instead of 3 hourly chunks) and hour granularity for
+    <=31-day ranges (matching caps_usage.model_facts cache keys). Shared between modelTokens.previous and
+    antigravityTokens.previous so Overview never issues a second /v1/usage/users full-user scan for `prev`.
+    """
+    client = caps_client.client_for(ctx)
+    if client is None:
+        return None
+    gran = "day" if prev.days > caps_usage.HOURLY_DAYS else "hour"
+    params = {
+        "start_time": caps_usage._iso_z(prev.start_ts()),
+        "end_time": caps_usage._iso_z(prev.end_ts()),
+        "granularity": gran,
+        "group_by": "model,surface",
+        "include": "none",
+        "limit": caps_usage.FACTS_PAGE,
+    }
+    if ctx.selected_project != "all":
+        params["project"] = ctx.selected_project
+    try:
+        reply = client.get_all(caps_usage.FACTS_PATH, params, max_pages=caps_usage.FACTS_MAX_PAGES)
+    except caps_client.CapsApiError as err:
+        caps_usage._failed(ctx, caps_usage.FACTS_PATH, err)
+        return None
+    caps_usage._note(ctx, caps_usage.FACTS_PATH, reply)
+    data = reply.data if isinstance(reply.data, dict) else {}
+    sources = (data.get("telemetry") or {}).get("token_sources") or {}
+    platform = sources.get("gemini_platform") or sources.get("vertex_ai")
+    rows = []
+    for item in data.get("data") or ():
+        if not isinstance(item, dict):
+            continue
+        ts = parse_rfc3339(item.get("bucket_start"))
+        if ts is None:
+            continue
+        day = ts.date() if gran == "day" else ts.astimezone(prev.tz).date()
+        if not prev.contains(day):
+            continue
+        model = str(item.get("model") or "").strip()
+        surface = str(item.get("surface") or "")
+        if not model or surface not in ("antigravity", "gemini_platform", "vertex_ai"):
+            continue
+        rows.append({
+            "model": model,
+            "surface": "gemini_platform" if surface == "vertex_ai" else surface,
+            "total": to_int(item.get("total_tokens")),
+        })
+    return {"rows": rows, "platformTokens": platform == "logs"}
+
+
+def _prev_totals_from_cached_models(ctx, cached_data, need_models, need_agy):
+    entries = cached_data.get("models") or {}
+    status = cached_data.get("status") or {}
+    disabled = set((ctx.settings.get("model_catalog") or {}).get("disabled_models") or ())
+    any_tokens = bool(status.get("monitoring") or status.get("billing") or status.get("agy") or status.get("logs"))
+    model_total = None
+    if need_models and any_tokens:
+        model_total = 0
+        for key, entry in entries.items():
+            if key in disabled:
+                continue
+            toks, _ = models_service._model_tokens(entry)
+            model_total += int(toks.get("total") or 0)
+    agy_total = None
+    if need_agy and cached_data.get("capsApi"):
+        agy_total = sum(int(v.get("tokens") or 0) for entry in entries.values()
+                        for v in (entry.get("agy") or {}).values())
+    return {"modelTokens": model_total, "agyTokens": agy_total}
+
+
+def _prev_period_totals(ctx, prev, need_models, need_agy):
+    """Computes only the scalar previous-period totals Overview needs (`modelTokens` and `antigravityTokens`).
+
+    Skips unused `monitoring.invocation_counts(prev)`, `models.build_usage(prev)` (`model_flags`, `pricing_sync`,
+    daily series), and the second `/v1/usage/users` scan for `prev`, while deduplicating the single `/v1/usage/facts`
+    call across both KPIs.
+    """
+    has_caps = caps_client.client_for(ctx) is not None
+    need_caps_agy = bool(need_agy and has_caps)
+    if not need_models and not need_caps_agy:
+        return {"modelTokens": None, "agyTokens": None}
+
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None and hasattr(cache, "get"):
+        m_key = ("memo", "models_usage", ctx.version, ctx.selected_project, prev)
+        hit, cached = cache.get(m_key)
+        if hit and isinstance(cached, tuple) and cached and isinstance(cached[0], dict):
+            if not need_caps_agy or cached[0].get("capsApi"):
+                return _prev_totals_from_cached_models(ctx, cached[0], need_models, need_caps_agy)
+
+    def compute(c):
+        bsrc = c.billing_source() if need_models else None
+        sub_tasks = {}
+        if has_caps and (need_models or need_caps_agy):
+            sub_tasks["caps"] = lambda: _prev_caps_facts(c, prev)
+        if need_models:
+            if bsrc is not None:
+                sub_tasks["billing"] = lambda: models_service.billing_rows(c, bsrc, prev, per_bucket=False)
+            sub_tasks["tokens"] = lambda: monitoring.token_counts(c, prev.start_ts(), prev.end_ts())
+        sub = c.run(sub_tasks)
+
+        caps_data = None
+        if "caps" in sub:
+            ok_c, val_c = sub["caps"]
+            if ok_c:
+                caps_data = val_c
+            else:
+                raise val_c
+
+        agy_total = None
+        if need_caps_agy and caps_data is not None:
+            agy_total = sum(r["total"] for r in caps_data["rows"] if r["surface"] == "antigravity")
+
+        if not need_models:
+            return {"modelTokens": None, "agyTokens": agy_total}
+
+        caps_platform = bool(caps_data and caps_data.get("platformTokens"))
+        status = {"billing": bsrc is not None, "monitoring": False, "agy": False, "logs": False}
+        per_model = {}
+
+        def bucket(key):
+            return per_model.setdefault(key, {"mon": None, "logs": 0, "billing": 0.0, "unmonitored": 0.0, "agy": 0})
+
+        if "billing" in sub:
+            ok_b, rows = sub["billing"]
+            if ok_b and rows is not None:
+                c.add_source(bsrc.label)
+                for row in rows:
+                    sku = row.get("sku") or ""
+                    service = row.get("service") or ""
+                    if billing_service.is_excluded(sku, c.excluded_patterns) or billing_service.is_excluded(service, c.excluded_patterns):
+                        continue
+                    info = models_service.parse_sku(sku, service)
+                    if info is None or info["product"]:
+                        continue
+                    measure = models_service.classify_measure(sku, row.get("unit"), row.get("pricing_unit"))
+                    if not measure.endswith("tokens"):
+                        continue
+                    amount = to_float(row.get("amount")) or 0.0
+                    entry = bucket(info["key"])
+                    entry["billing"] += amount
+                    if not models_service._monitored_service(service):
+                        entry["unmonitored"] += amount
+            else:
+                status["billing"] = False
+                if not ok_b:
+                    c.warn_error(bsrc.label, rows, "The billing export table")
+
+        if "tokens" in sub:
+            ok_t, val_t = sub["tokens"]
+            if ok_t and not caps_platform:
+                status["monitoring"] = True
+                counts, _split = val_t
+                if counts:
+                    c.add_source("monitoring:%s" % monitoring.TOKEN_METRIC)
+                for raw_id, entry_counts in (counts or {}).items():
+                    key = models_service.normalize_model_id(raw_id)
+                    if not key:
+                        continue
+                    entry = bucket(key)
+                    entry["mon"] = (entry["mon"] or 0) + sum((entry_counts.get("total") or {}).values())
+            elif not ok_t:
+                c.warn_error("monitoring:%s" % monitoring.TOKEN_METRIC, val_t, "Cloud Monitoring token metrics")
+
+        if caps_data is not None:
+            status["agy"] = True
+            if caps_platform:
+                status["logs"] = True
+            for row in caps_data["rows"]:
+                key = models_service.normalize_model_id(row["model"])
+                if not key:
+                    continue
+                if row["surface"] == "antigravity":
+                    bucket(key)["agy"] += row["total"]
+                elif caps_platform:
+                    bucket(key)["logs"] += row["total"]
+
+        any_tokens = bool(status["monitoring"] or status["billing"] or status["agy"] or status["logs"])
+        if not any_tokens:
+            return {"modelTokens": None, "agyTokens": agy_total}
+
+        disabled = set((c.settings.get("model_catalog") or {}).get("disabled_models") or ())
+        model_total = 0
+        for key, entry in per_model.items():
+            if key in disabled or billing_service.is_excluded(key.replace("-", " "), c.excluded_patterns):
+                continue
+            if entry["mon"] is not None:
+                model_total += int(entry["mon"] + entry["unmonitored"]) + entry["agy"]
+            elif entry["logs"]:
+                model_total += int(entry["logs"] + entry["unmonitored"]) + entry["agy"]
+            else:
+                model_total += int(entry["billing"]) + entry["agy"]
+        return {"modelTokens": model_total, "agyTokens": agy_total}
+
+    return ctx.memo("overview_prev_totals", (prev, bool(need_models), bool(need_caps_agy)), compute)
+
+
 def summary(ctx):
     rng = ctx.range
     prev = rng.previous()
     mods = ctx.settings["modules"]
+    has_caps = caps_client.client_for(ctx) is not None
+    need_models = bool(mods.get("model_usage"))
+    need_agy = bool(mods.get("antigravity"))
     tasks = {}
     if mods.get("gemini_enterprise"):
         def ge_part():
             msrc, asrc = ge_service.ge_sources(ctx)
             if not msrc and not asrc:
                 return None
-            kpi = ge_service.ge_kpis(ctx, msrc, asrc, rng)
-            top = ge_service._top_users(ctx, msrc, asrc, rng)
+            sub = ctx.run({
+                "kpi": lambda: ge_service.ge_kpis(ctx, msrc, asrc, rng),
+                "top": lambda: ge_service._top_users(ctx, msrc, asrc, rng),
+            })
+            ok_k, kpi = sub["kpi"]
+            if not ok_k:
+                raise kpi
+            ok_t, top = sub["top"]
+            if not ok_t:
+                raise top
             return {"kpi": kpi, "top": top, "msrc": msrc, "asrc": asrc}
         tasks["ge"] = ge_part
-        tasks["licenses"] = lambda: ctx.memo("licenses", "global", lambda c: ge_service.licenses(c))
-    if mods.get("model_usage"):
+        tasks["licenses"] = lambda: ctx.memo("licenses", "global", lambda c: ge_service.licenses(c), ttl=300)
+    if need_models:
         tasks["models"] = lambda: models_service.build_usage(
             ctx, rng, ctx.memo("models_usage", rng, lambda c: models_service.usage_data(c, rng)))
-        tasks["models_prev"] = lambda: models_service.build_usage(
-            ctx, prev, ctx.memo("models_usage", prev, lambda c: models_service.usage_data(c, prev)))
+    if need_models or (need_agy and has_caps):
+        tasks["prev_totals"] = lambda: _prev_period_totals(ctx, prev, need_models, need_agy)
     if mods.get("finops"):
         tasks["spend"] = lambda: finops_service.ai_spend(ctx, rng)
     if mods.get("model_armor"):
@@ -60,11 +272,10 @@ def summary(ctx):
             src = ctx.audit_source(AUDIT_DATA_ACCESS)
             return nb_service.nb_totals(ctx, src, rng) if src else None
         tasks["nb"] = nb_part
-    if mods.get("antigravity"):
-        if caps_client.client_for(ctx) is not None:
+    if need_agy:
+        if has_caps:
             # Antigravity tokens per person from the Caps API (Usage-shaped, so the KPI code below is unchanged).
             tasks["agy"] = lambda: caps_usage.usage_object(ctx, rng)
-            tasks["agy_prev"] = lambda: caps_usage.usage_object(ctx, prev)
         else:
             caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
         tasks["actions"] = lambda: governance.audit_entries(ctx, 10)
@@ -73,12 +284,12 @@ def summary(ctx):
     labels = {
         "ge": ("bigquery:%s.%s" % (ctx.audit_dataset, ge_service.GE_MESSAGE), "Gemini Enterprise activity"),
         "licenses": ("api:discoveryengine.licenseConfigs", "The Discovery Engine license API"),
-        "models": ("model_usage", "Model usage"), "models_prev": ("model_usage", "Model usage"),
+        "models": ("model_usage", "Model usage"), "prev_totals": ("model_usage", "Previous period usage"),
         "spend": ("bigquery:%s" % ctx.ws["billing"].get("dataset"), "The billing export table"),
         "armor": ("bigquery:%s.%s" % (ctx.audit_dataset, ARMOR_OPS), "Model Armor logs"),
         "agents": ("api:aiplatform.reasoningEngines", "The agent registry"),
         "nb": ("bigquery:%s.%s" % (ctx.audit_dataset, AUDIT_DATA_ACCESS), "Gemini Notebook audit logs"),
-        "agy": ("antigravity", "Antigravity usage"), "agy_prev": ("antigravity", "Antigravity usage"),
+        "agy": ("antigravity", "Antigravity usage"),
         "actions": ("logging:governance-audit", "The governance audit log"),
     }
 
@@ -95,13 +306,12 @@ def summary(ctx):
     ge = get("ge")
     lic = get("licenses")
     models = get("models")
-    models_prev = get("models_prev")
+    prev_totals = get("prev_totals") or {}
     spend = get("spend")
     armor = get("armor")
     reg = get("agents")
     nb = get("nb")
     agy = get("agy")
-    agy_prev = get("agy_prev")
     actions = get("actions")
 
     kpis = {}
@@ -131,7 +341,7 @@ def summary(ctx):
                         "activeUsers": kpis["activeUsers"]["value"], "disabled": ge_disabled}
     if models is not None:
         kpis["modelTokens"] = _kpi(models["totals"]["tokens"]["total"],
-                                   models_prev["totals"]["tokens"]["total"] if models_prev else None,
+                                   prev_totals.get("modelTokens"),
                                    source=models["tokenSource"])
         if models["tokenSource"] == "mixed":
             kpis["modelTokens"]["source"] = "monitoring"
@@ -175,7 +385,7 @@ def summary(ctx):
     else:
         kpis["notebooklmPrompts"] = _kpi(disabled=not mods.get("notebooklm"))
     if agy is not None and agy.ok:
-        prev_tokens = sum(u["tokens"] for u in agy_prev.users.values()) if (agy_prev and agy_prev.ok) else None
+        prev_tokens = prev_totals.get("agyTokens")
         kpis["antigravityTokens"] = _kpi(sum(u["tokens"] for u in agy.users.values()), prev_tokens,
                                          users=sum(1 for u in agy.users.values() if u["requests"] > 0))
     else:

@@ -376,11 +376,23 @@ def _otel_types(ctx, t):
 
 def _otel_read(ctx, t, variants, start, end):
     """Series of one agent-reported metric for the target engine, over every stored variant."""
-    out = []
-    for metric_type, aligner in variants:
+    def _one(metric_type, aligner):
         flt = ('metric.type="%s" AND resource.type="prometheus_target" AND resource.labels.cluster="%s" AND '
                'resource.labels.job="%s"' % (metric_type, OTEL_CLUSTER, t.engine_id))
-        out.extend(monitoring.aligned_series(ctx, t.project, flt, start, end, aligner))
+        return monitoring.aligned_series(ctx, t.project, flt, start, end, aligner)
+
+    if len(variants) <= 1:
+        out = []
+        for metric_type, aligner in variants:
+            out.extend(_one(metric_type, aligner))
+        return out
+    res = ctx.run({i: (lambda mt=mt, al=al: _one(mt, al)) for i, (mt, al) in enumerate(variants)})
+    out = []
+    for i in range(len(variants)):
+        ok, val = res[i]
+        if not ok:
+            raise val
+        out.extend(val)
     return out
 
 

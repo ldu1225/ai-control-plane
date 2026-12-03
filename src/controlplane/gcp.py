@@ -14,9 +14,37 @@ LOG = logging.getLogger("controlplane.gcp")
 
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 QUERY_TIMEOUT_SECONDS = 60
+DISABLED_API_TTL = 600
+MAX_NEGATIVE_CACHE_ENTRIES = 512
 _PARAM_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+_PROJ_LOC_RE = re.compile(r"/projects/([^/]+)(?:/locations/([^/]+))?")
+_REGIONAL_HOST_RE = re.compile(r"^(?:(?:global|us|eu|[a-z]+-[a-z]+\d+)-)?([a-z0-9]+\.googleapis\.com)$")
+
+
+def _base_service_host(host):
+    low = (host or "").lower()
+    m = _REGIONAL_HOST_RE.match(low)
+    return m.group(1) if m else low
+
+
+def _url_scope(url):
+    """Returns (host, base_service, project, location, path) extracted from a Google API URL."""
+    parsed = urllib.parse.urlsplit(url or "")
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    m = _PROJ_LOC_RE.search(path)
+    project = m.group(1) if m else None
+    location = m.group(2) if m else None
+    return host, _base_service_host(host), project, location, path
+
+
+def _is_service_disabled_403(status, message):
+    if status != 403:
+        return False
+    text = message or ""
+    return ("SERVICE_DISABLED" in text or "has not been used in project" in text or "it is disabled" in text)
 
 
 def log_safe(message, limit=200):
@@ -109,7 +137,7 @@ def _google_error(payload):
 class Gcp:
     """Shared credentials, thread-local HTTP sessions, BigQuery clients and a worker pool."""
 
-    def __init__(self, max_workers=32):
+    def __init__(self, max_workers=32, *, clock=time.monotonic, negative_ttl=DISABLED_API_TTL):
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._base = None
@@ -117,12 +145,83 @@ class Gcp:
         self._scoped = {}
         self._bq = {}
         self._local = threading.local()
+        self._clock = clock
+        self._neg_ttl = max(0, int(negative_ttl or 0))
+        self._neg_cache = {}         # key -> (expires_at, kind, status, message, reason)
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers,
                                                           thread_name_prefix="cp-query")
         self.subpool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers,
                                                              thread_name_prefix="cp-sub")
         self.orchestrator = concurrent.futures.ThreadPoolExecutor(max_workers=16,
                                                                   thread_name_prefix="cp-orch")
+
+    # -- negative / disabled API cache ------------------------------------------
+    def clear_negative_cache(self, project=None):
+        """Drops cached disabled-API negative entries (all, or those matching `project`)."""
+        cache = getattr(self, "_neg_cache", None)
+        lock = getattr(self, "_lock", None)
+        if cache is None or lock is None:
+            return
+        with lock:
+            if project is None:
+                cache.clear()
+                return
+            for key in [k for k in cache if project in k]:
+                del cache[key]
+
+    def _lookup_negative(self, url):
+        cache = getattr(self, "_neg_cache", None)
+        lock = getattr(self, "_lock", None)
+        ttl = getattr(self, "_neg_ttl", 0)
+        if not cache or lock is None or ttl <= 0:
+            return None
+        host, base_service, project, location, path = _url_scope(url)
+        candidates = []
+        if project and base_service:
+            candidates.append(("service_disabled", base_service, project))
+        if project and base_service == "discoveryengine.googleapis.com":
+            candidates.append(("precondition", host, project, location or ""))
+        if path.endswith("/projectOverageConfig"):
+            candidates.append(("method_unavailable", host, "projectOverageConfig"))
+        if not candidates:
+            return None
+        now = self._clock()
+        with lock:
+            for key in candidates:
+                hit = cache.get(key)
+                if hit is None:
+                    continue
+                if hit[0] <= now:
+                    del cache[key]
+                    continue
+                return hit[1:]
+        return None
+
+    def _remember_negative(self, url, status, kind, message, reason):
+        cache = getattr(self, "_neg_cache", None)
+        lock = getattr(self, "_lock", None)
+        ttl = getattr(self, "_neg_ttl", 0)
+        if cache is None or lock is None or ttl <= 0:
+            return
+        host, base_service, project, location, path = _url_scope(url)
+        key = None
+        if project and base_service and _is_service_disabled_403(status, message):
+            key = ("service_disabled", base_service, project)
+        elif project and status == 400 and reason == "FAILED_PRECONDITION" and base_service == "discoveryengine.googleapis.com":
+            key = ("precondition", host, project, location or "")
+        elif status == 404 and (path.endswith("/projectOverageConfig") or "Method not visible to labels" in (message or "")):
+            key = ("method_unavailable", host, path.rsplit("/", 1)[-1])
+        if key is None:
+            return
+        now = self._clock()
+        with lock:
+            cache[key] = (now + ttl, kind, status, message, reason)
+            if len(cache) > MAX_NEGATIVE_CACHE_ENTRIES:
+                for old_key in [k for k, v in cache.items() if v[0] <= now]:
+                    del cache[old_key]
+                while len(cache) > MAX_NEGATIVE_CACHE_ENTRIES:
+                    oldest = min(cache, key=lambda k: cache[k][0])
+                    del cache[oldest]
 
     # -- credentials ------------------------------------------------------------
     def credentials(self, quota_project):
@@ -177,6 +276,14 @@ class Gcp:
     def request(self, method, url, *, quota_project, params=None, json_body=None, data=None,
                 headers=None, timeout=30, expect_json=True, quiet_statuses=()):
         """Performs an authenticated REST call. Returns (payload, response_headers)."""
+        if method == "GET":
+            neg = self._lookup_negative(url)
+            if neg is not None:
+                kind, status, message, reason = neg
+                parsed = urllib.parse.urlsplit(url)
+                LOG.debug("cached disabled-API error host=%s path=%s status=%s reason=%s",
+                          parsed.hostname, parsed.path[:160], status, reason)
+                raise GcpError(kind, status=status, message=message, reason=reason)
         import requests
         hdrs = self.auth_headers(quota_project)
         if headers:
@@ -208,12 +315,14 @@ class Gcp:
                 payload = None
         if resp.status_code >= 300:
             message, reason = _google_error(payload)
+            kind = _kind_for_status(resp.status_code, reason)
+            if method == "GET":
+                self._remember_negative(url, resp.status_code, kind, message, reason)
             parsed = urllib.parse.urlsplit(url)
             log_fn = LOG.debug if resp.status_code in quiet_statuses else LOG.warning
             log_fn("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s", method,
                    parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
-            raise GcpError(_kind_for_status(resp.status_code, reason), status=resp.status_code,
-                           message=message, reason=reason)
+            raise GcpError(kind, status=resp.status_code, message=message, reason=reason)
         if not expect_json:
             return resp.content, resp.headers
         return payload if payload is not None else {}, resp.headers

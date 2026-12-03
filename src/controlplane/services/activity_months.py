@@ -127,8 +127,9 @@ def _caps_months(ctx, today):
         return buckets
     start = today - dt.timedelta(days=364)
     rng = timeutil.DateRange(start, today, "day", ctx.tz_name)
+    sub = ctx.child() if hasattr(ctx, "child") else ctx
     try:
-        got = caps_usage.facts(ctx, rng, "surface")
+        got = caps_usage.facts(sub, rng, "surface")
     except Exception as err:  # pylint: disable=broad-except
         LOG.info("caps month discovery unavailable: %s", type(err).__name__)
         return buckets
@@ -166,17 +167,18 @@ def discover(ctx):
     today = timeutil.today_in(ctx.tz_name)
     cur_ym = today.strftime("%Y-%m")
 
-    def compute(_ctx):
-        tasks = {"audit": lambda: _audit_months(ctx)}
-        has_billing = config.billing_configured(ctx.settings)
+    def compute(c):
+        tasks = {"audit": lambda: _audit_months(c)}
+        has_billing = config.billing_configured(c.settings)
         if has_billing:
-            tasks["billing"] = lambda: _billing_months(ctx)
-        if caps_client.client_for(ctx) is not None:
-            tasks["caps"] = lambda: _caps_months(ctx, today)
-        if not has_billing and config.workspace_configured(ctx.settings):
-            tasks["monitoring"] = lambda: _monitoring_months(ctx)
+            tasks["billing"] = lambda: _billing_months(c)
+        if caps_client.client_for(c) is not None:
+            tasks["caps"] = lambda: _caps_months(c, today)
+        if not has_billing and config.workspace_configured(c.settings):
+            tasks["monitoring"] = lambda: _monitoring_months(c)
 
-        res = ctx.run(tasks)
+        runner = getattr(c, "run_composite", None) or c.run
+        res = runner(tasks)
         merged = {"all": set(), "models": set(), "users": set(), "antigravity": set()}
         for name in ("audit", "caps"):
             ok, val = res.get(name, (False, None))
@@ -201,4 +203,4 @@ def discover(ctx):
             "today": today.isoformat(),
         }
 
-    return ctx.memo("activity_months", cur_ym, compute)
+    return ctx.memo("activity_months", cur_ym, compute, ttl=1800)

@@ -649,8 +649,18 @@ class FeatureManagementTest(unittest.TestCase):
         self.assertNotIn(UPSTREAM_SECRET, json.dumps(payload))
 
 
+    def test_dev_tools_skips_dead_project_overage_config_by_default(self):
+        status, payload = self.call("GET", "/api/v1/gemini-enterprise/dev-tools?refresh=1")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["meta"]["warnings"], [])
+        self.assertEqual([c for c in self.cloud.calls if "/projectOverageConfig" in c[1]], [])
+        self.assertEqual([c for c in self.cloud.calls if "cloudresourcemanager" in c[1]], [])
+        by_key = {c["key"]: c for c in payload["data"]["configs"]}
+        self.assertEqual(by_key["demo-project/global"]["overage"]["source"], "dev_tools_config_legacy")
+        self.assertTrue(by_key["demo-project/global"]["overage"]["overageEnabled"])
+
     def test_project_overage_config_primary_and_silent_fallbacks(self):
-        # 1. When ProjectOverageConfig returns 200 OK, it overrides legacy overageConfig with tierConfigs.
+        # When explicitly opted in, ProjectOverageConfig overrides legacy overageConfig with tierConfigs.
         # Set LINKED devToolsConfig.name to non-numeric project ID to exercise CRM v3 number lookup + caching.
         self.cloud.dev_tools[(LINKED, "us")]["name"] = "projects/%s/locations/us/devToolsConfig" % LINKED
         self.cloud.project_numbers[LINKED] = "112233445566"
@@ -669,53 +679,83 @@ class FeatureManagementTest(unittest.TestCase):
                 {"subscriptionTier": "SUBSCRIPTION_TIER_ENTERPRISE", "overageState": "OVERAGE_STATE_ENABLED"},
             ],
         }
-        status, payload = self.call("GET", "/api/v1/gemini-enterprise/dev-tools?refresh=1")
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(payload["meta"]["warnings"], [])
-        self.assertIn(ge_features.OVERAGE_SOURCE, payload["meta"]["sources"])
-        by_key = {c["key"]: c for c in payload["data"]["configs"]}
+        with mock.patch.object(ge_features, "ENABLE_PROJECT_OVERAGE_PROBE", True):
+            status, payload = self.call("GET", "/api/v1/gemini-enterprise/dev-tools?refresh=1")
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload["meta"]["warnings"], [])
+            self.assertIn(ge_features.OVERAGE_SOURCE, payload["meta"]["sources"])
+            by_key = {c["key"]: c for c in payload["data"]["configs"]}
 
-        g = by_key["demo-project/global"]
-        self.assertEqual(g["overage"]["source"], "project_overage_config")
-        self.assertTrue(g["overage"]["overageEnabled"])
-        self.assertFalse(g["overage"]["legacyDeprecated"])
-        self.assertEqual(len(g["overage"]["tierConfigs"]), 2)
+            g = by_key["demo-project/global"]
+            self.assertEqual(g["overage"]["source"], "project_overage_config")
+            self.assertTrue(g["overage"]["overageEnabled"])
+            self.assertFalse(g["overage"]["legacyDeprecated"])
+            self.assertEqual(len(g["overage"]["tierConfigs"]), 2)
 
-        # Linked project US used CRM v3 number lookup and succeeded
-        lu = by_key["linked-project/us"]
-        self.assertEqual(lu["overage"]["source"], "project_overage_config")
-        self.assertTrue(lu["overage"]["overageEnabled"])
-        self.assertFalse(lu["overage"]["legacyDeprecated"])
+            # Linked project US used CRM v3 number lookup and succeeded
+            lu = by_key["linked-project/us"]
+            self.assertEqual(lu["overage"]["source"], "project_overage_config")
+            self.assertTrue(lu["overage"]["overageEnabled"])
+            self.assertFalse(lu["overage"]["legacyDeprecated"])
 
-        # Locations where projectOverageConfig returned 404 silently fall back with zero warnings
-        e = by_key["demo-project/eu"]
-        self.assertEqual(e["overage"]["source"], "unavailable")
-        self.assertIsNone(e["overage"]["overageEnabled"])
-        self.assertTrue(e["overage"]["legacyDeprecated"])
+            # Locations where projectOverageConfig returned 404 silently fall back with zero warnings
+            e = by_key["demo-project/eu"]
+            self.assertEqual(e["overage"]["source"], "unavailable")
+            self.assertIsNone(e["overage"]["overageEnabled"])
+            self.assertTrue(e["overage"]["legacyDeprecated"])
 
-        # 2. On 403 PERMISSION_DENIED on projectOverageConfig, silently falls back to legacy devToolsConfig without warnings
-        self.cloud.fail["/projectOverageConfig"] = GcpError("denied", status=403, message=UPSTREAM_SECRET)
-        status2, payload2 = self.call("GET", "/api/v1/gemini-enterprise/dev-tools?refresh=1")
-        self.assertEqual(status2, 200, payload2)
-        self.assertEqual(payload2["meta"]["warnings"], [])
-        self.assertNotIn(UPSTREAM_SECRET, json.dumps(payload2))
-        by_key2 = {c["key"]: c for c in payload2["data"]["configs"]}
-        self.assertEqual(by_key2["demo-project/global"]["overage"], {
-            "overageEnabled": True,
-            "source": "dev_tools_config_legacy",
-            "tierConfigs": [],
-            "legacyDeprecated": True,
-        })
+            # 2. On 403 PERMISSION_DENIED on projectOverageConfig, silently falls back to legacy devToolsConfig without warnings
+            self.cloud.fail["/projectOverageConfig"] = GcpError("denied", status=403, message=UPSTREAM_SECRET)
+            status2, payload2 = self.call("GET", "/api/v1/gemini-enterprise/dev-tools?refresh=1")
+            self.assertEqual(status2, 200, payload2)
+            self.assertEqual(payload2["meta"]["warnings"], [])
+            self.assertNotIn(UPSTREAM_SECRET, json.dumps(payload2))
+            by_key2 = {c["key"]: c for c in payload2["data"]["configs"]}
+            self.assertEqual(by_key2["demo-project/global"]["overage"], {
+                "overageEnabled": True,
+                "source": "dev_tools_config_legacy",
+                "tierConfigs": [],
+                "legacyDeprecated": True,
+            })
 
-        # 3. CRM v3 project number was cached (only 1 CRM lookup across both requests for linked-project)
-        crm_calls = [c for c in self.cloud.calls if "cloudresourcemanager" in c[1] and LINKED in c[1]]
-        self.assertEqual(len(crm_calls), 1, crm_calls)
+            # 3. CRM v3 project number was cached (only 1 CRM lookup across both requests for linked-project)
+            crm_calls = [c for c in self.cloud.calls if "cloudresourcemanager" in c[1] and LINKED in c[1]]
+            self.assertEqual(len(crm_calls), 1, crm_calls)
 
     def test_failed_precondition_400_treated_as_api_disabled(self):
         self.assertTrue(ge_features._api_disabled(
             GcpError("invalid", status=400, reason="FAILED_PRECONDITION", message="API not activated")))
         self.assertFalse(ge_features._api_disabled(
             GcpError("invalid", status=400, reason="INVALID_ARGUMENT", message="bad request")))
+
+    def test_disabled_api_400_failed_precondition_is_negative_cached_and_cleared_on_refresh(self):
+        self.cloud.fail["/projects/%s/" % LINKED] = GcpError(
+            "invalid", status=400, reason="FAILED_PRECONDITION", message="Discovery Engine API not activated")
+        # First call hits LINKED and records negative cache entries for (LINKED, global/us)
+        status, payload = self.call("GET", "/api/v1/gemini-enterprise/features")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["data"]["complete"])
+        linked_first = [c for c in self.cloud.calls if "/projects/%s/" % LINKED in c[1]]
+        self.assertEqual(len(linked_first), 2)
+
+        # Clear ONLY route cache (simulating tab switch to dev-tools); negative de_disabled cache stays warm!
+        self.app.cache.clear("route")
+        self.cloud.calls.clear()
+        status2, payload2 = self.call("GET", "/api/v1/gemini-enterprise/dev-tools")
+        self.assertEqual(status2, 200, payload2)
+        # global & us for LINKED were skipped via negative cache (only eu was uncached and probed!)
+        linked_second = [c for c in self.cloud.calls if "/projects/%s/" % LINKED in c[1]]
+        self.assertEqual(len(linked_second), 1)
+        self.assertIn("/locations/eu/", linked_second[0][1])
+
+        # Explicit ?refresh=1 clears the negative cache and re-probes all locations for LINKED
+        self.cloud.fail.pop("/projects/%s/" % LINKED, None)
+        self.cloud.calls.clear()
+        status3, payload3 = self.call("GET", "/api/v1/gemini-enterprise/features?refresh=1")
+        self.assertEqual(status3, 200, payload3)
+        linked_third = [c for c in self.cloud.calls if "/projects/%s/" % LINKED in c[1] and c[1].endswith("/engines")]
+        self.assertEqual(len(linked_third), 2)
+        self.assertIn("linked-project/us/ge-sales", [a["key"] for a in payload3["data"]["apps"]])
 
 
 if __name__ == "__main__":

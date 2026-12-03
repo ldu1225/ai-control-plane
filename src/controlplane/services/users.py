@@ -28,12 +28,8 @@ MAX_USERS = 2000
 MODEL_CALL_METHODS = r"(GenerateContent|StreamGenerateContent|Predict|RawPredict|StreamRawPredict|ChatCompletions)"
 
 
-def long_ctes(ctx, start_param="start_ts", caps_api=False):
-    """Builds CTEs and the long-format union.
-
-    Returns (ctes, parts, labels, available) where `available` is the set of metric keys that have a source in this
-    workspace. Antigravity requests and tokens are never read here: they come from the Caps API (the caller). With
-    caps_api=True Gemini Platform calls also come from the Caps API; otherwise from the Cloud Audit Data Access logs."""
+def _long_ctes_with_sources(ctx, start_param="start_ts", caps_api=False):
+    """Builds CTEs and the long-format union, also returning resolved audit sources so detail() avoids re-resolving."""
     ctes = []
     parts = []
     labels = []
@@ -43,6 +39,7 @@ def long_ctes(ctx, start_param="start_ts", caps_api=False):
     asrc = ctx.audit_source(GE_ACTIVITY)
     dsrc = ctx.audit_source(AUDIT_DATA_ACCESS)
     osrc = ctx.audit_source(ARMOR_OPS)
+    sources = {"msrc": msrc, "asrc": asrc, "dsrc": dsrc, "osrc": osrc}
     act_ok = False
     caps_m = caps_a = None
     if msrc:
@@ -103,6 +100,16 @@ def long_ctes(ctx, start_param="start_ts", caps_api=False):
                              "FROM ops o JOIN act_tok t ON t.token = o.token WHERE o.blocked")
             # Without the assist token column (no assist response logged yet) no block can be attributed: 0 per user.
             available.add("armorBlocks")
+    return ctes, parts, labels, available, sources
+
+
+def long_ctes(ctx, start_param="start_ts", caps_api=False):
+    """Builds CTEs and the long-format union.
+
+    Returns (ctes, parts, labels, available) where `available` is the set of metric keys that have a source in this
+    workspace. Antigravity requests and tokens are never read here: they come from the Caps API (the caller). With
+    caps_api=True Gemini Platform calls also come from the Caps API; otherwise from the Cloud Audit Data Access logs."""
+    ctes, parts, labels, available, _sources = _long_ctes_with_sources(ctx, start_param=start_param, caps_api=caps_api)
     return ctes, parts, labels, available
 
 
@@ -144,16 +151,27 @@ def user_table(ctx, rng):
     "sourced": bool}. `sourced` is False when no contributing source could be read; the
     user list is then unknown (null in responses), never an empty list."""
     caps = caps_client.client_for(ctx) is not None
-    ctes, parts, labels, available = long_ctes(ctx, caps_api=caps)
+
+    def _bq_part():
+        ctes, parts, labels, available = long_ctes(ctx, caps_api=caps)
+        if not parts:
+            return None, [], [], set()
+        rows = ctx.query(pivot_sql(ctes, parts), range_params(rng, with_prev=False), "users")
+        return rows, parts, labels, available
+
+    sub_tasks = {"bq": _bq_part}
+    if caps:
+        sub_tasks["caps"] = lambda: caps_usage.user_rows(ctx, rng)
+    sub = ctx.run(sub_tasks)
+
     users = {}
     sourced = False
-    if parts:
-        try:
-            rows = ctx.query(pivot_sql(ctes, parts), range_params(rng, with_prev=False), "users")
-        except GcpError as err:
-            ctx.warn_error(labels[0] if labels else "bigquery:%s" % ctx.audit_dataset, err, "User activity")
-            available = set()
-        else:
+    parts = []
+    available = set()
+    ok_bq, bq_val = sub["bq"]
+    if ok_bq:
+        rows, parts, labels, available = bq_val
+        if parts and rows is not None:
             sourced = True
             for lbl in labels:
                 ctx.add_source(lbl)
@@ -167,10 +185,20 @@ def user_table(ctx, rng):
             if len(rows) >= MAX_USERS:
                 ctx.warn(labels[0] if labels else "bigquery", "truncated",
                          "Only the %d most active users are listed." % MAX_USERS)
+        else:
+            available = set()
     else:
-        available = set()
+        if isinstance(bq_val, GcpError):
+            ctx.warn_error("bigquery:%s" % ctx.audit_dataset, bq_val, "User activity")
+            available = set()
+        else:
+            raise bq_val
+
     if caps:
-        _merge_caps_users(ctx, rng, users, available)
+        ok_c, caps_val = sub["caps"]
+        if not ok_c:
+            raise caps_val
+        _merge_caps_users(ctx, rng, users, available, caps_rows=caps_val)
         sourced = sourced or bool(available & {"antigravityRequests", "agentPlatformCalls"})
     elif ctx.settings["modules"].get("antigravity", True):
         caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
@@ -180,10 +208,10 @@ def user_table(ctx, rng):
     return {"users": users, "available": sorted(available), "sourced": sourced}
 
 
-def _merge_caps_users(ctx, rng, users, available):
+def _merge_caps_users(ctx, rng, users, available, caps_rows=None):
     """Adds the Caps API per-person Antigravity requests / tokens and Gemini Platform calls to user_table rows (in
     place). Nothing is added (and the metrics stay unavailable) when the Caps API cannot be read."""
-    caps = caps_usage.user_rows(ctx, rng)
+    caps = caps_rows if caps_rows is not None else caps_usage.user_rows(ctx, rng)
     if caps is None:
         return
     with_agy = ctx.settings["modules"].get("antigravity", True)
@@ -276,24 +304,32 @@ def _ai_block_status(email, blocked_map):
     }
 
 
-def iam_for(email, status_payload, internal, ctx=None, blocked_map=None):
+def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, *,
+            users_by_email=None, exceptions_by_email=None):
     ai_block = _ai_block_status(email, blocked_map) if ctx is not None else None
     if status_payload is None or internal is None:
         out = {"state": "UNKNOWN", "reason": None}
         if ai_block is not None:
             out["aiBlocked"] = ai_block
         return out
-    for u in status_payload["users"] or []:
-        if u["email"] == email:
-            out = {"state": u["state"], "reason": u["reason"]}
-            out.update({k: u.get(k) for k in CAP_FIELDS})
-            if ai_block is not None:
-                out["aiBlocked"] = ai_block
-            return out
+    u = users_by_email.get(email) if users_by_email is not None else next(
+        (row for row in (status_payload["users"] or []) if row["email"] == email), None
+    )
+    if u is not None:
+        out = {"state": u["state"], "reason": u["reason"]}
+        out.update({k: u.get(k) for k in CAP_FIELDS})
+        if ai_block is not None:
+            out["aiBlocked"] = ai_block
+        return out
     out = caps_access_state(email, internal)
-    for row in status_payload.get("exceptions") or []:
-        if row.get("email") == email:
+    if exceptions_by_email is not None:
+        row = exceptions_by_email.get(email)
+        if row is not None:
             out["exception"] = {k: v for k, v in row.items() if k not in ("email", "uid", "state")}
+    else:
+        for row in status_payload.get("exceptions") or []:
+            if row.get("email") == email:
+                out["exception"] = {k: v for k, v in row.items() if k not in ("email", "uid", "state")}
     if ai_block is not None:
         out["aiBlocked"] = ai_block
     return out
@@ -420,6 +456,11 @@ def list_users(ctx):
     rows = []
     total_cost = 0.0
     any_cost = False
+    status_users_by_email = None
+    status_exc_by_email = None
+    if status_payload is not None and internal is not None:
+        status_users_by_email = {u["email"]: u for u in (status_payload.get("users") or []) if isinstance(u, dict) and u.get("email")}
+        status_exc_by_email = {r["email"]: r for r in (status_payload.get("exceptions") or []) if isinstance(r, dict) and r.get("email")}
     for email, m in table["users"].items():
         u_models = sorted(entries_by_email.get(email) or (), key=_model_sort_key)
         priced = [e["cost"] for e in u_models if e.get("cost") is not None]
@@ -442,7 +483,8 @@ def list_users(ctx):
                "armorBlocks": _metric(m, "armorBlocks", available),
                "fileUploads": _metric(m, "fileUploads", available),
                "lastActive": iso(m.get("lastActive")),
-               "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map)}
+               "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map,
+                              users_by_email=status_users_by_email, exceptions_by_email=status_exc_by_email)}
         if caps:
             # Caps API costs are estimates at list (or contract) price, not billed amounts (FinOps shows those).
             crow = (caps_rows["rows"].get(email) if caps_rows is not None else None) or {}
@@ -516,12 +558,12 @@ def detail(ctx):
     msrc = asrc = osrc = None
     caps = caps_client.client_for(ctx) is not None
     if want_activity:
-        ctes, parts, labels, available = long_ctes(ctx, caps_api=caps)
-        from .gemini_enterprise import GE_ACTIVITY, GE_INFERENCE, GE_MESSAGE
-        msrc = ctx.audit_source(GE_MESSAGE)
-        asrc = ctx.audit_source(GE_ACTIVITY)
+        ctes, parts, labels, available, resolved_src = _long_ctes_with_sources(ctx, caps_api=caps)
+        from .gemini_enterprise import GE_INFERENCE
+        msrc = resolved_src["msrc"]
+        asrc = resolved_src["asrc"]
         isrc = ctx.audit_source(GE_INFERENCE, optional=True)
-        osrc = ctx.audit_source(ARMOR_OPS)
+        osrc = resolved_src["osrc"]
         if parts:
             tasks["buckets"] = lambda: ctx.query(pivot_sql(ctes, parts, email_filter=True, per_bucket=True), params,
                                                  "users")

@@ -35,6 +35,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .cache import is_revalidating
+
 LOG = logging.getLogger("controlplane.caps_client")
 
 READ_TIMEOUT = 20
@@ -42,6 +44,7 @@ WRITE_TIMEOUT = 60
 MAX_RETRIES = 2
 CACHE_TTL = 60
 STALE_TTL = 15 * 60
+SWR_TTL = 10 * 60
 MAX_PARALLEL = 6
 MAX_RETRY_AFTER = 10
 RETRY_STATUSES = (429, 502, 503, 504)
@@ -153,7 +156,7 @@ class CapsClient:
 
     def __init__(self, base_url="", api_key="", *, environ=None, read_timeout=READ_TIMEOUT,
                  write_timeout=WRITE_TIMEOUT, max_retries=MAX_RETRIES, cache_ttl=CACHE_TTL, stale_ttl=STALE_TTL,
-                 sleep=time.sleep, clock=time.monotonic):
+                 swr_ttl=0, sleep=time.sleep, clock=time.monotonic):
         self.base_url = validate_base_url(base_url, environ)
         self._api_key = (api_key or "").strip()
         self.read_timeout = read_timeout
@@ -161,6 +164,7 @@ class CapsClient:
         self.max_retries = max(0, int(max_retries))
         self.cache_ttl = cache_ttl
         self.stale_ttl = max(stale_ttl, cache_ttl)
+        self.swr_ttl = min(self.stale_ttl, max(0, int(swr_ttl or 0)))
         self._sleep = sleep
         self._clock = clock
         ctx = ssl.create_default_context()
@@ -170,6 +174,8 @@ class CapsClient:
         self._entries = {}      # key -> (fetched_at, data)
         self._failures = {}     # key -> (failed_at, CapsApiError)
         self._key_locks = {}
+        self._refreshing = set()
+        self._swr_sem = threading.Semaphore(MAX_PARALLEL)
         self._generation = 0
         self.upstream_calls = 0  # number of HTTP attempts (tests and diagnostics)
         # Monotonic time of the last write (successful or not): status reads shortly after a write ask the Caps API for
@@ -226,6 +232,38 @@ class CapsClient:
                 oldest = min(self._entries, key=lambda k: self._entries[k][0])
                 del self._entries[oldest]
 
+    def _schedule_refresh(self, key, path, params, generation):
+        """Triggers a single-flight background GET to refresh an SWR-served cache entry."""
+        with self._lock:
+            if key in self._refreshing or generation != self._generation:
+                return False
+            if not self._swr_sem.acquire(blocking=False):
+                return False
+            self._refreshing.add(key)
+
+        params_copy = dict(params) if params else None
+
+        def _bg():
+            try:
+                data = self._call("GET", path, params=params_copy)
+                self._store(key, data, generation)
+            except CapsApiError as err:
+                with self._lock:
+                    if generation == self._generation:
+                        self._failures[key] = (self._clock(), err)
+                        if not err.unavailable:
+                            # Auth / client errors (400/401/403/404) must never stay hidden behind a cached copy.
+                            self._entries.pop(key, None)
+            except Exception:  # pylint: disable=broad-except
+                LOG.debug("caps background SWR refresh failed path=%s", path, exc_info=True)
+            finally:
+                with self._lock:
+                    self._refreshing.discard(key)
+                self._swr_sem.release()
+
+        threading.Thread(target=_bg, name="caps-swr", daemon=True).start()
+        return True
+
     # -- public calls ------------------------------------------------------------------------------------------
     def get(self, path, params=None, fresh=False):
         """GET a /v1/ path. Returns a CapsReply; raises CapsApiError when the call fails and no copy younger than
@@ -233,8 +271,18 @@ class CapsClient:
         self._require(path)
         key = _cache_key(path, params)
         hit = self._lookup(key)
-        if hit is not None and not fresh and self._clock() - hit[0] < self.cache_ttl:
-            return CapsReply(hit[1], False, self._clock() - hit[0])
+        now = self._clock()
+        if hit is not None and not fresh:
+            age = now - hit[0]
+            if age < self.cache_ttl:
+                return CapsReply(hit[1], False, age)
+            if self.swr_ttl > self.cache_ttl and age < self.swr_ttl and not is_revalidating():
+                with self._lock:
+                    failed = self._failures.get(key)
+                    generation = self._generation
+                if failed is None or now - failed[0] >= FAILURE_MEMORY:
+                    self._schedule_refresh(key, path, params, generation)
+                    return CapsReply(hit[1], False, age)
         with self._key_lock(key):
             hit = self._lookup(key)
             now = self._clock()
@@ -459,11 +507,13 @@ def from_settings(settings, environ=None):
     cfg = (settings or {}).get("caps_api") or {}
     base = cfg.get("base_url") or ""
     key = environ.get("CAPS_API_KEY") or ""
+    raw_swr = cfg.get("swr_ttl_seconds")
     kwargs = {"read_timeout": int(cfg.get("read_timeout_seconds") or READ_TIMEOUT),
               "write_timeout": int(cfg.get("write_timeout_seconds") or WRITE_TIMEOUT),
               "max_retries": int(cfg.get("max_retries") if cfg.get("max_retries") is not None else MAX_RETRIES),
               "cache_ttl": int(cfg.get("cache_ttl_seconds") or CACHE_TTL),
-              "stale_ttl": int(cfg.get("stale_ttl_seconds") or STALE_TTL)}
+              "stale_ttl": int(cfg.get("stale_ttl_seconds") or STALE_TTL),
+              "swr_ttl": int(raw_swr) if raw_swr is not None else SWR_TTL}
     try:
         return CapsClient(base, key, environ=environ, **kwargs)
     except ValueError as err:

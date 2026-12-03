@@ -359,6 +359,7 @@ DEFAULTS = {
         "max_retries": 2,
         "cache_ttl_seconds": 60,
         "stale_ttl_seconds": 900,
+        "swr_ttl_seconds": 600,
     },
     "analyst": {
         "max_bytes_billed": 10000000000,
@@ -974,6 +975,7 @@ VALIDATORS = {
     "caps_api.max_retries": _int(0, 5),
     "caps_api.cache_ttl_seconds": _int(0, 3600),
     "caps_api.stale_ttl_seconds": _int(0, 86400),
+    "caps_api.swr_ttl_seconds": _int(0, 86400),
     "analyst.max_bytes_billed": _int(10000000, 10 ** 13),
     "analyst.max_rows": _int(1, 5000),
     "analyst.allow_viewers": _bool,

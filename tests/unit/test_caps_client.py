@@ -100,6 +100,10 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(client.write_timeout, 60)
         self.assertEqual(client.cache_ttl, 60)
         self.assertEqual(client.stale_ttl, 900)
+        self.assertEqual(client.swr_ttl, 600)
+        disabled = caps_client.from_settings(
+            config.deep_merge(settings, {"caps_api": {"swr_ttl_seconds": 0}}), env)
+        self.assertEqual(disabled.swr_ttl, 0)
 
     def test_invalid_url_or_missing_key_leaves_the_client_unconfigured(self):
         self.assertFalse(caps_client.from_settings({"caps_api": {"base_url": "https://caps.example.com"}}, {})
@@ -388,6 +392,100 @@ class ParallelTest(unittest.TestCase):
         self.assertEqual(res[5], (True, 5))
         self.assertFalse(res[3][0])
         self.assertIsInstance(res[3][1], CapsApiError)
+
+
+class SwrCacheTest(Base):
+    def _wait_for_calls(self, path, expected, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.state.count("GET", path) >= expected:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_swr_serves_immediately_while_refreshing_single_flight(self):
+        c = self.client(cache_ttl=60, stale_ttl=900, swr_ttl=600)
+        first = c.get("/v1/usage/users", {"start": "2026-11-01", "end": "2026-11-05"})
+        self.assertEqual(len(first.data["data"]), 1)
+        self.assertEqual(self.state.count("GET", "/v1/usage/users"), 1)
+
+        # Add a new user upstream, slow the upstream, and advance clock past cache_ttl (still within swr_ttl).
+        self.state.atoms.append(fact("bob@example.com", "antigravity", "gemini-3.8-flash", "2026-11-04T05:00:00Z",
+                                     requests=1, input_tokens=50, output_tokens=20))
+        self.state.delay = 0.25
+        self.clock.now += 120
+
+        # Multiple concurrent callers get the stale copy IMMEDIATELY (<100ms) and trigger ONLY ONE background refresh.
+        t0 = time.monotonic()
+        r1 = c.get("/v1/usage/users", {"start": "2026-11-01", "end": "2026-11-05"})
+        r2 = c.get("/v1/usage/users", {"start": "2026-11-01", "end": "2026-11-05"})
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.15)
+        self.assertFalse(r1.stale)
+        self.assertEqual(len(r1.data["data"]), 1)
+        self.assertEqual(len(r2.data["data"]), 1)
+
+        # Wait for the single background refresh to complete and update cache.
+        self.assertTrue(self._wait_for_calls("/v1/usage/users", 2))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            refreshed = c.get("/v1/usage/users", {"start": "2026-11-01", "end": "2026-11-05"})
+            if len(refreshed.data["data"]) == 2:
+                break
+            time.sleep(0.01)
+        self.assertEqual(len(refreshed.data["data"]), 2)
+        self.assertEqual(self.state.count("GET", "/v1/usage/users"), 2)
+
+    def test_fresh_and_invalidate_bypass_swr_and_block_stale_writeback(self):
+        c = self.client(cache_ttl=60, stale_ttl=900, swr_ttl=600)
+        c.get("/v1/health")
+        self.assertEqual(self.state.count("GET", "/v1/health"), 1)
+
+        # fresh=True bypasses SWR synchronously even within swr_ttl.
+        self.clock.now += 120
+        c.get("/v1/health", fresh=True)
+        self.assertEqual(self.state.count("GET", "/v1/health"), 2)
+
+        # Start a slow SWR background refresh, then issue a write() which calls invalidate().
+        # The in-flight pre-write background refresh must NOT repopulate the cache after write().
+        self.state.delay = 0.25
+        self.clock.now += 120
+        c.get("/v1/health")  # serves stale immediately and spawns slow background refresh
+        self.state.delay = 0.0
+        c.write("PUT", "/v1/caps/policy", {"cost_cap": 10})
+        time.sleep(0.35)  # allow the pre-write background refresh to finish (must be discarded!)
+        # Next read after write MUST hit upstream (cache was not clobbered by pre-write SWR refresh).
+        before = self.state.count("GET", "/v1/health")
+        c.get("/v1/health")
+        self.assertEqual(self.state.count("GET", "/v1/health"), before + 1)
+
+    def test_swr_skips_when_outer_ttl_cache_is_revalidating(self):
+        from controlplane import cache as cache_mod
+        c = self.client(cache_ttl=60, stale_ttl=900, swr_ttl=600)
+        c.get("/v1/health")
+        self.clock.now += 120
+        cache_mod._REVALIDATING.active = True
+        try:
+            c.get("/v1/health")
+        finally:
+            cache_mod._REVALIDATING.active = False
+        # Must have fetched synchronously (not returned stale copy from CapsClient SWR).
+        self.assertEqual(self.state.count("GET", "/v1/health"), 2)
+
+    def test_swr_background_403_evicts_entry(self):
+        c = self.client(cache_ttl=60, stale_ttl=900, swr_ttl=600)
+        c.get("/v1/health")
+        self.clock.now += 120
+        self.state.fail(403, times=5)
+        # First call serves stale and kicks off background refresh which hits 403 and evicts the entry.
+        c.get("/v1/health")
+        self.assertTrue(self._wait_for_calls("/v1/health", 2))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and c._lookup(caps_client._cache_key("/v1/health", None)) is not None:
+            time.sleep(0.01)
+        with self.assertRaises(CapsApiError) as cm:
+            c.get("/v1/health")
+        self.assertEqual(cm.exception.status, 403)
 
 
 if __name__ == "__main__":
