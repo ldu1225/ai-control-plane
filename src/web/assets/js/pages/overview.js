@@ -362,10 +362,10 @@ function governanceCommandCenter(ctx, nav) {
           h('span', { class: 'ov-gcc-tile-label' }, over ? t('User cap budget exceeded') : t('User cap budget remaining')),
           badge(`${usedPct < 1 && totalUserSpent > 0 ? usedPct.toFixed(1) : Math.round(usedPct)}% ${t('used')}`, tone, { size: 'sm' })),
         h('div', { class: ['ov-gcc-tile-val tabular', over ? 'is-danger' : ''] },
-          over ? `+${fmt.currency(Math.abs(rem), ccy)}` : fmt.currency(rem, ccy)),
+          over ? t('Over +{v}', { v: fmt.currency(Math.abs(rem), ccy) }) : fmt.currency(rem, ccy)),
         makeGauge(totalUserSpent / totalUserBudget, tone),
         h('div', { class: 'ov-gcc-tile-sub tabular' },
-          `${t('Used')} ${fmt.currency(totalUserSpent, ccy)} / ${t('Total cap')} ${fmt.currency(totalUserBudget, ccy)}`),
+          `${t('Spent')} ${fmt.currency(totalUserSpent, ccy)} / ${t('Total cap')} ${fmt.currency(totalUserBudget, ccy)}`),
         h('div', { class: 'ov-gcc-tile-scope' }, scopeDesc));
     } else {
       tile1 = h('div', { class: 'ov-gcc-tile' },
@@ -377,31 +377,39 @@ function governanceCommandCenter(ctx, nav) {
         h('div', { class: 'ov-gcc-tile-scope' }, t('No per-user cost cap set \u00b7 {n} users tracked', { n: fmt.int(users.length) })));
     }
 
-    // Tile 2: Project Monthly Hard Caps
-    const projCapped = Number(projSummary.capped || 0);
+    // Tile 2: Project Monthly Hard Caps (compare capped projects' spend ONLY against capped projects' budget!)
+    const cappedProjects = projects.filter((p) => p && p.hasCap && isNum(p.amount) && p.amount > 0);
+    const projCapped = cappedProjects.length || Number(projSummary.capped || 0);
     const projTotal = Number(projSummary.total || projects.length || 0);
     const projPaused = Number(projSummary.paused || 0);
-    const projBudget = Number(projSummary.totalBudget || 0);
-    const projSpent = Number(projSummary.totalSpent || 0);
+    const projBudget = cappedProjects.length
+      ? cappedProjects.reduce((acc, p) => acc + Number(p.amount || 0), 0)
+      : Number(projSummary.totalBudget || 0);
+    const cappedProjSpent = cappedProjects.length
+      ? cappedProjects.reduce((acc, p) => acc + (isNum(p.spent) ? Number(p.spent) : 0), 0)
+      : Number(projSummary.totalSpent || 0);
     let tile2;
     if (projCapped > 0 && projBudget > 0) {
-      const pPct = (projSpent / projBudget) * 100;
-      const pRem = projBudget - projSpent;
+      const pPct = (cappedProjSpent / projBudget) * 100;
+      const pRem = projBudget - cappedProjSpent;
       const pOver = pRem < 0 || projPaused > 0;
       const pTone = pOver ? 'danger' : (pPct >= 80 ? 'warning' : 'teal');
+      const cappedNames = cappedProjects.length <= 2 ? cappedProjects.map((p) => p.projectId).join(', ') : '';
       tile2 = h('div', { class: ['ov-gcc-tile', pOver ? 'tone-danger' : ''] },
         h('div', { class: 'ov-gcc-tile-head' },
-          h('span', { class: 'ov-gcc-tile-label' }, t('Project monthly hard caps')),
+          h('span', { class: 'ov-gcc-tile-label' }, pOver ? t('Project hard cap exceeded') : t('Project hard cap remaining')),
           projPaused > 0
             ? badge(t('{n} paused', { n: fmt.int(projPaused) }), 'danger', { dot: true, size: 'sm' })
             : badge(`${Math.round(pPct)}% ${t('used')}`, pTone, { size: 'sm' })),
         h('div', { class: ['ov-gcc-tile-val tabular', pOver ? 'is-danger' : ''] },
-          pRem < 0 ? `+${fmt.currency(Math.abs(pRem), ccy)}` : fmt.currency(pRem, ccy)),
-        makeGauge(projSpent / projBudget, pTone),
+          pRem < 0 ? t('Over +{v}', { v: fmt.currency(Math.abs(pRem), ccy) }) : fmt.currency(pRem, ccy)),
+        makeGauge(cappedProjSpent / projBudget, pTone),
         h('div', { class: 'ov-gcc-tile-sub tabular' },
-          `${t('Used')} ${fmt.currency(projSpent, ccy)} / ${t('Cap')} ${fmt.currency(projBudget, ccy)}`),
+          `${t('Spent')} ${fmt.currency(cappedProjSpent, ccy)} / ${t('Cap')} ${fmt.currency(projBudget, ccy)}`),
         h('div', { class: 'ov-gcc-tile-scope' },
-          t('{capped} of {total} projects have a monthly hard cap', { capped: fmt.int(projCapped), total: fmt.int(projTotal) })));
+          cappedNames
+            ? t('{names} ({capped}/{total} projects capped)', { names: cappedNames, capped: fmt.int(projCapped), total: fmt.int(projTotal) })
+            : t('{capped} of {total} projects have a monthly hard cap', { capped: fmt.int(projCapped), total: fmt.int(projTotal) })));
     } else {
       tile2 = h('div', { class: 'ov-gcc-tile' },
         h('div', { class: 'ov-gcc-tile-head' },
@@ -409,7 +417,7 @@ function governanceCommandCenter(ctx, nav) {
           badge(t('{n} projects', { n: fmt.int(projTotal) }), 'neutral', { size: 'sm' })),
         h('div', { class: 'ov-gcc-tile-val' }, t('Unlimited')),
         h('div', { class: 'ov-gcc-tile-sub tabular' },
-          `${t('Selected range spend')} ${fmt.currency(trends ? trends.totals.cost : projSpent, ccy)}`),
+          `${t('Selected range spend')} ${fmt.currency(trends ? trends.totals.cost : Number(projSummary.totalSpent || 0), ccy)}`),
         h('div', { class: 'ov-gcc-tile-scope ov-gcc-tile-scope-row' },
           h('span', null, t('No project hard cap configured')),
           h('button', { type: 'button', class: 'ov-gcc-inline-link', onclick: nav('#/antigravity') }, `${t('Configure')} \u2192`)));
@@ -423,7 +431,7 @@ function governanceCommandCenter(ctx, nav) {
           ? badge(t('{n} blocked', { n: fmt.int(blockedUsers) }), 'danger', { dot: true, size: 'sm' })
           : badge(t('All clear'), 'success', { dot: true, size: 'sm' })),
       h('div', { class: ['ov-gcc-tile-val tabular', blockedUsers > 0 ? 'is-danger' : 'is-success'] },
-        t('{n} users', { n: fmt.int(blockedUsers) })),
+        t('{n} people', { n: fmt.int(blockedUsers) })),
       proportionBar([
         { label: t('Blocked / suspended'), value: blockedUsers, color: TONES.danger },
         { label: t('Near / over cap'), value: nearCapUsers, color: TONES.warning },

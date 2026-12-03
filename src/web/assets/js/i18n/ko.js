@@ -5167,6 +5167,12 @@ const KO = {
   "Group caps": "그룹별 한도",
   "Governance quick guide": "거버넌스 빠른 안내",
   "Jump directly to each control axis to configure user caps, groups, or project hard limits.": "각 통제 축으로 바로 이동해 사용자 한도, 그룹 한도, 프로젝트 월간 하드캡을 설정하세요.",
+  "Spent": "사용액",
+  "Over +{v}": "초과 +{v}",
+  "Project hard cap exceeded": "프로젝트 하드캡 초과",
+  "Project hard cap remaining": "프로젝트 하드캡 잔여 예산",
+  "{names} ({capped}/{total} projects capped)": "{names} (전체 {total}개 중 {capped}개 한도 설정)",
+  "{n} people": "{n}명",
 };
 
 export default KO;
