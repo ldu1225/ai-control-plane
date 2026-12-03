@@ -201,15 +201,24 @@ def save_budgets(ctx):
     nodes = budgets.validate_nodes(raw, org_model.load(ctx),
                                    workspace=budgets.workspace_projects(ctx) if hard else None)
     raw_extras = _explicit_project_extras(raw)
-    previous = {n["project"] for n in budgets.load(ctx).nodes if n.get("scope") == "project"}
+    prev_tree = budgets.load(ctx)
+    previous = {n["project"]: n for n in prev_tree.nodes if n.get("scope") == "project"}
     wanted = {n["project"]: n for n in nodes if caps_action(ctx, n)}
     local_only = sorted(n["project"] for n in nodes if n["scope"] == "project" and not caps_action(ctx, n))
     try:
         configured = _configured(caps_projects(ctx, fresh=True))
     except CapsApiError as err:
         raise caps_governance.Forwarder(ctx).fail("budgets_save", "budgets", err)
+    # What earlier budget saves wrote to the Caps API. Documents saved before this record existed fall back to the
+    # previous budget nodes (the value such a save would have written).
+    if prev_tree.caps_written is not None:
+        written_before = dict(prev_tree.caps_written)
+    else:
+        written_before = {p: {"amount": round(float(n["monthlyPaidUsd"]), 2), "action": caps_action(ctx, n)}
+                          for p, n in previous.items() if caps_action(ctx, n)}
+    written = {}
     fw = caps_governance.Forwarder(ctx)
-    synced = {"put": 0, "deleted": 0, "unchanged": 0}
+    synced = {"put": 0, "deleted": 0, "unchanged": 0, "kept": []}
     try:
         for project, node in sorted(wanted.items()):
             rec = configured.get(project) or {}
@@ -218,25 +227,52 @@ def save_budgets(ctx):
             action = caps_action(ctx, node)
             same_svcs = ("services" not in extra) or (_clean_str_list(rec.get("services")) == extra["services"])
             same_excs = ("exceptions" not in extra) or ((_clean_str_list(rec.get("exceptions")) or []) == extra["exceptions"])
-            prev_amt = rec.get("monthly_usd") if rec.get("monthly_usd") is not None else rec.get("amount")
-            if rec and rec.get("action") == action and round(float(prev_amt if prev_amt is not None else -1), 2) == amount \
-                    and same_svcs and same_excs:
+            if rec and _cap_equals(rec, {"amount": amount, "action": action}) and same_svcs and same_excs:
                 synced["unchanged"] += 1
+                # A matching cap that budgets did not write (created in the Caps API) stays foreign: removing the
+                # budget later never deletes it.
+                if _cap_equals(rec, written_before.get(project)):
+                    written[project] = {"amount": amount, "action": action}
                 continue
             put_body = _project_cap_body(amount, action, existing=rec, explicit=extra, apply=False, dry_run=False)
             _call(fw, "PUT", PROJECT_PATH, project, put_body)
+            written[project] = {"amount": amount, "action": action}
             synced["put"] += 1
-        for project in sorted((previous - set(wanted)) & set(configured)):
+        for project in sorted((set(previous) - set(wanted)) & set(configured)):
+            # Money-critical: delete only a cap that this control plane wrote and that still has the written value.
+            # A cap created or changed in the Caps API (or by another tool) is left in place and reported.
+            if not _cap_equals(configured[project], written_before.get(project)):
+                synced["kept"].append(project)
+                continue
             _call(fw, "DELETE", PROJECT_PATH, project, ok_statuses=(404,))
             synced["deleted"] += 1
     except CapsApiError as err:
         raise fw.fail("budgets_save", "budgets", err, {"synced": synced})
-    out = budgets.save_budgets(ctx)
+    out = budgets.save_budgets(ctx, caps_written=written)
     if fw.calls:
-        fw.audit("caps_project_caps_sync", {"result": "success", "target": "%d projects" % len(wanted), **synced})
+        fw.audit("caps_project_caps_sync", {"result": "success", "target": "%d projects" % len(wanted),
+                                           **{k: (len(v) if isinstance(v, list) else v) for k, v in synced.items()}})
+    if synced["kept"]:
+        ctx.warn(caps_governance.caps_usage.source_label(PROJECTS_PATH), "caps_kept",
+                 "%d project cap(s) were not deleted because the Caps API value was not written by these budgets "
+                 "(created or changed there): %s. Remove them in the Caps API if they are no longer wanted."
+                 % (len(synced["kept"]), ", ".join(synced["kept"][:10])))
     caps_governance.after_write(ctx)
     out["capsSync"] = dict(synced, localOnly=local_only)
     return out
+
+
+def _cap_equals(configured, written):
+    """True when a Caps project cap record ({monthly_usd | amount, action}) has the amount and action of `written`
+    ({"amount", "action"}); False when `written` is missing."""
+    if not isinstance(configured, dict) or not isinstance(written, dict):
+        return False
+    amt = configured.get("monthly_usd") if configured.get("monthly_usd") is not None else configured.get("amount")
+    try:
+        same_amount = round(float(amt), 2) == round(float(written.get("amount")), 2)
+    except (TypeError, ValueError):
+        return False
+    return same_amount and configured.get("action") == written.get("action")
 
 
 # ---------------------------------------------------------------------------------------------------------------

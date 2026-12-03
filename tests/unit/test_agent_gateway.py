@@ -1049,6 +1049,19 @@ class AgentGatewayTest(unittest.TestCase):
         self.assertEqual(len(self.cloud.find("POST", "/authzExtensions")), 1)
         self.assertEqual(len(self.cloud.find("POST", "/authzPolicies")), 1)
 
+    def test_access_refuses_a_legacy_extension_without_policy_version(self):
+        # Live QA: Google Cloud answers 400 "iapPolicyVersion is a required key" for such an extension.
+        self.cloud.add_gateway("legacy")
+        self.cloud.add_extension("legacy-iap", metadata={"iamEnforcementMode": "DRY_RUN"})
+        self.cloud.add_policy("legacy", ["legacy"], "legacy-iap")
+        base = {"project": PROJECT, "location": REGION, "name": "legacy"}
+        status, payload = self.post("/access", dict(base, mode="enforce"))
+        self.assertEqual((status, payload["error"]["code"]), (409, "conflict"))
+        self.assertIn("iapPolicyVersion", payload["error"]["message"])
+        self.assertEqual(self.cloud.find("PATCH", "/authzExtensions"), [])
+        status, payload = self.post("/access", dict(base, mode="audit"))   # unchanged mode: nothing to patch
+        self.assertEqual((status, payload["data"]["changed"]), (200, []))
+
     def test_access_refusals(self):
         self.cloud.add_gateway("ingress", path="CLIENT_TO_AGENT")
         self.cloud.add_gateway("one")

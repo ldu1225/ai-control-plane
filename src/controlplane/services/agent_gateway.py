@@ -1507,6 +1507,17 @@ def access(ctx):
                 raise ApiError("conflict", "The authorization extension of this gateway is shared with another "
                                            "gateway. Change it in the Google Cloud console.")
         result = {"status": "done", "mode": mode, "operation": None, "step": "mode", "changed": []}
+        for ext_name in names:
+            meta = (extensions[ext_name].get("metadata") or {})
+            if ("audit" if meta.get("iamEnforcementMode") == "DRY_RUN" else "enforce") != mode and \
+                    not meta.get("iapPolicyVersion"):
+                # Google Cloud refuses any metadata change of an IAP extension without iapPolicyVersion (one created
+                # before the key was required). Choosing V1 or V2 here would change how its policies are evaluated,
+                # so the administrator sets it (live QA: the switch failed with a generic "rejected" error).
+                raise ApiError("conflict", "The authorization extension %s has no iapPolicyVersion, which Google "
+                                           "Cloud now requires before its mode can change. Set iapPolicyVersion "
+                                           "(V2 for Unified Access Policies) on the extension in the Google Cloud "
+                                           "console, then try again." % ext_name)
         try:
             for ext_name in names:
                 meta = dict(extensions[ext_name].get("metadata") or {})

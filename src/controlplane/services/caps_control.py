@@ -467,7 +467,7 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
         "projectId": pid,
         "role": "hub" if pid == hub_project else "spoke",
         "hasCap": has_cap,
-        "amount": round(amount, 2) if amount is not None else None,
+        "amount": (round(amount, 2) if amount >= 1 else float(f"{amount:.6g}")) if amount is not None else None,
         "currency": row_currency,
         "spent": spent,
         "tokens": to_int(drill.get("tokens")),

@@ -31,6 +31,10 @@ from .httpkit import ApiError, now_iso
 LOG = logging.getLogger("controlplane.settings")
 
 RELOAD_SECONDS = 30
+# Between full reloads a cheap generation probe (object metadata only) runs at most this often, so a settings or
+# auth change saved on another Cloud Run instance (account deleted, role changed, session revoked, module toggled)
+# applies here within a few seconds instead of up to RELOAD_SECONDS.
+GENERATION_PROBE_SECONDS = 3
 ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{1,127}$")
 # OAuth client connected in Settings > Access control: Google web client ID and the Secret Manager version that holds
 # its client secret (the secret value never enters the settings store).
@@ -433,6 +437,9 @@ class MemoryStore:
     def load(self):
         return copy.deepcopy(self._doc), self._generation
 
+    def generation(self):
+        return self._generation
+
     def save(self, doc, generation):
         if generation != self._generation:
             raise StoreConflict()
@@ -458,6 +465,9 @@ class FileStore:
             return os.stat(self.path).st_mtime_ns
         except FileNotFoundError:
             return 0
+
+    def generation(self):
+        return self._generation()
 
     def load(self):
         gen = self._generation()
@@ -523,6 +533,21 @@ class GcsStore:
         except (UnicodeDecodeError, ValueError):
             raise StoreError("settings object is not valid JSON")
         return doc if isinstance(doc, dict) else copy.deepcopy(EMPTY_DOC), generation
+
+    def generation(self):
+        """Current object generation from metadata only (no body); None when it cannot be read."""
+        from .gcp import GcpError
+        url = "https://storage.googleapis.com/storage/v1/b/%s/o/%s" % (
+            urllib.parse.quote(self.bucket, safe=""), urllib.parse.quote(self.obj, safe=""))
+        try:
+            payload, _ = self.gcp.request("GET", url, quota_project=self.quota_project_fn(),
+                                          params={"fields": "generation"}, quiet_statuses=(404,))
+        except GcpError as err:
+            return 0 if err.kind == "not_found" else None
+        try:
+            return int((payload or {}).get("generation") or 0)
+        except (TypeError, ValueError):
+            return None
 
     def save(self, doc, generation):
         from .gcp import GcpError
@@ -781,8 +806,20 @@ class SettingsManager:
                 self.version += 1
 
     def maybe_reload(self):
-        if time.monotonic() - self._loaded_at < RELOAD_SECONDS or self._reloading:
+        if self._reloading:
             return
+        now = time.monotonic()
+        if now - self._loaded_at < RELOAD_SECONDS:
+            probe = getattr(self.store, "generation", None)
+            if probe is None or now - getattr(self, "_probed_at", 0.0) < GENERATION_PROBE_SECONDS:
+                return
+            self._probed_at = now
+            try:
+                current = probe()
+            except Exception:  # a failed probe never breaks a request; the periodic reload still runs
+                current = None
+            if current is None or current == self._generation:
+                return
         with self._lock:
             if self._reloading:
                 return

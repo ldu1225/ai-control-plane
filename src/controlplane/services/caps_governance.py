@@ -41,6 +41,7 @@ import copy
 import datetime as dt
 import logging
 import re
+import threading
 import types
 import urllib.parse
 
@@ -79,11 +80,12 @@ USERS_PAGE = 500            # Caps maximum page size of /v1/caps/users
 USERS_MAX_PAGES = 20        # 10,000 people
 USAGE_PAGE = 1000
 USAGE_MAX_PAGES = 10
-# Seconds after a write during which reads passed fresh=true. Off (0): the Caps API drops its own caches on every write,
-# and fresh=true makes it re-read the IAM deny policy of every attachment point live, which exhausted the IAM read
-# quota (429 RESOURCE_EXHAUSTED, ~30 s of backoff per read) and pushed every read after a write past the timeout (live
-# QA on duleetest: 34 s Caps reads, 61 s status, writes refused with 503).
-FRESH_AFTER_WRITE = 0
+# Seconds after a write during which status reads pass fresh=true, so a Caps API instance other than the one that
+# took the write (each keeps its status 60 s) cannot answer with the pre-write state (live QA: an exception still listed
+# right after its delete). Kept short: fresh=true re-reads the deny policies live. It used to be 60 s while the Caps API
+# waited out IAM 429s (~34 s per read); since the Caps API answers 429s with its last good read, a fresh read takes
+# 1-2 s, and caps_client gives it one attempt and falls back to a regular read. Writes decide from regular reads.
+FRESH_AFTER_WRITE = 30
 ELIGIBLE_USERS_TTL = 300    # seconds: cache discovered licensed + IAM eligible users
 IAM_POLICY_TTL = 300        # seconds: shared per-project getIamPolicy cache across eligible + group discovery
 PROJECT_COVERAGE_TTL = 180  # seconds: cache per-project Caps capabilities + vertex-logging coverage probes
@@ -2969,19 +2971,63 @@ def run_now(ctx, dry_run=False, trigger="admin"):
     return map_enforce_result(data, trigger, audited)
 
 
-def request_enforcement(ctx, trigger="admin"):
-    """After a policy or rule change in automatic mode: an enforcement run now. Never raises. Returns the local
-    request_enforcement shape {"via", "started", "error", "execution", "suspended", "restored"}."""
-    out = {"via": SOURCE, "started": False, "error": None, "execution": None, "suspended": 0, "restored": 0}
-    try:
-        res = run_now(ctx, dry_run=False, trigger=trigger)
-    except ApiError as err:
-        out["error"] = err.code
-        return out
+# Automatic-mode runs after a rule / group / policy change start in the background: POST /v1/caps/enforce takes
+# 15-40 s (it plans with live usage before it starts the enforcer job), and the administrator's save waited for it
+# (live QA: limit save 16 s, rule delete 40 s, settings save 38 s). Concurrent requests coalesce into one more run.
+ASYNC_AUTO_ENFORCEMENT = True
+_AUTO_RUN_LOCK = threading.Lock()
+_AUTO_RUN_STATE = {"running": False, "again": False}
+
+
+def _run_summary(out, res):
     changes = res.get("changes") or []
     out.update(started=True, execution=res.get("execution"),
+               via="job" if (res.get("triggered") or res.get("result") == "job_started") else "run",
                suspended=sum(1 for c in changes if c.get("action") == "block" and c.get("status") == "applied"),
                restored=sum(1 for c in changes if c.get("action") == "restore" and c.get("status") == "applied"))
+    return out
+
+
+def request_enforcement(ctx, trigger="admin"):
+    """After a policy or rule change in automatic mode: an enforcement run now. Never raises. Returns the local
+    request_enforcement shape {"via", "started", "error", "execution", "suspended", "restored"}; via is "job" (the
+    Caps enforcer job applies it, the page refreshes in about a minute) or "run" (applied in this call)."""
+    out = {"via": "job", "started": False, "error": None, "execution": None, "suspended": 0, "restored": 0}
+    if not ASYNC_AUTO_ENFORCEMENT:
+        try:
+            return _run_summary(out, run_now(ctx, dry_run=False, trigger=trigger))
+        except ApiError as err:
+            out["error"] = err.code
+            return out
+
+    def worker():
+        while True:
+            try:
+                run_now(ctx, dry_run=False, trigger=trigger)
+            except Exception as err:  # pylint: disable=broad-except
+                LOG.warning("background enforcement run failed: %s", getattr(err, "code", type(err).__name__))
+            with _AUTO_RUN_LOCK:
+                if _AUTO_RUN_STATE["again"]:
+                    _AUTO_RUN_STATE["again"] = False
+                    continue
+                _AUTO_RUN_STATE["running"] = False
+                return
+
+    with _AUTO_RUN_LOCK:
+        if _AUTO_RUN_STATE["running"]:
+            _AUTO_RUN_STATE["again"] = True
+            out["started"] = True
+            return out
+        _AUTO_RUN_STATE["running"] = True
+    try:
+        threading.Thread(target=contextvars.copy_context().run, args=(worker,), name="caps-auto-enforce",
+                         daemon=True).start()
+    except RuntimeError:
+        with _AUTO_RUN_LOCK:
+            _AUTO_RUN_STATE["running"] = False
+        out["error"] = "internal"
+        return out
+    out["started"] = True
     return out
 
 

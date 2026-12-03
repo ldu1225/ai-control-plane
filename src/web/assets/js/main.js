@@ -676,9 +676,9 @@ const PALETTE_SUBPAGES = [
 ];
 
 const SETTINGS_KEYWORDS = {
-  general: ['general', 'name', 'brand', 'time zone', 'timezone', 'currency', '일반', '이름', '시간대', '통화'],
+  general: ['general', 'name', 'brand', 'time zone', 'timezone', 'currency', '일반', '이름', '시간대', '타임존', '표준시', '통화'],
   access: ['access', 'account', 'admin', 'viewer', 'role', 'sso', '액세스', '계정', '관리자', '권한', '역할'],
-  workspace: ['workspace', 'project', 'projects', 'data source', 'dataset', 'folder', 'organization', '워크스페이스', '프로젝트', '데이터 소스', '데이터세트', '조직'],
+  workspace: ['workspace', 'timezone', 'time zone', '타임존', '시간대', 'project', 'projects', 'data source', 'dataset', 'folder', 'organization', '워크스페이스', '프로젝트', '데이터 소스', '데이터세트', '조직'],
   modules: ['module', 'modules', 'enable', 'disable', '모듈'],
   models: ['model', 'catalog', 'price', '모델', '카탈로그', '단가'],
   ai: ['ai', 'gemini', 'analyst', 'engine', '엔진'],

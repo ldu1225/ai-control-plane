@@ -52,6 +52,12 @@ ERROR_STATUS = {
 }
 
 MAX_BODY_BYTES = 64 * 1024
+# Upper bound of an over-limit body that is read and discarded before the 400 answer on routes with a larger body
+# limit (max_body, reached only after authentication, CSRF and the administrator check). Answering without reading
+# the body makes Cloud Run's front end report 502 to the browser instead of the friendly 400; bodies above this bound
+# are still refused without reading them (memory and time stay bounded: the bytes are read in chunks and dropped).
+MAX_DRAIN_BYTES = 32 * 1024 * 1024
+DRAIN_CHUNK = 64 * 1024
 MAX_QUERY_FIELDS = 64
 
 
@@ -561,7 +567,9 @@ class BaseHandler(BaseHTTPRequestHandler):
         payload = {"error": {"code": err.code, "message": err.message}}
         self.send_json(err.status, payload, list(err.headers) + list(extra_headers))
 
-    def read_body_bytes(self, limit=MAX_BODY_BYTES):
+    def read_body_bytes(self, limit=MAX_BODY_BYTES, drain_max=0, too_large=None):
+        """The request body (at most `limit` bytes). Over the limit: ApiError(bad_request, `too_large` or a generic
+        message); with drain_max, a body of at most drain_max bytes is read and discarded first (see MAX_DRAIN_BYTES)."""
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
             if (self.headers.get("Transfer-Encoding") or "").lower():
@@ -575,8 +583,22 @@ class BaseHandler(BaseHTTPRequestHandler):
             raise ApiError("bad_request", "Invalid Content-Length.")
         if length < 0 or length > limit:
             self.close_connection = True
-            raise ApiError("bad_request", "Request body is too large.")
+            if 0 < length <= min(int(drain_max or 0), MAX_DRAIN_BYTES):
+                self._drain(length)
+            raise ApiError("bad_request", too_large or "Request body is too large.")
         return self.rfile.read(length) if length else b""
+
+    def _drain(self, length):
+        """Reads and drops `length` body bytes in DRAIN_CHUNK pieces (stops early when the client goes away)."""
+        left = length
+        try:
+            while left > 0:
+                chunk = self.rfile.read(min(DRAIN_CHUNK, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            pass
 
     # -- static ---------------------------------------------------------------
     def serve_static(self, path):

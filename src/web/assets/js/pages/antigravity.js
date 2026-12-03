@@ -128,7 +128,9 @@ export default async function render(ctx) {
     return null;
   }
 
-  if (admin && status.plan && status.plan.aborted) {
+  const planGates = Array.isArray(status.gates) && status.gates.length ? status.gates : ((status.plan && status.plan.gates) || []);
+  const gateFailed = planGates.some((g) => g && (g.status === 'fail' || g.status === 'failed'));
+  if (admin && status.plan && (status.plan.aborted || gateFailed)) {
     runBtn.disabled = true;
     runBtn.title = t('A safety gate failed. Resolve it before running enforcement.');
   }
@@ -409,6 +411,14 @@ function reasonBadges(reasons) {
   if (!reasons || !reasons.length) return h('span', { class: 'text-muted' }, DASH);
   const tone = (r) => (r === 'cost' || r === 'budget' ? 'warning' : r === 'credit' ? 'info' : 'danger');
   return h('div', { class: 'chips' }, reasons.map((r) => badge(t(REASON_LABELS[r] || r), tone(r), { size: 'sm' })));
+}
+
+/** "google.longrunning.Operations.GetOperation" -> "Get Operation" (full name stays in the tooltip). */
+function apiMethodLabel(method) {
+  const raw = String(method || '').trim();
+  if (!raw) return DASH;
+  const last = raw.split(/[./]/).filter(Boolean).pop() || raw;
+  return last.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
 }
 
 function capUsageCell(ratio) {
@@ -2040,7 +2050,7 @@ async function setMode(ctx, next, realtime = false) {
 async function runEnforce(ctx, s, dry, btn, hooks) {
   const mode = (s.policy || {}).enforcementMode || 'manual';
   const known = (hooks && hooks.enforcement) || {};
-  const backend = backendOf(s) || known.backend || 'iam_allow_swap';
+  const backend = backendOf(s) || known.backend || 'iam_deny';
   const changes = mode === 'auto' && backend !== 'notify_only';
   if (!dry) {
     let message;
@@ -4008,7 +4018,7 @@ function agentActivityCard(ctx) {
         h('div', { class: 'span-6' }, dataTable({
           title: t('Most called APIs'), searchable: false, pageSize: 6,
           columns: [
-            { key: 'method', label: t('API'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: ['cell-main', 'cell-mono', 'truncate'], title: r.method }, r.method), h('span', { class: 'cell-sub' }, r.service)) },
+            { key: 'method', label: t('API'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: ['cell-main', 'truncate'], title: r.method }, apiMethodLabel(r.method)), h('span', { class: 'cell-sub' }, r.service)) },
             { key: 'kind', label: t('Type'), render: (r) => kindBadge(r.kind) },
             { key: 'calls', label: t('Calls'), align: 'num', format: fmt.int },
             { key: 'errors', label: t('Errors'), align: 'num', format: fmt.int },
@@ -4020,7 +4030,7 @@ function agentActivityCard(ctx) {
         columns: [
           { key: 'time', label: t('Time'), render: (r) => fmt.dateTime(r.time, true), value: (r) => r.time },
           { key: 'email', label: t('User'), render: (r) => userCell(r.email, r.agent, { compact: true }) },
-          { key: 'method', label: t('API'), render: (r) => h('span', { class: ['cell-mono', 'truncate'], title: `${r.service || ''} ${r.method || ''}` }, r.method || DASH) },
+          { key: 'method', label: t('API'), render: (r) => h('span', { class: ['truncate'], title: `${r.service || ''} ${r.method || ''}` }, apiMethodLabel(r.method)) },
           { key: 'kind', label: t('Type'), render: (r) => kindBadge(r.kind) },
           { key: 'code', label: t('Result'), render: (r) => (r.code ? badge(t('Error {code}', { code: r.code }), 'danger', { size: 'sm' }) : badge(t('OK'), 'success', { size: 'sm' })), value: (r) => r.code || 0 },
         ],
@@ -5554,7 +5564,7 @@ function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
   const gates = Array.isArray(s.gates) && s.gates.length
     ? s.gates
     : (Array.isArray(enforcement.gates) ? enforcement.gates : []);
-  const gateFails = gates.filter((g) => g && g.status && g.status !== 'pass' && g.status !== 'warn').length;
+  const gateFails = gates.filter((g) => g && (g.status === 'fail' || g.status === 'failed')).length;
   const gateWarns = gates.filter((g) => g && g.status === 'warn').length;
   const gatePass = gates.filter((g) => g && g.status === 'pass').length;
   const usageUnavailable = s.usageSource === 'unavailable';

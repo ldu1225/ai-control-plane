@@ -306,5 +306,34 @@ class BulkClearRuleServiceAccountTest(CapsWriteBase):
         self.assertTrue(self.writes("POST", "/v1/users/%s/unblock" % sa))
 
 
+class AsyncAutoEnforcementTest(CapsWriteBase):
+    def test_auto_mode_save_returns_before_the_run_and_the_run_happens(self):
+        import time as _t
+        caps_governance.ASYNC_AUTO_ENFORCEMENT = True
+        try:
+            self.state.policy["enforcement_mode"] = "auto"
+            out = caps_governance.exception_save(self.ctx(body={"email": BOB, "type": "limit", "tokenCap": 5},
+                                                          settings=self.settings(enforcement_mode="auto")))
+            self.assertEqual((out["run"]["started"], out["run"]["via"]), (True, "job"))
+            for _ in range(100):
+                if self.state.enforce_bodies:
+                    break
+                _t.sleep(0.05)
+            self.assertEqual(self.state.enforce_bodies[-1], {"dryRun": False})
+            for _ in range(100):
+                if not caps_governance._AUTO_RUN_STATE["running"]:  # pylint: disable=protected-access
+                    break
+                _t.sleep(0.05)
+        finally:
+            caps_governance.ASYNC_AUTO_ENFORCEMENT = False
+
+    def test_sync_run_reports_job_or_run(self):
+        out = caps_governance._run_summary({"via": "job"}, {"result": "job_started", "changes": []})  # pylint: disable=protected-access
+        self.assertEqual(out["via"], "job")
+        out = caps_governance._run_summary({"via": "job"}, {"result": "success", "changes": [  # pylint: disable=protected-access
+            {"action": "block", "status": "applied"}]})
+        self.assertEqual((out["via"], out["suspended"]), ("run", 1))
+
+
 if __name__ == "__main__":
     unittest.main()

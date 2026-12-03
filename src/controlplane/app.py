@@ -14,8 +14,8 @@ from .ai import AiEngine
 from .auth import GoogleSignIn, SignInBridge, safe_next
 from .cache import TTLCache
 from .gcp import Gcp, GcpError
-from .httpkit import ApiError, BaseHandler, Router, Server, StaticSite, csrf_valid, envelope, now_iso, \
-    parse_json_object, parse_query
+from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, StaticSite, csrf_valid, envelope, \
+    now_iso, parse_json_object, parse_query
 from .schema import SchemaRegistry
 from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, RateLimiter, authenticate, \
     guest_scrub, is_loopback_host, mask_for_viewer, resolve_auth_mode, scheduler_identity
@@ -246,8 +246,11 @@ _route("POST", "/api/v1/scope/projects/exclude", scope.exclude_projects, admin=T
 # Organization chargeback: the organization tree from an HR CSV (dry run, then apply), usage cost by person, project
 # and organization unit, and the month close. The CSV import is the only route with a body above 64 KB.
 _route("GET", "/api/v1/org/tree", org_model.tree, module="chargeback", cache=True, ttl=60)
+# The body is the JSON {"csv": text}: escaped line breaks and quotes can make it up to about twice the CSV text, so
+# the body limit is above the CSV limit (org_model.MAX_CSV_BYTES, 8 MB) and the CSV check gives the precise answer.
 _route("POST", "/api/v1/org/import", org_model.import_csv, module="chargeback", admin=True, rate="governance",
-       max_body=8 * 1024 * 1024)
+       max_body=2 * org_model.MAX_CSV_BYTES + 64 * 1024,
+       too_large="The CSV file is larger than %d MB." % (org_model.MAX_CSV_BYTES // (1024 * 1024)))
 _route("GET", "/api/v1/chargeback/summary", chargeback.summary, module="chargeback", cache=True, ttl=300)
 _route("GET", "/api/v1/chargeback/report", chargeback.report, module="chargeback", cache=True, ttl=300)
 _route("POST", "/api/v1/chargeback/close", chargeback.close, module="chargeback", admin=True, rate="governance")
@@ -408,7 +411,10 @@ class ControlPlaneHandler(BaseHandler):
                     app.limiter.check(identity.rate_key, opts["rate"])
                 if opts.get("module") and not settings["modules"].get(opts["module"], False):
                     raise ApiError("module_disabled", "This module is disabled in the workspace settings.")
-                raw = self.read_body_bytes(limit=big)
+                mb = max(1, big // (1024 * 1024))
+                raw = self.read_body_bytes(limit=big, drain_max=MAX_DRAIN_BYTES,
+                                           too_large=opts.get("too_large") or
+                                           "The upload is larger than %d MB. Use a smaller file." % mb)
             body = parse_json_object(raw)
         if opts.get("rate") and not big:
             app.limiter.check(identity.rate_key, opts["rate"])

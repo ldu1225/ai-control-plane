@@ -76,8 +76,22 @@ class ImportRouteTest(unittest.TestCase):
         status, _, payload = self.call("POST", "/api/v1/org/import", body=b"",
                                        headers={"Content-Type": "application/json"})
         self.assertEqual((status, payload["error"]["code"]), (403, "csrf_failed"))
-        status, payload = self.announce("/api/v1/org/import", 9 * 1024 * 1024, self.session())
-        self.assertEqual((status, payload["error"]["message"]), (400, "Request body is too large."))
+        # far above the drain bound: refused from the head alone (the body is never read)
+        status, payload = self.announce("/api/v1/org/import", 40 * 1024 * 1024, self.session())
+        self.assertEqual((status, payload["error"]["message"]), (400, "The CSV file is larger than 5 MB."))
+
+    def test_oversize_csv_gets_a_friendly_400(self):
+        # Live E2E 2026-12-03: an 8 MB+ upload got 502 from Cloud Run because the server answered without reading
+        # the body. CSV text above the CSV limit inside the body limit: the CSV check answers.
+        text = "principal,unit_path\n" + ("x" * (6 * 1024 * 1024))
+        body = json.dumps({"csv": text, "dryRun": True}).encode("utf-8")
+        status, _, payload = self.call("POST", "/api/v1/org/import", body=body, headers=self.session())
+        self.assertEqual((status, payload["error"]["code"]), (400, "bad_request"))
+        self.assertIn("larger than 5 MB", payload["error"]["message"])
+        # above the body limit but within the drain bound: the body is read and dropped, then the friendly 400
+        body = b'{"csv": "' + b"x" * (11 * 1024 * 1024) + b'"}'
+        status, _, payload = self.call("POST", "/api/v1/org/import", body=body, headers=self.session())
+        self.assertEqual((status, payload["error"]["message"]), (400, "The CSV file is larger than 5 MB."))
 
     def test_other_routes_keep_the_small_limit(self):
         status, payload = self.announce("/api/v1/chargeback/close", 100 * 1024, self.session())

@@ -11,7 +11,7 @@ from ..cache import TTLCache
 from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..security import uid_for
-from .base import (bucket_sql, money, range_params, ratio, to_float)
+from .base import (bucket_sql, money, range_params, ratio, to_float, to_int)
 from .billing import ai_clause, billing_fields, excluded_clause, is_excluded
 from . import caps_usage
 from . import monitoring
@@ -77,6 +77,10 @@ VENDORS = {"gemini": "Google", "gemma": "Google", "medgemma": "Google", "paligem
            "minimax": "MiniMax",
            "kimi": "Moonshot AI"}
 OTHER_MEASURES = ("images", "seconds", "characters", "requests", "other")
+# One SKU billed for several model versions, for example "Gemini 3.0 Pro / 3.1 Pro / 3 Pro Image - Text Input": the
+# family word, the first model, then " / " and further versions up to the " - " that starts the measure.
+MULTI_MODEL_RE = re.compile(r"(?i)\b((?:%s)\s+[^/\-\u2013\u2014]*?\d[^/\-\u2013\u2014]*?)\s+/\s+(\d[^\-\u2013\u2014]*?)"
+                            r"(?=\s+[-\u2013\u2014]\s+|\s*$)" % "|".join(sorted(FAMILIES)))
 NEW_MODEL_DAYS = 7
 
 
@@ -144,6 +148,22 @@ def _is_model_service(service):
     return bool(words) and any(DIGIT_RE.search(w) for w in words) and any(w.isalpha() for w in words)
 
 
+def _first_alternative(text):
+    """Keeps the first model of a multi-model SKU ("Gemini 3.0 Pro / 3.1 Pro / 3 Pro Image - Text Input" -> "Gemini
+    3.0 Pro - Text Input"), so the versions are not joined into one made-up model key. A first model without a tier
+    word takes the tier of the next version ("Gemini 3 / 3.1 Pro - ..." -> "Gemini 3 Pro - ...")."""
+    hit = MULTI_MODEL_RE.search(text or "")
+    if not hit:
+        return text
+    first = hit.group(1).strip()
+    if not any(w.lower() in TIERS for w in WORD_SPLIT_RE.split(first)[1:] if w):
+        nxt = hit.group(2).split("/", 1)[0]
+        tiers = [w for w in WORD_SPLIT_RE.split(nxt) if w and w.lower() in TIERS]
+        if tiers:
+            first = "%s %s" % (first, " ".join(tiers))
+    return text[:hit.start()] + first + text[hit.end():]
+
+
 def parse_sku(description, service=None):
     """Identifies the model behind a billing SKU.
 
@@ -153,7 +173,7 @@ def parse_sku(description, service=None):
     """
     if not description or not isinstance(description, str):
         return None
-    text = FOOTNOTE_RE.sub(" ", QUALIFIER_RE.sub(" ", description))
+    text = _first_alternative(FOOTNOTE_RE.sub(" ", QUALIFIER_RE.sub(" ", description)))
     parens = PAREN_RE.findall(text)
     original = [w.strip(".") for w in WORD_SPLIT_RE.split(PAREN_RE.sub(" ", text)) if w.strip(".")]
     low = [w.lower() for w in original]
@@ -320,18 +340,48 @@ def billing_rows(ctx, src, rng, per_bucket=True):
     bucket = bucket_sql(f["ts"]) if per_bucket else "DATE '1970-01-01'"
     sel_proj = getattr(ctx, "selected_project", "all") or "all"
     proj_clause = (" AND %s = @project" % f["project"]) if (sel_proj != "all" and f.get("project")) else ""
-    sql = ("WITH %s\nSELECT %s AS bucket, %s AS sku, %s AS service, %s AS unit, %s AS pricing_unit, "
+    # Per-bucket rows carry the project so that usage_data can count billed tokens of projects whose traffic the
+    # Caps inference logs do not cover (_add_unlogged_remainder).
+    with_proj = bool(per_bucket and f.get("project"))
+    sql = ("WITH %s\nSELECT %s AS bucket, %s AS sku, %s AS service, %s AS unit, %s AS pricing_unit, %s"
            "SUM(IFNULL(%s, 0)) AS amount, SUM(IFNULL(%s, 0)) AS cost, ANY_VALUE(%s) AS currency\n"
-           "FROM bil b WHERE %s AND %s%s\nGROUP BY bucket, sku, service, unit, pricing_unit"
+           "FROM bil b WHERE %s AND %s%s\nGROUP BY bucket, sku, service, unit, pricing_unit%s"
            % (src.cte("bil", start="start_ts"), bucket, f["sku"], f["service"] or "CAST(NULL AS STRING)",
               f["unit"] or "CAST(NULL AS STRING)", f["pricing_unit"] or "CAST(NULL AS STRING)",
+              ("%s AS project, " % f["project"]) if with_proj else "",
               f["amount"] or "0", f["cost"], f["currency"] or "CAST(NULL AS STRING)", ai_clause(f),
-              excluded_clause(f), proj_clause))
+              excluded_clause(f), proj_clause, ", project" if with_proj else ""))
     params = range_params(rng, with_prev=False)
     params["excluded"] = ctx.excluded_patterns
     if sel_proj != "all" and f.get("project"):
         params["project"] = sel_proj
     return ctx.query(sql, params, "model_usage")
+
+
+def _caps_model_facts(ctx, rng):
+    """caps_usage.model_facts with the project of every row (group_by model,surface,project), so usage_data knows
+    which projects the inference logs cover for each model. Rows: {model, surface, project, day, requests, input,
+    output, cached, total, cost, cost_partial, quota_type, quota_breakdown}; None after a warning."""
+    got = caps_usage.facts(ctx, rng, "model,surface,project")
+    if got is None:
+        return None
+    rows = []
+    for day, item in got["rows"]:
+        model = str(item.get("model") or "").strip()
+        surface = str(item.get("surface") or "")
+        if not model or surface not in ("antigravity", "gemini_platform", "vertex_ai"):
+            continue
+        rows.append({"model": model, "surface": "gemini_platform" if surface == "vertex_ai" else surface,
+                     "project": str(item.get("project") or "").strip().lower(), "day": day,
+                     "requests": to_int(item.get("requests")), "input": to_int(item.get("input_tokens")),
+                     "output": to_int(item.get("output_tokens")), "cached": to_int(item.get("cached_tokens")),
+                     "total": to_int(item.get("total_tokens")), "cost": item.get("list_cost"),
+                     "cost_partial": bool(item.get("cost_partial")), "quota_type": item.get("quota_type"),
+                     "quota_breakdown": item.get("quota_breakdown") if isinstance(item.get("quota_breakdown"), dict)
+                     else None})
+    sources = got["tokenSources"]
+    platform = sources.get("gemini_platform") or sources.get("vertex_ai")
+    return {"rows": rows, "platformTokens": platform == "logs", "currency": got.get("currency")}
 
 
 def usage_data(ctx, rng):
@@ -351,7 +401,7 @@ def usage_data(ctx, rng):
     if caps:
         # Antigravity tokens come only from the Caps API (without it the model list has billing and Monitoring
         # figures only, like a workspace without the old optional inference-log sink).
-        tasks["caps"] = lambda: caps_usage.model_facts(ctx, rng)
+        tasks["caps"] = lambda: _caps_model_facts(ctx, rng)
     res = ctx.run(tasks)
     caps_data = None
     if caps:
@@ -373,6 +423,7 @@ def usage_data(ctx, rng):
                      "billingTokenDaily": {}, "billingTokenDailyByKind": {}, "other": {}, "named": authoritative,
                      "unmonitoredTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
                      "unmonitoredDaily": {}, "unmonitoredDailyByKind": {}, "logs": {},
+                     "monitoredByProject": {}, "loggedProjects": set(),
                      "capsQuota": [], "capsCurrency": None}
             models[key] = entry
         elif name and authoritative and not entry["named"]:
@@ -430,6 +481,11 @@ def usage_data(ctx, rng):
                         u_dbk = entry["unmonitoredDailyByKind"].setdefault(
                             day, {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0})
                         u_dbk[slot] += amount
+                    elif row.get("project"):
+                        p_dbk = entry["monitoredByProject"].setdefault(
+                            str(row["project"]).strip().lower(), {}).setdefault(
+                            day, {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0})
+                        p_dbk[slot] += amount
                 else:
                     entry["other"][measure] = entry["other"].get(measure, 0.0) + amount
         elif not ok:
@@ -487,6 +543,8 @@ def usage_data(ctx, rng):
         ctx.warn_error(label_inv, value, "Cloud Monitoring invocation metrics")
     if caps and caps_data is not None:
         _merge_caps_facts(caps_data, model, status, caps_platform)
+    for entry in models.values():
+        _add_unlogged_remainder(entry)
     for entry in models.values():
         if is_excluded(entry["key"].replace("-", " "), ctx.excluded_patterns):
             entry["excluded"] = True
@@ -587,6 +645,8 @@ def _merge_caps_facts(caps_data, model, status, platform_tokens):
         elif platform_tokens:
             entry = model(key, display_name_for_id(row["model"]), authoritative=True)
             entry["sources"].add("logs")
+            if tot > 0 or inp > 0 or outp > 0:
+                entry["loggedProjects"].add(row.get("project") or "")
             if caps_ccy:
                 entry["capsCurrency"] = caps_ccy
             slot = entry["logs"].setdefault(
@@ -605,6 +665,37 @@ def _merge_caps_facts(caps_data, model, status, platform_tokens):
                 slot["costComplete"] = False
             if row.get("cost_partial"):
                 slot["costComplete"] = False
+
+
+def _add_unlogged_remainder(entry):
+    """Sets entry["unloggedDailyByKind"] ({day: {"input", "output", "cached", "tokens"}}) for a model whose Gemini
+    Platform tokens come from Caps inference logs ("logs", no Monitoring): the billed Gemini Platform tokens (billing
+    token SKUs of monitored services) of the projects that have no inference-log rows for this model in the range.
+
+    The inference-log sink can be missing in a project (live E2E 2026-12-03: dulee-ai-test billed 19,724
+    gemini-2.5-flash tokens with no log rows). A single-project view of such a project shows its billed tokens; the
+    all-projects view used the logs of the other projects only and showed fewer tokens than that single project. With
+    the per-project rule (logs where a project has them, billed tokens where it has none) the all-projects figure is
+    the sum of the single-project figures, so it is never lower than any of them. Projects with logs keep their
+    logged figures (billing and log token counts are not mixed for the same project). Without a project column in the
+    billing export, or Caps rows without a project, nothing is added (the previous behavior)."""
+    entry["unloggedDailyByKind"] = {}
+    if entry.get("mon") is not None or not entry.get("logs"):
+        return
+    logged = entry.get("loggedProjects") or set()
+    if "" in logged:
+        return  # Caps rows without a project: coverage per project is unknown
+    out = {}
+    for project, days in (entry.get("monitoredByProject") or {}).items():
+        if project in logged:
+            continue
+        for day, dbk in days.items():
+            slot = out.setdefault(day, {"input": 0, "output": 0, "cached": 0, "tokens": 0})
+            for k in slot:
+                slot[k] += int(round(float(dbk.get(k) or 0)))
+    entry["unloggedDailyByKind"] = out
+    if out:
+        entry["sources"].add("billing")
 
 
 def _model_tokens(entry):
@@ -628,11 +719,13 @@ def _model_tokens(entry):
         source = "mixed" if extra else "monitoring"
     elif logs:
         u = entry["unmonitoredTokens"]
-        extra = u["input"] + u["output"] + u["cached"] + u["tokens"]
+        r = {k: sum(v.get(k, 0) for v in (entry.get("unloggedDailyByKind") or {}).values())
+             for k in ("input", "output", "cached", "tokens")}
+        extra = u["input"] + u["output"] + u["cached"] + u["tokens"] + r["input"] + r["output"] + r["cached"] + r["tokens"]
         sums = {k: sum(v[k] for v in logs.values()) for k in ("input", "output", "cached", "total")}
-        tokens = {"input": int(sums["input"] + u["input"]) + agy_prompt,
-                  "output": int(sums["output"] + u["output"]) + agy_cand,
-                  "cached": int(sums["cached"] + u["cached"]) + agy_cached,
+        tokens = {"input": int(sums["input"] + u["input"] + r["input"]) + agy_prompt,
+                  "output": int(sums["output"] + u["output"] + r["output"]) + agy_cand,
+                  "cached": int(sums["cached"] + u["cached"] + r["cached"]) + agy_cached,
                   "total": int(sums["total"] + extra) + agy_total}
         source = "logs"
     else:
@@ -656,6 +749,8 @@ def _daily_tokens(entry):
             daily[day] = daily.get(day, 0) + v["total"]
         for day, v in entry["unmonitoredDaily"].items():
             daily[day] = daily.get(day, 0) + v
+        for day, v in (entry.get("unloggedDailyByKind") or {}).items():
+            daily[day] = daily.get(day, 0) + v["input"] + v["output"] + v["cached"] + v["tokens"]
     else:
         for day, v in entry["billingTokenDaily"].items():
             daily[day] = daily.get(day, 0) + v
@@ -987,6 +1082,8 @@ def _daily_tokens_by_kind(entry):
             rem = max(0, slot.get("total", 0) - inp - outp - cached)
             add(day, inp, outp, cached, rem)
         for day, dbk in (entry.get("unmonitoredDailyByKind") or {}).items():
+            add(day, dbk.get("input", 0), dbk.get("output", 0), dbk.get("cached", 0), dbk.get("tokens", 0))
+        for day, dbk in (entry.get("unloggedDailyByKind") or {}).items():
             add(day, dbk.get("input", 0), dbk.get("output", 0), dbk.get("cached", 0), dbk.get("tokens", 0))
     else:
         b_map = entry.get("billingTokenDailyByKind") or {}

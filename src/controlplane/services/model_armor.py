@@ -281,6 +281,10 @@ def _describe(item, depth=0):
         parts = []
         for key in _TEXT_KEYS:
             val = item.get(key)
+            if isinstance(val, str):
+                nested = _structured(val)
+                if isinstance(nested, (dict, list, tuple)):
+                    val = _describe(nested, depth + 1)  # JSON text inside a field reads as text too
             if isinstance(val, (str, int, float)) and str(val).strip() and str(val).strip() not in parts:
                 parts.append(str(val).strip())
         if not parts:
@@ -290,6 +294,10 @@ def _describe(item, depth=0):
     if isinstance(item, (list, tuple)):
         lines = [_describe(v, depth + 1) for v in item]
         return "\n".join(line for line in lines if line)
+    if isinstance(item, str):
+        nested = _structured(item)
+        if isinstance(nested, (dict, list, tuple)):
+            return _describe(nested, depth + 1)
     return str(item).strip() if isinstance(item, (str, int, float)) else ""
 
 

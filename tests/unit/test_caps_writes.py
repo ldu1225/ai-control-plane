@@ -292,9 +292,8 @@ class StatusAdapterTest(CapsWriteBase):
         self.assertIsNone(out["reviewQueue"])
         self.assertTrue(any(w["code"] == "caps_api_unavailable" for w in ctx.warnings))
 
-    def test_reads_after_a_write_skip_the_local_cache_without_fresh_true(self):
-        # The write drops the cached answers (here and in the Caps API), so the next read goes upstream; it no longer
-        # passes fresh=true, which re-read every deny policy live and exhausted the IAM read quota (live QA).
+    def test_reads_after_a_write_ask_caps_for_fresh_data(self):
+        # For FRESH_AFTER_WRITE seconds status reads pass fresh=true (another Caps instance may hold the old status).
         caps_governance.status(self.ctx())
         ctx = self.ctx(body={"email": ALICE, "type": "allow", "scope": "permanent"})
         caps_governance.exception_save(ctx)
@@ -302,7 +301,7 @@ class StatusAdapterTest(CapsWriteBase):
         caps_governance.status(self.ctx())
         users_calls = [q for m, p, q in self.state.calls if p == "/v1/caps/users"]
         self.assertTrue(users_calls)
-        self.assertNotEqual(users_calls[0].get("fresh"), "true")
+        self.assertEqual(users_calls[0].get("fresh"), "true")
 
     def test_users_drawer_reads_the_caps_state(self):
         self.state.blocks[ALICE] = {"services": ["antigravity"], "until": None, "reason": "", "source": "manual"}
@@ -793,7 +792,7 @@ class BudgetsTest(CapsWriteBase):
         put = self.writes("PUT", "/v1/caps/projects/")[-1]
         self.assertEqual(put[1], "/v1/caps/projects/demo-project")
         self.assertEqual(put[2], {"monthly_usd": 25.0, "action": "hard_cap", "apply": False, "dryRun": False})
-        self.assertEqual(out["capsSync"], {"put": 1, "deleted": 0, "unchanged": 0, "localOnly": []})
+        self.assertEqual(out["capsSync"], {"put": 1, "deleted": 0, "unchanged": 0, "kept": [], "localOnly": []})
         self.assertEqual(len(budgets.load(ctx).nodes), 2)
         self.assert_actor_audit("caps_project_caps_sync")
         # idempotent
@@ -883,6 +882,65 @@ class BudgetsTest(CapsWriteBase):
         caps_budgets.save_budgets(off)
         self.assertNotIn("demo-project", self.state.project_caps)
         self.assertEqual(self.writes("DELETE")[-1][1], "/v1/caps/projects/demo-project")
+
+    # Money-critical (live E2E 2026-12-03): a budgets save must never delete a Caps project cap it did not write.
+    def _caps_cap(self, project, amount, action="hard_cap"):
+        self.state.project_caps[project] = {"project_id": project, "monthly_usd": amount, "amount": amount,
+                                            "currency": "USD", "action": action, "services": None, "exceptions": None}
+        self.client.invalidate()
+
+    def _save(self, nodes, app=None, settings=None):
+        ctx = self.ctx(body={"nodes": nodes}, settings=settings) if settings else self.ctx(body={"nodes": nodes})
+        if app is not None:
+            ctx.app = app
+        return ctx, caps_budgets.save_budgets(ctx)
+
+    def test_removing_a_local_only_budget_never_deletes_a_caps_created_cap(self):
+        # hard_cap budget with spend caps off stays local; meanwhile someone creates a Caps project cap directly
+        ctx, _ = self._save(self.nodes(), settings=self.settings(spend_caps=False))
+        self._caps_cap("demo-project", 40)
+        _, out = self._save(self.nodes()[1:], app=ctx.app)
+        self.assertEqual(self.writes("DELETE"), [])
+        self.assertIn("demo-project", self.state.project_caps)
+        self.assertEqual(out["capsSync"]["kept"], ["demo-project"])
+
+    def test_cap_changed_in_caps_after_the_budget_wrote_it_is_kept(self):
+        ctx, _ = self._save(self.nodes())
+        self._caps_cap("demo-project", 99)          # changed in the Caps API afterwards
+        ctx2, out = self._save(self.nodes()[1:], app=ctx.app)
+        self.assertEqual(self.writes("DELETE"), [])
+        self.assertEqual(self.state.project_caps["demo-project"]["monthly_usd"], 99)
+        self.assertEqual(out["capsSync"]["kept"], ["demo-project"])
+        self.assertTrue(any(w["code"] == "caps_kept" for w in ctx2.warnings))
+
+    def test_matching_cap_created_in_caps_before_the_budget_is_not_adopted(self):
+        self._caps_cap("demo-project", 25)          # identical cap already existed: budgets wrote nothing
+        ctx, out = self._save(self.nodes())
+        self.assertEqual(out["capsSync"]["unchanged"], 1)
+        self.assertEqual(self.writes("PUT", "/v1/caps/projects/"), [])
+        _, out = self._save(self.nodes()[1:], app=ctx.app)
+        self.assertEqual(self.writes("DELETE"), [])
+        self.assertIn("demo-project", self.state.project_caps)
+
+    def test_cap_written_by_budgets_and_unchanged_is_deleted(self):
+        ctx, _ = self._save(self.nodes())
+        _, again = self._save(self.nodes(), app=ctx.app)   # unchanged save keeps ownership
+        self.assertEqual(again["capsSync"]["unchanged"], 1)
+        _, out = self._save(self.nodes()[1:], app=ctx.app)
+        self.assertEqual(out["capsSync"]["deleted"], 1)
+        self.assertNotIn("demo-project", self.state.project_caps)
+
+    def test_legacy_document_without_record_falls_back_to_previous_node_value(self):
+        from controlplane.settings_store import aux_docs
+        ctx, _ = self._save(self.nodes())
+
+        def drop_record(doc):
+            doc.pop("capsWritten", None)
+            return True
+        aux_docs(ctx.app).mutate(budgets.DOC, drop_record)
+        self.assertIsNone(budgets.load(ctx).caps_written)
+        _, out = self._save(self.nodes()[1:], app=ctx.app)   # Caps value 25 == previous node 25 -> deleted
+        self.assertEqual(out["capsSync"]["deleted"], 1)
 
     def test_every_project_cap_put_sends_its_action(self):
         caps_budgets.save_budgets(self.ctx(body={"nodes": self.nodes()}))
@@ -998,6 +1056,40 @@ class ChargebackTest(CapsWriteBase):
         cb_alice = next(u for u in model["users"] if u["person"] == ALICE)
         self.assertEqual(cb_alice["chargeable"], alice["chargeable"])
         self.assertTrue(all(q.get("month") == "2026-11" for m, p, q in self.state.calls if p == "/v1/billing/users"))
+
+    def test_governance_billing_report_other_and_credit_per_user(self):
+        # Live E2E 2026-12-03: Caps rounds the person cost to cents (60.56) while model costs are not (60.557913);
+        # "other" showed 0.002087 for a Gemini-only user, and creditPerUser was null although Caps applied $10.
+        from controlplane.services import caps_chargeback
+        report = {"month": "2026-12", "complete": False, "currency": "USD", "users": [
+            {"email": "dulee@example.com", "cost": 60.56, "credit": 10.0, "chargeable": 50.56,
+             "byModel": [{"model": "gemini-4-argon", "cost": 59.911671}, {"model": "gemini-3.1-pro", "cost": 0.646242}]},
+            {"email": "admin@example.com", "cost": 0.37, "credit": 0.37, "chargeable": 0.0,
+             "byModel": [{"model": "gemini-4-hydrogen", "cost": 0.372665}]},
+            {"email": "carol@example.com", "cost": 5.0, "credit": 1.0, "chargeable": 4.0,
+             "byModel": [{"model": "claude-opus-5", "cost": 4.0}, {"model": "gemini-4-neon", "cost": 1.0}]}],
+            "totals": {"cost": 65.93, "chargeable": 54.56, "requests": 0, "tokens": 0}}
+        with mock.patch.object(caps_chargeback, "billing_report", return_value=report):
+            out = caps_chargeback.governance_billing_report(self.ctx(params={"month": "2026-11"}))
+        by = {u["email"]: u for u in out["users"]}
+        self.assertEqual((by["dulee@example.com"]["gemini"], by["dulee@example.com"]["other"]), (60.56, 0.0))
+        self.assertEqual((by["admin@example.com"]["gemini"], by["admin@example.com"]["other"]), (0.37, 0.0))
+        self.assertEqual((by["carol@example.com"]["gemini"], by["carol@example.com"]["other"]), (1.0, 4.0))
+        self.assertAlmostEqual(out["totals"]["gemini"] + out["totals"]["other"], 65.93, places=6)
+        # the test workspace sets credit_per_user_month 10; without it the Caps ledger cap (dulee) is used
+        self.assertEqual((out["creditPerUser"], out["creditPerUserSource"]), (10.0, "settings"))
+        self.assertEqual(caps_chargeback.caps_credit_per_user({}, out["users"]), (10.0, "caps_observed"))
+
+    def test_caps_credit_per_user_sources(self):
+        from controlplane.services import caps_chargeback as cc
+        self.assertEqual(cc.caps_credit_per_user({"credit_per_user_month": 15}, []), (15.0, "settings"))
+        ag = {"credit_per_user_month": 0, "credit_source": "license",
+              "credit_by_tier": ["SUBSCRIPTION_TIER_ENTERPRISE=10", "SUBSCRIPTION_TIER_CONSUMPTION_ONLY=0"]}
+        self.assertEqual(cc.caps_credit_per_user(ag, []), (10.0, "license_tier"))
+        ag["credit_by_tier"].append("SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT=15")
+        self.assertEqual(cc.caps_credit_per_user(ag, []), (None, None))   # tiers differ: unknown per person
+        users = [{"credit": 10.0, "gemini": 60.0}, {"credit": 2.0, "gemini": 2.0}]
+        self.assertEqual(cc.caps_credit_per_user(ag, users), (10.0, "caps_observed"))
 
     def test_governance_billing_report_project_filter(self):
         from controlplane.services import caps_chargeback
@@ -1187,9 +1279,7 @@ class CapsGovernanceTelemetryAndHistoryTest(CapsWriteBase):
         self.assertEqual(grp["priority"], 10)
         self.assertEqual(grp["capRule"]["costCap"], 250.0)
 
-    def test_caps_projects_skips_fresh_true_after_write(self):
-        # fresh=true after a write was retired (FRESH_AFTER_WRITE=0): it re-read every deny policy live in the Caps
-        # API and exhausted the IAM read quota; the write itself drops the cached answers here and in the Caps API.
+    def test_caps_projects_uses_fresh_after_write(self):
         # Simulate a recent write on the CapsClient.
         self.client.last_write_at = self.client._clock()
         seen = []
@@ -1203,8 +1293,8 @@ class CapsGovernanceTelemetryAndHistoryTest(CapsWriteBase):
         with mock.patch.object(self.client, "get", side_effect=spy_get):
             caps_budgets.spend_caps_status(self.ctx())
         self.assertTrue(seen)
-        self.assertFalse(seen[-1][1])
-        self.assertIsNone(seen[-1][0].get("fresh"))
+        self.assertTrue(seen[-1][1])
+        self.assertIs(seen[-1][0].get("fresh"), True)
 
 
 if __name__ == "__main__":

@@ -278,6 +278,21 @@ class BudgetTree:
         self.units = {node["unitId"]: node for node in self.nodes if node["scope"] == "unit"}
         self.projects = {node["project"]: node for node in self.nodes if node["scope"] == "project"}
         self.empty = not self.nodes
+        # {project: {"amount", "action"}} of the Caps API project caps that a budgets save wrote (Caps mode), or None
+        # for documents saved before this record existed (see caps_budgets.save_budgets).
+        self.caps_written = _read_caps_written(doc.get("capsWritten")) if "capsWritten" in doc else None
+
+
+def _read_caps_written(raw):
+    out = {}
+    for project, rec in (raw.items() if isinstance(raw, dict) else ()):
+        if not isinstance(project, str) or not config.valid_project(project) or not isinstance(rec, dict):
+            continue
+        amount = _amount(rec.get("amount"))
+        if amount is None or rec.get("action") not in ("notify", "hard_cap"):
+            continue
+        out[project] = {"amount": amount, "action": rec["action"]}
+    return out
 
 
 def load(ctx):
@@ -619,7 +634,7 @@ def _audit(ctx, action, payload):
         return False
 
 
-def save_budgets(ctx):
+def save_budgets(ctx, caps_written=None):
     """POST /api/v1/budgets {"nodes": [...]} (administrators). Every budget is validated against the organization
     model and, for hard caps, the workspace projects (validate_nodes); the stored list is replaced (version + 1), the
     governance audit log records the counts (never e-mail addresses) and cached responses are dropped. Returns the
@@ -637,7 +652,10 @@ def save_budgets(ctx):
     def apply(doc):
         version = _count(doc.get("version")) + 1
         doc.clear()
+        prior = doc.get("capsWritten") if caps_written is None else caps_written
         doc.update({"version": version, "updatedAt": now, "updatedBy": actor, "nodes": [_copy(n) for n in nodes]})
+        if isinstance(prior, dict):
+            doc["capsWritten"] = {p: dict(r) for p, r in prior.items()}
         return version
 
     try:

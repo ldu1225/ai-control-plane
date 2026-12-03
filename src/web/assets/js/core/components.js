@@ -870,7 +870,7 @@ export function alertPermissionRequired({ action, iamPermission, reason } = {}) 
           tone: 'warning',
           iconName: 'lock',
           title: t('Administrator permissions required'),
-          text: t('Your Google account has Read-Only (Viewer) access. You can view all dashboards and analytics without masking, but modifying settings or running controls requires Administrator permissions.'),
+          text: t('Your account has Read-Only (Viewer) access. You can view the dashboards and analytics, but modifying settings or running controls requires Administrator permissions.'),
         }),
         kv([
           action ? [t('Requested action'), action] : null,

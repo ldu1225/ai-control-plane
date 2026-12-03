@@ -21,6 +21,14 @@ class FamilyNameTest(unittest.TestCase):
         self.assertEqual(key_of("Claude Sonnet 4.5 Output Tokens"), "claude-sonnet-4.5")
         self.assertEqual(key_of("Veo 3.1 Video Generation with audio"), "veo-3.1")
 
+    def test_multi_model_sku_keeps_first_model(self):
+        # Live E2E 2026-12-03: one billing SKU covers several versions; they must not be joined into a fake key.
+        for sku in ("Gemini 3.0 Pro / 3.1 Pro / 3 Pro Image - Text Input - Predictions",
+                    "Gemini 3.0 Pro / 3.1 Pro / 3 Pro Image - Text Output - Predictions",
+                    "Gemini 3 / 3.1 Pro - Text Input"):
+            self.assertEqual(models.parse_sku(sku, "Vertex AI")["key"], "gemini-3-pro", sku)
+        self.assertEqual(key_of("Gemini 4 Argon Global Text Output - Online Predictions"), "gemini-4-argon")
+
     def test_no_hard_coded_versions(self):
         cases = {
             "Gemini 3.8 Pro Text Output Tokens >200K": "gemini-3.8-pro",
@@ -283,6 +291,69 @@ class TokenMergeTest(unittest.TestCase):
         self.assertTrue(models.is_non_token_model("imagen-4"))
         self.assertFalse(models.is_non_token_model("gemini-3.8-flash-tts"))
         self.assertFalse(models.is_non_token_model("gemini-3.1-flash-image"))
+
+
+def _flash_billing(day, inp, out, project):
+    return [{"bucket": day, "sku": "Gemini 2.5 Flash Text Input - Predictions", "service": "Vertex AI",
+             "unit": "requests", "pricing_unit": "count", "amount": float(inp), "cost": inp * 3e-7, "currency": "USD",
+             "project": project},
+            {"bucket": day, "sku": "Gemini 2.5 Flash Text Output - Predictions", "service": "Vertex AI",
+             "unit": "requests", "pricing_unit": "count", "amount": float(out), "cost": out * 2.5e-6,
+             "currency": "USD", "project": project}]
+
+
+def _flash_log(day, inp, out, project):
+    return {"model": "gemini-2.5-flash", "surface": "gemini_platform", "project": project, "day": day,
+            "requests": 1, "input": inp, "output": out, "cached": 0, "total": inp + out, "cost": None,
+            "cost_partial": False, "quota_type": None, "quota_breakdown": None}
+
+
+class UnloggedBillingRemainderTest(unittest.TestCase):
+    """Live E2E 2026-12-03 (USG-06): with Caps inference logs as the Gemini Platform token source, a project without
+    the log sink (dulee-ai-test) showed 19,724 billed tokens alone, but the all-projects view showed only the 12,049
+    logged tokens of the hub. The all-projects figure must never be lower than a single project's."""
+
+    def setUp(self):
+        from controlplane import timeutil
+        self.rng = timeutil.parse_range({"start": "2026-10-18", "end": "2026-10-19"}, "UTC", 14)
+
+    def _usage(self, billing, log_rows):
+        ctx = support.FakeCtx()
+        ctx.billing_source = lambda: _Src()
+        facts = {"rows": log_rows, "platformTokens": True, "currency": "USD"}
+        with mock.patch.object(models.caps_client, "client_for", return_value=object()), \
+                mock.patch.object(models, "_caps_model_facts", return_value=facts), \
+                mock.patch.object(monitoring, "token_counts", return_value=({}, True)), \
+                mock.patch.object(monitoring, "invocation_counts", return_value={}), \
+                mock.patch.object(models, "billing_rows", return_value=billing):
+            out = models.build_usage(ctx, self.rng)
+        return {m["key"]: m for m in out["models"]}, out
+
+    def test_all_projects_not_below_single_project(self):
+        hub_log = [_flash_log(D2, 9000, 3049, "duleetest")]
+        hub_bill = _flash_billing(D2, 9000, 3045, "duleetest")           # logged project: logs win
+        sink_less_bill = _flash_billing(D2, 15000, 4724, "dulee-ai-test")  # 19,724 billed, nothing logged
+        single, _ = self._usage(sink_less_bill, [])
+        hub, _ = self._usage(hub_bill, hub_log)
+        every, out = self._usage(hub_bill + sink_less_bill, hub_log)
+        self.assertEqual(single["gemini-2.5-flash"]["tokens"]["total"], 19724)
+        self.assertEqual(hub["gemini-2.5-flash"]["tokens"]["total"], 12049)
+        all_tok = every["gemini-2.5-flash"]["tokens"]
+        self.assertEqual(all_tok, {"input": 24000, "output": 7773, "cached": 0, "total": 31773})  # 12,049 + 19,724
+        for part in (single, hub):
+            for kind in ("input", "output", "cached", "total"):
+                self.assertGreaterEqual(all_tok[kind], part["gemini-2.5-flash"]["tokens"][kind], kind)
+        self.assertEqual(sum(sum(s["values"]) for s in out["tokenTrend"]["series"]), 31773)
+        self.assertEqual(out["tokenSource"], "logs")
+
+    def test_logged_project_never_mixes_billed_tokens(self):
+        every, _ = self._usage(_flash_billing(D1, 50000, 0, "duleetest"), [_flash_log(D2, 100, 0, "duleetest")])
+        self.assertEqual(every["gemini-2.5-flash"]["tokens"]["total"], 100)
+
+    def test_caps_rows_without_project_add_nothing(self):
+        bill = _flash_billing(D2, 15000, 4724, "dulee-ai-test")
+        every, _ = self._usage(bill, [_flash_log(D2, 100, 0, "")])
+        self.assertEqual(every["gemini-2.5-flash"]["tokens"]["total"], 100)
 
 
 class CatalogSnapshotTest(unittest.TestCase):

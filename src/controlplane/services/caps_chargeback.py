@@ -374,10 +374,14 @@ def governance_billing_report(ctx):
     totals = dict(report["totals"], gemini=0.0, other=0.0, credit=0.0)
     known = True
     for row in report["users"]:
-        gemini = sum(m["cost"] or 0.0 for m in row["byModel"] if credit_ledger.credit_eligible(m["model"], prefixes))
+        # "other" (Claude and other models outside the credit) is the sum of those models' costs; "gemini" is the
+        # rest of the person's cost. The Caps person cost is rounded to cents while model costs are not, so
+        # cost - sum(gemini models) would show a few tenths of a cent of "other" for Gemini-only users.
+        other_models = sum(m["cost"] or 0.0 for m in row["byModel"]
+                           if not credit_ledger.credit_eligible(m["model"], prefixes))
         cost = row.get("cost")
-        row.update(gemini=round(gemini, 6) if cost is not None else None,
-                   other=round(max(0.0, cost - gemini), 6) if cost is not None else None,
+        row.update(gemini=round(max(0.0, cost - other_models), 6) if cost is not None else None,
+                   other=round(min(other_models, cost), 6) if cost is not None else None,
                    budget=None, creditWeek=None, weeks=None, creditMonth=None)
         total = sum(m["cost"] or 0.0 for m in row["byModel"])
         for m in row["byModel"]:
@@ -392,13 +396,57 @@ def governance_billing_report(ctx):
     for key in ("gemini", "other", "credit"):
         totals[key] = round(totals[key], 6) if known else None
     credit_usd = float(ag.get("credit_per_user_month") or 0)
+    credit_user, credit_user_source = caps_credit_per_user(ag, report["users"])
     return {"month": month, "start": iso(start_local.astimezone(dt.timezone.utc)),
             "end": iso(end_local.astimezone(dt.timezone.utc)), "complete": report["complete"],
             "timezone": anchor["tz"], "currency": report["currency"],
             "pricing": {"configured": True, "currency": report["currency"], "source": caps_governance.SOURCE,
                         "inputPerMillion": 0.0, "outputPerMillion": 0.0, "models": [], "fx": None, "counts": None,
                         "used": [], "costBasis": "list_price"},
-            "capModel": governance.PERIOD_MODEL, "creditPerUserMonthUsd": credit_usd, "creditPerUser": None,
+            "capModel": governance.PERIOD_MODEL, "creditPerUserMonthUsd": credit_usd, "creditPerUser": credit_user,
+            "creditPerUserSource": credit_user_source,
             "creditPerWeek": None, "paidBudgetMonth": None, "creditModels": list(prefixes),
             "usageSource": caps_governance.SOURCE, "costBasis": "list_price", "creditSource": "caps_api",
             "users": report["users"], "totals": totals}
+
+
+def _tier_credit(ag):
+    """The single non-zero monthly license credit of governance.antigravity.credit_by_tier ("TIER=USD" items), or
+    None when there is none or the tiers differ (a per-person tier is not known here)."""
+    values = set()
+    for item in ag.get("credit_by_tier") or ():
+        _, _, raw = str(item).partition("=")
+        try:
+            value = round(float(raw), 2)
+        except ValueError:
+            continue
+        if value > 0:
+            values.add(value)
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def caps_credit_per_user(ag, users):
+    """(monthly credit per person, source) for the Caps-mode billing report footnote.
+
+    The Caps API applies its own server-side `caps.credit_per_user_month` (not exposed by GET /v1/caps/policy) as
+    credit_applied = min(Antigravity Gemini cost, credit) per person and month (allocation_mode credit_share). Note the
+    semantic difference: Gemini Enterprise enforces the license credit per seven-day cycle (monthly / 4, no roll-over;
+    see credit_ledger), while the Caps ledger applies the whole monthly amount at once. This view only reports the Caps
+    figures; it does not change them.
+
+    Order: the control plane setting when set (> 0); else the amount the Caps ledger visibly caps people at (every
+    person whose credit is below their Gemini cost got the same credit); else the license tier credit when all
+    non-zero tiers agree; else (None, None)."""
+    configured = float(ag.get("credit_per_user_month") or 0)
+    if configured > 0:
+        return round(configured, 2), "settings"
+    capped = {round(float(u["credit"]), 2) for u in users or ()
+              if isinstance(u.get("credit"), (int, float)) and isinstance(u.get("gemini"), (int, float))
+              and u["credit"] > 0 and u["gemini"] - u["credit"] > 0.01}
+    if len(capped) == 1:
+        return next(iter(capped)), "caps_observed"
+    if str(ag.get("credit_source") or "") == "license":
+        tier = _tier_credit(ag)
+        if tier is not None:
+            return tier, "license_tier"
+    return None, None

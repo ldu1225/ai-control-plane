@@ -1033,7 +1033,7 @@ const KO = {
   "Bar": "막대",
   "Line": "선",
   "Donut": "도넛",
-  "Configure the workspace, branding, modules and governance policies. Changes apply immediately to every user.": "워크스페이스, 브랜딩, 모듈, 거버넌스 정책을 구성합니다. 변경 사항은 모든 사용자에게 즉시 적용됩니다.",
+  "Configure the workspace, branding, modules and governance policies. Changes apply immediately to every user.": "워크스페이스, 브랜딩, 모듈, 거버넌스 정책을 구성합니다. 변경 사항은 몇 초 안에 모든 사용자에게 적용됩니다.",
   "Settings sections": "설정 항목",
   "General": "일반",
   "Workspace and data sources": "워크스페이스 및 데이터 소스",
@@ -3205,7 +3205,7 @@ const KO = {
   "The month must look like YYYY-MM.": "월은 YYYY-MM 형식이어야 합니다.",
   "Parameter 'month' must not be in the future.": "미래의 월은 선택할 수 없습니다.",
   "Parameter 'level' must be user, unit or project.": "level 값은 user, unit, project 중 하나여야 합니다.",
-  "People over their limits are added to the deny policy at every attachment point until the settlement period resets, people whose suspension ended are removed from it and exception rules are applied. Changes take a few minutes to take effect.": "한도를 넘은 사람은 정산 기간이 초기화될 때까지 모든 부착 지점의 거부 정책에 추가되고, 정지가 끝난 사람은 거부 정책에서 제거되며, 예외 규칙이 적용됩니다. 변경 사항이 반영되기까지 몇 분 걸립니다.",
+  "People over their limits are added to the deny policy at every attachment point until the settlement period resets, people whose suspension ended are removed from it and exception rules are applied. Changes take a few minutes to take effect.": "한도를 넘은 사람은 정산 기간이 초기화될 때까지 모든 부착 지점의 거부 정책에 추가되고, 정지가 끝난 사람은 거부 정책에서 제거되며, 예외 규칙이 적용됩니다. 실제 차단·해제가 반영되기까지 최대 약 5분(IAM 전파 포함) 걸립니다.",
   "Notify only: no access is changed. The run records and notifies what it would do.": "알림만: 액세스를 바꾸지 않습니다. 실행은 수행할 조치를 기록하고 알리기만 합니다.",
   "The enforcement job applies the changes with its own service account.": "집행 작업이 자체 서비스 계정으로 변경 사항을 적용합니다.",
   "IAM deny policy": "IAM 거부 정책",
@@ -3587,9 +3587,9 @@ const KO = {
   "Notify only: no access was changed.": "알림만: 권한을 바꾸지 않았습니다.",
   "The enforcement method is notify only, so the dashboard does not change access. Change it in Settings > Governance policy.": "집행 방식이 알림만이므로 대시보드는 권한을 바꾸지 않습니다. 설정 > 거버넌스 정책에서 바꾸십시오.",
   "Deny policy updated.": "거부 정책을 갱신했습니다.",
-  "Deny policy updated; it takes effect within a few minutes.": "거부 정책을 갱신했습니다. 몇 분 안에 적용됩니다.",
+  "Deny policy updated; it takes effect within a few minutes.": "거부 정책을 갱신했습니다. 최대 약 5분 안에 실제로 적용됩니다(IAM 전파).",
   "This identity cannot be written to a deny policy.": "이 ID는 거부 정책에 넣을 수 없습니다.",
-  "Recorded. The enforcement job is applying it; IAM can take a few minutes to put it into effect.": "기록했습니다. 집행 작업이 적용하고 있으며, IAM에 반영되기까지 몇 분 걸릴 수 있습니다.",
+  "Recorded. The enforcement job is applying it; IAM can take a few minutes to put it into effect.": "기록했습니다. 집행 작업이 적용하고 있으며, IAM에 실제로 반영되기까지 최대 약 5분 걸릴 수 있습니다.",
   "The user is no longer over the cap, so nobody was suspended.": "사용자가 더 이상 한도를 넘지 않아 정지하지 않았습니다.",
   "The enforcement job applies the saved policy only. Save these caps in the policy and select Run enforcement now, or run a dry run here.": "집행 작업은 저장된 정책만 적용합니다. 이 한도를 정책에 저장한 뒤 지금 집행을 실행하거나, 여기서는 모의 실행만 하십시오.",
   "Parameter 'kind' must be project, folder or organization.": "'kind' 매개변수는 project, folder, organization 중 하나여야 합니다.",
@@ -5291,6 +5291,7 @@ const KO = {
   "The Caps API request failed (HTTP {a}).": "Caps API 요청이 실패했습니다(HTTP {a}).",
   "Field 'email' must be the email address of a user.": "'email' 필드는 사용자의 이메일 주소여야 합니다.",
   "Caps API: {message}": "Caps API: {message}",
+  "Your account has Read-Only (Viewer) access. You can view the dashboards and analytics, but modifying settings or running controls requires Administrator permissions.": "현재 계정은 읽기 전용(뷰어) 권한입니다. 대시보드와 분석은 볼 수 있지만, 설정 변경이나 통제 실행에는 관리자 권한이 필요합니다.",
 };
 
 export default KO;

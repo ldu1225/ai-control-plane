@@ -14,7 +14,7 @@ import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH, initials } from '../core/format.js';
 import { api } from '../core/api.js';
-import { isModuleEnabled, rangeParams } from '../core/state.js';
+import { store, isModuleEnabled, rangeParams } from '../core/state.js';
 import { kpi, card, badge, button, segmented, dataTable, statusBadge, userCell, emptyState, load } from '../core/components.js';
 import { serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, TONES, colorAt } from '../core/charts.js';
@@ -380,7 +380,7 @@ function governanceCenter(ctx, nav) {
     const projects = Array.isArray(pc.projects) ? pc.projects : [];
     const projById = new Map(projects.map((p) => [String(p.projectId || '').toLowerCase(), p]));
     const projSummary = pc.summary || {};
-    const trends = pc.trends && Array.isArray(pc.trends.buckets) ? pc.trends : null;
+    const trends = weeklyRollup(pc.trends && Array.isArray(pc.trends.buckets) ? pc.trends : null);
     const groupsTotal = (st.groupsSummary && isNum(st.groupsSummary.total)) ? st.groupsSummary.total : 0;
     const defaultCostCap = isNum(policy.costCap) && policy.costCap > 0 ? Number(policy.costCap) : 0;
     const enfAuto = (enf.mode || policy.enforcementMode) === 'auto';
@@ -615,6 +615,28 @@ function governanceCenter(ctx, nav) {
 }
 
 /* ------------------------------------------------------------------ multi-axis explorer */
+
+/** Daily governance trends -> Monday-based weekly buckets when the header granularity is Weekly (totals unchanged). */
+function weeklyRollup(trends) {
+  if (!trends || store.granularity !== 'week' || trends.granularity === 'week') return trends;
+  const keys = [];
+  const map = trends.buckets.map((b) => {
+    const d = new Date(`${b}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return -1;
+    d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+    const wk = d.toISOString().slice(0, 10);
+    let i = keys.indexOf(wk);
+    if (i < 0) { keys.push(wk); i = keys.length - 1; }
+    return i;
+  });
+  const roll = (arr) => {
+    const out = new Array(keys.length).fill(0);
+    (arr || []).forEach((v, i) => { if (map[i] >= 0) out[map[i]] += Number(v) || 0; });
+    return out;
+  };
+  const dim = (list) => (list || []).map((it) => ({ ...it, cost: roll(it.cost), tokens: roll(it.tokens), requests: roll(it.requests) }));
+  return { ...trends, buckets: keys, granularity: 'week', byProject: dim(trends.byProject), byUser: dim(trends.byUser), byModel: dim(trends.byModel) };
+}
 
 function buildExplorer({ ctx, trends, pc, ccy, policy, projById, userByEmail }) {
   const dimMap = {

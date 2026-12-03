@@ -3695,3 +3695,4 @@ dialog.modal { border-radius: 20px; }
 /* Antigravity user table: fit all columns at 1366px+ without horizontal scroll */
 .share-cell .progress { width: 52px; }
 .agy-user-cell { min-width: 210px; }
+.table tbody td.wrap { overflow-wrap: anywhere; word-break: break-word; }

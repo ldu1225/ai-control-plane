@@ -21,6 +21,11 @@ os.environ.setdefault("BUILD_SOURCE", "upload")
 from controlplane import config  # noqa: E402  pylint: disable=wrong-import-position
 from controlplane.cache import TTLCache  # noqa: E402  pylint: disable=wrong-import-position
 from controlplane.security import Identity  # noqa: E402  pylint: disable=wrong-import-position
+from controlplane.services import caps_governance as _caps_governance  # noqa: E402  pylint: disable=wrong-import-position
+
+# Automatic-mode enforcement runs start in the background in production; tests observe them synchronously
+# (test_caps_qa_fixes.AsyncAutoEnforcementTest covers the background path).
+_caps_governance.ASYNC_AUTO_ENFORCEMENT = False
 
 PROJECT = "demo-project"
 ACCESS_ROLE = "roles/discoveryengine.agentspaceUser"
