@@ -443,9 +443,11 @@ export function donutChart(container, opts) {
   const gap = items.length > 1 ? 0.012 : 0;
   items.forEach((it) => {
     const frac = it.value / total;
-    const a0 = angle + gap;
-    const a1 = angle + frac * Math.PI * 2 - gap;
-    angle += frac * Math.PI * 2;
+    const sweep = frac * Math.PI * 2;
+    const sliceGap = Math.min(gap, sweep * 0.25);
+    const a0 = angle + sliceGap;
+    const a1 = angle + sweep - sliceGap;
+    angle += sweep;
     let el;
     if (frac >= 0.9999) {
       el = s('circle', { cx: r, cy: r, r: (r + ri) / 2, fill: 'none', 'stroke-width': thickness });

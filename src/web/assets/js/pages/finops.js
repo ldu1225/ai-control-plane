@@ -278,7 +278,7 @@ function renderPage(ctx, body, d) {
     build: (host) => {
       if (k.hasCredits) {
         lineChart(host, {
-          buckets, granularity: d.trend.granularity, height: 260, yFormat: moneyC, valueFormat: money,
+          buckets, granularity: d.trend && d.trend.granularity, height: 260, yFormat: moneyC, valueFormat: money,
           series: [
             { key: 'gross', name: t('Gross cost'), values: (trendSeries('gross') || {}).values || [], color: TONES.info },
             { key: 'net', name: t('Net cost'), values: (trendSeries('net') || {}).values || [], color: TONES.teal },

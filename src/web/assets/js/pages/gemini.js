@@ -154,7 +154,7 @@ function renderLicenses(host, d) {
     d.userLicensesAvailable === false ? banner({ tone: 'neutral', title: t('Seat-level data unavailable'), text: t('The userLicenses API did not return data. Seat totals are based on license configurations only.') }) : null,
     (d.configs && d.configs.length) ? dataTable({
       columns: [
-        { key: 'displayName', label: t('Configuration'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main' }, r.displayName || r.name.split('/').pop()), h('span', { class: 'cell-sub cell-mono' }, r.name.split('/').pop())) },
+        { key: 'displayName', label: t('Configuration'), render: (r) => { const tail = String(r.name || '').split('/').pop(); return h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main' }, r.displayName || tail || DASH), h('span', { class: 'cell-sub cell-mono' }, tail || DASH)); } },
         ...byProject,
         ...byLocation,
         { key: 'subscriptionTier', label: t('Tier'), render: (r) => r.subscriptionTier || DASH },

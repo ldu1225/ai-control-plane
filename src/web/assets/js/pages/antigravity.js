@@ -827,7 +827,7 @@ function renderStatus(ctx, body, s, hooks) {
   const bulkBarHost = h('div');
 
   const isActiveUser = (u) => u.hasUsage !== false && ((u.requests || 0) > 0 || (u.tokens || 0) > 0);
-  const isOverOrBlocked = (u) => Boolean(u.overCap || u.state === SUSPENDED || u.state === 'BLOCKED_BY_ADMIN');
+  const isOverOrBlocked = (u) => Boolean(u.overCap || u.state === SUSPENDED || u.state === 'BLOCKED_BY_ADMIN' || u.state === 'ALL_AI_BLOCKED' || (u.aiBlocked && u.aiBlocked.active));
 
   const peopleState = { period: 'current', view: 'user', user: 'all', model: 'all', popFilter: 'all', groupFilter: 'all' };
 
@@ -3760,7 +3760,8 @@ function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
       const em = String(raw || '').trim().toLowerCase();
       const u = byEmail.get(em);
       const util = u && isNum(u.utilizationPct) ? u.utilizationPct
-        : (u && isNum(u.capUtilization) ? u.capUtilization * 100 : null);
+        : (u && isNum(u.capUtilization) ? u.capUtilization * 100
+          : (u && isNum(u.capUsage) ? u.capUsage * 100 : null));
       return {
         uid: u ? u.uid : null,
         email: em,

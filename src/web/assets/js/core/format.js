@@ -19,13 +19,33 @@ const intlLocale = () => (getLocale() === 'ko' ? 'ko-KR' : 'en-US');
 function nf(opts, localeOverride) {
   const loc = localeOverride || intlLocale();
   const key = `n|${loc}|${JSON.stringify(opts)}`;
-  if (!cache.has(key)) cache.set(key, new Intl.NumberFormat(loc, opts));
+  if (!cache.has(key)) {
+    try {
+      cache.set(key, new Intl.NumberFormat(loc, opts));
+    } catch (e) {
+      if (opts && opts.style === 'currency' && opts.currency !== 'USD') {
+        cache.set(key, new Intl.NumberFormat(loc, { ...opts, currency: 'USD' }));
+      } else {
+        throw e;
+      }
+    }
+  }
   return cache.get(key);
 }
 
 function df(opts) {
   const key = `d|${intlLocale()}|${JSON.stringify(opts)}`;
-  if (!cache.has(key)) cache.set(key, new Intl.DateTimeFormat(intlLocale(), opts));
+  if (!cache.has(key)) {
+    try {
+      cache.set(key, new Intl.DateTimeFormat(intlLocale(), opts));
+    } catch (e) {
+      if (opts && opts.timeZone && opts.timeZone !== 'UTC') {
+        cache.set(key, new Intl.DateTimeFormat(intlLocale(), { ...opts, timeZone: 'UTC' }));
+      } else {
+        throw e;
+      }
+    }
+  }
   return cache.get(key);
 }
 

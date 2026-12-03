@@ -298,6 +298,37 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertNotIn("const hasOverageTraffic = ovTok > 0 || ovReqs > 0;", extract_fn)
         self.assertIn("ovReqs > 0 && incTok === 0", extract_fn)
 
+    def test_frontend_critical_audit_regressions(self):
+        overview = (JS_ROOT / "pages" / "overview.js").read_text(encoding="utf-8")
+        charts = (JS_ROOT / "core" / "charts.js").read_text(encoding="utf-8")
+        fmt_js = (JS_ROOT / "core" / "format.js").read_text(encoding="utf-8")
+        agy = (JS_ROOT / "pages" / "antigravity.js").read_text(encoding="utf-8")
+        finops = (JS_ROOT / "pages" / "finops.js").read_text(encoding="utf-8")
+        main_js = (JS_ROOT / "main.js").read_text(encoding="utf-8")
+
+        # Overview Caps & Access Control must recognize real backend states (CAPPED_BY_TOOL, BLOCKED_BY_ADMIN, ALL_AI_BLOCKED)
+        # and real per-user cap fields (u.capUsage, u.caps.costCap), and mount (not append) modHost on retry.
+        for state in ("CAPPED_BY_TOOL", "BLOCKED_BY_ADMIN", "ALL_AI_BLOCKED", "aiBlocked"):
+            self.assertIn(state, overview)
+        self.assertIn("u.capUsage", overview)
+        self.assertIn("u.caps || u.effectiveCap", overview)
+        self.assertIn("mount(modHost,", overview)
+
+        # donutChart must clamp gap to avoid inverted SVG arcs on tiny slices (< 0.38%).
+        self.assertIn("Math.min(gap, sweep * 0.25)", charts)
+
+        # Antigravity inherited group members modal must fall back to u.capUsage; isOverOrBlocked must cover ALL_AI_BLOCKED.
+        self.assertIn("isNum(u.capUsage) ? u.capUsage * 100", agy)
+        self.assertIn("u.state === 'ALL_AI_BLOCKED'", agy)
+
+        # format.js must guard Intl.NumberFormat / Intl.DateTimeFormat against invalid currency/timezone RangeErrors.
+        self.assertIn("opts.timeZone !== 'UTC'", fmt_js)
+        self.assertIn("opts.currency !== 'USD'", fmt_js)
+
+        # finops.js credits lineChart must guard d.trend && d.trend.granularity; main.js parseHash must guard decodeURIComponent.
+        self.assertNotIn("granularity: d.trend.granularity", finops)
+        self.assertIn("try { return decodeURIComponent(x); }", main_js)
+
 
 if __name__ == "__main__":
     unittest.main()

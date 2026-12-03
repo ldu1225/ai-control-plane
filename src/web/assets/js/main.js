@@ -745,7 +745,9 @@ const WIDGET_PAGES = new Set(['gemini-enterprise', 'notebooklm', 'gateway', 'reg
 function parseHash() {
   const raw = window.location.hash.replace(/^#\/?/, '');
   const [pathPart, queryPart] = raw.split('?');
-  const segs = pathPart.split('/').filter(Boolean).map((x) => decodeURIComponent(x));
+  const segs = pathPart.split('/').filter(Boolean).map((x) => {
+    try { return decodeURIComponent(x); } catch (e) { return x; }
+  });
   return { path: segs[0] || 'overview', params: segs.slice(1), query: new URLSearchParams(queryPart || '') };
 }
 

@@ -1,7 +1,7 @@
 /**
  * Overview: cross-module governance posture.
  */
-import { h, append } from '../core/dom.js';
+import { h, append, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
 import { api } from '../core/api.js';
@@ -228,8 +228,10 @@ function aggregateCurrentModels(users) {
 function userCapPct(u, policy) {
   if (isNum(u && u.utilizationPct)) return u.utilizationPct;
   if (isNum(u && u.capUtilization)) return u.capUtilization * 100;
-  const effCost = (u && u.effectiveCap && isNum(u.effectiveCap.costCap) && u.effectiveCap.costCap > 0)
-    ? u.effectiveCap.costCap
+  if (isNum(u && u.capUsage)) return u.capUsage * 100;
+  const userCaps = (u && (u.caps || u.effectiveCap)) || null;
+  const effCost = (userCaps && isNum(userCaps.costCap) && userCaps.costCap > 0)
+    ? userCaps.costCap
     : (policy && isNum(policy.costCap) && policy.costCap > 0 ? policy.costCap : 0);
   if (effCost > 0 && isNum(u && u.estimatedCost)) return (u.estimatedCost / effCost) * 100;
   return null;
@@ -267,7 +269,9 @@ function governanceControlRow(ctx, nav) {
     const users = Array.isArray(s.users) ? s.users : [];
     const groupsTotal = (s.groupsSummary && isNum(s.groupsSummary.total)) ? s.groupsSummary.total : 0;
 
-    const isBlockedState = (st) => st === 'CAPPED' || st === 'BLOCKED' || st === 'ENFORCEABLE_CAPPED' || st === 'ENFORCEABLE_BLOCKED';
+    const isBlockedState = (st, u) => st === 'CAPPED_BY_TOOL' || st === 'BLOCKED_BY_ADMIN' || st === 'ALL_AI_BLOCKED'
+      || st === 'CAPPED' || st === 'BLOCKED' || st === 'ENFORCEABLE_CAPPED' || st === 'ENFORCEABLE_BLOCKED'
+      || Boolean(u && u.aiBlocked && u.aiBlocked.active);
     const capText = isNum(policy.costCap) && policy.costCap > 0
       ? fmt.currency(policy.costCap, ccy)
       : (isNum(policy.tokenCap) && policy.tokenCap > 0 ? `${fmt.compact(policy.tokenCap)} ${t('tokens')}` : t('No cost cap'));
@@ -294,8 +298,9 @@ function governanceControlRow(ctx, nav) {
     let totalCapBudget = 0;
     let totalUsedCost = 0;
     users.forEach((u) => {
-      const uCap = (u.effectiveCap && isNum(u.effectiveCap.costCap) && u.effectiveCap.costCap > 0)
-        ? Number(u.effectiveCap.costCap)
+      const userCaps = u.caps || u.effectiveCap || null;
+      const uCap = (userCaps && isNum(userCaps.costCap) && userCaps.costCap > 0)
+        ? Number(userCaps.costCap)
         : defaultCostCap;
       totalCapBudget += uCap;
       totalUsedCost += isNum(u.estimatedCost) ? Number(u.estimatedCost) : 0;
@@ -336,7 +341,7 @@ function governanceControlRow(ctx, nav) {
     let inactiveUsers = 0;
     users.forEach((u) => {
       const pct = userCapPct(u, policy);
-      if (isBlockedState(u.state)) blockedUsers += 1;
+      if (isBlockedState(u.state, u)) blockedUsers += 1;
       else if (u.overCap || (isNum(pct) && pct >= 80)) nearCapUsers += 1;
       else if ((Number(u.tokens || 0) > 0) || (Number(u.requests || 0) > 0) || (Number(u.estimatedCost || 0) > 0)) activeUsers += 1;
       else inactiveUsers += 1;
@@ -371,15 +376,15 @@ function governanceControlRow(ctx, nav) {
         stateDonutHost));
 
     // Bottom compact alert strip (blocked/over-cap chips OR clean status + top user)
-    const attention = users.filter((u) => isBlockedState(u.state) || u.overCap || (isNum(userCapPct(u, policy)) && userCapPct(u, policy) >= 80))
-      .sort((a, b) => (isBlockedState(b.state) ? 1 : 0) - (isBlockedState(a.state) ? 1 : 0) || (Number(b.estimatedCost || 0) - Number(a.estimatedCost || 0)));
+    const attention = users.filter((u) => isBlockedState(u.state, u) || u.overCap || (isNum(userCapPct(u, policy)) && userCapPct(u, policy) >= 80))
+      .sort((a, b) => (isBlockedState(b.state, b) ? 1 : 0) - (isBlockedState(a.state, a) ? 1 : 0) || (Number(b.estimatedCost || 0) - Number(a.estimatedCost || 0)));
 
     let footerEl;
     if (attention.length) {
       footerEl = h('div', { class: 'ov-gov-alerts' },
         h('span', { class: 'ov-gov-alerts-label' }, t('Attention needed')),
         h('div', { class: 'ov-gov-chips' }, attention.slice(0, 4).map((u) => {
-          const blocked = isBlockedState(u.state);
+          const blocked = isBlockedState(u.state, u);
           const pct = userCapPct(u, policy);
           const chip = h('button', {
             type: 'button',
@@ -417,12 +422,12 @@ function governanceControlRow(ctx, nav) {
     const totalToks = models.reduce((acc, m) => acc + m.tokens, 0);
     const totalReqs = models.reduce((acc, m) => acc + m.requests, 0);
     if (!models.length) {
-      append(modHost, [emptyState({
+      mount(modHost, emptyState({
         icon: 'cpu',
         compact: true,
         title: t('No model usage in current period'),
         body: t('Model token and cost breakdown appears here once inference logs arrive.'),
-      })]);
+      }));
     } else {
       const useCost = totalCost > 0;
       const top = models.slice(0, 5);
@@ -451,13 +456,13 @@ function governanceControlRow(ctx, nav) {
       const foot = h('div', { class: 'ov-model-foot' },
         h('span', { class: 'cell-sub' }, `${t('{n} models active', { n: fmt.int(models.length) })} · ${t('{n} requests', { n: fmt.int(totalReqs) })}`),
         h('span', { class: 'fw-600 tabular' }, `${fmt.compact(totalToks)} · ${fmt.currency(totalCost, ccy)}`));
-      append(modHost, [modDonutHost, foot]);
+      mount(modHost, modDonutHost, foot);
     }
   }, {
     skeletonKind: 'chart',
     signal: ctx.signal,
     onError: () => {
-      append(modHost, [emptyState({ icon: 'alert-triangle', tone: 'warning', compact: true, title: t('Data source unavailable') })]);
+      mount(modHost, emptyState({ icon: 'alert-triangle', tone: 'warning', compact: true, title: t('Data source unavailable') }));
     },
   });
 
