@@ -2316,7 +2316,7 @@ function spendCapSection(sc) {
 const COVERAGE_REASON_LABELS = {
   dev_tools_enabled: 'Antigravity Dev Tools enabled',
   dev_tools_disabled: 'Antigravity Dev Tools not enabled',
-  api_disabled: 'Gemini / Vertex API disabled',
+  api_disabled: 'Discovery Engine API disabled',
   discovery_api_disabled: 'Discovery Engine API disabled',
   inference_logs: 'Inference logs detected',
   permission_denied: 'Missing IAM permission',
@@ -2414,7 +2414,7 @@ function projectCoverageSection(ctx, cov, onChanged) {
     if (!vl || typeof vl !== 'object') return h('span', { class: 'text-muted' }, DASH);
     const tip = vl.note || vl.error || null;
     if (vl.enabled === true) return badge(t('Enabled'), 'success', { size: 'sm', dot: true, title: tip });
-    const apiOff = Boolean(vl.apiDisabled || vl.error === 'api_disabled' || r.rawReason === 'api_disabled');
+    const apiOff = Boolean(vl.apiDisabled || vl.error === 'api_disabled');
     if (apiOff) {
       return badge(t('API disabled'), 'neutral', {
         size: 'sm',
@@ -2505,7 +2505,7 @@ function projectCoverageSection(ctx, cov, onChanged) {
 
   const actionableVl = rows
     .filter((r) => r.status === 'covered' && r.vertexLogging && r.vertexLogging.enabled !== true
-      && !r.vertexLogging.apiDisabled && r.vertexLogging.error !== 'api_disabled' && r.rawReason !== 'api_disabled')
+      && !r.vertexLogging.apiDisabled && r.vertexLogging.error !== 'api_disabled')
     .map((r) => r.project);
   const toolbarBtns = [];
   if (admin && actionableVl.length) {
