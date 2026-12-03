@@ -909,9 +909,6 @@ function renderStatus(ctx, body, s, hooks) {
       onClick: () => goTab('review'),
     })));
 
-  body.append(compactControlBar(ctx, s));
-  body.append(liveEnforcementPipelineStrip(ctx, s, hooks, goTab));
-
   const validTabs = ['usage', 'groups', 'projects', 'models', 'review', 'report', 'operations'];
   if (!validTabs.includes(activeTab)) activeTab = 'usage';
 

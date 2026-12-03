@@ -378,18 +378,9 @@ class FrontendHygieneTest(unittest.TestCase):
         agy = (JS_ROOT / "pages" / "antigravity.js").read_text(encoding="utf-8")
         css = (WEB_ROOT / "assets" / "css" / "app.css").read_text(encoding="utf-8")
 
-        # 1. Collapsible Live Enforcement Pipeline (default collapsed, safety auto-expand, localStorage)
-        self.assertIn("cp.ag.pipeOpen", agy)
-        self.assertIn("is-collapsed", agy)
-        self.assertIn("Expand details", agy)
-        self.assertIn(".ag-cc.is-collapsed", css)
-        self.assertIn(".ag-cc-collapse", css)
-
-        # 2. Redesigned Policy Strip (.ag-ctrl-bar)
-        self.assertIn("ag-ctrl-bar", agy)
-        self.assertIn("ag-ctrl-tile", agy)
-        self.assertIn("ag-mode-switch", agy)
-        self.assertIn(".ag-ctrl-bar", css)
+        # 1-2. Redundant top policy strip & live pipeline strip stay removed from main Antigravity page body
+        self.assertNotIn("body.append(compactControlBar(", agy)
+        self.assertNotIn("body.append(liveEnforcementPipelineStrip(", agy)
 
         # 3. Dismissible uncovered-projects banner + permanent ops card
         self.assertIn("cp.ag.dismissedCov", agy)
