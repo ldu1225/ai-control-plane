@@ -18,7 +18,7 @@ SPIKE_CACHE_TTL = 6 * 3600
 
 def _where(f, project):
     clauses = [excluded_clause(f)]
-    if project != "all":
+    if project != "all" and f.get("project"):
         clauses.append("%s = @project" % f["project"])
     return " AND ".join(clauses)
 
@@ -102,7 +102,7 @@ def rising_skus(ctx, src, days, project, tz_name):
               f["cost"], f["ts"], _where(f, project)))
     params = {"start_ts": start_ts, "end_ts": end_ts, "tz": tz_name, "days": ("DATE", sorted(wanted)),
               "excluded": ctx.excluded_patterns}
-    if project != "all":
+    if project != "all" and f.get("project"):
         params["project"] = project
     rows = ctx.query(sql, params, "finops")
     costs = {}
@@ -529,6 +529,9 @@ def ai_spend(ctx, rng):
                 "hasCredits": False, "costSource": "token_estimate",
                 "grossSeries": [round(v, 2) for v in s["grossSeries"]],
                 "netSeries": [round(v, 2) for v in s["netSeries"]]}
+    if project_filter != "all" and not billing_fields(src).get("project"):
+        ctx.warn(src.label, "unsupported_schema", "The billing table has no project column to filter on.")
+        return None
     daily, currency, has_credit_col = daily_totals(ctx, src, rng, project_filter, ai_only=True)
     ctx.add_source(src.label)
     s = spend_summary(daily, rng)
@@ -573,6 +576,8 @@ def analyze_spike(ctx):
             raise ApiError("upstream_error", "Token usage data for this date could not be read.")
         rising = _rising_from_cost_map(est["sku_costs"], [day]).get(day, [])
     else:
+        if project != "all" and not billing_fields(src).get("project"):
+            raise ApiError("bad_request", "The billing table has no project column to filter on.")
         try:
             rising = rising_skus(ctx, src, [day], project, ctx.tz_name).get(day, [])
         except GcpError as err:

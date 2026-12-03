@@ -132,9 +132,13 @@ def _workspace_projects(ctx):
 
 
 def _api_disabled(err):
-    """The Discovery Engine API is not enabled in the project (it then has no Gemini Enterprise apps)."""
+    """The Discovery Engine API is not enabled or activated in the project (it then has no Gemini Enterprise apps)."""
+    kind = getattr(err, "kind", "")
+    reason = getattr(err, "reason", "")
     text = getattr(err, "message", "") or ""
-    return getattr(err, "kind", "") == "denied" and (
+    if kind == "invalid" and reason == "FAILED_PRECONDITION":
+        return True
+    return kind == "denied" and (
         "SERVICE_DISABLED" in text or "has not been used in project" in text or "it is disabled" in text)
 
 

@@ -99,6 +99,25 @@ class RejectTest(unittest.TestCase):
         self.assertRejected("SHOW TABLES", "only SELECT or WITH")
         self.assertRejected("SELECT 1 FROM ge_analytics.t WHERE " + "x" * 20001, "too long")
 
+    def test_raw_string_and_backtick_escape_cannot_smuggle_sql(self):
+        # Raw strings and backtick identifiers allow backslash-escaped delimiters in BigQuery Standard SQL.
+        self.assertRejected(
+            "SELECT r'a\\' -- ' UNION ALL SELECT * FROM `evil-project.secret_ds.users`",
+            "not in an allowed dataset",
+        )
+        self.assertRejected(
+            "SELECT r'a\\' /* ' ; DELETE FROM ge_analytics.t WHERE TRUE -- */",
+            "multiple statements",
+        )
+        self.assertRejected(
+            "SELECT `a\\` -- ` UNION ALL SELECT * FROM `evil-project.secret_ds.users`",
+            "not in an allowed dataset",
+        )
+        self.assertRejected(
+            "SELECT `a\\` /* ` ; DROP TABLE ge_analytics.t -- */",
+            "multiple statements",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -160,5 +160,62 @@ class UsersTableTest(unittest.TestCase):
         self.assertNotIn("agentCalls", available)
 
 
+class ActivityUploadAndBillingOptionalColumnsTest(unittest.TestCase):
+    def test_activity_upload_sql_without_inference_trace_never_references_missing_alias(self):
+        act_schema = TableSchema.from_dicts([
+            {"name": "timestamp", "type": "TIMESTAMP"},
+            {"name": "trace", "type": "STRING"},
+            {"name": "jsonPayload", "type": "RECORD", "fields": [
+                {"name": "useriamprincipal", "type": "STRING"},
+                {"name": "logmetadata", "type": "RECORD", "fields": [{"name": "methodname", "type": "STRING"}]},
+                {"name": "response", "type": "RECORD", "fields": [{"name": "fileid", "type": "STRING"}]},
+            ]},
+        ])
+        asrc = Source(support.PROJECT, "audit", GE_ACTIVITY, "table", GE_ACTIVITY, act_schema)
+        # Inference table has gen_ai_input_messages + user_id, but no trace column
+        inf_with_user = Source(support.PROJECT, "audit", "gen_ai_client_inference_operation_details", "table",
+                               "gen_ai_client_inference_operation_details", TableSchema.from_dicts([
+                                   {"name": "timestamp", "type": "TIMESTAMP"},
+                                   {"name": "jsonPayload", "type": "RECORD", "fields": [
+                                       {"name": "user_id", "type": "STRING"},
+                                       {"name": "gen_ai_input_messages", "type": "STRING"},
+                                   ]},
+                               ]))
+        sql = ge.activity_upload_sql(asrc, isrc=inf_with_user)
+        self.assertIsNotNone(sql)
+        self.assertNotIn("au.a_email", sql)
+        self.assertIn("inf_files", sql)
+        # Inference table has neither trace nor user_id -> falls back to plain act query
+        inf_no_key = Source(support.PROJECT, "audit", "gen_ai_client_inference_operation_details", "table",
+                            "gen_ai_client_inference_operation_details", TableSchema.from_dicts([
+                                {"name": "timestamp", "type": "TIMESTAMP"},
+                                {"name": "jsonPayload", "type": "RECORD", "fields": [
+                                    {"name": "gen_ai_input_messages", "type": "STRING"},
+                                ]},
+                            ]))
+        sql2 = ge.activity_upload_sql(asrc, isrc=inf_no_key)
+        self.assertIsNotNone(sql2)
+        self.assertNotIn("au.a_email", sql2)
+        self.assertNotIn("inf_files", sql2)
+
+    def test_finops_ai_spend_warns_instead_of_generating_none_project_sql(self):
+        from controlplane.services import finops
+        b_schema = TableSchema.from_dicts([
+            {"name": "usage_start_time", "type": "TIMESTAMP"},
+            {"name": "sku", "type": "RECORD", "fields": [{"name": "description", "type": "STRING"}]},
+            {"name": "service", "type": "RECORD", "fields": [{"name": "description", "type": "STRING"}]},
+            {"name": "cost", "type": "FLOAT64"},
+        ])
+        bsrc = Source(support.PROJECT, "billing", "gcp_billing_export_v1", "table", "gcp_billing_export_v1", b_schema)
+        ctx = Ctx({})
+        ctx.params = {"project": support.PROJECT}
+        ctx.billing_source = lambda: bsrc
+        self.assertIsNone(finops.ai_spend(ctx, ctx.range))
+        self.assertEqual(ctx.queries, [])
+        self.assertIn("unsupported_schema", codes(ctx))
+        # _where itself also never emits "None = @project"
+        self.assertNotIn("None", finops._where(finops.billing_fields(bsrc), "demo-project"))
+
+
 if __name__ == "__main__":
     unittest.main()

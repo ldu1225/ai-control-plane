@@ -662,7 +662,9 @@ def legacy_create_sink(ctx):
     log_names = [str(n).strip() for n in (body.get("logNames") or []) if isinstance(n, str) and n.strip()]
     project = (body.get("project") or "").strip().lower()
     if log_names and not project:
-        project = log_names[0].split("/")[1]
+        parts = log_names[0].split("/")
+        if len(parts) > 1:
+            project = parts[1]
     quick = body.get("quickAdd") if isinstance(body.get("quickAdd"), dict) else None
     title = (quick or {}).get("name") or body.get("sourceId") or "Telemetry"
     flt = "" if log_names else (body.get("filter") or "").strip()
@@ -688,7 +690,7 @@ def run_enforcement(ctx, trigger="manual", follow=False):
         return summary
     _, today = _local_midnight(ctx.tz_name)
     bytes_today = {}
-    for proj in sorted({r.get("project") for r in routes}):
+    for proj in sorted({r.get("project") for r in routes if r.get("project")}):
         try:
             bytes_today.update(exported_bytes_today(ctx, proj, ctx.tz_name))
         except GcpError as err:

@@ -711,6 +711,12 @@ class FeatureManagementTest(unittest.TestCase):
         crm_calls = [c for c in self.cloud.calls if "cloudresourcemanager" in c[1] and LINKED in c[1]]
         self.assertEqual(len(crm_calls), 1, crm_calls)
 
+    def test_failed_precondition_400_treated_as_api_disabled(self):
+        self.assertTrue(ge_features._api_disabled(
+            GcpError("invalid", status=400, reason="FAILED_PRECONDITION", message="API not activated")))
+        self.assertFalse(ge_features._api_disabled(
+            GcpError("invalid", status=400, reason="INVALID_ARGUMENT", message="bad request")))
+
 
 if __name__ == "__main__":
     unittest.main()

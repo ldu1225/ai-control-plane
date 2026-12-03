@@ -488,3 +488,11 @@ class DatasetLocationTest(unittest.TestCase):
         from controlplane import config
         self.assertEqual(config.ENV_MAP.get("TELEMETRY_DATASET_LOCATION") if hasattr(config, "ENV_MAP") else
                          "telemetry.routing.dataset_location", "telemetry.routing.dataset_location")
+
+    def test_legacy_create_sink_rejects_malformed_log_name_without_index_error(self):
+        from controlplane.httpkit import ApiError
+        from controlplane.services import telemetry_routing as tr
+        ctx = support.FakeCtx(body={"logNames": ["no-slash-here"]})
+        with self.assertRaises(ApiError) as cm:
+            tr.legacy_create_sink(ctx)
+        self.assertEqual(cm.exception.code, "bad_request")

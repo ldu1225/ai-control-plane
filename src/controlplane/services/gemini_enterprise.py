@@ -701,29 +701,34 @@ def activity_upload_sql(asrc, email_filter=False, limit=200, isrc=None):
         i_ts = "i.%s" % quote_ident(isrc.time_column())
         i_trace = expr("i", isrc.schema, "trace", cast="STRING")
         i_user = expr("i", isrc.schema, "jsonPayload.user_id", "jsonPayload.user", cast="STRING")
-        user_sql = "COALESCE(au.a_email, LOWER(%s))" % i_user if i_user else "au.a_email"
-        join_au = ("LEFT JOIN act_users au ON au.trace = %s" % i_trace) if i_trace else ""
-        ctes.append("act_users AS (SELECT trace, ANY_VALUE(email) AS a_email FROM act "
-                    "WHERE trace IS NOT NULL AND email IS NOT NULL GROUP BY trace)")
-        ctes.append(isrc.cte("i_src", start="start_ts"))
-        ctes.append(
-            "inf_files AS (SELECT %s AS ts, %s AS email, "
-            "TRIM(COALESCE(REGEXP_EXTRACT(%s, r'original_filename:\\s*([^,>\"\\\\]+)'), "
-            "REGEXP_EXTRACT(%s, r'<start_of_user_uploaded_file:\\s*([^,>\"\\\\]+)'))) AS file_name, "
-            "REGEXP_EXTRACT(%s, r'mime type:\\s*([A-Za-z0-9_./+-]+)') AS mime "
-            "FROM i_src i %s WHERE %s LIKE %s)"
-            % (i_ts, user_sql, msgs_json, msgs_json, msgs_json, join_au, msgs_json, UPLOAD_LIKE)
-        )
-        ctes.append(
-            "act_up AS (SELECT u.ts, u.email, f.file_name, f.mime, u.file_id "
-            "FROM (SELECT * FROM act WHERE %s) u "
-            "LEFT JOIN inf_files f ON f.email = u.email AND f.file_name IS NOT NULL "
-            "AND f.ts BETWEEN TIMESTAMP_SUB(u.ts, INTERVAL 1 MINUTE) AND TIMESTAMP_ADD(u.ts, INTERVAL 30 MINUTE) "
-            "QUALIFY ROW_NUMBER() OVER (PARTITION BY u.file_id, u.ts "
-            "ORDER BY ABS(TIMESTAMP_DIFF(f.ts, u.ts, SECOND)) ASC NULLS LAST) = 1)" % where
-        )
-        return ("WITH %s\nSELECT ts, email, file_name, mime, file_id, COUNT(*) OVER () AS total FROM act_up\n"
-                "ORDER BY ts DESC\nLIMIT %d" % (",\n".join(ctes), int(limit)))
+        if i_trace or i_user:
+            if i_trace:
+                user_sql = "COALESCE(au.a_email, LOWER(%s))" % i_user if i_user else "au.a_email"
+                join_au = "LEFT JOIN act_users au ON au.trace = %s" % i_trace
+                ctes.append("act_users AS (SELECT trace, ANY_VALUE(email) AS a_email FROM act "
+                            "WHERE trace IS NOT NULL AND email IS NOT NULL GROUP BY trace)")
+            else:
+                user_sql = "LOWER(%s)" % i_user
+                join_au = ""
+            ctes.append(isrc.cte("i_src", start="start_ts"))
+            ctes.append(
+                "inf_files AS (SELECT %s AS ts, %s AS email, "
+                "TRIM(COALESCE(REGEXP_EXTRACT(%s, r'original_filename:\\s*([^,>\"\\\\]+)'), "
+                "REGEXP_EXTRACT(%s, r'<start_of_user_uploaded_file:\\s*([^,>\"\\\\]+)'))) AS file_name, "
+                "REGEXP_EXTRACT(%s, r'mime type:\\s*([A-Za-z0-9_./+-]+)') AS mime "
+                "FROM i_src i %s WHERE %s LIKE %s)"
+                % (i_ts, user_sql, msgs_json, msgs_json, msgs_json, join_au, msgs_json, UPLOAD_LIKE)
+            )
+            ctes.append(
+                "act_up AS (SELECT u.ts, u.email, f.file_name, f.mime, u.file_id "
+                "FROM (SELECT * FROM act WHERE %s) u "
+                "LEFT JOIN inf_files f ON f.email = u.email AND f.file_name IS NOT NULL "
+                "AND f.ts BETWEEN TIMESTAMP_SUB(u.ts, INTERVAL 1 MINUTE) AND TIMESTAMP_ADD(u.ts, INTERVAL 30 MINUTE) "
+                "QUALIFY ROW_NUMBER() OVER (PARTITION BY u.file_id, u.ts "
+                "ORDER BY ABS(TIMESTAMP_DIFF(f.ts, u.ts, SECOND)) ASC NULLS LAST) = 1)" % where
+            )
+            return ("WITH %s\nSELECT ts, email, file_name, mime, file_id, COUNT(*) OVER () AS total FROM act_up\n"
+                    "ORDER BY ts DESC\nLIMIT %d" % (",\n".join(ctes), int(limit)))
     return ("WITH %s\nSELECT ts, email, CAST(NULL AS STRING) AS file_name, CAST(NULL AS STRING) AS mime, file_id, "
             "COUNT(*) OVER () AS total FROM act WHERE %s\nORDER BY ts DESC\nLIMIT %d"
             % (",\n".join(ctes), where, int(limit)))

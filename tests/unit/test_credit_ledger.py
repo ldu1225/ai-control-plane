@@ -160,6 +160,12 @@ class RestoreTimeTest(unittest.TestCase):
         led = cl.Ledger(credit_week=0, paid_week=0.1, paid_month=0.1)
         self.assertIsNone(cl.restore_time(led, 0, self.NOW, self.WEEK_END, self.MONTH_END))
 
+    def test_missing_week_or_month_end_does_not_raise_type_error(self):
+        led = cl.Ledger(credit_week=2.5, free_used_week=2.5, paid_week=3, paid_month=101)
+        self.assertEqual(cl.restore_time(led, 100, self.NOW, None, self.MONTH_END), self.MONTH_END)
+        self.assertEqual(cl.restore_time(led, 100, self.NOW, self.WEEK_END, None), self.WEEK_END)
+        self.assertIsNone(cl.restore_time(led, 100, self.NOW, None, None))
+
 
 class CustomerExampleTest(unittest.TestCase):
     """USD 100 monthly paid budget, Standard credit (USD 2.50 a week): week 1 uses the credit and USD 100 more; after

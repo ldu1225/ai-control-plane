@@ -190,10 +190,11 @@ def restore_time(led, budget, now, week_end, month_end, org_used_up=False):
     """When a person who is over regains access without further usage: the weekly reset (a new free share, no paid
     usage yet) or the month start (a new paid budget), whichever comes first and lifts the block. None when neither
     does (for example a credits-only policy without any credit)."""
-    for t in sorted({week_end, month_end}):
-        if t is None or t <= now:
+    for t in sorted({t for t in (week_end, month_end) if t is not None}):
+        if t <= now:
             continue
-        new_week, new_month = t >= week_end, t >= month_end
+        new_week = week_end is not None and t >= week_end
+        new_month = month_end is not None and t >= month_end
         probe = Ledger(credit_week=led.credit_week,
                        free_used_week=0.0 if new_week else led.free_used_week,
                        paid_week=0.0,

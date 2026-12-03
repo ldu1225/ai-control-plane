@@ -66,21 +66,14 @@ def strip_sql(sql):
             out.append(" ")
             continue
         if ch in ("'", '"'):
-            raw = False
-            j = len(out) - 1
-            prefix = ""
-            while j >= 0 and out[j].isalpha() and len(prefix) < 2:
-                prefix = out[j] + prefix
-                j -= 1
-            if prefix.lower() in ("r", "rb", "br") and (j < 0 or not (out[j].isalnum() or out[j] == "_")):
-                raw = True
             triple = sql[i:i + 3] == ch * 3
             quote = ch * 3 if triple else ch
             k = i + len(quote)
             while True:
                 if k >= n:
                     raise GuardError("unterminated string literal")
-                if not raw and sql[k] == "\\":
+                # In BigQuery Standard SQL, backslash escapes the quote delimiter in both regular and raw strings.
+                if sql[k] == "\\":
                     k += 2
                     continue
                 if sql.startswith(quote, k):
@@ -93,12 +86,19 @@ def strip_sql(sql):
             i = k
             continue
         if ch == "`":
-            end = sql.find("`", i + 1)
-            if end == -1:
-                raise GuardError("unterminated identifier")
-            idents.append(sql[i + 1:end])
+            k = i + 1
+            while True:
+                if k >= n:
+                    raise GuardError("unterminated identifier")
+                if sql[k] == "\\":
+                    k += 2
+                    continue
+                if sql[k] == "`":
+                    break
+                k += 1
+            idents.append(sql[i + 1:k])
             out.append(" __ID%d__ " % (len(idents) - 1))
-            i = end + 1
+            i = k + 1
             continue
         out.append(ch)
         i += 1
