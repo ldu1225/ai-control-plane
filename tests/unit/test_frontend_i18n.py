@@ -382,6 +382,12 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertNotIn("body.append(compactControlBar(", agy)
         self.assertNotIn("body.append(liveEnforcementPipelineStrip(", agy)
 
+        # Viewport scroll containment: .sr-only must never escape .main/.app to stretch document scrollHeight
+        self.assertIn(".sr-only { position: fixed; top: 0; left: 0;", css)
+        self.assertIn("@media (min-width: 901px) { html, body { overflow: hidden; } }", css)
+        users_js = (JS_ROOT / "pages" / "users.js").read_text(encoding="utf-8")
+        self.assertNotIn("ag-date-bar", users_js)
+
         # 3. Dismissible uncovered-projects banner + permanent ops card
         self.assertIn("cp.ag.dismissedCov", agy)
         self.assertIn("projectCoverageOpsCard(", agy)
