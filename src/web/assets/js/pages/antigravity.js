@@ -680,14 +680,31 @@ function userStatusCell(u, ctx, s) {
     u.restoreAt ? h('span', { class: 'cell-sub' }, t('Back {time}', { time: fmt.dateTimeDay(u.restoreAt, tz) })) : null);
 }
 
+const LICENSE_TIER_LABELS = {
+  SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT: 'Search + Assistant',
+  SUBSCRIPTION_TIER_SEARCH: 'Search',
+  SUBSCRIPTION_TIER_ENTERPRISE: 'Enterprise',
+  SUBSCRIPTION_TIER_ENTERPRISE_PLUS: 'Enterprise Plus',
+  SUBSCRIPTION_TIER_STANDARD: 'Standard',
+};
+
+function licenseTierLabel(tier) {
+  const raw = String(tier || '').trim();
+  if (!raw) return '';
+  if (LICENSE_TIER_LABELS[raw]) return LICENSE_TIER_LABELS[raw];
+  return raw.replace(/^SUBSCRIPTION_TIER_/, '').toLowerCase().split('_')
+    .map((w) => (w === 'and' ? '+' : w.charAt(0).toUpperCase() + w.slice(1))).join(' ');
+}
+
 function userRichCell(u) {
   const tags = [];
   if (u.hasUsage === false) {
     tags.push(h('span', { class: ['agy-user-tag', 'unused'], title: t('Eligible user with no Antigravity usage in the current cap period') }, t('Unused')));
   }
   if (u.licensed) {
-    const tierText = u.tier ? t('Licensed ({tier})', { tier: u.tier }) : t('Licensed');
-    tags.push(h('span', { class: ['agy-user-tag', 'licensed'], title: t('Assigned Gemini Enterprise license') }, tierText));
+    const tier = licenseTierLabel(u.tier);
+    tags.push(h('span', { class: ['agy-user-tag', 'licensed'], title: u.tier ? `${t('Assigned Gemini Enterprise license')} \u00b7 ${u.tier}` : t('Assigned Gemini Enterprise license') },
+      tier ? `GE \u00b7 ${tier}` : t('Licensed')));
   }
   const projCount = Array.isArray(u.projects) && u.projects.length > 1
     ? u.projects.length
@@ -974,34 +991,24 @@ function renderStatus(ctx, body, s, hooks) {
       return;
     }
     const list = [...selectedEmails].sort();
+    const done = () => { selectedEmails.clear(); ctx.rerender(); };
+    const act = (label, iconName, onClick, cls = '') => h('button', { type: 'button', class: ['agy-bb-btn', cls], onclick: onClick },
+      icon(iconName, { size: 14 }), h('span', null, label));
     mount(bulkBarHost, h('div', { class: 'agy-bulkbar', role: 'region', 'aria-label': t('Bulk actions for selected users') },
       h('span', { class: 'agy-bulkbar-count' }, fmt.int(list.length)),
       h('span', { class: 'agy-bulkbar-text' }, t('{n} users selected', { n: fmt.int(list.length) })),
+      h('span', { class: 'agy-bb-sep', 'aria-hidden': 'true' }),
       h('div', { class: 'agy-bulkbar-actions' },
-        button({
-          label: t('Add to group'), icon: 'users', size: 'sm', variant: 'primary',
-          onClick: () => openBulkAssignGroupModal(ctx, s, list, () => { selectedEmails.clear(); ctx.rerender(); }),
-        }),
-        button({
-          label: t('Set bulk cap'), icon: 'gauge', size: 'sm',
-          onClick: () => openBulkCapModal(ctx, s, list, () => { selectedEmails.clear(); ctx.rerender(); }),
-        }),
-        button({
-          label: t('Allow'), icon: 'unlock', size: 'sm',
-          onClick: () => runBulkSimpleAction(ctx, s, list, 'allow', () => { selectedEmails.clear(); ctx.rerender(); }),
-        }),
-        button({
-          label: t('Block'), icon: 'lock', size: 'sm', variant: 'danger',
-          onClick: () => runBulkSimpleAction(ctx, s, list, 'block', () => { selectedEmails.clear(); ctx.rerender(); }),
-        }),
-        button({
-          label: t('Clear rules'), icon: 'x', size: 'sm',
-          onClick: () => runBulkSimpleAction(ctx, s, list, 'clear_rule', () => { selectedEmails.clear(); ctx.rerender(); }),
-        }),
-        button({
-          label: t('Clear'), size: 'sm', variant: 'ghost',
-          onClick: () => { selectedEmails.clear(); renderPeopleCard(); },
-        }))));
+        act(t('Add to group'), 'users', () => openBulkAssignGroupModal(ctx, s, list, done)),
+        act(t('Set bulk cap'), 'gauge', () => openBulkCapModal(ctx, s, list, done)),
+        act(t('Allow'), 'unlock', () => runBulkSimpleAction(ctx, s, list, 'allow', done)),
+        act(t('Clear rules'), 'refresh', () => runBulkSimpleAction(ctx, s, list, 'clear_rule', done)),
+        act(t('Block'), 'lock', () => runBulkSimpleAction(ctx, s, list, 'block', done), 'danger')),
+      h('span', { class: 'agy-bb-sep', 'aria-hidden': 'true' }),
+      h('button', {
+        type: 'button', class: 'agy-bb-close', title: t('Clear'), 'aria-label': t('Clear'),
+        onclick: () => { selectedEmails.clear(); renderPeopleCard(); },
+      }, icon('x', { size: 14 }))));
   };
 
   const makeSelectColumn = (visibleRows) => {

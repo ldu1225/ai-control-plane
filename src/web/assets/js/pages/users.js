@@ -16,24 +16,8 @@ import {
 } from './_shared.js';
 import { accessMembers } from './settings.js';
 
-/** Per-person costs from the Caps API: show Included quota / Included + Overage or list-price estimate. */
-function costBasisTag(basis) {
-  if (!['list_price', 'contract_price'].includes(basis)) return null;
-  const tip = t('Per-person cost is estimated from log tokens at list price; billed amounts are on the FinOps page.');
-  return h('span', { class: ['quota-pill', 'mixed'], 'data-tip': tip }, t('list-price estimate'));
-}
-
 function userCostCell(row, ccy, costField) {
-  const q = extractQuota(row);
-  if (q && q.hasSplit) {
-    return quotaCostCell(row, row.currency || ccy, { showSub: true, costField });
-  }
-  const val = row[costField];
-  return isNum(val)
-    ? h('div', { class: 'quota-cost-top' },
-      h('span', { class: 'fw-600 quota-cost-amt', 'data-tip': row.costPartial ? t('Some models have no unit price') : null }, fmt.currency(val, row.currency || ccy, { precise: true }), row.costPartial ? ' *' : ''),
-      costBasisTag(row.costBasis))
-    : h('span', { class: 'text-muted' }, DASH);
+  return quotaCostCell(row, row.currency || ccy, { showSub: true, costField });
 }
 
 const SURFACES = [

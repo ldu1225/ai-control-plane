@@ -404,92 +404,36 @@ export function quotaBadge(basis, qb = null) {
  * Renders estimated cost with full Regular Quota vs Overage visibility in BOTH `bill_all` (default: both billed)
  * and `overage_only` (Regular Quota = $0 waived with list value saved; Overage billed) modes.
  */
-export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = null, showBar = true } = {}) {
+export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = null } = {}) {
   if (!row || typeof row !== 'object') return h('span', { class: 'text-muted' }, DASH);
-  const resolvedCcy = row.currency || ccy || 'USD';
+  const cur = row.currency || ccy || 'USD';
   const rawCost = costField ? row[costField] : (isNum(row.estimatedCost) ? row.estimatedCost : row.cost);
   const q = extractQuota(row);
-  if (!isNum(rawCost)) {
-    if (q && q.isWaivedOnly) {
-      const tip = quotaDetailTip(q, resolvedCcy, { rawCost: 0, costPartial: row.costPartial, surface: row.surface });
-      return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': tip },
-        h('div', { class: 'quota-cost-top' },
-          h('span', { class: 'fw-600 text-muted quota-cost-amt' }, _formatModelMoney(0, resolvedCcy)),
-          quotaBadge(q.costBasis, q)),
-        showBar ? quotaMiniBar(q, resolvedCcy, { tip }) : null,
-        showSub ? h('span', { class: 'quota-cost-sub' }, t('Regular {tok}', { tok: fmt.compact(q.includedTokens) })) : null);
-    }
-    return h('span', { class: 'text-muted' }, DASH);
+  const tip = quotaDetailTip(q, cur, { rawCost, costPartial: row.costPartial, surface: row.surface });
+  const money = (v) => _formatModelMoney(v || 0, cur);
+  const total = isNum(rawCost) ? rawCost : (q && q.isWaivedOnly ? 0 : null);
+  if (total === null) return h('span', { class: 'text-muted' }, DASH);
+  const hasUsage = total > 0 || (row.requests || 0) > 0 || (row.tokens || 0) > 0;
+  const amt = h('span', { class: ['qc-amt', hasUsage ? '' : 'muted'] }, `${money(total)}${row.costPartial ? ' *' : ''}`);
+  if (!showSub || !q || !q.hasIncluded) {
+    return h('div', { class: 'qc-cell', 'data-tip': tip }, amt);
   }
-  const hasUsage = row.hasUsage !== false && ((row.requests || 0) > 0 || (row.tokens || 0) > 0 || rawCost > 0);
-  const partialMark = row.costPartial ? ' *' : '';
-  const amtText = `${_formatModelMoney(rawCost, resolvedCcy)}${partialMark}`;
-  const richTip = quotaDetailTip(q, resolvedCcy, { rawCost, costPartial: row.costPartial, surface: row.surface });
-
-  if (q && q.isWaivedOnly) {
-    const savedVal = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
-    const savedStr = isNum(savedVal) && savedVal > 0
-      ? t('Regular {tok} \u00b7 ~{v} saved', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(savedVal, resolvedCcy) })
-      : t('Regular {tok} \u00b7 $0 billed', { tok: fmt.compact(q.includedTokens) });
-    return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
-      h('div', { class: 'quota-cost-top' },
-        h('span', { class: 'fw-600 text-muted quota-cost-amt' }, amtText),
-        quotaBadge(q.costBasis, q)),
-      showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
-      showSub ? h('span', { class: 'quota-cost-sub' }, savedStr) : null);
+  const parts = [];
+  const waived = Boolean(q.excludeIncludedQuota);
+  if ((q.includedTokens || 0) > 0 || (q.includedRequests || 0) > 0) {
+    const regVal = waived ? 0 : (isNum(q.includedBilledCost) ? q.includedBilledCost : q.includedListValue);
+    parts.push(h('span', { class: 'qc-part' },
+      h('i', { class: ['qc-dot', waived ? 'waived' : 'regular'], 'aria-hidden': 'true' }),
+      `${t('Regular quota')} ${money(regVal)}`));
   }
-  if (q && q.isWaivedMixed) {
-    const ovDisp = isNum(q.overageCost) ? _formatModelMoney(q.overageCost, resolvedCcy) : amtText;
-    const subParts = [];
-    if (q.includedTokens > 0 || q.includedRequests > 0) {
-      subParts.push(t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) }));
-    }
-    if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(q.overageCost) && q.overageCost > 0)) {
-      subParts.push(t('Overage {v}', { v: ovDisp }));
-    }
-    return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
-      h('div', { class: 'quota-cost-top' },
-        h('span', { class: 'fw-600 quota-cost-amt' }, amtText),
-        quotaBadge(q.costBasis, q)),
-      showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
-      showSub && subParts.length ? h('span', { class: 'quota-cost-sub' }, subParts.join(' \u00b7 ')) : null);
+  if (q.hasOverage) {
+    parts.push(h('span', { class: 'qc-part' },
+      h('i', { class: ['qc-dot', 'overage'], 'aria-hidden': 'true' }),
+      `${t('Overage')} ${money(q.overageCost)}`));
   }
-  if (q && !q.excludeIncludedQuota && q.hasIncluded) {
-    const regCost = isNum(q.includedBilledCost) ? q.includedBilledCost : (q.hasOverage ? q.includedListValue : rawCost);
-    const ovCost = isNum(q.overageCost) ? q.overageCost : (q.hasOverage && isNum(regCost) ? Math.max(0, rawCost - regCost) : 0);
-    if (q.hasOverage) {
-      const subParts = [];
-      if (q.includedTokens > 0 || q.includedRequests > 0) {
-        subParts.push(isNum(regCost)
-          ? t('Regular {v}', { v: _formatModelMoney(regCost, resolvedCcy) })
-          : t('Regular {tok}', { tok: fmt.compact(q.includedTokens) }));
-      }
-      if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(ovCost) && ovCost > 0)) {
-        subParts.push(isNum(ovCost)
-          ? t('Overage {v}', { v: _formatModelMoney(ovCost, resolvedCcy) })
-          : t('Overage {tok}', { tok: fmt.compact(q.overageTokens) }));
-      }
-      return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
-        h('div', { class: 'quota-cost-top' },
-          h('span', { class: 'fw-600 quota-cost-amt' }, amtText),
-          quotaBadge(q.costBasis, q)),
-        showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
-        showSub && subParts.length ? h('span', { class: 'quota-cost-sub' }, subParts.join(' \u00b7 ')) : null);
-    }
-    const subText = isNum(q.includedListValue) && q.includedListValue > 0
-      ? t('Regular {tok} \u00b7 list {v}', { tok: fmt.compact(q.includedTokens), v: _formatModelMoney(q.includedListValue, resolvedCcy) })
-      : t('Regular {tok} \u00b7 billed', { tok: fmt.compact(q.includedTokens) });
-    return h('div', { class: 'cell-stack quota-cost-cell', 'data-tip': richTip },
-      h('div', { class: 'quota-cost-top' },
-        h('span', { class: 'fw-600 quota-cost-amt' }, amtText),
-        quotaBadge(q.costBasis, q)),
-      showBar ? quotaMiniBar(q, resolvedCcy, { tip: richTip }) : null,
-      showSub ? h('span', { class: 'quota-cost-sub' }, subText) : null);
-  }
-  return h('span', {
-    class: hasUsage ? 'fw-600 quota-cost-amt' : 'text-muted quota-cost-amt',
-    'data-tip': richTip,
-  }, amtText);
+  return h('div', { class: 'qc-cell', 'data-tip': tip },
+    amt,
+    parts.length ? h('div', { class: 'qc-sub' }, ...parts) : null);
 }
 
 /**
@@ -497,64 +441,35 @@ export function quotaCostCell(row, ccy = 'USD', { showSub = true, costField = nu
  * token cost is not available). Uses quiet indicator dots + floating hover breakdown instead of
  * noisy per-row chips. Models beyond maxVisible sit inside a native <details> disclosure.
  */
-export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 3 } = {}) {
+export function modelCostCell(byModel, ccy = 'USD', { maxVisible = 2 } = {}) {
   const list = Array.isArray(byModel) ? byModel.filter((m) => m && m.model) : [];
   if (!list.length) return h('span', { class: 'text-muted' }, DASH);
-  const renderRow = (m) => {
+  const sorted = [...list].sort((a, b) => ((isNum(b.cost) ? b.cost : -1) - (isNum(a.cost) ? a.cost : -1))
+    || ((b.tokens || 0) - (a.tokens || 0)));
+  const amountOf = (m) => {
     const rowCcy = m.currency || ccy || 'USD';
-    const hasCost = isNum(m.cost);
-    const q = extractQuota(m);
-    const amountText = hasCost
-      ? `${_formatModelMoney(m.cost, rowCcy)}${m.costPartial ? ' *' : ''}`
-      : (isNum(m.requests) ? t('{n} calls', { n: fmt.int(m.requests) }) : DASH);
-    const tipParts = [m.model];
-    if (m.surface) tipParts.push(SURFACE_LABELS[m.surface] || m.surface);
-    if (isNum(m.requests)) tipParts.push(t('{n} requests', { n: fmt.int(m.requests) }));
-    if (isNum(m.tokens)) tipParts.push(t('{n} tokens', { n: fmt.compact(m.tokens) }));
-    if (q && q.isWaivedOnly) {
-      tipParts.push(t('Included regular quota ($0 billed)'));
-      const savedVal = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
-      if (isNum(savedVal) && savedVal > 0) {
-        tipParts.push(t('~{v} list value saved', { v: _formatModelMoney(savedVal, rowCcy) }));
-      }
-    } else if (q && q.isWaivedMixed) {
-      tipParts.push(t('Regular {reg} ($0) · Overage {ov}', { reg: fmt.compact(q.includedTokens), ov: fmt.compact(q.overageTokens) }));
-      if (hasCost) tipParts.push(t('Overage {v}', { v: _formatModelMoney(m.cost, rowCcy) }));
-    } else if (q && !q.excludeIncludedQuota && q.hasIncluded) {
-      if (q.hasOverage) {
-        tipParts.push(t('Regular {reg} · Overage {ov}', { reg: fmt.compact(q.includedTokens), ov: fmt.compact(q.overageTokens) }));
-      } else {
-        tipParts.push(t('Regular quota (billed)'));
-      }
-      if (hasCost) tipParts.push(_formatModelMoney(m.cost, rowCcy));
-    } else if (hasCost) {
-      tipParts.push(_formatModelMoney(m.cost, rowCcy));
-    }
-    let indicator = null;
-    if (q && q.isWaivedOnly) {
-      indicator = h('span', { class: ['quota-mini-tag', 'included'] }, t('Included'));
-    } else if (q && q.isWaivedMixed) {
-      indicator = h('span', { class: ['model-cost-dot', 'overage'], 'aria-hidden': 'true' });
-    } else if (q && !q.excludeIncludedQuota && q.hasIncluded) {
-      indicator = h('span', { class: ['model-cost-dot', q.hasOverage ? 'overage' : 'regular'], 'aria-hidden': 'true' });
-    } else if (m.surface && m.surface !== 'antigravity') {
-      indicator = h('span', { class: ['model-cost-dot', 'surface'], 'aria-hidden': 'true' });
-    }
-    const tipText = tipParts.join(' \u00b7 ');
-    return h('div', { class: 'model-cost-row', 'data-tip': tipText },
-      h('span', { class: 'model-cost-name' }, m.model),
-      h('span', { class: 'model-cost-right' },
-        indicator,
-        h('span', { class: ['model-cost-amt', (!hasCost || (q && q.isWaivedOnly)) ? 'muted' : ''] }, amountText)));
+    if (isNum(m.cost)) return `${_formatModelMoney(m.cost, rowCcy)}${m.costPartial ? ' *' : ''}`;
+    return isNum(m.requests) ? t('{n} calls', { n: fmt.int(m.requests) }) : DASH;
   };
-  const head = list.slice(0, maxVisible).map(renderRow);
-  const rest = list.slice(maxVisible);
-  if (!rest.length) return h('div', { class: 'model-cost-list' }, ...head);
-  return h('div', { class: 'model-cost-list' },
-    ...head,
-    h('details', { class: 'model-cost-more' },
-      h('summary', null, t('+{n} more models', { n: fmt.int(rest.length) })),
-      h('div', { class: 'model-cost-more-list' }, ...rest.map(renderRow))));
+  const row = (m) => {
+    const surface = m.surface && m.surface !== 'antigravity' ? (SURFACE_LABELS[m.surface] || m.surface) : null;
+    const tip = [m.model, surface,
+      isNum(m.requests) ? t('{n} requests', { n: fmt.int(m.requests) }) : null,
+      isNum(m.tokens) ? t('{n} tokens', { n: fmt.compact(m.tokens) }) : null].filter(Boolean).join(' \u00b7 ');
+    const zero = !isNum(m.cost) || m.cost <= 0;
+    return h('div', { class: 'mc-row', 'data-tip': tip },
+      h('span', { class: 'mc-name' }, m.model),
+      h('span', { class: ['mc-amt', zero ? 'muted' : ''] }, amountOf(m)));
+  };
+  const head = sorted.slice(0, maxVisible).map(row);
+  const rest = sorted.slice(maxVisible);
+  const more = rest.length
+    ? h('span', {
+      class: 'mc-more',
+      'data-tip': rest.map((m) => `${m.model}  ${amountOf(m)}`).join('\n'),
+    }, t('+{n} more models', { n: fmt.int(rest.length) }))
+    : null;
+  return h('div', { class: 'mc-list' }, ...head, more);
 }
 
 const COMPARED_TO_DEFAULT_LABELS = {
