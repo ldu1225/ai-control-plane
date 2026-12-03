@@ -868,7 +868,7 @@ def _resolve_directory_customer_id(ctx):
     return load()
 
 
-def _discover_caps_cloud_identity(ctx, customer_id=None):
+def _discover_caps_cloud_identity(ctx, customer_id=None, fresh=False):
     """Calls Caps API GET /v1/groups/discover (v1.5.0+); returns None gracefully on legacy v1.4.12 (404) or errors."""
     client = caps_governance.caps_client.client_for(ctx)
     if client is None:
@@ -876,8 +876,9 @@ def _discover_caps_cloud_identity(ctx, customer_id=None):
     params = {"include_members": "true"}
     if customer_id:
         params["customer_id"] = customer_id
+    use_fresh = bool(fresh or caps_governance._fresh(client))
     try:
-        reply = client.get(GROUPS_DISCOVER_PATH, params)
+        reply = client.get(GROUPS_DISCOVER_PATH, params, fresh=use_fresh)
         data = reply.data if isinstance(reply.data, dict) else {}
         return data
     except CapsApiError as err:
