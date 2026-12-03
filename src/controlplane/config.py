@@ -56,6 +56,7 @@ DEFAULTS = {
     "workspace": {
         "project_id": "your-gcp-project-id",
         "projects": [],
+        "excluded_projects": [],
         "scan_all_projects": True,
         "quota_project_id": "",
         "timezone": "UTC",
@@ -850,6 +851,7 @@ VALIDATORS = {
     "server.cache_ttl_seconds": _int(0, 86400),
     "workspace.project_id": _pred(valid_project, "project id", lower=True),
     "workspace.projects": _list(_pred(valid_project, "project id", lower=True), 500),
+    "workspace.excluded_projects": _list(_pred(valid_project, "project id", lower=True), 500),
     "workspace.scope_type": _enum("projects", "folder", "organization"),
     "workspace.scope_ids": _list(_regex(SCOPE_ID_RE, "numeric folder or organization id"), 20),
     "workspace.scope_max_projects": _int(1, 5000),
@@ -1207,6 +1209,7 @@ ENV_MAP = {
 # Comma-separated list values.
 LIST_ENV_MAP = {
     "SCAN_PROJECTS": "workspace.projects",
+    "EXCLUDED_PROJECTS": "workspace.excluded_projects",
     "SCOPE_IDS": "workspace.scope_ids",
     "DISCOVERY_ENGINE_LOCATIONS": "workspace.discovery_engine_locations",
     "AGENT_ENGINE_REGIONS": "workspace.agent_engine_regions",

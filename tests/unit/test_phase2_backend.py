@@ -472,7 +472,7 @@ class MultiProjectDiscoveryAndDisplayNameTest(unittest.TestCase):
         self.assertEqual(by_id["acme-extra"]["source"], "discovered")
         self.assertIs(by_id["acme-extra"]["capsManaged"], False)
         self.assertEqual(sp["capsCoverage"], {
-            "known": True, "managedCount": 2, "unmanagedCount": 1, "totalProjects": 3,
+            "known": True, "capsScanAllProjects": True, "managedCount": 2, "unmanagedCount": 1, "totalProjects": 3,
             "unmanagedProjects": ["acme-extra"],
         })
 

@@ -32,6 +32,7 @@ from .base import iso, to_int
 LOG = logging.getLogger("controlplane.caps_groups")
 
 GROUPS_PATH = "/v1/groups"
+GROUPS_DISCOVER_PATH = "/v1/groups/discover"
 GROUP_PATH = "/v1/groups/{group_id}"
 GROUP_MEMBERS_PATH = "/v1/groups/{group_id}/members"
 GROUP_EXCLUSIONS_PATH = "/v1/groups/{group_id}/exclusions"
@@ -45,6 +46,7 @@ CAPS_GROUP_PATH = "/v1/caps/groups/{group_id}"
 ENDPOINTS = (
     ("GET", GROUPS_PATH),
     ("POST", GROUPS_PATH),
+    ("GET", GROUPS_DISCOVER_PATH),
     ("GET", GROUP_PATH),
     ("PATCH", GROUP_PATH),
     ("DELETE", GROUP_PATH),
@@ -714,9 +716,95 @@ def _read_project_iam(ctx, project):
         return False, None
 
 
+_CI_V1 = "https://cloudidentity.googleapis.com/v1"
+_CUSTOMER_ID_RE = re.compile(r"^C[A-Za-z0-9]{4,32}$")
+_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})$")
+_SYSTEM_GROUP_LOCALS = frozenset({"abuse", "postmaster"})
+
+
+def _resolve_directory_customer_id(ctx):
+    """Best-effort lookup of the Cloud Identity directoryCustomerId from the Hub project's GCP Organization."""
+    from . import scope
+    if not scope._live(ctx):
+        return None
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    key = ("ci_customer_id", ctx.project)
+
+    def load():
+        org_id = ""
+        h = caps_governance.caps_api_status(ctx, probe=True)
+        if config.SCOPE_ID_RE.match(str(h.get("orgId") or "")):
+            org_id = str(h["orgId"])
+        if not org_id:
+            meta = scope.project_metadata(ctx, projects=[ctx.project])
+            parent = (meta.get(ctx.project) or {}).get("parent") or ""
+            m = _ORG_PARENT_RE.match(parent)
+            if m:
+                org_id = m.group(1)
+        if not org_id:
+            return None
+        try:
+            org = ctx.rest("GET", "%s/organizations/%s" % (governance.CRM_V3, org_id), timeout=10) or {}
+            cid = str(org.get("directoryCustomerId") or "").strip()
+            return cid if _CUSTOMER_ID_RE.match(cid) else None
+        except Exception:  # pylint: disable=broad-except
+            return None
+
+    if cache is not None and hasattr(cache, "get_or_compute"):
+        cid, _ = cache.get_or_compute(key, 600, load)
+        return cid
+    return load()
+
+
+def _discover_caps_cloud_identity(ctx, customer_id=None):
+    """Calls Caps API GET /v1/groups/discover (v1.5.0+); returns None gracefully on legacy v1.4.12 (404) or errors."""
+    client = caps_governance.caps_client.client_for(ctx)
+    if client is None:
+        return None
+    params = {"include_members": "true"}
+    if customer_id:
+        params["customer_id"] = customer_id
+    try:
+        reply = client.get(GROUPS_DISCOVER_PATH, params)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        return data
+    except CapsApiError as err:
+        if err.status in (400, 403, 404):
+            return None
+        LOG.debug("caps cloud identity group discover failed: %s", err.code)
+        return None
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _discover_local_cloud_identity(ctx, customer_id=None):
+    """Best-effort Cloud Identity groups.list using the Control Plane SA (works when Control Plane SA has Groups Reader)."""
+    from . import scope
+    if not customer_id or not scope._live(ctx):
+        return []
+    out = []
+    try:
+        page = ctx.rest("GET", _CI_V1 + "/groups",
+                        params={"parent": "customers/" + customer_id, "view": "BASIC", "pageSize": 100},
+                        timeout=12) or {}
+        for g in page.get("groups") or ():
+            gkey = str((g.get("groupKey") or {}).get("id") or "").strip().lower()
+            if gkey and "@" in gkey and config.EMAIL_RE.match(gkey):
+                out.append({
+                    "email": gkey,
+                    "display_name": str(g.get("displayName") or gkey)[:120],
+                    "resource_name": str(g.get("name") or ""),
+                })
+    except Exception:  # pylint: disable=broad-except
+        return []
+    return out
+
+
 def discover_iam_groups(ctx):
-    """GET /api/v1/governance/antigravity/iam-groups: scans workspace projects' IAM policies for `group:<email>`
-    bindings (isolating per-project 403/errors) and cross-checks them against already-managed Caps groups."""
+    """GET /api/v1/governance/antigravity/iam-groups: combines (1) GCP Cloud Identity / IAM Groups discovered via
+    Caps API GET /v1/groups/discover (works with zero org-admin grants for groups the Caps API SA belongs to, plus
+    directory groups when customer_id is available), (2) Control Plane SA Cloud Identity listing, and (3) workspace
+    projects' IAM policies for `group:<email>` bindings — cross-checked against already-managed Caps groups."""
     ws_projects = list(getattr(ctx, "projects", None) or getattr(ctx, "all_projects", None) or [ctx.project])
     ws_projects = [p for p in dict.fromkeys(ws_projects) if isinstance(p, str) and p][:MAX_IAM_GROUP_SCAN_PROJECTS]
 
@@ -732,14 +820,29 @@ def discover_iam_groups(ctx):
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("iam group discovery managed-group lookup skipped: %s", type(err).__name__)
 
-    tasks = {proj: (lambda p=proj: _read_project_iam(ctx, p)) for proj in ws_projects}
-    res = ctx.run(tasks) if (tasks and hasattr(ctx, "run")) else {p: (True, fn()) for p, fn in tasks.items()}
+    customer_id = _resolve_directory_customer_id(ctx)
+    tasks = {("iam", proj): (lambda p=proj: _read_project_iam(ctx, p)) for proj in ws_projects}
+    tasks[("ci_caps", "")] = lambda: _discover_caps_cloud_identity(ctx, customer_id=customer_id)
+    tasks[("ci_local", "")] = lambda: _discover_local_cloud_identity(ctx, customer_id=customer_id)
+    res = ctx.run(tasks) if (tasks and hasattr(ctx, "run")) else {k: (True, fn()) for k, fn in tasks.items()}
 
     discovered = {}
+
+    def ensure_rec(email_addr):
+        return discovered.setdefault(email_addr, {
+            "displayName": None,
+            "sources": set(),
+            "memberCount": None,
+            "members": None,
+            "projects": set(),
+            "roles": set(),
+        })
+
+    # 1. Project IAM policy `group:<email>` bindings
     scanned = 0
     unreadable = []
     for proj in ws_projects:
-        ok, outcome = res.get(proj, (False, None))
+        ok, outcome = res.get(("iam", proj), (False, None))
         if not ok or not isinstance(outcome, tuple):
             unreadable.append(proj)
             continue
@@ -761,17 +864,66 @@ def discover_iam_groups(ctx):
                 gaddr = low[6:]
                 if "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
                     continue
-                rec = discovered.setdefault(gaddr, {"projects": set(), "roles": set()})
+                rec = ensure_rec(gaddr)
+                rec["sources"].add("iam_binding")
                 rec["projects"].add(proj)
                 if role:
                     rec["roles"].add(role)
+
+    # 2. Caps API Cloud Identity discovery (v1.5.0+)
+    ci_ok, ci_caps = res.get(("ci_caps", ""), (False, None))
+    cloud_identity_checked = False
+    caps_sa = None
+    if ci_ok and isinstance(ci_caps, dict):
+        cloud_identity_checked = True
+        caps_sa = ci_caps.get("service_account") or None
+        for item in ci_caps.get("data") or ():
+            if not isinstance(item, dict):
+                continue
+            gaddr = str(item.get("email") or "").strip().lower()
+            if not gaddr or "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
+                continue
+            rec = ensure_rec(gaddr)
+            rec["sources"].add("cloud_identity")
+            dname = str(item.get("display_name") or "").strip()
+            if dname and dname != gaddr:
+                rec["displayName"] = dname
+            if isinstance(item.get("member_count"), int):
+                rec["memberCount"] = item["member_count"]
+            if isinstance(item.get("members"), list):
+                rec["members"] = [str(m) for m in item["members"] if isinstance(m, str)][:25]
+
+    # 3. Control Plane SA Cloud Identity listing (when accessible)
+    loc_ok, ci_local = res.get(("ci_local", ""), (False, None))
+    if loc_ok and isinstance(ci_local, list) and ci_local:
+        cloud_identity_checked = True
+        for item in ci_local:
+            gaddr = str(item.get("email") or "").strip().lower()
+            if not gaddr or "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
+                continue
+            rec = ensure_rec(gaddr)
+            rec["sources"].add("cloud_identity")
+            dname = str(item.get("display_name") or "").strip()
+            if dname and dname != gaddr and not rec["displayName"]:
+                rec["displayName"] = dname
+
+    if not caps_sa:
+        caps_sa = caps_governance.caps_api_status(ctx, probe=False).get("runtimeServiceAccount")
 
     groups = []
     for email in sorted(discovered):
         rec = discovered[email]
         gid = managed_by_gg.get(email)
+        local_part = email.split("@", 1)[0]
+        # Skip built-in Workspace system aliases (abuse@, postmaster@) when not IAM-bound and not managed.
+        if local_part in _SYSTEM_GROUP_LOCALS and not rec["projects"] and gid is None:
+            continue
         groups.append({
             "email": email,
+            "displayName": rec["displayName"] or email,
+            "sources": sorted(rec["sources"]),
+            "memberCount": rec["memberCount"],
+            "members": rec["members"],
             "projects": sorted(rec["projects"]),
             "roles": sorted(rec["roles"]),
             "alreadyManaged": gid is not None,
@@ -782,6 +934,9 @@ def discover_iam_groups(ctx):
         "scannedProjects": scanned,
         "totalProjects": len(ws_projects),
         "unreadableProjects": unreadable,
+        "cloudIdentityChecked": cloud_identity_checked,
+        "capsServiceAccount": caps_sa,
+        "customerId": customer_id,
     }
 
 

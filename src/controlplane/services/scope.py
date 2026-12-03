@@ -529,13 +529,23 @@ def scope_projects(ctx):
         _scope_notices(ctx, found, spec)
     scope_type = ws.get("scope_type")
     truncated = bool((found or {}).get("truncated")) if spec is not None else bool(getattr(ctx, "_crm_truncated", False))
+    from . import caps_governance
+    caps_health = caps_governance.caps_api_status(ctx, probe=True) if managed_set is not None else {}
     caps_coverage = {
         "known": managed_set is not None,
+        "capsScanAllProjects": caps_health.get("scanAllProjects") if managed_set is not None else None,
         "managedCount": sum(1 for p in projects if p["capsManaged"] is True) if managed_set is not None else None,
         "unmanagedCount": sum(1 for p in projects if p["capsManaged"] is False) if managed_set is not None else None,
         "totalProjects": len(projects),
         "unmanagedProjects": [p["id"] for p in projects if p["capsManaged"] is False] if managed_set is not None else [],
     }
+    excluded_ids = sorted(getattr(ctx, "excluded_projects", ()) or ())
+    excl_meta = project_metadata(ctx, projects=excluded_ids) if excluded_ids else {}
+    excluded_rows = []
+    for pid in excluded_ids:
+        em = excl_meta.get(pid) or {}
+        edname = em.get("displayName") or em.get("name") or pid
+        excluded_rows.append({"id": pid, "name": edname, "displayName": edname, "parent": em.get("parent")})
     return {
         "scopeType": scope_type if scope_type in SCOPE_TYPES else "projects",
         "scopeIds": list(scope_ids(ctx)),
@@ -545,9 +555,69 @@ def scope_projects(ctx):
         "truncated": truncated,
         "auditProject": _central_project(ctx) or None,
         "projects": projects,
+        "excludedProjects": excluded_rows,
         "counts": {"total": len(projects), "ge": sum(1 for p in projects if p["ge"] is True),
                    "geUnknown": sum(1 for p in projects if p["ge"] is None)},
         "capsCoverage": caps_coverage,
+    }
+
+
+def exclude_projects(ctx):
+    """POST /api/v1/scope/projects/exclude — adds or removes non-hub projects from workspace.excluded_projects."""
+    from ..security import admin_guard
+    from . import caps_governance, governance
+    body = ctx.body or {}
+    raw_list = body.get("projects")
+    if raw_list is None and body.get("project") is not None:
+        raw_list = [body.get("project")]
+    if not isinstance(raw_list, list) or not raw_list:
+        raise ApiError("bad_request", "Provide a project ID or a non-empty list of project IDs.")
+    if len(raw_list) > 200:
+        raise ApiError("bad_request", "At most 200 projects can be updated at once.")
+    excluded_flag = body.get("excluded")
+    if excluded_flag is None:
+        excluded_flag = True
+    if not isinstance(excluded_flag, bool):
+        raise ApiError("bad_request", "Field 'excluded' must be a boolean.")
+
+    hub = (ctx.project or "").strip().lower()
+    targets = []
+    for item in raw_list:
+        pid = str(item or "").strip().lower()
+        if not config.valid_project(pid):
+            raise ApiError("bad_request", "Invalid project ID: %s" % pid)
+        if excluded_flag and pid == hub:
+            raise ApiError("bad_request", "The Hub project (%s) cannot be excluded from the workspace." % hub)
+        if pid not in targets:
+            targets.append(pid)
+
+    current = list(getattr(ctx, "excluded_projects", ()) or ())
+    if excluded_flag:
+        next_set = sorted({p for p in current if p != hub} | set(targets))
+    else:
+        remove_set = set(targets)
+        next_set = sorted(p for p in current if p not in remove_set and p != hub)
+
+    ctx.app.settings.update_section(
+        "workspace",
+        {"excluded_projects": next_set},
+        ctx.identity.email,
+        check=admin_guard(ctx.identity),
+    )
+    ctx.app.on_settings_changed()
+    caps_governance.after_write(ctx)
+    try:
+        governance.write_audit(ctx, "workspace.projects_excluded" if excluded_flag else "workspace.projects_restored", {
+            "projects": targets,
+            "excluded": excluded_flag,
+            "totalExcluded": len(next_set),
+        })
+    except Exception:  # pylint: disable=broad-except
+        LOG.debug("exclude_projects audit skipped")
+    return {
+        "excluded": excluded_flag,
+        "updated": targets,
+        "excludedProjects": next_set,
     }
 
 

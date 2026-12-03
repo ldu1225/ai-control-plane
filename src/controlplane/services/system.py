@@ -54,6 +54,7 @@ def bootstrap(ctx, handler):
                      "defaultTheme": s["branding"]["default_theme"]},
         "workspace": {"configured": config.workspace_configured(s), "projectId": ws["project_id"],
                       "projects": list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ws["project_id"]]),
+                      "excludedProjects": sorted(getattr(ctx, "excluded_projects", ()) or ()),
                       "projectDetails": project_details,
                       "scanAllProjects": bool(ws.get("scan_all_projects", True)),
                       "scopeMaxProjects": scope.max_projects(ctx),

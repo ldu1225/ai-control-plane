@@ -19,7 +19,7 @@ import { proportionBar } from '../core/charts.js';
 import {
   IAM_STATE_COLORS, IAM_STATE_LABELS, REMEDIATION, reasonLabel, openUserDrawer, pageSkeleton, rangeText,
   modelCostCell, costShareCell, filteredCostSummary, capRuleText, capPeriodText, removeExceptionRule, ruleTag,
-  actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, policySourceBadges,
+  actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, policySourceBadges, openCapsOnboardingModal,
 } from './_shared.js';
 
 const GATE_TEXT = {
@@ -586,7 +586,7 @@ function userRichCell(u) {
   }
   const ouName = orgUnitName(u.orgUnit);
   return h('div', { class: 'agy-user-cell' },
-    userCell(u.email, ouName || null),
+    userCell(u.email, ouName ? t('Org unit: {name}', { name: ouName }) : null),
     tags.length ? h('div', { class: 'agy-user-tags' }, ...tags) : null);
 }
 
@@ -623,10 +623,23 @@ function renderStatus(ctx, body, s, hooks) {
     body.append(banner({ tone: 'warning', title: t('Suspensions spread over several runs'), text: t('{n} more people are over their limits than the change budget allows in one run ({m} per run). The people furthest over are suspended first and the rest in the next runs, every few minutes. Restores are never limited.', { n: fmt.int(plan.deferredBlocks.length), m: fmt.int(plan.changeBudget) }) }));
   }
   if (cov && Array.isArray(cov.uncovered) && cov.uncovered.length > 0) {
+    const covText = cov.capsScanAllProjects === true
+      ? t('Caps API auto-discovery is enabled, but its service accounts lack IAM read access on: {projects}. Grant IAM permissions (or exclude test projects) to include every active project in multi-project caps.', { projects: cov.uncovered.join(', ') })
+      : t('The Caps API does not currently scan or enforce caps on: {projects}. Grant IAM permissions and enable SCAN_ALL_PROJECTS=true (or add to SCAN_PROJECTS), or exclude test projects.', { projects: cov.uncovered.join(', ') });
     body.append(banner({
       tone: 'warning',
       title: t('{n} workspace project(s) not covered by Caps API multi-project caps', { n: fmt.int(cov.uncovered.length) }),
-      text: t('The Caps API does not currently scan or enforce caps on: {projects}. Add them to the Caps API SCAN_PROJECTS list (and attach its IAM deny policy) so total multi-project caps include every project in this workspace.', { projects: cov.uncovered.join(', ') }),
+      text: covText,
+      actions: admin ? button({
+        label: t('Connect / Exclude'),
+        icon: 'sliders',
+        size: 'sm',
+        variant: 'primary',
+        onClick: () => openCapsOnboardingModal(ctx, {
+          projects: cov.uncovered,
+          onChanged: () => ctx.rerender(),
+        }),
+      }) : null,
     }));
   }
   const totQb = extractQuota(totals);
@@ -2128,7 +2141,9 @@ function projectCoverageSection(cov) {
       status: 'uncovered',
       antigravity: DASH,
       vertexLogging: null,
-      detail: t('Not in Caps API SCAN_PROJECTS — usage in this project is excluded from caps.'),
+      detail: cov.capsScanAllProjects === true
+        ? t('Caps API service account lacks IAM access — usage in this project is excluded from caps.')
+        : t('Not tracked by Caps API — usage in this project is excluded from caps.'),
     })),
     ...unknown.map((pid) => ({
       project: pid,
@@ -2166,9 +2181,13 @@ function projectCoverageSection(cov) {
     uncovered.length ? banner({
       tone: 'warning',
       title: t('{n} workspace project(s) not managed by Caps API', { n: fmt.int(uncovered.length) }),
-      text: t('Add {projects} to Caps API SCAN_PROJECTS so {scope} enforces across every project in this workspace.', {
-        projects: uncovered.join(', '), scope: capScopeLabel(cov.capScope),
-      }),
+      text: cov.capsScanAllProjects === true
+        ? t('Caps API lacks IAM read access on {projects}. Grant IAM permissions or exclude temporary test projects so {scope} covers every active project.', {
+          projects: uncovered.join(', '), scope: capScopeLabel(cov.capScope),
+        })
+        : t('Connect {projects} to Caps API (IAM + SCAN_ALL_PROJECTS) or exclude test projects so {scope} enforces across every active project.', {
+          projects: uncovered.join(', '), scope: capScopeLabel(cov.capScope),
+        }),
     }) : null,
     dataTable({
       title: t('Multi-project cap coverage ({scope})', { scope: capScopeLabel(cov.capScope) }),
@@ -3767,14 +3786,14 @@ function openGroupMembersModal(ctx, g, ccy) {
   });
 }
 
-/** One-click picker wired to GET /api/v1/governance/antigravity/iam-groups for importing GCP IAM groups. */
+/** One-click picker wired to GET /api/v1/governance/antigravity/iam-groups for importing Cloud Identity & GCP IAM groups. */
 function openImportIamGroupModal(ctx, s, { policy, onImported }) {
   const host = h('div', { class: 'stack' }, skeleton('lines'));
   let search = '';
   let fetched = null;
   const searchIn = textInput({
     value: '',
-    placeholder: t('Filter discovered IAM groups by email or role...'),
+    placeholder: t('Filter discovered IAM / Cloud Identity groups by name, email or role...'),
     attrs: { 'aria-label': t('Filter IAM groups') },
     onInput: (v) => { search = String(v || '').trim().toLowerCase(); renderList(); },
   });
@@ -3786,26 +3805,41 @@ function openImportIamGroupModal(ctx, s, { policy, onImported }) {
     const all = Array.isArray(fetched.groups) ? fetched.groups : [];
     const filtered = search
       ? all.filter((g) => String(g.email || '').toLowerCase().includes(search)
+        || String(g.displayName || '').toLowerCase().includes(search)
         || (g.roles || []).some((r) => String(r).toLowerCase().includes(search))
         || (g.projects || []).some((p) => String(p).toLowerCase().includes(search)))
       : all;
     if (!filtered.length) {
+      const saHint = fetched.capsServiceAccount
+        ? t('Add {sa} as a member of your GCP IAM / Cloud Identity group (IAM & Admin \u2192 Groups), or bind group:<email> in a project IAM policy, so it appears automatically.', { sa: fetched.capsServiceAccount })
+        : t('No Cloud Identity groups or project IAM group:<email> bindings were discovered across readable workspace projects.');
       mount(listHost, emptyState({
         icon: 'users', compact: true,
-        title: all.length ? t('No IAM groups match your filter') : t('No GCP IAM group bindings found'),
-        body: all.length
-          ? t('Try a different email, project, or role keyword.')
-          : t('No group:<email> bindings were discovered across readable workspace projects.'),
+        title: all.length ? t('No IAM groups match your filter') : t('No GCP IAM / Cloud Identity groups discovered'),
+        body: all.length ? t('Try a different name, email, project, or role keyword.') : saHint,
       }));
       return;
     }
     mount(listHost, filtered.map((g) => {
       const projs = Array.isArray(g.projects) ? g.projects : [];
       const roles = Array.isArray(g.roles) ? g.roles : [];
+      const sources = Array.isArray(g.sources) ? g.sources : [];
+      const members = Array.isArray(g.members) ? g.members : [];
       const shortRole = (r) => String(r || '').replace(/^roles\//, '');
-      const roleChips = roles.slice(0, 2).map((r) => h('span', { class: 'budget-meta-pill', 'data-tip': r }, shortRole(r)));
+      const metaChips = [];
+      if (sources.includes('cloud_identity')) {
+        metaChips.push(badge(t('Cloud Identity'), 'info', { size: 'sm' }));
+      }
+      if (isNum(g.memberCount)) {
+        const memTip = members.length ? members.slice(0, 10).join(', ') + (g.memberCount > members.length ? ` (+${g.memberCount - members.length})` : '') : null;
+        metaChips.push(h('span', { class: ['quota-pill', 'waived'], 'data-tip': memTip }, t('{n} members', { n: fmt.int(g.memberCount) })));
+      }
+      if (projs.length) {
+        metaChips.push(h('span', { class: ['quota-pill', 'regular'], 'data-tip': projs.join(', ') }, t('{n} projects', { n: fmt.int(projs.length) })));
+      }
+      roles.slice(0, 2).forEach((r) => metaChips.push(h('span', { class: 'budget-meta-pill', 'data-tip': r }, shortRole(r))));
       if (roles.length > 2) {
-        roleChips.push(h('span', { class: 'budget-meta-pill', 'data-tip': roles.join(', ') }, `+${roles.length - 2}`));
+        metaChips.push(h('span', { class: 'budget-meta-pill', 'data-tip': roles.join(', ') }, `+${roles.length - 2}`));
       }
       const actBtn = g.alreadyManaged
         ? badge(t('Already managed'), 'success', { size: 'sm', dot: true })
@@ -3816,29 +3850,31 @@ function openImportIamGroupModal(ctx, s, { policy, onImported }) {
           variant: 'primary',
           onClick: () => {
             m.close();
-            const pretty = String(g.email || '').split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+            const fallbackName = String(g.email || '').split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+            const display = g.displayName && g.displayName !== g.email ? g.displayName : fallbackName;
             openGroupModal(ctx, s, {
               existing: null,
-              prefill: { name: pretty || g.email, id: slugifyGroupId(g.email), googleGroup: g.email, priority: 50 },
+              prefill: { name: display || g.email, id: slugifyGroupId(g.email), googleGroup: g.email, priority: 50 },
               policy,
               iamGroups: all.map((x) => x.email).filter(Boolean),
               onSaved: onImported,
             });
           },
         });
+      const showDisplay = g.displayName && g.displayName !== g.email;
       return h('div', { class: 'iam-group-picker-row' },
         h('div', { class: 'iam-group-picker-main' },
-          h('span', { class: 'cell-mono fw-600' }, g.email || DASH),
-          h('div', { class: 'iam-group-picker-meta' },
-            h('span', { class: ['quota-pill', 'regular'], 'data-tip': projs.join(', ') || null }, t('{n} projects', { n: fmt.int(projs.length) })),
-            ...roleChips)),
+          h('div', { class: 'row wrap' },
+            showDisplay ? h('span', { class: 'fw-600' }, g.displayName) : null,
+            h('span', { class: showDisplay ? 'cell-mono cell-sub' : 'cell-mono fw-600' }, g.email || DASH)),
+          h('div', { class: 'iam-group-picker-meta' }, ...metaChips)),
         actBtn);
     }));
   };
 
   const m = openModal({
     title: t('Import IAM Group'),
-    subtitle: t('Select a discovered GCP IAM group binding to create a priority cap group (raised or lowered vs. default).'),
+    subtitle: t('Select a discovered Cloud Identity / GCP IAM group to create a priority cap group (raised or lowered vs. default).'),
     wide: true,
     body: (el) => append(el, [host]),
     footer: (el) => append(el, [button({ label: t('Close'), onClick: () => m.close() })]),
@@ -3849,9 +3885,12 @@ function openImportIamGroupModal(ctx, s, { policy, onImported }) {
     const scanned = fmt.int(fetched.scannedProjects || 0);
     const total = fmt.int(fetched.totalProjects || 0);
     const unreadable = Array.isArray(fetched.unreadableProjects) ? fetched.unreadableProjects : [];
+    const summaryLine = fetched.cloudIdentityChecked
+      ? t('Checked Cloud Identity Groups and {scanned} of {total} workspace project IAM policies.', { scanned, total })
+      : t('Scanned {scanned} of {total} workspace projects for IAM group bindings.', { scanned, total });
     mount(headerSlot,
       h('div', { class: 'row between wrap' },
-        h('span', { class: 'cell-sub' }, t('Scanned {scanned} of {total} workspace projects for IAM group bindings.', { scanned, total })),
+        h('span', { class: 'cell-sub' }, summaryLine),
         badge(t('{n} discovered', { n: fmt.int((fetched.groups || []).length) }), 'info', { size: 'sm' })),
       unreadable.length ? banner({
         tone: 'warning',
@@ -3905,27 +3944,68 @@ function groupsSection(ctx, s) {
       h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('Members covered')), h('span', { class: 'stat-value' }, fmt.int(summary.membersCovered || 0))),
       h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('Blocked groups')), h('span', { class: 'stat-value' }, fmt.int(summary.blocked || 0))));
 
-    const iamStrip = unlinkedIam.length ? h('div', { class: 'agy-iam-groups-strip' },
-      h('div', { class: 'agy-iam-groups-head' },
-        icon('users', { size: 15 }),
-        h('span', { class: 'fw-600' }, t('Discovered project IAM / Google Groups')),
-        h('span', { class: 'cell-sub' }, t('Link an IAM group to assign priority-based caps (higher or lower than default) and sync membership.'))),
-      h('div', { class: 'chips' }, unlinkedIam.map((gg) => button({
-        label: t('Link {email}', { email: gg }),
-        icon: 'plus',
-        size: 'sm',
-        onClick: () => {
-          if (!requireAdmin(t('Create group'))) return;
-          const pretty = gg.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
-          openGroupModal(ctx, s, {
-            existing: null,
-            prefill: { name: pretty, id: slugifyGroupId(gg), googleGroup: gg, priority: 50 },
-            policy: pol,
-            iamGroups,
-            onSaved: () => { refresh(); ctx.rerender(); },
-          });
-        },
-      })))) : null;
+    const iamDiscHost = h('div', { class: 'iam-disc-host' });
+    const renderDiscoveredStrip = (discGroups, capsSa) => {
+      const unlinked = (Array.isArray(discGroups) ? discGroups : []).filter((g) => g && g.email && !linkedGgs.has(String(g.email).toLowerCase()));
+      if (!unlinked.length) {
+        if (!groups.length && capsSa) {
+          mount(iamDiscHost, h('div', { class: 'agy-iam-groups-strip' },
+            h('div', { class: 'agy-iam-groups-head' },
+              icon('users', { size: 15 }),
+              h('span', { class: 'fw-600' }, t('GCP IAM / Cloud Identity Groups')),
+              h('span', { class: 'cell-sub' }, t('Add {sa} as a member of any IAM group (IAM & Admin \u2192 Groups) to auto-discover and sync its members here.', { sa: capsSa })))));
+        } else {
+          mount(iamDiscHost);
+        }
+        return;
+      }
+      const allEmails = discGroups.map((g) => g.email).filter(Boolean);
+      const rows = unlinked.map((g) => {
+        const showDisp = g.displayName && g.displayName !== g.email;
+        const sources = Array.isArray(g.sources) ? g.sources : [];
+        const members = Array.isArray(g.members) ? g.members : [];
+        const memTip = members.length ? members.slice(0, 10).join(', ') : null;
+        return h('div', { class: 'iam-disc-row' },
+          h('div', { class: 'iam-disc-info' },
+            h('div', { class: 'row wrap' },
+              showDisp ? h('span', { class: 'fw-600' }, g.displayName) : null,
+              h('span', { class: showDisp ? 'cell-mono cell-sub' : 'cell-mono fw-600' }, g.email),
+              sources.includes('cloud_identity') ? badge(t('Cloud Identity'), 'info', { size: 'sm' }) : null,
+              isNum(g.memberCount) ? h('span', { class: ['quota-pill', 'waived'], 'data-tip': memTip }, t('{n} members', { n: fmt.int(g.memberCount) })) : null,
+              (g.projects || []).length ? h('span', { class: ['quota-pill', 'regular'], 'data-tip': g.projects.join(', ') }, t('{n} projects', { n: fmt.int(g.projects.length) })) : null)),
+          admin ? button({
+            label: t('Set cap & link'),
+            icon: 'plus',
+            size: 'sm',
+            variant: 'primary',
+            onClick: () => {
+              if (!requireAdmin(t('Create group'))) return;
+              const fallback = g.email.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+              openGroupModal(ctx, s, {
+                existing: null,
+                prefill: { name: showDisp ? g.displayName : fallback, id: slugifyGroupId(g.email), googleGroup: g.email, priority: 50 },
+                policy: pol,
+                iamGroups: allEmails,
+                onSaved: () => { refresh(); ctx.rerender(); },
+              });
+            },
+          }) : null);
+      });
+      mount(iamDiscHost, h('div', { class: 'agy-iam-groups-strip iam-disc-card' },
+        h('div', { class: 'agy-iam-groups-head' },
+          icon('users', { size: 15 }),
+          h('span', { class: 'fw-600' }, t('Discovered GCP IAM / Cloud Identity Groups ({n})', { n: fmt.int(unlinked.length) })),
+          h('span', { class: 'cell-sub' }, t('Link a discovered group to apply priority caps (raised or lowered vs. default) with automatic member sync.'))),
+        h('div', { class: 'iam-disc-list' }, ...rows)));
+    };
+    if (unlinkedIam.length) {
+      renderDiscoveredStrip(unlinkedIam.map((gg) => ({ email: gg, displayName: gg, sources: ['iam_binding'], projects: [] })), null);
+    }
+    api.get('/api/v1/governance/antigravity/iam-groups', null, { signal: ctx.signal }).then((ires) => {
+      if (ctx.signal && ctx.signal.aborted) return;
+      const idata = (ires && ires.data) || {};
+      renderDiscoveredStrip(idata.groups || [], idata.capsServiceAccount || null);
+    }).catch(() => { /* fallback to status iamGroups already shown */ });
 
     const importIamBtn = button({
       label: t('Import IAM Group'),
@@ -4100,7 +4180,7 @@ function groupsSection(ctx, s) {
       flush: true,
       body: h('div', null,
         notice ? h('div', { class: 'card-body flush-top' }, notice) : null,
-        h('div', { class: 'card-body stack' }, precedenceStrip, kpiStrip, iamStrip),
+        h('div', { class: 'card-body stack' }, precedenceStrip, kpiStrip, iamDiscHost),
         tableNode),
     });
     mount(host, grpCard);

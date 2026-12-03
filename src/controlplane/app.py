@@ -177,6 +177,10 @@ _route("POST", "/api/v1/governance/antigravity/exceptions/delete", _CAPS(caps_go
 # Priority-based group governance (Caps API v1.4.9+ native groups with local fallback) and bulk user actions.
 _route("GET", "/api/v1/governance/antigravity/iam-groups", _CAPS(caps_groups.discover_iam_groups), module="antigravity",
        cache=True, ttl=120)
+_route("GET", "/api/v1/governance/antigravity/caps-onboarding", _CAPS(caps_governance.caps_onboarding_plan),
+       module="antigravity", admin_read=True)
+_route("POST", "/api/v1/governance/antigravity/caps-onboarding/apply", _CAPS(caps_governance.caps_onboarding_apply),
+       module="antigravity", admin=True, mask=False)
 _route("GET", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.list_groups), module="antigravity",
        cache=True, ttl=60)
 _route("POST", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.save_group), module="antigravity",
@@ -219,6 +223,7 @@ _route("POST", "/api/v1/finops/pricing/ack", pricing_sync.acknowledge_alerts, mo
 _route("POST", "/api/v1/finops/spikes/analyze", finops.analyze_spike, module="finops", rate="ai", guest=True)
 # Workspace scope: projects under the configured folder or organization (or the listed projects).
 _route("GET", "/api/v1/scope/projects", scope.scope_projects, cache=True, ttl=300, mask={"restrict": ("labels",)})
+_route("POST", "/api/v1/scope/projects/exclude", scope.exclude_projects, admin=True, mask=False)
 # Organization chargeback: the organization tree from an HR CSV (dry run, then apply), usage cost by person, project
 # and organization unit, and the month close. The CSV import is the only route with a body above 64 KB.
 _route("GET", "/api/v1/org/tree", org_model.tree, module="chargeback", cache=True, ttl=60)

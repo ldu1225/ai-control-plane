@@ -8,8 +8,8 @@ import { fmt, change, isNum, DASH, getTimezone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { store, on, rangeParams, computeRange, availableMonthsFor, monthRange, today, isAdmin, session } from '../core/state.js';
 import {
-  card, kpi, kpiSkeleton, warningsNotice, errorState, skeleton, openDrawer, avatar, badge, statusBadge, dataTable,
-  confirmDialog, toast, button, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, dropdownSelect, chip, progress, requireAdmin,
+  card, kpi, kpiSkeleton, warningsNotice, errorState, skeleton, openDrawer, openModal, avatar, badge, statusBadge, dataTable,
+  confirmDialog, toast, button, setBusy, codeBlock, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, dropdownSelect, chip, progress, requireAdmin,
 } from '../core/components.js';
 import { errorText, serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES } from '../core/charts.js';
@@ -1958,6 +1958,261 @@ export const FILTER_NAMES = {
 
 export function filterName(key) {
   return t(FILTER_NAMES[key] || key);
+}
+
+/**
+ * Interactive modal for connecting uncovered workspace projects to the Caps API:
+ * - Diagnoses exact cause (Caps API SA IAM missing vs SCAN_PROJECTS)
+ * - Direct one-click IAM apply on projects/org where Control Plane SA has setIamPolicy
+ * - Instant one-click Exclude for temporary/test projects
+ * - Copy-ready gcloud (projects), gcloud (organization), and prepare.sh commands
+ * - One-click Re-check coverage (refreshes Caps API discovery cache)
+ */
+export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null } = {}) {
+  const host = h('div', { class: 'stack' }, skeleton('lines'));
+  let activeTab = 'gcloudProjects';
+  let latestPlan = null;
+  let dirty = false;
+
+  const notifyChanged = async () => {
+    dirty = true;
+    if (ctx && typeof ctx.reloadBootstrap === 'function') {
+      try { await ctx.reloadBootstrap(); } catch (e) { /* keep current bootstrap */ }
+    }
+    if (typeof onChanged === 'function') onChanged();
+  };
+
+  const loadPlan = async (refresh = false) => {
+    mount(host, skeleton('lines'));
+    const params = {};
+    if (Array.isArray(projects) && projects.length && !refresh) params.projects = projects.join(',');
+    if (refresh) params.refresh = '1';
+    try {
+      const res = await api.get('/api/v1/governance/antigravity/caps-onboarding', params, { signal: ctx && ctx.signal });
+      latestPlan = res.data || {};
+      renderPlan(latestPlan);
+    } catch (err) {
+      if (isAbort(err)) return;
+      mount(host, errorState(err, { compact: true, onRetry: () => loadPlan(true) }));
+    }
+  };
+
+  const applyIam = async (btn, payload) => {
+    if (!requireAdmin(t('Apply Caps API IAM roles'))) return;
+    setBusy(btn, true, t('Applying'));
+    try {
+      const res = await api.post('/api/v1/governance/antigravity/caps-onboarding/apply', payload);
+      const d = res.data || {};
+      if ((d.appliedCount || 0) > 0) {
+        toast({
+          title: t('IAM roles applied'),
+          text: t('{n} target(s) updated. Re-checking Caps API coverage...', { n: fmt.int(d.appliedCount) }),
+          tone: 'success',
+          timeout: 6000,
+        });
+        await notifyChanged();
+        await loadPlan(true);
+      } else if ((d.alreadyGrantedCount || 0) > 0 && !(d.permissionDeniedCount || 0)) {
+        toast({
+          title: t('IAM roles already present'),
+          text: t('Re-checking Caps API project discovery...'),
+          tone: 'info',
+          timeout: 5000,
+        });
+        await loadPlan(true);
+      } else {
+        toast({
+          title: t('Project Owner permission required'),
+          text: t('The dashboard service account cannot modify IAM on the selected project(s). Copy and run the gcloud command below in Cloud Shell.'),
+          tone: 'warning',
+          timeout: 8000,
+        });
+        setBusy(btn, false);
+      }
+    } catch (err) {
+      toast({ title: t('Could not apply IAM roles'), text: errorText(err), tone: 'danger', timeout: 8000 });
+      setBusy(btn, false);
+    }
+  };
+
+  const excludeList = async (btn, pids) => {
+    if (!requireAdmin(t('Exclude workspace projects'))) return;
+    if (pids.length > 1) {
+      const ok = await confirmDialog({
+        title: t('Exclude {n} projects from workspace scan?', { n: fmt.int(pids.length) }),
+        message: t('Excluded projects ({projects}) will be hidden from dashboards and cap coverage warnings. You can restore them anytime in Settings \u2192 Workspace and data sources.', { projects: pids.join(', ') }),
+        confirmLabel: t('Exclude projects'),
+      });
+      if (!ok) return;
+    }
+    setBusy(btn, true, t('Excluding'));
+    try {
+      await api.post('/api/v1/scope/projects/exclude', { projects: pids, excluded: true });
+      toast({
+        title: pids.length === 1 ? t('Project excluded') : t('{n} projects excluded', { n: fmt.int(pids.length) }),
+        text: pids.join(', '),
+        tone: 'success',
+      });
+      await notifyChanged();
+      await loadPlan(true);
+    } catch (err) {
+      toast({ title: t('Could not exclude project'), text: errorText(err), tone: 'danger', timeout: 7000 });
+      setBusy(btn, false);
+    }
+  };
+
+  const renderPlan = (d) => {
+    const projs = Array.isArray(d.projects) ? d.projects : [];
+    const hub = d.hub || {};
+    const cmds = d.commands || {};
+    const admin = isAdmin();
+
+    if (!projs.length) {
+      mount(host,
+        banner({
+          tone: 'success',
+          title: t('All active workspace projects are covered by Caps API'),
+          text: t('{covered}/{total} active projects are tracked and enforced.', {
+            covered: fmt.int(d.coveredCount || d.totalProjects || 0),
+            total: fmt.int(d.totalProjects || 0),
+          }),
+        }));
+      return;
+    }
+
+    const causeBanner = d.cause === 'iam_missing'
+      ? banner({
+        tone: 'info',
+        title: t('Caps API auto-discovery is active — IAM permissions missing'),
+        text: t('Caps API already has SCAN_ALL_PROJECTS=true enabled. Grant IAM read/discovery roles to the Caps API service accounts on these projects (or once at the organization level) and they will join automatically without redeploying — or exclude test projects below.'),
+      })
+      : banner({
+        tone: 'warning',
+        title: t('Caps API IAM permissions and project discovery update required'),
+        text: t('Grant the Caps API service accounts IAM roles on these projects and enable SCAN_ALL_PROJECTS=true (or add them to SCAN_PROJECTS) — or exclude test projects below.'),
+      });
+
+    const saFacts = h('div', { class: 'onboard-sa-strip' },
+      hub.runtimeServiceAccount ? h('div', { class: 'onboard-sa-item' },
+        h('span', { class: 'ws-scope-fact-label' }, t('Caps API SA')),
+        h('span', { class: 'cell-mono' }, hub.runtimeServiceAccount)) : null,
+      hub.enforcerServiceAccount ? h('div', { class: 'onboard-sa-item' },
+        h('span', { class: 'ws-scope-fact-label' }, t('Enforcer SA')),
+        h('span', { class: 'cell-mono' }, hub.enforcerServiceAccount)) : null,
+      hub.orgId ? h('div', { class: 'onboard-sa-item' },
+        h('span', { class: 'ws-scope-fact-label' }, t('Organization')),
+        h('span', { class: 'cell-mono' }, `organizations/${hub.orgId}`)) : null);
+
+    const authPids = projs.filter((p) => p.canApplyIam).map((p) => p.id);
+    const bulkActions = [];
+    if (admin && authPids.length) {
+      const btn = button({
+        label: t('Apply IAM now ({n})', { n: fmt.int(authPids.length) }),
+        icon: 'check',
+        size: 'sm',
+        variant: 'primary',
+      });
+      btn.addEventListener('click', () => applyIam(btn, { projects: authPids, scope: 'projects' }));
+      bulkActions.push(btn);
+    }
+    if (admin && d.canApplyOrg && hub.orgId) {
+      const btn = button({
+        label: t('Apply to organization'),
+        icon: 'globe',
+        size: 'sm',
+        variant: 'primary',
+      });
+      btn.addEventListener('click', () => applyIam(btn, { scope: 'organization' }));
+      bulkActions.push(btn);
+    }
+    if (admin && projs.length > 1) {
+      const btn = button({
+        label: t('Exclude all ({n})', { n: fmt.int(projs.length) }),
+        icon: 'eye-off',
+        size: 'sm',
+        variant: 'ghost',
+      });
+      btn.addEventListener('click', () => excludeList(btn, projs.map((p) => p.id)));
+      bulkActions.push(btn);
+    }
+
+    const projRows = projs.map((p) => {
+      const rowBtns = [];
+      if (admin && p.canApplyIam) {
+        const applyBtn = button({ label: t('Apply IAM'), icon: 'check', size: 'sm', variant: 'primary' });
+        applyBtn.addEventListener('click', () => applyIam(applyBtn, { projects: [p.id], scope: 'projects' }));
+        rowBtns.push(applyBtn);
+      } else {
+        rowBtns.push(badge(t('Needs gcloud / Owner'), 'neutral', {
+          size: 'sm',
+          title: t('The dashboard service account does not have resourcemanager.projects.setIamPolicy on this project. Run the command below as a Project or Org Admin.'),
+        }));
+      }
+      if (admin) {
+        const exBtn = button({ label: t('Exclude'), size: 'sm', variant: 'ghost', title: t('Exclude {id} from workspace scan', { id: p.id }) });
+        exBtn.addEventListener('click', () => excludeList(exBtn, [p.id]));
+        rowBtns.push(exBtn);
+      }
+      return h('div', { class: 'onboard-proj-row' },
+        h('div', { class: 'onboard-proj-info' },
+          h('span', { class: 'cell-mono fw-600' }, p.id),
+          p.displayName && p.displayName !== p.id ? h('span', { class: 'cell-sub' }, p.displayName) : null),
+        h('div', { class: 'row wrap' }, ...rowBtns));
+    });
+
+    const cmdTabs = [
+      { value: 'gcloudProjects', label: t('gcloud (Projects)') },
+      cmds.gcloudOrg ? { value: 'gcloudOrg', label: t('gcloud (Org — all projects)') } : null,
+      { value: 'prepareScript', label: t('prepare.sh (IAM + Sinks)') },
+    ].filter(Boolean);
+    if (!cmdTabs.some((x) => x.value === activeTab)) activeTab = cmdTabs[0].value;
+    const cmdSlot = h('div', { class: 'onboard-cmd-box' });
+    const renderCmd = () => {
+      const code = cmds[activeTab] || '';
+      const hint = activeTab === 'gcloudOrg'
+        ? t('Run once as Organization Admin so every current and future project in the organization is covered automatically.')
+        : (activeTab === 'prepareScript'
+          ? t('Run from the gcp-ai-usage-caps-api repo to also configure BigQuery Log Router sinks and Vertex AI inference logging.')
+          : t('Copy and paste into Cloud Shell as a Project Owner / IAM Admin, then click Re-check coverage below.'));
+      mount(cmdSlot,
+        h('p', { class: 'cell-sub' }, hint),
+        codeBlock(code, { copy: true, wrap: false }));
+    };
+    renderCmd();
+
+    mount(host,
+      causeBanner,
+      saFacts,
+      h('div', { class: 'stack-sm' },
+        h('div', { class: 'row between wrap' },
+          h('span', { class: 'field-label' }, t('Uncovered workspace projects ({n})', { n: fmt.int(projs.length) })),
+          bulkActions.length ? h('div', { class: 'row wrap' }, ...bulkActions) : null),
+        h('div', { class: 'onboard-proj-list' }, ...projRows)),
+      h('div', { class: 'stack-sm' },
+        h('div', { class: 'row between wrap' },
+          h('span', { class: 'field-label' }, t('Onboarding command (one-click copy)')),
+          segmented(cmdTabs, activeTab, (v) => { activeTab = v; renderCmd(); }, { label: t('Command type') })),
+        cmdSlot));
+  };
+
+  const recheckBtn = button({ label: t('Re-check coverage'), icon: 'refresh' });
+  recheckBtn.addEventListener('click', async () => {
+    setBusy(recheckBtn, true, t('Checking'));
+    await loadPlan(true);
+    await notifyChanged();
+    setBusy(recheckBtn, false);
+  });
+  const closeBtn = button({ label: t('Close'), variant: 'primary' });
+  const m = openModal({
+    title: t('Connect projects to Caps API'),
+    subtitle: t('Apply IAM permissions directly where authorized, copy ready-to-run gcloud commands, or exclude temporary test projects.'),
+    wide: true,
+    body: (el) => append(el, [host]),
+    footer: (el) => append(el, [recheckBtn, h('span', { class: 'spacer' }), closeBtn]),
+    onClose: () => { if (dirty && typeof onChanged === 'function') onChanged(); },
+  });
+  closeBtn.addEventListener('click', () => m.close());
+  loadPlan(false);
 }
 
 export { isNum, DASH };

@@ -301,15 +301,27 @@ class Ctx:
         found = scope.discover(self, blocking=blocking) or {}
         return [item for item in found.get("projects") or [] if isinstance(item, dict) and item.get("id")]
 
+    @property
+    def excluded_projects(self):
+        """Normalized project IDs explicitly excluded from workspace scanning (the Hub project is never excluded)."""
+        hub = (self.project or "").strip().lower()
+        return frozenset(
+            str(p).strip().lower()
+            for p in (self.ws.get("excluded_projects") or ())
+            if isinstance(p, str) and config.valid_project(p.strip().lower()) and p.strip().lower() != hub
+        )
+
     def _scoped_project_ids(self, discovered):
-        """Hub project first, then pinned workspace.projects, then up to scope_max_projects discovered projects."""
+        """Hub project first, then pinned workspace.projects, then up to scope_max_projects discovered projects,
+        filtering out any explicitly excluded non-hub projects."""
         from . import scope
+        excluded = self.excluded_projects
         out = []
         if self.project and config.valid_project(self.project):
             out.append(self.project)
         seen = set(out)
         for p in self.ws.get("projects") or []:
-            if config.valid_project(p) and p not in seen:
+            if config.valid_project(p) and p not in seen and p.lower() not in excluded:
                 seen.add(p)
                 out.append(p)
         added, limit = 0, scope.max_projects(self)
@@ -317,7 +329,7 @@ class Ctx:
             pid = item.get("id") if isinstance(item, dict) else item
             if added >= limit:
                 break
-            if isinstance(pid, str) and config.valid_project(pid) and pid not in seen:
+            if isinstance(pid, str) and config.valid_project(pid) and pid not in seen and pid.lower() not in excluded:
                 seen.add(pid)
                 out.append(pid)
                 added += 1

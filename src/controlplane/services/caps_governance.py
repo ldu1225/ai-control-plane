@@ -42,7 +42,7 @@ import re
 import types
 import urllib.parse
 
-from .. import caps_client, identity, timeutil
+from .. import caps_client, config, identity, timeutil
 from ..caps_client import CapsApiError, CapsClient
 from ..gcp import GcpError
 from ..httpkit import ApiError
@@ -143,13 +143,16 @@ def _require_client(ctx):
     return client
 
 
-def caps_api_status(ctx, probe=True):
-    """{"configured", "reachable", "version", "error", "managedProjects", "scanAllProjects"} of the Caps API for
-    /api/v1/health, /api/v1/scope/projects and bootstrap. The GET /v1/health probe is cached for HEALTH_TTL seconds
-    (probe=False reads only the last probe). Never raises."""
+def caps_api_status(ctx, probe=True, fresh=False):
+    """{"configured", "reachable", "version", "error", "managedProjects", "scanAllProjects", ...} of the Caps API for
+    /api/v1/health, /api/v1/scope/projects, onboarding and bootstrap. The GET /v1/health probe is cached for HEALTH_TTL
+    seconds (probe=False reads only the last probe; fresh=True bypasses both local and Caps API discovery caches). Never raises."""
     client = caps_client.client_for(ctx)
     out = {"configured": client is not None, "reachable": None, "version": None, "error": None,
-           "timezone": None, "timezoneMismatch": False, "managedProjects": None, "scanAllProjects": None}
+           "timezone": None, "timezoneMismatch": False, "managedProjects": None, "scanAllProjects": None,
+           "hubProject": None, "hubRegion": None, "serviceName": None, "orgId": None,
+           "runtimeServiceAccount": None, "enforcerServiceAccount": None,
+           "auditProject": None, "auditDataset": None}
     if client is None:
         out["error"] = "caps_api_not_configured"
         return out
@@ -160,10 +163,16 @@ def caps_api_status(ctx, probe=True):
         out["timezoneMismatch"] = bool(workspace_tz) and caps_tz != workspace_tz
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     key = ("caps_api_health",)
+    if fresh and cache is not None and hasattr(cache, "delete"):
+        cache.delete(key)
+
+    def _str_or_none(v):
+        return v.strip() if isinstance(v, str) and v.strip() else None
 
     def load():
         try:
-            reply = client.get(HEALTH_PATH, fresh=True)
+            params = {"fresh": "true"} if fresh else None
+            reply = client.get(HEALTH_PATH, params, fresh=True) if params else client.get(HEALTH_PATH, fresh=True)
         except CapsApiError as err:
             return {"reachable": False, "version": None, "error": err.code or "caps_api_unavailable",
                     "managedProjects": None, "scanAllProjects": None}
@@ -176,9 +185,20 @@ def caps_api_status(ctx, probe=True):
         scan_all = bool(data["scan_all_projects"]) if isinstance(data.get("scan_all_projects"), bool) else None
         return {"reachable": ok, "version": version if isinstance(version, str) else None,
                 "error": None if ok else "caps_api_unavailable",
-                "managedProjects": managed, "scanAllProjects": scan_all}
+                "managedProjects": managed, "scanAllProjects": scan_all,
+                "hubProject": _str_or_none(data.get("hub_project")),
+                "hubRegion": _str_or_none(data.get("hub_region")),
+                "serviceName": _str_or_none(data.get("service_name")),
+                "orgId": _str_or_none(data.get("org_id")),
+                "runtimeServiceAccount": _str_or_none(data.get("runtime_service_account")),
+                "enforcerServiceAccount": _str_or_none(data.get("enforcer_service_account")),
+                "auditProject": _str_or_none(data.get("audit_project")),
+                "auditDataset": _str_or_none(data.get("audit_dataset"))}
     if cache is None:
         got = load() if probe else None
+    elif fresh:
+        got = load()
+        cache.set(key, got, HEALTH_TTL)
     elif probe:
         got, _ = cache.get_or_compute(key, HEALTH_TTL, load)
     else:
@@ -885,8 +905,10 @@ def project_coverage(ctx, client=None, policy=None):
             uncovered.append(pid)
         else:
             unknown.append(pid)
+    health_info = caps_api_status(ctx, probe=True)
     return {
         "capScope": cap_scope,
+        "capsScanAllProjects": health_info.get("scanAllProjects"),
         "workspaceProjects": ws_projects,
         "covered": covered,
         "uncovered": uncovered,
@@ -896,6 +918,331 @@ def project_coverage(ctx, client=None, policy=None):
         "unknownCount": len(unknown),
         "totalProjects": len(ws_projects),
         "allCovered": bool(ws_projects) and not uncovered and not unknown and any_ok,
+    }
+
+
+CAPS_API_MANAGED_ROLES = (
+    "roles/browser",
+    "roles/logging.viewer",
+    "roles/logging.privateLogViewer",
+    "roles/monitoring.viewer",
+    "roles/cloudquotas.admin",
+    "roles/discoveryengine.editor",
+    "roles/serviceusage.serviceUsageConsumer",
+    "roles/bigquery.dataViewer",
+)
+CAPS_ENFORCER_MANAGED_ROLES = (
+    "roles/browser",
+    "roles/logging.viewer",
+    "roles/logging.privateLogViewer",
+    "roles/cloudquotas.viewer",
+    "roles/monitoring.viewer",
+    "roles/bigquery.dataViewer",
+)
+_SA_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,128}@[a-z0-9.\-]{1,128}\.iam\.gserviceaccount\.com$")
+_SAFE_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{2,40}$")
+_SAFE_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})$")
+
+
+def _caps_hub_metadata(ctx, health_info=None):
+    """Resolves verified Caps API hub metadata (hub project, region, service name, org ID, runtime/enforcer SAs)."""
+    from . import scope
+    h = health_info if isinstance(health_info, dict) else caps_api_status(ctx, probe=True)
+    hub_proj = h.get("hubProject") if config.valid_project(h.get("hubProject") or "") else ctx.project
+    region = h.get("hubRegion") if _SAFE_REGION_RE.match(h.get("hubRegion") or "") else "asia-northeast3"
+    svc = h.get("serviceName") if _SAFE_SVC_RE.match(h.get("serviceName") or "") else "gcp-ai-usage-caps-api"
+    api_sa = h.get("runtimeServiceAccount") or ""
+    enf_sa = h.get("enforcerServiceAccount") or ""
+    inferred = False
+    if not _SA_EMAIL_RE.match(api_sa):
+        api_sa = "ai-usage-caps-api@%s.iam.gserviceaccount.com" % hub_proj if config.valid_project(hub_proj or "") else ""
+        inferred = True
+    if not _SA_EMAIL_RE.match(enf_sa):
+        enf_sa = "ai-usage-caps-enforcer@%s.iam.gserviceaccount.com" % hub_proj if config.valid_project(hub_proj or "") else ""
+        inferred = True
+    org_id = h.get("orgId") if config.SCOPE_ID_RE.match(str(h.get("orgId") or "")) else ""
+    if not org_id and hub_proj:
+        meta = scope.project_metadata(ctx, projects=[hub_proj])
+        parent = (meta.get(hub_proj) or {}).get("parent") or ""
+        m = _ORG_PARENT_RE.match(parent)
+        if m:
+            org_id = m.group(1)
+    audit_project = h.get("auditProject") if config.valid_project(h.get("auditProject") or "") else (ctx.central_audit_project or hub_proj)
+    audit_dataset = h.get("auditDataset") if config.valid_dataset(h.get("auditDataset") or "") else (ctx.audit_dataset or "ge_analytics")
+    return {
+        "projectId": hub_proj,
+        "region": region,
+        "serviceName": svc,
+        "enforcerJob": "%s-enforcer" % svc,
+        "orgId": org_id or None,
+        "runtimeServiceAccount": api_sa or None,
+        "enforcerServiceAccount": enf_sa or None,
+        "auditProject": audit_project or None,
+        "auditDataset": audit_dataset or None,
+        "inferred": inferred,
+    }
+
+
+def _test_iam_perm(ctx, resource_path, perm):
+    """Best-effort CRM v3 testIamPermissions returning True/False/None (None when offline or unreadable)."""
+    from . import scope
+    if not scope._live(ctx):
+        return False
+    url = "%s/%s:testIamPermissions" % (governance.CRM_V3, resource_path)
+    try:
+        res = ctx.rest("POST", url, json_body={"permissions": [perm]}, timeout=10)
+        return perm in set((res or {}).get("permissions") or ())
+    except GcpError:
+        return False
+
+
+def _merge_iam_roles(ctx, resource_path, role_members):
+    """ETag-guarded CRM v3 getIamPolicy -> merge unconditional bindings -> setIamPolicy (retries once on 409)."""
+    get_url = "%s/%s:getIamPolicy" % (governance.CRM_V3, resource_path)
+    set_url = "%s/%s:setIamPolicy" % (governance.CRM_V3, resource_path)
+    for attempt in range(2):
+        policy = ctx.rest("POST", get_url, json_body={"options": {"requestedPolicyVersion": 3}}, timeout=15) or {}
+        bindings = list(policy.get("bindings") or [])
+        added = 0
+        for member, roles in role_members:
+            if not member:
+                continue
+            for role in roles:
+                target = None
+                for b in bindings:
+                    if isinstance(b, dict) and b.get("role") == role and not b.get("condition"):
+                        target = b
+                        break
+                if target is None:
+                    bindings.append({"role": role, "members": [member]})
+                    added += 1
+                else:
+                    members = list(target.get("members") or [])
+                    if member not in members:
+                        members.append(member)
+                        target["members"] = members
+                        added += 1
+        if added == 0:
+            return "already_granted", 0
+        next_policy = {"bindings": bindings, "etag": policy.get("etag"), "version": max(3, int(policy.get("version") or 1))}
+        try:
+            ctx.rest("POST", set_url, json_body={"policy": next_policy, "updateMask": "bindings,etag"}, timeout=15)
+            return "applied", added
+        except GcpError as err:
+            if err.status == 409 and attempt == 0:
+                continue
+            raise
+    return "error", 0
+
+
+def _build_onboarding_commands(hub, uncovered, managed_projects, scan_all):
+    """Builds strictly validated, copy-ready gcloud and prepare.sh commands for onboarding uncovered projects."""
+    api_sa = hub.get("runtimeServiceAccount") or "ai-usage-caps-api@HUB_PROJECT.iam.gserviceaccount.com"
+    enf_sa = hub.get("enforcerServiceAccount") or "ai-usage-caps-enforcer@HUB_PROJECT.iam.gserviceaccount.com"
+    hub_proj = hub.get("projectId") or "HUB_PROJECT"
+    region = hub.get("region") or "asia-northeast3"
+    svc = hub.get("serviceName") or "gcp-ai-usage-caps-api"
+    job = hub.get("enforcerJob") or "gcp-ai-usage-caps-api-enforcer"
+    org_id = hub.get("orgId") or ""
+
+    safe_uncovered = [p for p in uncovered if config.valid_project(p)]
+    proj_list_str = " ".join(safe_uncovered) if safe_uncovered else "PROJECT_ID"
+    api_roles_str = " ".join(CAPS_API_MANAGED_ROLES)
+    enf_roles_str = " ".join(CAPS_ENFORCER_MANAGED_ROLES)
+
+    proj_lines = [
+        "# 1. Grant Caps API & Enforcer IAM roles on the uncovered project(s)",
+        "for P in %s; do" % proj_list_str,
+        "  for R in %s; do" % api_roles_str,
+        "    gcloud projects add-iam-policy-binding \"$P\" --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % api_sa,
+        "  done",
+        "  for R in %s; do" % enf_roles_str,
+        "    gcloud projects add-iam-policy-binding \"$P\" --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % enf_sa,
+        "  done",
+        "done",
+    ]
+    if scan_all is not True:
+        proj_lines += [
+            "",
+            "# 2. Enable automatic project scanning on Caps API (or add to SCAN_PROJECTS)",
+            "gcloud run services update %s --project=%s --region=%s --update-env-vars=SCAN_ALL_PROJECTS=true" % (svc, hub_proj, region),
+            "gcloud run jobs update %s --project=%s --region=%s --update-env-vars=SCAN_ALL_PROJECTS=true" % (job, hub_proj, region),
+        ]
+
+    org_cmd = None
+    if org_id and config.SCOPE_ID_RE.match(org_id):
+        org_lines = [
+            "# Grant read/discovery IAM roles ONCE at organization level so all current & future projects are auto-covered",
+            "for R in %s; do" % api_roles_str,
+            "  gcloud organizations add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % (org_id, api_sa),
+            "done",
+            "for R in %s; do" % enf_roles_str,
+            "  gcloud organizations add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % (org_id, enf_sa),
+            "done",
+        ]
+        if scan_all is not True:
+            org_lines += [
+                "",
+                "gcloud run services update %s --project=%s --region=%s --update-env-vars=SCAN_ALL_PROJECTS=true" % (svc, hub_proj, region),
+                "gcloud run jobs update %s --project=%s --region=%s --update-env-vars=SCAN_ALL_PROJECTS=true" % (job, hub_proj, region),
+            ]
+        org_cmd = "\n".join(org_lines)
+
+    all_spokes = [p for p in dict.fromkeys(list(managed_projects or ()) + safe_uncovered) if config.valid_project(p) and p != hub_proj]
+    managed_csv = ",".join(all_spokes)
+    prep_lines = [
+        "# Run from the gcp-ai-usage-caps-api repository to also create Log Router sinks & Vertex logging",
+        "./scripts/prepare.sh --project %s%s" % (hub_proj, (" --managed-projects %s" % managed_csv) if managed_csv else ""),
+        "./scripts/deploy.sh --project %s --region %s%s" % (hub_proj, region, (" --managed-projects %s" % managed_csv) if managed_csv else ""),
+    ]
+    return {
+        "gcloudProjects": "\n".join(proj_lines),
+        "gcloudOrg": org_cmd,
+        "prepareScript": "\n".join(prep_lines),
+    }
+
+
+def caps_onboarding_plan(ctx):
+    """GET /api/v1/governance/antigravity/caps-onboarding — diagnoses uncovered workspace projects, checks whether the
+    Control Plane SA can apply IAM directly on each project/org, and returns copy-ready gcloud/prepare.sh commands."""
+    from . import scope
+    client = _require_client(ctx)
+    refresh = str((ctx.params or {}).get("refresh") or (ctx.params or {}).get("fresh") or "").strip().lower() in ("1", "true", "yes")
+    if refresh:
+        client.invalidate()
+        invalidate = getattr(getattr(ctx, "app", None), "invalidate_governance", None)
+        if callable(invalidate):
+            invalidate()
+    health_info = caps_api_status(ctx, probe=True, fresh=refresh)
+    cov = project_coverage(ctx, client=client)
+    raw_projects = (ctx.params or {}).get("projects")
+    if isinstance(raw_projects, str) and raw_projects.strip():
+        requested = [p.strip().lower() for p in raw_projects.split(",") if config.valid_project(p.strip().lower())]
+        target_projects = [p for p in dict.fromkeys(requested) if p in set(cov.get("workspaceProjects") or []) or p in set(cov.get("uncovered") or [])]
+    else:
+        target_projects = list(cov.get("uncovered") or [])
+
+    hub = _caps_hub_metadata(ctx, health_info=health_info)
+    scan_all = health_info.get("scanAllProjects")
+    meta = scope.project_metadata(ctx, projects=target_projects) if target_projects else {}
+
+    perm_tasks = {("proj", pid): (lambda p=pid: _test_iam_perm(ctx, "projects/%s" % p, "resourcemanager.projects.setIamPolicy"))
+                  for pid in target_projects}
+    if hub.get("orgId"):
+        oid = hub["orgId"]
+        perm_tasks[("org", oid)] = lambda o=oid: _test_iam_perm(ctx, "organizations/%s" % o, "resourcemanager.organizations.setIamPolicy")
+    perm_res = ctx.run(perm_tasks) if perm_tasks else {}
+
+    project_rows = []
+    for pid in target_projects:
+        ok, can_iam = perm_res.get(("proj", pid), (False, False))
+        m = meta.get(pid) or {}
+        dname = m.get("displayName") or m.get("name") or pid
+        project_rows.append({
+            "id": pid,
+            "displayName": dname,
+            "parent": m.get("parent"),
+            "canApplyIam": bool(ok and can_iam),
+        })
+    org_ok, org_can_iam = perm_res.get(("org", hub.get("orgId")), (False, False)) if hub.get("orgId") else (False, False)
+
+    cause = "iam_missing" if scan_all is True else "scan_projects_and_iam"
+    commands = _build_onboarding_commands(hub, target_projects, health_info.get("managedProjects"), scan_all)
+    return {
+        "hub": hub,
+        "capsScanAllProjects": scan_all,
+        "capsVersion": health_info.get("version"),
+        "cause": cause,
+        "canApplyAnyProject": any(r["canApplyIam"] for r in project_rows),
+        "canApplyOrg": bool(org_ok and org_can_iam),
+        "coveredCount": cov.get("coveredCount", 0),
+        "uncoveredCount": cov.get("uncoveredCount", 0),
+        "totalProjects": cov.get("totalProjects", 0),
+        "allCovered": bool(cov.get("allCovered")),
+        "projects": project_rows,
+        "commands": commands,
+    }
+
+
+def caps_onboarding_apply(ctx):
+    """POST /api/v1/governance/antigravity/caps-onboarding/apply — grants Caps API & Enforcer managed IAM roles directly
+    from the Control Plane SA on authorized projects (or org), then refreshes Caps API project discovery."""
+    client = _require_client(ctx)
+    body = ctx.body or {}
+    target_scope = str(body.get("scope") or "projects").strip().lower()
+    if target_scope not in ("projects", "organization"):
+        raise ApiError("bad_request", "Field 'scope' must be 'projects' or 'organization'.")
+
+    health_info = caps_api_status(ctx, probe=True)
+    hub = _caps_hub_metadata(ctx, health_info=health_info)
+    api_sa = hub.get("runtimeServiceAccount")
+    enf_sa = hub.get("enforcerServiceAccount")
+    if not api_sa or not enf_sa:
+        raise ApiError("bad_request", "Caps API runtime and enforcer service accounts could not be resolved.")
+
+    role_members = [
+        ("serviceAccount:%s" % api_sa, CAPS_API_MANAGED_ROLES),
+        ("serviceAccount:%s" % enf_sa, CAPS_ENFORCER_MANAGED_ROLES),
+    ]
+    results = []
+    applied_any = False
+
+    if target_scope == "organization":
+        org_id = hub.get("orgId")
+        if not org_id or not config.SCOPE_ID_RE.match(org_id):
+            raise ApiError("bad_request", "No GCP organization ID is associated with this workspace.")
+        try:
+            st, added = _merge_iam_roles(ctx, "organizations/%s" % org_id, role_members)
+            if st == "applied":
+                applied_any = True
+            results.append({"target": "organizations/%s" % org_id, "status": st, "rolesAdded": added})
+        except GcpError as err:
+            status = "permission_denied" if err.status in (401, 403) else "error"
+            results.append({"target": "organizations/%s" % org_id, "status": status, "rolesAdded": 0,
+                            "error": err.kind or "iam_error"})
+    else:
+        raw_list = body.get("projects")
+        if not isinstance(raw_list, list) or not raw_list:
+            raise ApiError("bad_request", "Provide a non-empty list of project IDs to onboard.")
+        if len(raw_list) > 50:
+            raise ApiError("bad_request", "At most 50 projects can be onboarded at once.")
+        targets = []
+        for item in raw_list:
+            pid = str(item or "").strip().lower()
+            if not config.valid_project(pid):
+                raise ApiError("bad_request", "Invalid project ID: %s" % pid)
+            if pid not in targets:
+                targets.append(pid)
+        for pid in targets:
+            try:
+                st, added = _merge_iam_roles(ctx, "projects/%s" % pid, role_members)
+                if st == "applied":
+                    applied_any = True
+                results.append({"project": pid, "status": st, "rolesAdded": added})
+            except GcpError as err:
+                status = "permission_denied" if err.status in (401, 403) else "error"
+                results.append({"project": pid, "status": status, "rolesAdded": 0,
+                                "error": err.kind or "iam_error"})
+
+    if applied_any:
+        after_write(ctx)
+        caps_api_status(ctx, probe=True, fresh=True)
+        try:
+            governance.write_audit(ctx, "antigravity.caps_onboarding.apply", {
+                "scope": target_scope,
+                "results": results,
+            })
+        except Exception:  # pylint: disable=broad-except
+            LOG.debug("caps_onboarding_apply audit skipped")
+
+    return {
+        "scope": target_scope,
+        "appliedCount": sum(1 for r in results if r["status"] == "applied"),
+        "alreadyGrantedCount": sum(1 for r in results if r["status"] == "already_granted"),
+        "permissionDeniedCount": sum(1 for r in results if r["status"] == "permission_denied"),
+        "capsScanAllProjects": health_info.get("scanAllProjects"),
+        "results": results,
     }
 
 

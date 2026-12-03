@@ -17,6 +17,7 @@ import {
 } from '../core/components.js';
 import { errorText, serverText } from '../core/messages.js';
 import { fxRateText, fxSourceLabel, pricingSyncText } from './finops.js';
+import { openCapsOnboardingModal } from './_shared.js';
 
 const TABS = [
   ['general', 'General', 'grid'],
@@ -1111,7 +1112,7 @@ function capsManagedBadge(v) {
     return badge(t('Not tracked'), 'warning', {
       size: 'sm',
       dot: true,
-      title: t('Not in Caps API SCAN_PROJECTS — usage in this project is excluded from multi-project caps.'),
+      title: t('Caps API lacks IAM read access or does not track this project — usage here is excluded from multi-project caps.'),
     });
   }
   return h('span', { class: 'text-muted' }, DASH);
@@ -1179,16 +1180,70 @@ function scopeProjectsCard(ctx, data, { onLoaded } = {}) {
         { size: 'sm', dot: true },
       )
       : null;
+    const admin = isAdmin();
     const unmanagedList = capsCov && capsCov.known && Array.isArray(capsCov.unmanagedProjects) ? capsCov.unmanagedProjects : [];
+    const unmanagedText = capsCov && capsCov.capsScanAllProjects === true
+      ? (unmanagedList.length
+        ? t('Caps API auto-discovery is active, but its service accounts lack IAM read access on: {projects}. Grant IAM permissions or exclude temporary test projects.', { projects: unmanagedList.join(', ') })
+        : t('Caps API service accounts lack IAM read access on untracked projects. Grant IAM permissions or exclude temporary test projects.'))
+      : (unmanagedList.length
+        ? t('Connect {projects} to Caps API (IAM permissions + SCAN_ALL_PROJECTS) or exclude temporary test projects so caps cover every active workspace project.', { projects: unmanagedList.join(', ') })
+        : t('Connect untracked projects to Caps API or exclude temporary test projects so caps cover every active workspace project.'));
     const unmanagedAlert = capsCov && capsCov.known && (capsCov.unmanagedCount || 0) > 0
       ? banner({
         tone: 'warning',
         title: t('{n} project(s) not tracked by Caps API', { n: fmt.int(capsCov.unmanagedCount) }),
-        text: unmanagedList.length
-          ? t('Add {projects} to Caps API SCAN_PROJECTS so usage caps cover every active workspace project.', { projects: unmanagedList.join(', ') })
-          : t('Add untracked projects to Caps API SCAN_PROJECTS so usage caps cover every active workspace project.'),
+        text: unmanagedText,
+        actions: admin ? button({
+          label: t('Connect / Exclude'),
+          icon: 'sliders',
+          size: 'sm',
+          variant: 'primary',
+          onClick: () => openCapsOnboardingModal(ctx, {
+            projects: unmanagedList,
+            onChanged: () => afterSave(ctx),
+          }),
+        }) : null,
       })
       : null;
+
+    const toggleExclude = async (btn, pid, excludedFlag) => {
+      if (!requireAdmin(excludedFlag ? t('Exclude project') : t('Restore project'))) return;
+      setBusy(btn, true, excludedFlag ? t('Excluding') : t('Restoring'));
+      try {
+        await api.post('/api/v1/scope/projects/exclude', { project: pid, excluded: excludedFlag });
+        toast({
+          title: excludedFlag ? t('Project excluded from scan') : t('Project restored to scan'),
+          text: pid,
+          tone: 'success',
+        });
+        await afterSave(ctx);
+      } catch (err) {
+        toast({ title: t('Could not update project scope'), text: errorText(err), tone: 'danger', timeout: 7000 });
+        setBusy(btn, false);
+      }
+    };
+
+    const excludedRows = (Array.isArray(d.excludedProjects) ? d.excludedProjects : []).filter((p) => p && p.id);
+    const excludedStrip = excludedRows.length ? h('div', { class: 'ws-excluded-strip' },
+      h('div', { class: 'ws-excluded-head' },
+        icon('eye-off', { size: 14 }),
+        h('span', { class: 'fw-600' }, t('Excluded projects ({n})', { n: fmt.int(excludedRows.length) })),
+        h('span', { class: 'cell-sub' }, t('Hidden from workspace scans, dashboards and cap coverage warnings.'))),
+      h('div', { class: 'ws-excluded-chips' }, ...excludedRows.map((p) => {
+        const disp = p.displayName && p.displayName !== p.id ? ` (${p.displayName})` : '';
+        const restoreBtn = admin ? button({
+          label: t('Restore'),
+          size: 'sm',
+          variant: 'ghost',
+          title: t('Include {id} in workspace scan again', { id: p.id }),
+        }) : null;
+        if (restoreBtn) restoreBtn.addEventListener('click', () => toggleExclude(restoreBtn, p.id, false));
+        return h('div', { class: 'ws-excluded-chip' },
+          h('span', { class: 'cell-mono' }, `${p.id}${disp}`),
+          restoreBtn);
+      }))) : null;
+
     mount(host,
       h('div', { class: 'card-body stack-sm' },
         h('div', { class: 'ws-scope-summary' },
@@ -1235,6 +1290,21 @@ function scopeProjectsCard(ctx, data, { onLoaded } = {}) {
             key: 'labels', label: t('Labels'), sortable: false, render: labelsCell,
             csv: (r) => (r.labels && typeof r.labels === 'object' ? Object.entries(r.labels).map(([k, v]) => `${k}=${v}`).join('|') : ''),
           },
+          admin ? {
+            key: 'actions', label: '', actions: true, align: 'right', sortable: false,
+            render: (r) => {
+              if (r.source === 'hub' || r.source === 'primary' || r.id === primary) return h('span');
+              const exBtn = button({
+                label: t('Exclude'),
+                icon: 'eye-off',
+                size: 'sm',
+                variant: 'ghost',
+                title: t('Exclude {id} from workspace scan', { id: r.id }),
+              });
+              exBtn.addEventListener('click', () => toggleExclude(exBtn, r.id, true));
+              return exBtn;
+            },
+          } : null,
         ].filter(Boolean),
         rows,
         searchable: rows.length > 8,
@@ -1243,6 +1313,7 @@ function scopeProjectsCard(ctx, data, { onLoaded } = {}) {
         exportName: 'workspace-projects',
         emptyText: t('No project is in the scope yet.'),
       }),
+      excludedStrip,
       h('div', { class: 'form-actions' },
         h('span', { class: 'muted' }, t('Order: Hub → Pinned → In scope / Auto-discovered. Grant the service account read access on the folder, org, or each project.'))));
   };

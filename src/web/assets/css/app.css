@@ -2178,3 +2178,44 @@ input:user-invalid {
   border-color: var(--danger);
 }
 
+/* Caps API project onboarding modal & Workspace excluded-projects strip */
+.onboard-sa-strip {
+  display: flex; flex-wrap: wrap; gap: 12px 20px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2);
+}
+.onboard-sa-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.onboard-sa-item .cell-mono { font-size: var(--text-xs); word-break: break-all; }
+.onboard-proj-list {
+  display: grid; gap: 6px; max-height: 220px; overflow: auto;
+}
+.onboard-proj-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.onboard-proj-info { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.onboard-cmd-box { display: grid; gap: 8px; }
+.onboard-cmd-box .code-block { max-height: 220px; overflow: auto; font-size: 12px; }
+
+.ws-excluded-strip {
+  display: grid; gap: 8px; padding: 12px 16px;
+  border-top: 1px solid var(--border); background: var(--surface-2);
+}
+.ws-excluded-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ws-excluded-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.ws-excluded-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+  font-size: var(--text-xs);
+}
+
+/* Auto-discovered GCP IAM / Cloud Identity groups inside Antigravity Groups tab */
+.iam-disc-host:empty { display: none; }
+.iam-disc-card { display: grid; gap: 10px; }
+.iam-disc-list { display: grid; gap: 6px; }
+.iam-disc-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.iam-disc-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+
+

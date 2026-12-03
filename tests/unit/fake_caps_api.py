@@ -808,9 +808,18 @@ def start_fake_caps(state=None):
                 payload = {"status": "ok", "service": "gcp-ai-usage-caps-api",
                            "version": "1.4.12" if state.legacy_v1412 else "1.5.0"}
                 if not state.legacy_v1412:
+                    hub = sorted(state.managed_projects)[0] if state.managed_projects else "demo-project"
                     payload["workspace_configured"] = True
                     payload["scan_all_projects"] = bool(state.scan_all_projects)
                     payload["managed_projects"] = sorted(state.managed_projects)
+                    payload["hub_project"] = hub
+                    payload["hub_region"] = "asia-northeast3"
+                    payload["service_name"] = "gcp-ai-usage-caps-api"
+                    payload["org_id"] = getattr(state, "org_id", None)
+                    payload["runtime_service_account"] = "ai-usage-caps-api@%s.iam.gserviceaccount.com" % hub
+                    payload["enforcer_service_account"] = "ai-usage-caps-enforcer@%s.iam.gserviceaccount.com" % hub
+                    payload["audit_project"] = hub
+                    payload["audit_dataset"] = "ge_analytics"
                 self._send(200, payload)
             elif path == "/v1/usage/users":
                 start = q.get("start")
@@ -1012,6 +1021,21 @@ def start_fake_caps(state=None):
                     chunk, more, cursor = _page(rows, query, 100, state.page_size)
                     self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
                                      "total": len(rows)})
+            elif path == "/v1/groups/discover":
+                if state.legacy_v1412 or not state.groups_enabled:
+                    self._error(404, "not_found", "Group discovery not supported.")
+                else:
+                    raw_ci = list(getattr(state, "discovered_cloud_identity_groups", None) or [])
+                    hub = sorted(state.managed_projects)[0] if state.managed_projects else "demo-project"
+                    self._send(200, {
+                        "object": "discovered_groups",
+                        "total": len(raw_ci),
+                        "service_account": "ai-usage-caps-api@%s.iam.gserviceaccount.com" % hub,
+                        "customer_id": q.get("customer_id") or None,
+                        "sources_checked": ["sa_membership"],
+                        "errors": [],
+                        "data": raw_ci,
+                    })
             elif path.startswith("/v1/groups/") and len(path.split("/")) == 4:
                 gid = path.split("/")[3]
                 if not state.groups_enabled or gid not in state.groups:

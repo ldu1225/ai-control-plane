@@ -384,8 +384,9 @@ class ScopeProjectsEndpointTest(ScopeTestCase):
                          {"id": "acme-dev-01", "name": "acme-dev-01", "displayName": "acme-dev-01", "parent": None,
                           "sameOrg": None, "labels": {}, "ge": None, "source": "pinned",
                           "capsManaged": None}],
+            "excludedProjects": [],
             "counts": {"total": 2, "ge": 0, "geUnknown": 2},
-            "capsCoverage": {"known": False, "managedCount": None, "unmanagedCount": None,
+            "capsCoverage": {"known": False, "capsScanAllProjects": None, "managedCount": None, "unmanagedCount": None,
                              "totalProjects": 2, "unmanagedProjects": []}})
         self.assertEqual(ctx.warnings, [])
         self.assertEqual(cloud.listed("projects"), [])

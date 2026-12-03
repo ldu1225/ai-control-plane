@@ -164,6 +164,7 @@ class CapsWriteContractTest(unittest.TestCase):
                                              "members": [tw.ALICE], "googleGroup": "vip@example.com",
                                              "capRule": {"type": "limit", "pool": "per_member", "costCap": 200}}))
             caps_groups.list_groups(ctx())
+            caps_groups.discover_iam_groups(ctx())
             caps_groups.save_group(ctx(body={"id": "vip-eng", "update": True, "name": "VIP Eng Updated",
                                              "priority": 20, "members": [tw.ALICE, tw.BOB]}))
             caps_groups.update_members(ctx(body={"id": "vip-eng", "target": "members", "add": [tw.CAROL]}))
