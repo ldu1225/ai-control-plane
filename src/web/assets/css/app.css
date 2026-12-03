@@ -2222,40 +2222,60 @@ input:user-invalid {
   border: 1px solid var(--info-border); border-radius: var(--radius); background: var(--info-bg);
 }
 
-/* Overview: Live Caps & Access Control + Current Period Model Usage */
-.ov-gov-stats {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px;
+/* Overview: Live Caps & Access Control + Current Period Model Usage (Donut Visuals) */
+.ov-policy-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
 }
-@media (max-width: 900px) { .ov-gov-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.ov-gov-stat {
-  display: flex; flex-direction: column; gap: 2px; padding: 10px 12px;
+.ov-policy-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2);
+  font-size: 12px;
+}
+.ov-policy-k { color: var(--text-3); font-weight: 500; }
+.ov-policy-v { color: var(--text); font-weight: 600; }
+.ov-gov-donuts {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+}
+@media (max-width: 960px) { .ov-gov-donuts { grid-template-columns: 1fr; } }
+.ov-gov-panel {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
   border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2);
 }
-.ov-gov-stat.danger { border-color: var(--danger-border); background: var(--danger-bg); }
-.ov-gov-stat.warning { border-color: var(--warning-border); background: var(--warning-bg); }
-.ov-gov-label { font-size: var(--text-xs); color: var(--text-3); font-weight: 500; }
-.ov-gov-val { font-size: 16px; font-weight: 700; color: var(--text); line-height: 1.25; }
-.ov-gov-stat.danger .ov-gov-val { color: var(--danger); }
-.ov-gov-stat.warning .ov-gov-val { color: var(--warning); }
-.ov-gov-sub { font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-gov-table { margin: 0 -18px -18px; }
-.ov-meter { display: inline-flex; align-items: center; gap: 8px; }
-.ov-meter-track { width: 58px; height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; display: inline-block; }
-.ov-meter-fill { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
-.ov-meter-fill.danger { background: var(--danger); }
-.ov-meter-fill.warning { background: var(--warning); }
-.ov-meter-pct { font-size: 12px; font-weight: 600; min-width: 34px; text-align: right; }
-.ov-meter-pct.danger { color: var(--danger); }
-.ov-meter-pct.warning { color: var(--warning); }
-.ov-model-list { display: flex; flex-direction: column; gap: 12px; }
-.ov-model-item { display: flex; flex-direction: column; gap: 5px; }
-.ov-model-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12.5px; }
-.ov-model-nums { white-space: nowrap; }
-.ov-model-bar { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
-.ov-model-bar-fill { display: block; height: 100%; border-radius: 999px; }
+.ov-gov-panel-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+}
+.ov-gov-panel-title { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.ov-donut-box { display: flex; align-items: center; min-height: 146px; }
+.ov-donut-box .donut-host { width: 100%; }
+.ov-gov-alerts {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+}
+.ov-gov-alerts-label { font-size: 12px; font-weight: 600; color: var(--danger); }
+.ov-gov-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.ov-gov-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 260px;
+  padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+.ov-gov-chip.danger { border-color: var(--danger-border); background: var(--danger-bg); color: var(--danger); }
+.ov-gov-chip.warning { border-color: var(--warning-border); background: var(--warning-bg); color: var(--warning); }
+.ov-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.ov-gov-ok-foot {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
+}
+.ov-top-user-btn {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 4px 10px; border-radius: var(--radius); border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text); font-size: 12px; cursor: pointer;
+}
+.ov-top-user-btn:hover { border-color: var(--border-strong); background: var(--surface); }
+.ov-model-donut { display: flex; align-items: center; min-height: 190px; padding: 6px 0; }
+.ov-model-donut .donut-host { width: 100%; }
 .ov-model-foot {
-  display: flex; justify-content: space-between; align-items: center; margin-top: 14px; padding-top: 10px;
-  border-top: 1px solid var(--border); font-size: 12.5px;
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12.5px;
 }
 
 
