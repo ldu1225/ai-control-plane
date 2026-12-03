@@ -448,12 +448,20 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
 
     services = list((configured or {}).get("services") or (iam or {}).get("services") or [])
     updated_at = (configured or {}).get("updated_at") or None
+    cur_raw = (
+        (configured or {}).get("currency")
+        or (iam or {}).get("currency")
+        or (billing or {}).get("currency")
+        or None
+    )
+    row_currency = str(cur_raw).strip().upper() if isinstance(cur_raw, str) and cur_raw.strip() else None
 
     return {
         "projectId": pid,
         "role": "hub" if pid == hub_project else "spoke",
         "hasCap": has_cap,
         "amount": round(amount, 2) if amount is not None else None,
+        "currency": row_currency,
         "spent": spent,
         "tokens": to_int(drill.get("tokens")),
         "requests": to_int(drill.get("requests")),

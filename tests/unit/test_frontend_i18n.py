@@ -420,6 +420,27 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertIn("Default: No limit (applied only when set)", agy)
         self.assertIn(".ag-pol-sec", css)
 
+    def test_project_cap_services_match_bff_valid_services(self):
+        """UI project hard cap checkboxes must match caps_control.VALID_SERVICES 1:1 (never raw *.googleapis.com)."""
+        import sys
+        src_dir = str(REPO_ROOT / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from controlplane.services import caps_control
+
+        agy = (JS_ROOT / "pages" / "antigravity.js").read_text(encoding="utf-8")
+        m = re.search(r"const DEFAULT_PROJECT_CAP_SERVICES = \[(.*?)\];", agy, re.DOTALL)
+        self.assertIsNotNone(m, "DEFAULT_PROJECT_CAP_SERVICES must be defined in antigravity.js")
+        js_services = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+        self.assertTrue(js_services, "DEFAULT_PROJECT_CAP_SERVICES must not be empty")
+        for svc in js_services:
+            self.assertNotIn("googleapis.com", svc, f"Raw API domain {svc!r} cannot be sent to Caps API")
+        self.assertEqual(
+            set(js_services),
+            set(caps_control.VALID_SERVICES),
+            f"UI services {js_services} drifted from BFF VALID_SERVICES {sorted(caps_control.VALID_SERVICES)}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

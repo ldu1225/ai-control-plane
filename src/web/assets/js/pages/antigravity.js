@@ -5722,12 +5722,38 @@ function projectCoverageOpsCard(ctx, s) {
 
 /* ------------------------------------------------------------------ tab: project hard caps */
 
+const PROJECT_CAP_SERVICE_META = {
+  antigravity: {
+    label: 'Antigravity',
+    api: 'businessaicode.googleapis.com',
+  },
+  gemini_platform: {
+    label: 'Gemini Platform (Vertex AI)',
+    api: 'aiplatform.googleapis.com',
+  },
+  gemini_enterprise: {
+    label: 'Gemini Enterprise',
+    api: 'discoveryengine.googleapis.com',
+  },
+};
+
+const PROJECT_CAP_SERVICE_ALIASES = {
+  vertex_ai: 'gemini_platform',
+  vertex: 'gemini_platform',
+  agent_platform: 'gemini_platform',
+};
+
 const DEFAULT_PROJECT_CAP_SERVICES = [
-  'aiplatform.googleapis.com',
-  'generativelanguage.googleapis.com',
-  'cloudaicompanion.googleapis.com',
-  'discoveryengine.googleapis.com',
+  'antigravity',
+  'gemini_platform',
+  'gemini_enterprise',
 ];
+
+function normalizeProjectCapService(svc) {
+  const key = String(svc || '').trim().toLowerCase();
+  if (!key) return '';
+  return PROJECT_CAP_SERVICE_ALIASES[key] || key;
+}
 
 function normalizeProjectCapItem(raw, defaultCcy) {
   const p = raw && typeof raw === 'object' ? raw : {};
@@ -6072,7 +6098,15 @@ function projectCapStatusPill(p) {
 }
 
 function shortServiceName(svc) {
+  const key = normalizeProjectCapService(svc);
+  if (PROJECT_CAP_SERVICE_META[key]) return PROJECT_CAP_SERVICE_META[key].label;
   return String(svc || '').replace(/\.googleapis\.com$/i, '');
+}
+
+function projectCapServiceTooltip(svc) {
+  const key = normalizeProjectCapService(svc);
+  const meta = PROJECT_CAP_SERVICE_META[key];
+  return meta ? `${meta.label} (${meta.api})` : String(svc || '');
 }
 
 function projectCapsTabSection(ctx, s) {
@@ -6315,7 +6349,7 @@ function projectCapsTabSection(ctx, s) {
           topModelsRow,
           h('div', { class: 'ag-pcard-services' },
             ...(p.services.length
-              ? p.services.map((svc) => h('span', { class: 'ag-chip', title: svc }, shortServiceName(svc)))
+              ? p.services.map((svc) => h('span', { class: 'ag-chip', title: projectCapServiceTooltip(svc) }, shortServiceName(svc)))
               : [h('span', { class: 'ag-chip soft' }, icon('shield', { size: 10 }), t('All AI services protected'))])),
           h('div', { class: 'ag-pcard-foot' },
             h('span', { class: 'ag-pcard-updated' }, icon('clock', { size: 11 }),
@@ -6375,14 +6409,18 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
     { 'aria-label': t('Currency') },
   );
 
-  const initialSvcs = new Set((proj && Array.isArray(proj.services) && proj.services.length) ? proj.services : DEFAULT_PROJECT_CAP_SERVICES);
-  const allSvcOpts = [...new Set([...DEFAULT_PROJECT_CAP_SERVICES, ...initialSvcs])];
+  const rawProjSvcs = (proj && Array.isArray(proj.services) && proj.services.length)
+    ? proj.services.map(normalizeProjectCapService).filter((k) => DEFAULT_PROJECT_CAP_SERVICES.includes(k))
+    : [];
+  const initialSvcs = new Set(rawProjSvcs.length ? rawProjSvcs : DEFAULT_PROJECT_CAP_SERVICES);
   const svcBoxes = new Map();
-  const svcGrid = h('div', { class: 'ag-model-picker' }, allSvcOpts.map((svc) => {
+  const svcGrid = h('div', { class: 'ag-model-picker' }, DEFAULT_PROJECT_CAP_SERVICES.map((svc) => {
+    const meta = PROJECT_CAP_SERVICE_META[svc] || { label: svc, api: '' };
     const cb = h('input', { type: 'checkbox', class: 'agy-row-check', checked: initialSvcs.has(svc) ? true : null });
     svcBoxes.set(svc, cb);
     return h('label', { class: 'ag-model-opt' },
-      h('span', { class: 'ag-model-opt-left' }, cb, h('span', { class: 'ag-model-opt-id' }, svc)));
+      h('span', { class: 'ag-model-opt-left' }, cb, h('span', { class: 'fw-600' }, meta.label)),
+      meta.api ? h('span', { class: 'cell-sub cell-mono' }, meta.api) : null);
   }));
 
   const err = h('div', { class: 'field-error', role: 'alert' });
@@ -6405,6 +6443,8 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
 
   saveBtn.addEventListener('click', async () => {
     err.textContent = '';
+    projIn.removeAttribute('aria-invalid');
+    amtIn.removeAttribute('aria-invalid');
     const projectId = projIn.value.trim();
     const amount = Number(amtIn.value);
     if (!projectId) {
@@ -6418,6 +6458,10 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
       return;
     }
     const services = [...svcBoxes.entries()].filter(([, cb]) => cb.checked).map(([svc]) => svc);
+    if (!services.length) {
+      err.textContent = t('Select at least one AI service to protect.');
+      return;
+    }
     setBusy(saveBtn, true, t('Saving'));
     try {
       await api.post('/api/v1/governance/antigravity/project-caps', { projectId, amount, currency, services });

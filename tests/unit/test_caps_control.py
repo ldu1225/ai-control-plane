@@ -170,6 +170,7 @@ class ProjectCapsTest(unittest.TestCase):
 
         by_id = {p["projectId"]: p for p in out["projects"]}
         self.assertEqual(by_id["hub-proj"]["state"], "active")
+        self.assertEqual(by_id["hub-proj"]["currency"], "USD")
         self.assertFalse(by_id["hub-proj"]["paused"])
         self.assertEqual(by_id["spoke-warn"]["state"], "warning")
         self.assertEqual(by_id["spoke-paused"]["state"], "paused")
@@ -178,6 +179,7 @@ class ProjectCapsTest(unittest.TestCase):
         self.assertEqual(by_id["spoke-uncapped"]["state"], "uncapped")
         self.assertFalse(by_id["spoke-uncapped"]["hasCap"])
         self.assertIsNone(by_id["spoke-uncapped"]["amount"])
+        self.assertIsNone(by_id["spoke-uncapped"]["currency"])
 
         self.assertEqual(out["summary"]["total"], 5)
         self.assertEqual(out["summary"]["capped"], 4)
@@ -220,7 +222,7 @@ class ProjectCapsTest(unittest.TestCase):
             "projectId": "demo-project",
             "amount": 150,
             "currency": "USD",
-            "services": ["antigravity"],
+            "services": ["antigravity", "gemini_platform", "gemini_enterprise"],
         })
         out = caps_control.save_project_cap(ctx)
         self.assertEqual(out["projectId"], "demo-project")
@@ -230,7 +232,7 @@ class ProjectCapsTest(unittest.TestCase):
         self.assertEqual(payload["monthly_usd"], 150.0)
         self.assertEqual(payload["amount"], 150.0)
         self.assertEqual(payload["currency"], "USD")
-        self.assertEqual(payload["services"], ["antigravity"])
+        self.assertEqual(payload["services"], ["antigravity", "gemini_platform", "gemini_enterprise"])
         self.assertTrue(payload["apply"])
         self.assertFalse(payload["dryRun"])
         self.assertGreaterEqual(client.invalidations, 1)
@@ -261,6 +263,7 @@ class ProjectCapsTest(unittest.TestCase):
             {"projectId": "demo-project", "amount": 10, "currency": "US"},
             {"projectId": "demo-project", "amount": 10, "services": []},
             {"projectId": "demo-project", "amount": 10, "services": ["unknown_svc"]},
+            {"projectId": "demo-project", "amount": 10, "services": ["aiplatform.googleapis.com"]},
             {"projectId": "demo-project", "amount": 10, "action": "destroy"},
         ]
         for body in bad_bodies:

@@ -5040,6 +5040,7 @@ const KO = {
   "Spend in selected range": "선택 기간 사용액",
   "Click to view models, groups & users in {id}": "클릭하여 {id}의 모델·그룹·사용자 상세 보기",
   "{m} models · {u} users": "모델 {m}개 · 사용자 {u}명",
+  "Select at least one AI service to protect.": "보호할 AI 서비스를 1개 이상 선택해 주세요.",
 };
 
 export default KO;
