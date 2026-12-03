@@ -329,6 +329,47 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertNotIn("granularity: d.trend.granularity", finops)
         self.assertIn("try { return decodeURIComponent(x); }", main_js)
 
+    def test_antigravity_commercial_controls_ui_contracts(self):
+        agy = (JS_ROOT / "pages" / "antigravity.js").read_text(encoding="utf-8")
+        css = (WEB_ROOT / "assets" / "css" / "app.css").read_text(encoding="utf-8")
+
+        # 1. Live enforcement pipeline & G1-G7 safety gates strip
+        self.assertIn("liveEnforcementPipelineStrip(", agy)
+        self.assertIn("ag-pipeline-strip", agy)
+        self.assertIn("ag-gates-strip", agy)
+        self.assertIn(".ag-pipeline-strip", css)
+        self.assertIn(".ag-gate-badge", css)
+
+        # 2. Project hard caps tab & all 4 BFF endpoints
+        for ep in (
+            "/api/v1/governance/antigravity/project-caps",
+            "/api/v1/governance/antigravity/project-caps/lift",
+            "/api/v1/governance/antigravity/project-caps/delete",
+        ):
+            self.assertIn(ep, agy)
+        self.assertIn("projectCapsTabSection(", agy)
+        self.assertIn("ag-pcap-grid", agy)
+        self.assertIn("ag-pcap-card", agy)
+        self.assertIn(".ag-cap-bar", css)
+        self.assertIn(".ag-cap-fill.provisioning", css)
+
+        # 3. Model control tab & all 4 BFF endpoints
+        for ep in (
+            "/api/v1/governance/antigravity/model-control",
+            "/api/v1/governance/antigravity/model-rules/group",
+            "/api/v1/governance/antigravity/model-rules/default",
+            "/api/v1/governance/antigravity/model-rules/evaluate",
+        ):
+            self.assertIn(ep, agy)
+        self.assertIn("modelControlTabSection(", agy)
+        self.assertIn("openModelRuleModal(", agy)
+        self.assertIn("google_group", agy)
+
+        # 4. Operations 4-axis quick guide card
+        self.assertIn("opsFourAxisGuideCard(", agy)
+        self.assertIn("ag-axis-grid", agy)
+        self.assertIn(".ag-axis-tile", css)
+
 
 if __name__ == "__main__":
     unittest.main()

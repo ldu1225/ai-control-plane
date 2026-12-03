@@ -809,13 +809,16 @@ function renderStatus(ctx, body, s, hooks) {
     })));
 
   body.append(compactControlBar(ctx, s));
+  body.append(liveEnforcementPipelineStrip(ctx, s, hooks, goTab));
 
-  const validTabs = ['usage', 'groups', 'review', 'report', 'operations'];
+  const validTabs = ['usage', 'groups', 'projects', 'models', 'review', 'report', 'operations'];
   if (!validTabs.includes(activeTab)) activeTab = 'usage';
 
   const panels = {
     usage: h('div', { id: 'agy-panel-usage', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-usage' }),
     groups: h('div', { id: 'agy-panel-groups', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-groups' }),
+    projects: h('div', { id: 'agy-panel-projects', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-projects' }),
+    models: h('div', { id: 'agy-panel-models', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-models' }),
     review: h('div', { id: 'agy-panel-review', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-review' }),
     report: h('div', { id: 'agy-panel-report', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-report' }),
     operations: h('div', { id: 'agy-panel-operations', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-operations' }),
@@ -1340,6 +1343,22 @@ function renderStatus(ctx, body, s, hooks) {
     panels.groups.append(groupsSection(ctx, s));
   };
 
+  /* ---- Tab 2b (lazy): Project hard caps ---- */
+  let projectsMounted = false;
+  const mountProjectsTab = () => {
+    if (projectsMounted) return;
+    projectsMounted = true;
+    panels.projects.append(projectCapsTabSection(ctx, s));
+  };
+
+  /* ---- Tab 2c (lazy): Model access control ---- */
+  let modelsMounted = false;
+  const mountModelsTab = () => {
+    if (modelsMounted) return;
+    modelsMounted = true;
+    panels.models.append(modelControlTabSection(ctx, s));
+  };
+
   /* ---- Tab 3: Review & access ---- */
   panels.review.append(queueCard(ctx, s), suspendedCard(ctx, s), exceptionsCard(ctx, s));
   const manual = s.manualActions || [];
@@ -1374,6 +1393,7 @@ function renderStatus(ctx, body, s, hooks) {
   const mountOpsTab = () => {
     if (opsMounted) return;
     opsMounted = true;
+    panels.operations.append(opsFourAxisGuideCard(goTab));
     const row1 = h('div', { class: 'grid' });
     const pricing = policy.pricing || {};
     const policyCard = card({
@@ -1479,6 +1499,8 @@ function renderStatus(ctx, body, s, hooks) {
     activeTab = id;
     Object.entries(panels).forEach(([k, p]) => { p.hidden = k !== id; });
     if (id === 'groups') mountGroupsTab();
+    if (id === 'projects') mountProjectsTab();
+    if (id === 'models') mountModelsTab();
     if (id === 'report') mountReportTab();
     if (id === 'operations') mountOpsTab();
   };
@@ -1492,6 +1514,8 @@ function renderStatus(ctx, body, s, hooks) {
       count: groupsSum.total > 0 ? groupsSum.total : null,
       tone: groupsSum.blocked > 0 ? 'danger' : '',
     },
+    { id: 'projects', tabId: 'agy-tab-projects', controls: 'agy-panel-projects', label: t('Project caps') },
+    { id: 'models', tabId: 'agy-tab-models', controls: 'agy-panel-models', label: t('Model control') },
     {
       id: 'review', tabId: 'agy-tab-review', controls: 'agy-panel-review', label: t('Review & access'),
       count: reviewCount + suspendedCount + (s.exceptions || []).length, tone: reviewCount > 0 ? 'warning' : '',
@@ -1505,7 +1529,7 @@ function renderStatus(ctx, body, s, hooks) {
   tabBar.classList.add('agy-tabs');
   syncTabs(activeTab);
 
-  body.append(tabBar, panels.usage, panels.groups, panels.review, panels.report, panels.operations);
+  body.append(tabBar, panels.usage, panels.groups, panels.projects, panels.models, panels.review, panels.report, panels.operations);
 }
 
 function flattenUserModels(users) {
@@ -4966,5 +4990,883 @@ async function runBulkSimpleAction(ctx, s, emails, action, onDone) {
   } catch (err) {
     toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
   }
+}
+
+/* ------------------------------------------------------------------ live enforcement pipeline & G1-G7 strip */
+
+function shortGateCode(id) {
+  const m = String(id || '').match(/^G\d+/i);
+  return m ? m[0].toUpperCase() : String(id || DASH).slice(0, 6);
+}
+
+function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
+  const policy = s.policy || {};
+  const enforcement = s.enforcement || {};
+  const plan = s.plan || {};
+  const prereq = s.prerequisites || {};
+  const mode = policy.enforcementMode || 'manual';
+  const backend = backendOf(s);
+  const last = enforcement.lastRun || null;
+  const gates = Array.isArray(s.gates) && s.gates.length
+    ? s.gates
+    : (Array.isArray(enforcement.gates) ? enforcement.gates : []);
+  const gateFails = gates.filter((g) => g && g.status && g.status !== 'pass' && g.status !== 'warn').length;
+  const gateWarns = gates.filter((g) => g && g.status === 'warn').length;
+  const usageUnavailable = s.usageSource === 'unavailable';
+  const telemetryMissing = prereq.telemetryDetected === false;
+
+  const livePill = h('span', {
+    class: ['ag-live-pill', mode === 'auto' ? 'auto' : 'manual'],
+    title: mode === 'auto'
+      ? t('Automatic enforcement engine is active')
+      : t('Manual review mode: over-cap users wait for administrator review'),
+  },
+  h('span', { class: 'ag-pulse-dot', 'aria-hidden': 'true' }),
+  mode === 'auto' ? t('Enforcement engine active') : t('Manual review mode'));
+
+  const stepTone1 = usageUnavailable ? 'danger' : (telemetryMissing ? 'warn' : 'ok');
+  const stepTone3 = (plan.aborted || gateFails > 0) ? 'danger' : (gateWarns > 0 ? 'warn' : 'ok');
+  const stepTone4 = backend === 'notify_only' ? 'muted' : (mode === 'auto' ? 'ok' : 'warn');
+
+  const pipeSteps = h('div', { class: 'ag-pipe-steps', 'aria-label': t('Enforcement pipeline') },
+    h('span', { class: ['ag-pipe-step', stepTone1] }, t('Log ingestion')),
+    h('span', { class: 'ag-pipe-arrow', 'aria-hidden': 'true' }, '\u2192'),
+    h('span', { class: ['ag-pipe-step', 'ok'] }, t('Cap evaluation')),
+    h('span', { class: 'ag-pipe-arrow', 'aria-hidden': 'true' }, '\u2192'),
+    h('span', { class: ['ag-pipe-step', stepTone3] }, t('Safety gates G1\u2013G7')),
+    h('span', { class: 'ag-pipe-arrow', 'aria-hidden': 'true' }, '\u2192'),
+    h('span', { class: ['ag-pipe-step', stepTone4] }, t('IAM Deny enforce / restore')));
+
+  const gateBadges = h('div', { class: 'ag-gates-strip', role: 'list', 'aria-label': t('Safety gates') },
+    gates.length
+      ? gates.map((g) => {
+        const key = g.id === 'G1_POLICY_READABLE' && backend === 'iam_deny' ? 'G1_DENY_POLICY_READABLE' : g.id;
+        const txt = GATE_TEXT[key] || [g.id, ''];
+        const tone = gateTone(g.status);
+        const detail = g.detail ? serverText(g.detail) : t(txt[1]);
+        return h('button', {
+          type: 'button',
+          role: 'listitem',
+          class: ['ag-gate-badge', tone],
+          title: `${g.id} \u00b7 ${t(txt[0])}${detail ? ` \u2014 ${detail}` : ''}`,
+          onclick: () => goTab('operations'),
+        }, shortGateCode(g.id));
+      })
+      : h('span', { class: 'ag-pipeline-meta' }, t('Safety gates pending')));
+
+  const lastRunMeta = h('span', {
+    class: 'ag-pipeline-meta',
+    title: last ? runSummary(last) : t('No enforcement run recorded yet'),
+  }, last ? t('Last run {when}', { when: fmt.relative(last.at) }) : t('Not run yet'));
+
+  const quickRunBtn = button({
+    label: t('Enforce now'),
+    icon: 'zap',
+    size: 'xs',
+    disabled: Boolean(isAdmin() && plan.aborted),
+    title: plan.aborted ? t('A safety gate failed. Resolve it before running enforcement.') : t('Run enforcement now'),
+    onClick: () => {
+      if (!requireAdmin(t('Run enforcement now'), 'resourcemanager.projects.setIamPolicy')) return;
+      runEnforce(ctx, s, false, quickRunBtn, hooks);
+    },
+  });
+  const guideBtn = button({
+    label: t('Policy guide'),
+    icon: 'info',
+    size: 'xs',
+    variant: 'ghost',
+    onClick: () => goTab('operations'),
+  });
+
+  return h('section', { class: 'ag-pipeline-strip', 'aria-label': t('Live enforcement pipeline') },
+    h('div', { class: 'ag-pipeline-left' }, livePill, pipeSteps),
+    h('div', { class: 'ag-pipeline-right' }, gateBadges, lastRunMeta, quickRunBtn, guideBtn));
+}
+
+/* ------------------------------------------------------------------ operations 4-axis quick guide */
+
+function opsFourAxisGuideCard(goTab) {
+  const axes = [
+    {
+      tab: 'usage',
+      iconName: 'user',
+      title: t('User caps'),
+      desc: t('Per-user token, request & cost caps with automatic or manual suspension.'),
+    },
+    {
+      tab: 'groups',
+      iconName: 'users',
+      title: t('Group caps & models'),
+      desc: t('Priority group tiers and inherited GCP IAM / Cloud Identity groups.'),
+    },
+    {
+      tab: 'projects',
+      iconName: 'shield',
+      title: t('Project hard caps'),
+      desc: t('Monthly project spend hard caps enforced via IAM Deny v2 with 1-click lift.'),
+    },
+    {
+      tab: 'models',
+      iconName: 'cpu',
+      title: t('Model access control'),
+      desc: t('Org Policy allowedModels status, default & group model rules, and violations.'),
+    },
+  ];
+  return card({
+    title: t('Governance 4-axis quick guide'),
+    subtitle: t('Jump directly to each control axis to configure caps, groups, project hard limits, or model access.'),
+    body: h('div', { class: 'ag-axis-grid' }, axes.map((a) => h('button', {
+      type: 'button',
+      class: 'ag-axis-tile',
+      onclick: () => goTab(a.tab),
+    },
+    h('div', { class: 'ag-axis-tile-head' },
+      h('span', null, a.title),
+      h('span', { class: 'ag-axis-tile-icon', 'aria-hidden': 'true' }, icon(a.iconName, { size: 14 }))),
+    h('span', { class: 'ag-axis-tile-desc' }, a.desc),
+    h('span', { class: 'ag-axis-tile-link' }, t('Open tab'), icon('arrow-right', { size: 12 }))))),
+  });
+}
+
+/* ------------------------------------------------------------------ tab: project hard caps */
+
+const DEFAULT_PROJECT_CAP_SERVICES = [
+  'aiplatform.googleapis.com',
+  'generativelanguage.googleapis.com',
+  'cloudaicompanion.googleapis.com',
+  'discoveryengine.googleapis.com',
+];
+
+function normalizeProjectCapItem(raw, defaultCcy) {
+  const p = raw && typeof raw === 'object' ? raw : {};
+  const projectId = String(p.projectId || p.project || p.id || '').trim();
+  const amount = isNum(p.amount) ? p.amount : (isNum(p.cap) ? p.cap : null);
+  const hasCap = typeof p.hasCap === 'boolean' ? p.hasCap : (isNum(amount) && amount > 0);
+  const spent = isNum(p.spent) ? p.spent : 0;
+  let pct = isNum(p.utilizationPct) ? p.utilizationPct : (hasCap && amount > 0 ? (spent / amount) * 100 : 0);
+  if (!Number.isFinite(pct) || pct < 0) pct = 0;
+  const paused = Boolean(p.paused || p.state === 'paused' || p.state === 'enforced');
+  let state = p.state || '';
+  if (!state) {
+    if (paused) state = 'paused';
+    else if (!hasCap) state = 'uncapped';
+    else if (pct >= 80) state = 'warning';
+    else state = 'active';
+  }
+  const services = Array.isArray(p.services) ? p.services.filter(Boolean) : [];
+  return {
+    projectId,
+    role: p.role === 'hub' ? 'hub' : 'spoke',
+    hasCap,
+    amount,
+    spent,
+    utilizationPct: pct,
+    state,
+    paused,
+    currency: p.currency || defaultCcy || 'USD',
+    services,
+    updatedAt: p.updatedAt || null,
+    raw: p.raw || null,
+  };
+}
+
+function projectCapStatusPill(p) {
+  if (p.paused || p.state === 'paused') {
+    return h('span', { class: ['ag-status-pill', 'paused'] },
+      h('span', { class: 'ag-pulse-dot', 'aria-hidden': 'true' }),
+      t('Blocked'));
+  }
+  if (p.state === 'provisioning') {
+    return h('span', { class: ['ag-status-pill', 'provisioning'] },
+      h('span', { class: 'ag-pulse-dot', 'aria-hidden': 'true' }),
+      t('Provisioning'));
+  }
+  if (p.state === 'warning' || (p.hasCap && p.utilizationPct >= 80)) {
+    return h('span', { class: ['ag-status-pill', 'warning'] }, t('Warning 80%+'));
+  }
+  if (p.hasCap || p.state === 'active') {
+    return h('span', { class: ['ag-status-pill', 'active'] }, t('Healthy'));
+  }
+  return h('span', { class: ['ag-status-pill', 'uncapped'] }, t('No cap set'));
+}
+
+function shortServiceName(svc) {
+  return String(svc || '').replace(/\.googleapis\.com$/i, '');
+}
+
+function projectCapsTabSection(ctx, s) {
+  const admin = isAdmin();
+  const fallbackCcy = ccyOf(s && s.policy);
+  const root = h('div', { class: 'stack-lg' });
+  const contentHost = h('div', { class: 'stack-lg' });
+
+  const refreshBtn = button({
+    label: t('Refresh'),
+    icon: 'refresh',
+    size: 'sm',
+    onClick: () => fetchProjects(),
+  });
+  const addCapBtn = admin ? button({
+    label: t('Set project cap'),
+    icon: 'plus',
+    size: 'sm',
+    variant: 'primary',
+    onClick: () => openProjectCapModal(ctx, null, fallbackCcy, () => fetchProjects()),
+  }) : null;
+
+  const guide = h('div', { class: 'ag-guide-banner' },
+    h('div', { class: 'ag-guide-main' },
+      h('span', { class: 'ag-guide-icon', 'aria-hidden': 'true' }, icon('shield', { size: 15 })),
+      h('span', null, t('When total project AI spend exceeds the monthly hard cap, IAM Deny v2 is automatically applied to that project; set caps or lift pauses here in one click.'))),
+    h('div', { class: 'ag-guide-actions' }, addCapBtn, refreshBtn));
+
+  root.append(guide, contentHost);
+
+  const renderData = (res) => {
+    const d = (res && res.data) || {};
+    const ccy = d.currency || fallbackCcy || 'USD';
+    const notice = warningsNotice(res && res.meta && res.meta.warnings);
+    const items = (Array.isArray(d.projects) ? d.projects : []).map((x) => normalizeProjectCapItem(x, ccy)).filter((x) => x.projectId);
+    const sum = d.summary && typeof d.summary === 'object' ? d.summary : {};
+    const totalCount = isNum(sum.total) ? sum.total : items.length;
+    const cappedCount = isNum(sum.capped) ? sum.capped : items.filter((x) => x.hasCap).length;
+    const pausedCount = isNum(sum.paused) ? sum.paused : items.filter((x) => x.paused || x.state === 'paused').length;
+    const totalBudget = isNum(sum.totalBudget) ? sum.totalBudget : items.reduce((acc, x) => acc + (x.hasCap && isNum(x.amount) ? x.amount : 0), 0);
+    const totalSpent = isNum(sum.totalSpent) ? sum.totalSpent : items.reduce((acc, x) => acc + (isNum(x.spent) ? x.spent : 0), 0);
+    const budgetPct = totalBudget > 0 ? Math.round((totalSpent / totalBudget) * 100) : null;
+
+    const miniKpis = h('div', { class: 'ag-mini-kpis' },
+      h('div', { class: 'ag-mini-kpi' },
+        h('span', { class: 'ag-mini-kpi-label' }, t('Total projects')),
+        h('span', { class: 'ag-mini-kpi-value' }, fmt.int(totalCount)),
+        h('span', { class: 'ag-mini-kpi-sub' }, d.hubProject ? t('Hub: {id}', { id: d.hubProject }) : t('Managed workspace projects'))),
+      h('div', { class: 'ag-mini-kpi' },
+        h('span', { class: 'ag-mini-kpi-label' }, t('Caps configured')),
+        h('span', { class: 'ag-mini-kpi-value' }, fmt.int(cappedCount)),
+        h('span', { class: 'ag-mini-kpi-sub' }, t('{n} without hard cap', { n: fmt.int(Math.max(0, totalCount - cappedCount)) }))),
+      h('div', { class: 'ag-mini-kpi' },
+        h('span', { class: 'ag-mini-kpi-label' }, t('Paused / blocked')),
+        h('span', { class: ['ag-mini-kpi-value', pausedCount > 0 ? 'danger' : ''] }, fmt.int(pausedCount)),
+        h('span', { class: 'ag-mini-kpi-sub' }, pausedCount > 0 ? t('IAM Deny v2 active') : t('All projects operating normally'))),
+      h('div', { class: 'ag-mini-kpi' },
+        h('span', { class: 'ag-mini-kpi-label' }, t('Monthly spend vs budget')),
+        h('span', { class: 'ag-mini-kpi-value' }, totalBudget > 0 ? `${fmt.currency(totalSpent, ccy)} / ${fmt.currency(totalBudget, ccy)}` : fmt.currency(totalSpent, ccy)),
+        h('span', { class: 'ag-mini-kpi-sub' }, budgetPct !== null ? t('{pct}% of monthly hard cap budget used', { pct: fmt.int(budgetPct) }) : t('No monthly hard cap budget set'))));
+
+    let gridEl;
+    if (!items.length) {
+      gridEl = card({
+        body: emptyState({
+          icon: 'shield',
+          compact: true,
+          title: t('No managed projects returned by Caps API'),
+          body: t('Connect projects to the Caps API or set a monthly project hard cap directly using the button above.'),
+          action: admin ? button({
+            label: t('Set project cap'), icon: 'plus', size: 'sm', variant: 'primary',
+            onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects()),
+          }) : null,
+        }),
+      });
+    } else {
+      gridEl = h('div', { class: 'ag-pcap-grid' }, items.map((p) => {
+        const pCcy = p.currency || ccy;
+        const clampedPct = Math.max(0, Math.min(100, p.utilizationPct));
+        const isProv = p.state === 'provisioning';
+        const fillTone = isProv
+          ? 'provisioning'
+          : (p.paused || p.state === 'paused' || p.utilizationPct >= 100
+            ? 'danger'
+            : (p.utilizationPct >= 80 ? 'warn' : (p.hasCap ? '' : 'neutral')));
+        const fill = h('div', { class: ['ag-cap-fill', fillTone] });
+        fill.style.setProperty('width', `${isProv ? 100 : (p.hasCap ? clampedPct : 0)}%`);
+
+        const pctTone = p.paused || p.utilizationPct >= 100 ? 'danger' : (p.utilizationPct >= 80 ? 'warn' : '');
+        const amtText = p.hasCap && isNum(p.amount)
+          ? `${fmt.currency(p.spent, pCcy)} / ${fmt.currency(p.amount, pCcy)}`
+          : fmt.currency(p.spent, pCcy);
+        const pctText = p.hasCap && isNum(p.amount)
+          ? `${Math.round(p.utilizationPct)}%`
+          : t('Uncapped');
+
+        const servicesEl = p.services.length
+          ? h('div', { class: 'ag-pcap-services' }, p.services.map((svc) => h('span', { class: 'ag-svc-pill', title: svc }, shortServiceName(svc))))
+          : h('div', { class: 'ag-pcap-services' }, h('span', { class: 'cell-sub' }, t('All AI services protected')));
+
+        const actions = [];
+        if (admin) {
+          actions.push(button({
+            label: p.hasCap ? t('Edit cap') : t('Set cap'),
+            icon: 'edit',
+            size: 'xs',
+            variant: p.hasCap ? 'secondary' : 'primary',
+            onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects()),
+          }));
+          if (p.paused || p.state === 'paused') {
+            actions.push(button({
+              label: t('Lift block'),
+              icon: 'unlock',
+              size: 'xs',
+              variant: 'primary',
+              onClick: () => confirmLiftProjectCap(p, () => fetchProjects()),
+            }));
+          }
+          if (p.hasCap) {
+            actions.push(button({
+              label: t('Delete cap'),
+              icon: 'trash',
+              size: 'xs',
+              variant: 'ghost',
+              onClick: () => confirmDeleteProjectCap(p, () => fetchProjects()),
+            }));
+          }
+        }
+
+        return h('article', { class: ['ag-pcap-card', `state-${p.state}`] },
+          h('div', { class: 'ag-pcap-head' },
+            h('div', { class: 'ag-pcap-title-wrap' },
+              h('span', { class: 'ag-pcap-id' }, p.projectId),
+              badge(p.role === 'hub' ? 'Hub' : 'Spoke', p.role === 'hub' ? 'accent' : 'neutral', { size: 'sm' })),
+            projectCapStatusPill(p)),
+          h('div', { class: 'ag-cap-bar-wrap' },
+            h('div', { class: 'ag-pcap-amounts' },
+              h('span', { class: 'ag-pcap-spent' }, amtText),
+              h('span', { class: ['ag-pcap-pct', pctTone] }, pctText)),
+            h('div', {
+              class: 'ag-cap-bar',
+              role: 'progressbar',
+              'aria-valuemin': 0,
+              'aria-valuemax': 100,
+              'aria-valuenow': Math.round(clampedPct),
+              'aria-label': `${p.projectId} ${pctText}`,
+            }, fill, p.hasCap ? h('span', { class: 'ag-cap-tick-80', title: t('80% warning threshold') }) : null)),
+          servicesEl,
+          h('div', { class: 'ag-pcap-foot' },
+            h('span', { class: 'cell-sub' }, p.updatedAt ? t('Updated {when}', { when: fmt.relative(p.updatedAt) }) : t('Monthly hard cap')),
+            actions.length ? h('div', { class: 'ag-pcap-actions' }, ...actions) : null));
+      }));
+    }
+
+    mount(contentHost, notice, miniKpis, gridEl);
+  };
+
+  const fetchProjects = () => {
+    load(contentHost, () => api.get('/api/v1/governance/antigravity/project-caps', null, { signal: ctx.signal }), renderData, {
+      skeletonKind: 'cards',
+      signal: ctx.signal,
+    });
+  };
+
+  fetchProjects();
+  return root;
+}
+
+function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
+  if (!requireAdmin(proj && proj.hasCap ? t('Edit project hard cap') : t('Set project hard cap'))) return;
+  const isEdit = Boolean(proj && proj.projectId);
+  const ccyInit = (proj && proj.currency) || defaultCcy || 'USD';
+  let currency = ccyInit;
+  const known = knownWorkspaceProjects();
+  const listId = `ag-pcap-list-${Date.now()}`;
+  const datalist = h('datalist', { id: listId }, known.map((pid) => h('option', { value: pid })));
+
+  const projIn = textInput({
+    value: isEdit ? proj.projectId : (known[0] || ''),
+    mono: true,
+    placeholder: 'my-gcp-project-id',
+    attrs: {
+      list: listId,
+      readonly: isEdit ? true : null,
+      autocomplete: 'off',
+      spellcheck: 'false',
+    },
+  });
+  const amtIn = textInput({
+    value: proj && isNum(proj.amount) ? String(proj.amount) : '',
+    type: 'number',
+    placeholder: '100',
+    attrs: { min: 0.01, step: 'any' },
+  });
+  const ccySel = selectInput(
+    ['USD', 'KRW', 'EUR', 'JPY'].map((c) => ({ value: c, label: c })),
+    currency,
+    (v) => { currency = v; },
+    { 'aria-label': t('Currency') },
+  );
+
+  const initialSvcs = new Set((proj && Array.isArray(proj.services) && proj.services.length) ? proj.services : DEFAULT_PROJECT_CAP_SERVICES);
+  const allSvcOpts = [...new Set([...DEFAULT_PROJECT_CAP_SERVICES, ...initialSvcs])];
+  const svcBoxes = new Map();
+  const svcGrid = h('div', { class: 'ag-model-picker' }, allSvcOpts.map((svc) => {
+    const cb = h('input', { type: 'checkbox', class: 'agy-row-check', checked: initialSvcs.has(svc) ? true : null });
+    svcBoxes.set(svc, cb);
+    return h('label', { class: 'ag-model-opt' },
+      h('span', { class: 'ag-model-opt-left' }, cb, h('span', { class: 'ag-model-opt-id' }, svc)));
+  }));
+
+  const err = h('div', { class: 'field-error', role: 'alert' });
+  const saveBtn = button({ label: t('Save hard cap'), variant: 'primary' });
+
+  const m = openModal({
+    title: isEdit ? t('Project hard cap: {id}', { id: proj.projectId }) : t('Set project hard cap'),
+    subtitle: t('When total monthly AI spend in this project exceeds the hard cap, IAM Deny v2 pauses AI API usage until reset or lifted.'),
+    body: (el) => append(el, [
+      field({ label: t('Project ID'), control: projIn }),
+      datalist,
+      h('div', { class: 'field-row' },
+        field({ label: t('Monthly hard cap'), control: amtIn }),
+        field({ label: t('Currency'), control: ccySel })),
+      field({ label: t('Protected AI services'), control: svcGrid, hint: t('Select the AI APIs blocked if this project hits its monthly hard cap.') }),
+      err,
+    ]),
+    footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), saveBtn]),
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    err.textContent = '';
+    const projectId = projIn.value.trim();
+    const amount = Number(amtIn.value);
+    if (!projectId) {
+      projIn.setAttribute('aria-invalid', 'true');
+      err.textContent = t('Enter a valid GCP project ID.');
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      amtIn.setAttribute('aria-invalid', 'true');
+      err.textContent = t('Enter a monthly hard cap greater than zero.');
+      return;
+    }
+    const services = [...svcBoxes.entries()].filter(([, cb]) => cb.checked).map(([svc]) => svc);
+    setBusy(saveBtn, true, t('Saving'));
+    try {
+      await api.post('/api/v1/governance/antigravity/project-caps', { projectId, amount, currency, services });
+      toast({ title: t('Project hard cap saved'), text: `${projectId} \u00b7 ${fmt.currency(amount, currency)}`, tone: 'success' });
+      m.close();
+      if (onDone) onDone();
+    } catch (e) {
+      setBusy(saveBtn, false);
+      err.textContent = errorText(e);
+    }
+  });
+}
+
+async function confirmLiftProjectCap(proj, onDone) {
+  if (!requireAdmin(t('Lift block'))) return;
+  const ok = await confirmDialog({
+    title: t('Lift project block: {id}', { id: proj.projectId }),
+    message: t('Temporarily lifts IAM Deny v2 for {id} so AI API calls resume immediately until the next settlement cycle.', { id: proj.projectId }),
+    confirmLabel: t('Lift block'),
+    tone: 'primary',
+  });
+  if (!ok) return;
+  try {
+    await api.post('/api/v1/governance/antigravity/project-caps/lift', { projectId: proj.projectId, reason: 'Admin lift from AI Control Plane' });
+    toast({ title: t('Project block lifted'), text: proj.projectId, tone: 'success' });
+    if (onDone) onDone();
+  } catch (err) {
+    toast({ title: t('Lift failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
+  }
+}
+
+async function confirmDeleteProjectCap(proj, onDone) {
+  if (!requireAdmin(t('Delete cap'))) return;
+  const ok = await confirmDialog({
+    title: t('Delete project hard cap: {id}', { id: proj.projectId }),
+    message: t('Removes the monthly hard cap for {id}. Project AI spend will no longer trigger an automatic project-wide IAM Deny v2 pause.', { id: proj.projectId }),
+    confirmLabel: t('Delete cap'),
+    tone: 'danger',
+  });
+  if (!ok) return;
+  try {
+    await api.post('/api/v1/governance/antigravity/project-caps/delete', { projectId: proj.projectId });
+    toast({ title: t('Project hard cap deleted'), text: proj.projectId, tone: 'success' });
+    if (onDone) onDone();
+  } catch (err) {
+    toast({ title: t('Delete failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
+  }
+}
+
+/* ------------------------------------------------------------------ tab: model access control */
+
+function normalizeModelRule(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const allowed = Array.isArray(raw.allowedModels) ? raw.allowedModels.filter(Boolean)
+    : (Array.isArray(raw.allowed_models) ? raw.allowed_models.filter(Boolean) : []);
+  const denied = Array.isArray(raw.deniedModels) ? raw.deniedModels.filter(Boolean)
+    : (Array.isArray(raw.denied_models) ? raw.denied_models.filter(Boolean) : []);
+  let mode = raw.mode || '';
+  if (!mode) {
+    if (allowed.length) mode = 'allowlist';
+    else if (denied.length) mode = 'denylist';
+    else mode = 'none';
+  }
+  if (mode === 'none' && !allowed.length && !denied.length) return null;
+  return {
+    mode,
+    allowedModels: allowed,
+    deniedModels: denied,
+    action: raw.action === 'notify' ? 'notify' : 'block',
+  };
+}
+
+function modelRuleModeBadge(rule) {
+  if (!rule || rule.mode === 'none') return badge(t('No restriction'), 'neutral', { size: 'sm' });
+  if (rule.mode === 'allowlist') return badge(t('Allowlist'), 'info', { size: 'sm' });
+  return badge(t('Denylist'), 'danger', { size: 'sm' });
+}
+
+function modelRuleActionBadge(rule) {
+  if (!rule || rule.mode === 'none') return null;
+  return rule.action === 'notify'
+    ? badge(t('Notify only'), 'warning', { size: 'sm' })
+    : badge(t('Block'), 'danger', { size: 'sm' });
+}
+
+function modelControlTabSection(ctx) {
+  const admin = isAdmin();
+  const root = h('div', { class: 'stack-lg' });
+  const contentHost = h('div', { class: 'stack-lg' });
+
+  const evalBtn = button({
+    label: t('Evaluate rules now'),
+    icon: 'play',
+    size: 'sm',
+    variant: 'primary',
+    onClick: async () => {
+      if (!requireAdmin(t('Evaluate rules now'))) return;
+      setBusy(evalBtn, true, t('Evaluating'));
+      try {
+        const res = await api.post('/api/v1/governance/antigravity/model-rules/evaluate', {});
+        const ev = (res && res.data) || {};
+        const vCount = isNum(ev.violations) ? ev.violations : (Array.isArray(ev.violations) ? ev.violations.length : null);
+        toast({
+          title: t('Model rules evaluated'),
+          text: vCount !== null ? t('{n} violation(s) detected.', { n: fmt.int(vCount) }) : t('Evaluation completed.'),
+          tone: vCount && vCount > 0 ? 'warning' : 'success',
+        });
+        fetchModelControl();
+      } catch (err) {
+        toast({ title: t('Evaluation failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
+      } finally {
+        setBusy(evalBtn, false);
+      }
+    },
+  });
+  const refreshBtn = button({
+    label: t('Refresh'),
+    icon: 'refresh',
+    size: 'sm',
+    onClick: () => fetchModelControl(),
+  });
+
+  const guide = h('div', { class: 'ag-guide-banner' },
+    h('div', { class: 'ag-guide-main' },
+      h('span', { class: 'ag-guide-icon', 'aria-hidden': 'true' }, icon('cpu', { size: 15 })),
+      h('span', null, t('Inspect Org Policy (allowedModels) status and manage global default or per-group model allow/deny rules, logging or blocking violations immediately.'))),
+    h('div', { class: 'ag-guide-actions' }, admin ? evalBtn : null, refreshBtn));
+
+  root.append(guide, contentHost);
+
+  const renderModelRuleCard = ({ isDefault, groupId, title, sub, source, rule, discoveredModels }) => {
+    const norm = normalizeModelRule(rule);
+    const list = norm ? (norm.mode === 'allowlist' ? norm.allowedModels : norm.deniedModels) : [];
+    const pillCls = norm && norm.mode === 'allowlist' ? 'allow' : 'deny';
+    const isInherited = source && /google_group|iam|cloud_identity|gcp|inherited/i.test(String(source));
+
+    const pills = list.length
+      ? h('div', { class: 'ag-mrule-models' },
+        ...list.slice(0, 6).map((mid) => h('span', { class: ['ag-model-pill', pillCls] }, mid)),
+        list.length > 6 ? h('span', { class: 'ag-model-pill', title: list.slice(6).join(', ') }, `+${list.length - 6}`) : null)
+      : h('span', { class: 'cell-sub' }, t('All models allowed (no rule configured).'));
+
+    return h('article', { class: ['ag-mrule-card', isDefault ? 'is-default' : ''] },
+      h('div', { class: 'ag-mrule-head' },
+        h('div', { class: 'ag-mrule-title' },
+          h('div', { class: 'ag-mrule-name' },
+            h('span', null, title),
+            isDefault ? badge(t('Default'), 'accent', { size: 'sm' }) : null,
+            isInherited ? badge(t('Inherited from GCP'), 'info', { size: 'sm' }) : null),
+          sub ? h('span', { class: 'cell-sub' }, sub) : null),
+        h('div', { class: 'row wrap' }, modelRuleModeBadge(norm), modelRuleActionBadge(norm))),
+      pills,
+      h('div', { class: 'ag-mrule-foot' },
+        h('span', { class: 'cell-sub' }, isDefault ? t('Applies to users without a group model rule') : t('Overrides global default rule for group members')),
+        admin ? button({
+          label: t('Configure rule'),
+          icon: 'sliders',
+          size: 'xs',
+          onClick: () => openModelRuleModal(ctx, {
+            isDefault,
+            groupId,
+            title,
+            rule: norm,
+            models: discoveredModels,
+            onDone: () => fetchModelControl(),
+          }),
+        }) : null));
+  };
+
+  const renderData = (res) => {
+    const d = (res && res.data) || {};
+    const metaWarnings = (res && res.meta && res.meta.warnings) || [];
+    const bodyWarnings = Array.isArray(d.warnings) ? d.warnings : [];
+    const notice = warningsNotice([...metaWarnings, ...bodyWarnings]);
+    const discoveredModels = Array.isArray(d.models) ? d.models : [];
+    const orgPolicies = Array.isArray(d.orgPolicies) ? d.orgPolicies : [];
+    const defaultRule = d.defaultRule || null;
+    const groupRules = Array.isArray(d.groupRules) ? d.groupRules : [];
+    const violations = Array.isArray(d.violations) ? d.violations : [];
+
+    // Section A: Org Policy model access
+    const orgBody = orgPolicies.length
+      ? h('div', { class: 'ag-orgpol-grid' }, orgPolicies.map((op) => {
+        const allowed = Array.isArray(op.allowedModels) ? op.allowedModels : [];
+        const restricted = Array.isArray(op.restrictedModels) ? op.restrictedModels : [];
+        const scopeLabel = [op.scopeType, op.scopeId].filter(Boolean).join('/') || DASH;
+        return h('div', { class: 'ag-orgpol-card' },
+          h('div', { class: 'ag-orgpol-head' },
+            h('span', { class: 'cell-mono fw-600' }, scopeLabel),
+            badge(op.mode || (allowed.length ? 'allowedModels' : t('Unrestricted')), allowed.length || restricted.length ? 'info' : 'neutral', { size: 'sm' })),
+          h('div', { class: 'row wrap' },
+            badge(t('{n} allowed', { n: fmt.int(allowed.length) }), allowed.length ? 'success' : 'neutral', { size: 'sm' }),
+            restricted.length ? badge(t('{n} restricted', { n: fmt.int(restricted.length) }), 'warning', { size: 'sm' }) : null),
+          allowed.length ? h('div', { class: 'ag-mrule-models' },
+            ...allowed.slice(0, 4).map((mid) => h('span', { class: ['ag-model-pill', 'allow'] }, mid)),
+            allowed.length > 4 ? h('span', { class: 'ag-model-pill', title: allowed.slice(4).join(', ') }, `+${allowed.length - 4}`) : null) : null,
+          op.updatedAt ? h('span', { class: 'cell-sub' }, t('Updated {when}', { when: fmt.relative(op.updatedAt) })) : null);
+      }))
+      : h('div', { class: 'ag-clean-state' },
+        badge(t('No Org Policy restrictions configured \u2014 all models allowed'), 'success', { dot: true }));
+
+    const sectionA = card({
+      title: t('Org Policy model access'),
+      subtitle: t('Organization and project-level allowedModels constraints'),
+      body: orgBody,
+    });
+
+    // Section B: Default & group model rules
+    const ruleCards = [
+      renderModelRuleCard({
+        isDefault: true,
+        groupId: null,
+        title: t('Global default rule'),
+        sub: t('Baseline model access rule for all workspace users'),
+        source: null,
+        rule: defaultRule,
+        discoveredModels,
+      }),
+      ...groupRules.map((g) => renderModelRuleCard({
+        isDefault: false,
+        groupId: g.groupId || g.id,
+        title: g.groupName || g.name || g.groupId || DASH,
+        sub: isNum(g.memberCount) ? t('{n} members', { n: fmt.int(g.memberCount) }) : null,
+        source: g.source || null,
+        rule: g.rule || null,
+        discoveredModels,
+      })),
+    ];
+
+    const sectionB = card({
+      title: t('Default & group model rules'),
+      subtitle: t('Allowlist or denylist specific models globally or per group (including inherited GCP IAM groups)'),
+      actions: admin ? button({
+        label: t('Evaluate rules now'),
+        icon: 'play',
+        size: 'xs',
+        onClick: () => evalBtn.click(),
+      }) : null,
+      body: h('div', { class: 'ag-mrule-grid' }, ...ruleCards),
+    });
+
+    // Section C: Recent model rule violations
+    const sectionC = card({
+      title: t('Recent model rule violations'),
+      subtitle: t('Detected calls to disallowed models and enforcement actions taken'),
+      flush: violations.length > 0,
+      body: violations.length
+        ? dataTable({
+          columns: [
+            { key: 'time', label: t('Time'), render: (v) => (v.time ? fmt.dateTime(v.time, true) : DASH), value: (v) => v.time || '' },
+            { key: 'user', label: t('User'), render: (v) => userCell(v.user) },
+            { key: 'model', label: t('Model'), render: (v) => h('span', { class: 'cell-mono' }, v.model || DASH), value: (v) => v.model || '' },
+            { key: 'project', label: t('Project'), render: (v) => h('span', { class: 'cell-mono' }, v.project || DASH), value: (v) => v.project || '' },
+            {
+              key: 'action', label: t('Action'),
+              render: (v) => badge(v.action === 'block' ? t('Block') : (v.action === 'notify' ? t('Notify only') : (v.action || DASH)), v.action === 'block' ? 'danger' : 'warning', { size: 'sm' }),
+              value: (v) => v.action || '',
+            },
+            { key: 'ruleSource', label: t('Rule source'), render: (v) => h('span', { class: 'cell-sub' }, v.ruleSource || DASH), value: (v) => v.ruleSource || '' },
+          ],
+          rows: violations,
+          pageSize: 8,
+          searchable: violations.length > 8,
+          exportName: 'antigravity-model-violations',
+        })
+        : h('div', { class: 'ag-clean-state' },
+          badge(t('No recent model rule violations'), 'success', { dot: true })),
+    });
+
+    mount(contentHost, notice, sectionA, sectionB, sectionC);
+  };
+
+  const fetchModelControl = () => {
+    load(contentHost, () => api.get('/api/v1/governance/antigravity/model-control', null, { signal: ctx.signal }), renderData, {
+      skeletonKind: 'cards',
+      signal: ctx.signal,
+    });
+  };
+
+  fetchModelControl();
+  return root;
+}
+
+function openModelRuleModal(ctx, { isDefault, groupId, title, rule, models, onDone }) {
+  if (!requireAdmin(t('Configure model rule'))) return;
+  let mode = (rule && rule.mode === 'denylist') ? 'denylist' : 'allowlist';
+  let action = (rule && rule.action === 'notify') ? 'notify' : 'block';
+  const selected = new Set(
+    rule ? (rule.mode === 'denylist' ? rule.deniedModels : rule.allowedModels) : [],
+  );
+
+  const modelCatalog = [];
+  const seenIds = new Set();
+  (models || []).forEach((m) => {
+    const id = typeof m === 'string' ? m : (m && (m.id || m.name));
+    if (!id || seenIds.has(id)) return;
+    seenIds.add(id);
+    modelCatalog.push({
+      id,
+      displayName: typeof m === 'object' && m.displayName ? m.displayName : id,
+      publisher: typeof m === 'object' ? (m.publisher || '') : '',
+    });
+  });
+  selected.forEach((id) => {
+    if (!seenIds.has(id)) {
+      seenIds.add(id);
+      modelCatalog.push({ id, displayName: id, publisher: '' });
+    }
+  });
+
+  const modeSeg = segmented([
+    { value: 'allowlist', label: t('Allowlist (only selected models allowed)') },
+    { value: 'denylist', label: t('Denylist (selected models blocked)') },
+  ], mode, (v) => { mode = v; }, { label: t('Rule mode') });
+
+  const actionSeg = segmented([
+    { value: 'block', label: t('Block') },
+    { value: 'notify', label: t('Notify only') },
+  ], action, (v) => { action = v; }, { label: t('Violation action') });
+
+  const pickerHost = h('div', { class: 'ag-model-picker' });
+  const renderPicker = () => {
+    if (!modelCatalog.length) {
+      mount(pickerHost, h('div', { class: 'agy-member-empty' }, t('No discovered models yet. Add a custom model ID below.')));
+      return;
+    }
+    mount(pickerHost, modelCatalog.map((m) => {
+      const cb = h('input', {
+        type: 'checkbox',
+        class: 'agy-row-check',
+        checked: selected.has(m.id) ? true : null,
+        onchange: () => {
+          if (cb.checked) selected.add(m.id);
+          else selected.delete(m.id);
+        },
+      });
+      return h('label', { class: 'ag-model-opt' },
+        h('span', { class: 'ag-model-opt-left' }, cb, h('span', { class: 'ag-model-opt-id' }, m.id)),
+        m.publisher ? h('span', { class: 'cell-sub' }, m.publisher) : null);
+    }));
+  };
+  renderPicker();
+
+  const customIn = textInput({ value: '', mono: true, placeholder: t('Custom model ID (e.g. gemini-2.5-pro)') });
+  const addCustomBtn = button({
+    label: t('Add'),
+    icon: 'plus',
+    size: 'sm',
+    onClick: () => {
+      const ids = customIn.value.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
+      if (!ids.length) return;
+      ids.forEach((id) => {
+        selected.add(id);
+        if (!seenIds.has(id)) {
+          seenIds.add(id);
+          modelCatalog.push({ id, displayName: id, publisher: '' });
+        }
+      });
+      customIn.value = '';
+      renderPicker();
+    },
+  });
+
+  const err = h('div', { class: 'field-error', role: 'alert' });
+  const saveBtn = button({ label: t('Save rule'), variant: 'primary' });
+  const resetBtn = rule ? button({
+    label: t('Reset rule'),
+    variant: 'danger',
+    onClick: async () => {
+      setBusy(resetBtn, true, t('Resetting'));
+      try {
+        const endpoint = isDefault ? '/api/v1/governance/antigravity/model-rules/default' : '/api/v1/governance/antigravity/model-rules/group';
+        const payload = isDefault ? { delete: true } : { groupId, delete: true };
+        await api.post(endpoint, payload);
+        toast({ title: t('Model rule reset'), text: title, tone: 'success' });
+        m.close();
+        if (onDone) onDone();
+      } catch (e) {
+        setBusy(resetBtn, false);
+        err.textContent = errorText(e);
+      }
+    },
+  }) : null;
+
+  const m = openModal({
+    title: t('Model rule: {name}', { name: title }),
+    subtitle: isDefault
+      ? t('Controls which models are allowed or blocked by default across the workspace.')
+      : t('Controls which models are allowed or blocked for members of this group.'),
+    body: (el) => append(el, [
+      field({ label: t('Rule mode'), control: modeSeg }),
+      field({ label: t('Models'), control: pickerHost }),
+      h('div', { class: 'row' }, customIn, addCustomBtn),
+      field({ label: t('Violation action'), control: actionSeg }),
+      err,
+    ]),
+    footer: (el) => append(el, [
+      resetBtn,
+      h('span', { style: 'flex:1' }),
+      button({ label: t('Cancel'), onClick: () => m.close() }),
+      saveBtn,
+    ]),
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    err.textContent = '';
+    const extra = customIn.value.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
+    extra.forEach((id) => selected.add(id));
+    const list = [...selected];
+    if (!list.length) {
+      err.textContent = t('Select or enter at least one model ID, or click Reset rule to remove restrictions.');
+      return;
+    }
+    const endpoint = isDefault ? '/api/v1/governance/antigravity/model-rules/default' : '/api/v1/governance/antigravity/model-rules/group';
+    const payload = {
+      ...(isDefault ? {} : { groupId }),
+      delete: false,
+      allowedModels: mode === 'allowlist' ? list : [],
+      deniedModels: mode === 'denylist' ? list : [],
+      action,
+    };
+    setBusy(saveBtn, true, t('Saving'));
+    try {
+      await api.post(endpoint, payload);
+      toast({ title: t('Model rule saved'), text: title, tone: 'success' });
+      m.close();
+      if (onDone) onDone();
+    } catch (e) {
+      setBusy(saveBtn, false);
+      err.textContent = errorText(e);
+    }
+  });
 }
 
