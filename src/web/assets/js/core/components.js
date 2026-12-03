@@ -4,9 +4,11 @@
 import { h, append, mount, debounce, downloadText, toCsv, copyText } from './dom.js';
 import { icon } from './icons.js';
 import { t } from './i18n.js';
-import { fmt, isNum, initials, DASH } from './format.js';
+import { fmt, isNum, initials, DASH, parseDate, diffDays } from './format.js';
 import { isAbort } from './api.js';
-import { session, isAdmin, store } from './state.js';
+import {
+  session, isAdmin, store, PRESETS, PRESET_LABELS, MAX_RANGE_DAYS, computeRange, availableMonthsFor, monthRange, today,
+} from './state.js';
 import { sparkline } from './charts.js';
 import { noticeText, serverText } from './messages.js';
 
@@ -898,7 +900,10 @@ export function openPopover(anchor, build, { align = 'end', wide = false, cls = 
     let left = align === 'start' ? r.left : r.right - pw;
     left = Math.max(8, Math.min(left, window.innerWidth - pw - 8));
     let top = r.bottom + 6;
-    if (top + ph > window.innerHeight - 8 && r.top - ph - 6 > 8) top = r.top - ph - 6;
+    if (top + ph > window.innerHeight - 8) {
+      if (r.top - ph - 6 >= 8) top = r.top - ph - 6;
+      else top = Math.max(8, window.innerHeight - ph - 8);
+    }
     pop.style.setProperty('left', `${left}px`);
     pop.style.setProperty('top', `${top}px`);
   };
@@ -929,6 +934,257 @@ export function menuItem({ label, desc, iconName, checked, onClick, danger }) {
     iconName ? h('span', { class: 'menu-icon' }, icon(iconName, { size: 15 })) : null,
     h('span', null, label, desc ? h('span', { class: 'menu-desc' }, desc) : null),
     checked ? h('span', { class: 'menu-check' }, icon('check', { size: 14 })) : null);
+}
+
+/* ------------------------------------------------------------------ date range picker */
+
+/**
+ * Unified date range popover: compact 1-click quick preset chips (7d/14d/30d/90d/MTD/Prev month),
+ * immediately visible custom start/end <input type="date"> controls with live day count and Apply,
+ * plus accumulated calendar month chips.
+ */
+export function openDateRangePopover(anchor, {
+  start,
+  end,
+  preset = '14d',
+  scope = 'all',
+  extraPresets = null,
+  align = 'end',
+  onSelect,
+} = {}) {
+  const maxDate = today();
+  const curStart = start || computeRange('14d').start;
+  const curEnd = end || maxDate;
+
+  return openPopover(anchor, (close) => {
+    const startIn = h('input', {
+      class: 'input',
+      type: 'date',
+      value: curStart,
+      max: curEnd && curEnd <= maxDate ? curEnd : maxDate,
+      'aria-label': t('Start date'),
+    });
+    const endIn = h('input', {
+      class: 'input',
+      type: 'date',
+      value: curEnd,
+      min: curStart || null,
+      max: maxDate,
+      'aria-label': t('End date'),
+    });
+    const err = h('div', { class: 'field-error', role: 'alert' });
+    const spanBadge = h('span', { class: 'cell-sub tabular' });
+
+    const syncSpan = () => {
+      err.textContent = '';
+      const s = startIn.value;
+      const e = endIn.value;
+      if (s) endIn.min = s;
+      else endIn.removeAttribute('min');
+      startIn.max = e && e <= maxDate ? e : maxDate;
+      if (parseDate(s) && parseDate(e) && s <= e) {
+        const days = diffDays(s, e) + 1;
+        spanBadge.textContent = t('{n} days', { n: fmt.int(days) });
+      } else {
+        spanBadge.textContent = '';
+      }
+    };
+    syncSpan();
+
+    const apply = () => {
+      const s = startIn.value;
+      const e = endIn.value;
+      if (!parseDate(s) || !parseDate(e) || s > e) {
+        err.textContent = t('Choose a valid start and end date.');
+        return;
+      }
+      const span = (parseDate(e) - parseDate(s)) / 86400000;
+      if (span > MAX_RANGE_DAYS - 1) {
+        err.textContent = t('The maximum range is 400 days.');
+        return;
+      }
+      close();
+      if (onSelect) onSelect({ preset: 'custom', start: s, end: e });
+    };
+
+    [startIn, endIn].forEach((inp) => {
+      inp.addEventListener('input', syncSpan);
+      inp.addEventListener('change', syncSpan);
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          apply();
+        }
+      });
+    });
+
+    const presetChips = [];
+    if (Array.isArray(extraPresets)) {
+      extraPresets.filter(Boolean).forEach((ep) => {
+        const active = preset === ep.key;
+        const epChip = chip(ep.label, {
+          pressed: active,
+          title: ep.start && ep.end ? fmt.dateRange(ep.start, ep.end) : ep.label,
+          onClick: () => {
+            close();
+            if (onSelect) onSelect({ preset: ep.key, start: ep.start, end: ep.end });
+          },
+        });
+        epChip.style.setProperty('flex', '1 0 100%');
+        epChip.style.setProperty('max-width', 'none');
+        presetChips.push(epChip);
+      });
+    }
+    PRESETS.forEach((p) => {
+      const r = computeRange(p);
+      if (!r) return;
+      presetChips.push(chip(t(PRESET_LABELS[p]), {
+        pressed: preset === p,
+        title: fmt.dateRange(r.start, r.end),
+        onClick: () => {
+          close();
+          if (onSelect) onSelect({ preset: p, start: r.start, end: r.end });
+        },
+      }));
+    });
+
+    const months = availableMonthsFor(scope);
+    const curYm = String(maxDate || '').slice(0, 7);
+    const prevRng = computeRange('prev_month');
+    const prevYm = prevRng && prevRng.start ? prevRng.start.slice(0, 7) : '';
+    const selectMonth = (ym) => {
+      close();
+      if (ym === curYm) {
+        const r = computeRange('mtd');
+        if (onSelect && r) onSelect({ preset: 'mtd', start: r.start, end: r.end });
+        return;
+      }
+      if (ym === prevYm) {
+        const r = computeRange('prev_month');
+        if (onSelect && r) onSelect({ preset: 'prev_month', start: r.start, end: r.end });
+        return;
+      }
+      const mr = monthRange(ym);
+      if (mr && onSelect) onSelect({ preset: 'custom', start: mr.start, end: mr.end });
+    };
+
+    const startField = h('label', { class: 'field' },
+      h('span', { class: 'field-label' }, t('Start date')),
+      startIn);
+    const endField = h('label', { class: 'field' },
+      h('span', { class: 'field-label' }, t('End date')),
+      endIn);
+
+    const body = h('div', { class: 'popover-body' },
+      h('div', { class: 'stack-sm' },
+        h('div', { class: 'menu-label' }, t('Quick ranges')),
+        h('div', { class: 'month-grid' }, presetChips)),
+      h('div', { class: 'menu-sep' }),
+      h('div', { class: 'stack-sm' },
+        h('div', { class: 'row between' },
+          h('div', { class: 'menu-label' }, t('Custom range')),
+          spanBadge),
+        h('div', { class: 'date-inputs' }, startField, endField),
+        err,
+        button({ label: t('Apply range'), icon: 'check', variant: 'primary', size: 'sm', cls: 'btn-block', onClick: apply })),
+      months.length ? h('div', { class: 'menu-sep' }) : null,
+      months.length ? h('div', { class: 'stack-sm' },
+        h('div', { class: 'menu-label' }, t('By month')),
+        h('div', { class: 'month-grid' }, months.map((ym) => {
+          const mr = monthRange(ym);
+          const pressed = Boolean(mr && curStart === mr.start && curEnd === mr.end && preset !== 'cap');
+          return chip(ym, { pressed, title: mr ? fmt.dateRange(mr.start, mr.end) : ym, onClick: () => selectMonth(ym) });
+        }))) : null);
+    body.style.setProperty('max-height', 'min(82vh, 560px)');
+    body.style.setProperty('overflow-y', 'auto');
+    return body;
+  }, { wide: true, align });
+}
+
+/**
+ * Trigger button for the unified date range popover. Always renders the active date span
+ * alongside any preset label so the active reporting window is never ambiguous.
+ */
+export function dateRangeControl({
+  getState,
+  scope = 'all',
+  extraPresets = null,
+  onSelect,
+  compact = false,
+  align = 'end',
+  cls = null,
+} = {}) {
+  const btn = h('button', {
+    type: 'button',
+    class: ['control', compact ? 'compact' : '', cls || ''],
+    'aria-haspopup': 'dialog',
+    'aria-expanded': 'false',
+    'aria-label': t('Period'),
+  });
+
+  const resolve = () => {
+    const st = (typeof getState === 'function' ? getState() : null) || {};
+    return {
+      preset: st.preset || '14d',
+      start: st.start || store.range.start,
+      end: st.end || store.range.end,
+      extraPresets: typeof extraPresets === 'function' ? extraPresets() : extraPresets,
+    };
+  };
+
+  const sync = () => {
+    const st = resolve();
+    const spanText = fmt.dateRange(st.start, st.end);
+    const extras = Array.isArray(st.extraPresets) ? st.extraPresets : [];
+    const extraMatch = extras.find((e) => e && e.key === st.preset);
+    const isCustom = !extraMatch && (!st.preset || st.preset === 'custom' || !PRESET_LABELS[st.preset]);
+    const primaryLabel = extraMatch
+      ? extraMatch.label
+      : (isCustom ? spanText : t(PRESET_LABELS[st.preset]));
+
+    btn.title = `${primaryLabel} \u00b7 ${spanText}`;
+    if (isCustom) btn.style.setProperty('border-color', 'var(--accent)');
+    else btn.style.removeProperty('border-color');
+
+    if (compact) {
+      mount(btn,
+        icon('calendar', { size: 13 }),
+        h('span', { class: isCustom ? 'fw-600 tabular' : '' }, primaryLabel),
+        h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: 12 })));
+    } else if (isCustom) {
+      mount(btn,
+        icon('calendar', { size: 14 }),
+        h('span', { class: 'fw-600 tabular' }, spanText),
+        h('span', { class: ['control-label', 'hide-mobile'] }, t('Custom range')),
+        h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: 13 })));
+    } else {
+      mount(btn,
+        icon('calendar', { size: 14 }),
+        h('span', null, primaryLabel),
+        h('span', { class: ['control-label', 'tabular', 'hide-mobile'] }, spanText),
+        h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: 13 })));
+    }
+  };
+
+  btn.addEventListener('click', () => {
+    const st = resolve();
+    openDateRangePopover(btn, {
+      start: st.start,
+      end: st.end,
+      preset: st.preset,
+      scope: typeof scope === 'function' ? scope() : scope,
+      extraPresets: st.extraPresets,
+      align,
+      onSelect: (next) => {
+        if (onSelect) onSelect(next);
+        sync();
+      },
+    });
+  });
+
+  sync();
+  btn.sync = sync;
+  return btn;
 }
 
 /* ------------------------------------------------------------------ toasts */

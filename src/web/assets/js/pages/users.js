@@ -4,10 +4,10 @@
 import { h, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
-import { isAdmin } from '../core/state.js';
+import { store, on, isAdmin, setRange } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, chip, badge, banner, userCell, selectInput, segmented,
-  progress, emptyState,
+  progress, emptyState, dateRangeControl,
 } from '../core/components.js';
 import { proportionBar } from '../core/charts.js';
 import {
@@ -45,19 +45,63 @@ const MODEL_SURFACE_LABELS = {
   agent_platform: 'Gemini Platform',
 };
 
+function userGroupsOf(u) {
+  const raw = u && u.iam && Array.isArray(u.iam.groups) ? u.iam.groups : [];
+  const out = [];
+  const seen = new Set();
+  raw.forEach((g) => {
+    const id = typeof g === 'string' ? g.trim() : String((g && (g.id || g.name)) || '').trim();
+    const label = typeof g === 'string' ? g.trim() : String((g && (g.name || g.id)) || '').trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push({ id, label: label || id });
+  });
+  return out;
+}
+
+function userProjectsOf(u) {
+  const iam = (u && u.iam) || {};
+  const list = [
+    ...(Array.isArray(u && u.projects) ? u.projects : []),
+    ...(Array.isArray(iam.projects) ? iam.projects : []),
+    ...(Array.isArray(iam.assignedProjects) ? iam.assignedProjects : []),
+  ];
+  const out = [];
+  const seen = new Set();
+  list.forEach((p) => {
+    const id = typeof p === 'string' ? p.trim() : String((p && (p.project || p.id)) || '').trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  });
+  return out;
+}
+
 export default async function render(ctx) {
+  const rangePicker = dateRangeControl({
+    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
+    scope: 'users',
+    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
+  });
+  const unsubMonths = on('availableMonths', () => rangePicker.sync());
+  const unsubRange = on('range', () => rangePicker.sync());
   // Administrators add accounts from the Accounts card below (its "Add account" button); viewers cannot add any.
   const header = pageHeader({
     title: t('Users & Access'),
     desc: t('One view of every person using Gemini Enterprise, Gemini Notebook, Antigravity and Gemini Platform, with their models, costs and access enforcement state.'),
+    actions: rangePicker,
   });
-  return pageFlow(ctx, {
+  await pageFlow(ctx, {
     header,
     kpiCount: 5,
     blocks: 1,
     fetcher: () => fetchRange(ctx, '/api/v1/users'),
     render: (body, d) => renderPage(ctx, body, d),
   });
+  return () => {
+    unsubMonths();
+    unsubRange();
+  };
 }
 
 function renderPage(ctx, body, d) {
@@ -181,15 +225,29 @@ function renderPage(ctx, body, d) {
       }))) : emptyState({ icon: 'alert-triangle', tone: 'warning', compact: true, title: t('User list unavailable'), body: t('None of the user activity sources could be read. See the data source notices above.') }),
   }));
 
-  const filters = { view: 'users', surface: 'all', state: 'all', modelUser: 'all', modelName: 'all', modelSurface: 'all' };
+  const filters = { view: 'users', surface: 'all', state: 'all', group: 'all', project: 'all', modelUser: 'all', modelName: 'all', modelSurface: 'all' };
   const chipsBar = h('div', { class: 'table-toolbar' });
   const chips = h('div', { class: 'chips' });
   chipsBar.append(h('div', { class: 'left' }, chips));
   const tableHost = h('div');
   const renderChips = () => mount(chips, SURFACES.map(([v, l]) => chip(t(l), { pressed: filters.surface === v, onClick: () => { filters.surface = v; renderChips(); renderView(); } })));
-  const stateSelect = selectInput(
-    [{ value: 'all', label: t('All access states') }, ...stateDefs.map((d0) => ({ value: d0.key, label: d0.label }))],
-    'all', (v) => { filters.state = v; renderView(); }, { 'aria-label': t('Access state') });
+
+  const groupMap = new Map();
+  const projectSet = new Set();
+  const userByEmail = new Map();
+  users.forEach((u) => {
+    if (u.email) userByEmail.set(u.email, u);
+    userGroupsOf(u).forEach((g) => { if (!groupMap.has(g.id)) groupMap.set(g.id, g.label); });
+    userProjectsOf(u).forEach((p) => projectSet.add(p));
+  });
+  const distinctGroups = [...groupMap.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  const distinctProjects = [...projectSet].sort();
+  const matchesGroupProject = (u) => {
+    if (filters.group !== 'all' && !userGroupsOf(u).some((g) => g.id === filters.group)) return false;
+    if (filters.project !== 'all' && !userProjectsOf(u).includes(filters.project)) return false;
+    return true;
+  };
+  const activeRangeOpt = () => ({ start: store.range.start, end: store.range.end, key: store.range.preset });
 
   const distinctEmails = Array.from(new Set(userModels.map((r) => r.email).filter(Boolean))).sort();
   const distinctModels = Array.from(new Set(userModels.map((r) => r.model).filter(Boolean))).sort();
@@ -198,9 +256,16 @@ function renderPage(ctx, body, d) {
   const renderView = () => {
     chipsBar.hidden = filters.view !== 'users';
     if (filters.view === 'models') {
-      const mRows = userModels.filter((r) => (filters.modelUser === 'all' || r.email === filters.modelUser)
-        && (filters.modelName === 'all' || r.model === filters.modelName)
-        && (filters.modelSurface === 'all' || r.surface === filters.modelSurface));
+      const mRows = userModels.filter((r) => {
+        if (filters.modelUser !== 'all' && r.email !== filters.modelUser) return false;
+        if (filters.modelName !== 'all' && r.model !== filters.modelName) return false;
+        if (filters.modelSurface !== 'all' && r.surface !== filters.modelSurface) return false;
+        if (filters.group !== 'all' || filters.project !== 'all') {
+          const u = r.email ? userByEmail.get(r.email) : null;
+          if (!u || !matchesGroupProject(u)) return false;
+        }
+        return true;
+      });
       const toolbarItems = [
         selectInput(
           [{ value: 'all', label: t('All users') }, ...distinctEmails.map((em) => ({ value: em, label: em }))],
@@ -213,6 +278,16 @@ function renderPage(ctx, body, d) {
         toolbarItems.push(selectInput(
           [{ value: 'all', label: t('All surfaces') }, ...distinctSurfaces.map((s0) => ({ value: s0, label: t(MODEL_SURFACE_LABELS[s0] || s0) }))],
           filters.modelSurface, (v) => { filters.modelSurface = v; renderView(); }, { 'aria-label': t('Filter by surface') }));
+      }
+      if (distinctGroups.length) {
+        toolbarItems.push(selectInput(
+          [{ value: 'all', label: t('All groups') }, ...distinctGroups.map(([id, label]) => ({ value: id, label }))],
+          filters.group, (v) => { filters.group = v; renderView(); }, { 'aria-label': t('Filter by group') }));
+      }
+      if (distinctProjects.length > 1) {
+        toolbarItems.push(selectInput(
+          [{ value: 'all', label: t('All projects') }, ...distinctProjects.map((p) => ({ value: p, label: p }))],
+          filters.project, (v) => { filters.project = v; renderView(); }, { 'aria-label': t('Filter by project') }));
       }
       mount(tableHost,
         filteredCostSummary(mRows, ccy),
@@ -232,15 +307,36 @@ function renderPage(ctx, body, d) {
           rows: mRows, pageSize: 15, exportName: 'users-by-model', initialSort: { key: 'cost', dir: 'desc' },
           toolbar: h('div', { class: 'row wrap' }, ...toolbarItems),
           emptyText: t('No per-user model usage was recorded in this window.'),
-          onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, onChanged: () => ctx.rerender() }),
+          onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
         }));
       return;
     }
     const rows = users.filter((u) => (filters.surface === 'all' || (u.surfaces || []).includes(filters.surface))
-      && (filters.state === 'all' || effectiveState(u) === filters.state));
+      && (filters.state === 'all' || effectiveState(u) === filters.state)
+      && matchesGroupProject(u));
+    const userToolbarItems = [
+      selectInput(
+        [{ value: 'all', label: t('All access states') }, ...stateDefs.map((d0) => ({ value: d0.key, label: d0.label }))],
+        filters.state, (v) => { filters.state = v; renderView(); }, { 'aria-label': t('Access state') }),
+      distinctGroups.length ? selectInput(
+        [{ value: 'all', label: t('All groups') }, ...distinctGroups.map(([id, label]) => ({ value: id, label }))],
+        filters.group, (v) => { filters.group = v; renderView(); }, { 'aria-label': t('Filter by group') }) : null,
+      distinctProjects.length > 1 ? selectInput(
+        [{ value: 'all', label: t('All projects') }, ...distinctProjects.map((p) => ({ value: p, label: p }))],
+        filters.project, (v) => { filters.project = v; renderView(); }, { 'aria-label': t('Filter by project') }) : null,
+    ].filter(Boolean);
     mount(tableHost, dataTable({
       columns: [
-        { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
+        {
+          key: 'email', label: t('User'),
+          render: (u) => {
+            const grps = userGroupsOf(u);
+            const sub = grps.length
+              ? `${grps.slice(0, 2).map((g) => g.label).join(' \u00b7 ')}${grps.length > 2 ? ` +${grps.length - 2}` : ''}`
+              : null;
+            return userCell(u.email, sub);
+          },
+        },
         { key: 'surfaces', label: t('Surfaces'), title: surfaceLegend(), sortable: false, render: (u) => surfaceMatrix(u.surfaces), csv: (u) => (u.surfaces || []).join('|') },
         {
           key: 'models', label: t('Models & cost'), sortable: false,
@@ -271,9 +367,9 @@ function renderPage(ctx, body, d) {
         { key: 'lastActive', label: t('Last active'), render: (u) => (u.lastActive ? fmt.relative(u.lastActive) : DASH), value: (u) => u.lastActive },
       ],
       rows: d.users === null ? null : rows, pageSize: 15, exportName: 'users-access', initialSort: { key: 'estimatedCost', dir: 'desc' },
-      toolbar: stateSelect,
+      toolbar: userToolbarItems.length > 1 ? h('div', { class: 'row wrap' }, ...userToolbarItems) : userToolbarItems[0],
       emptyText: t('No users match the selected filters.'),
-      onRowClick: (u) => openUserDrawer(u.uid, { email: u.email, onChanged: () => ctx.rerender() }),
+      onRowClick: (u) => openUserDrawer(u.uid, { email: u.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
     }));
   };
   const viewToggle = segmented(

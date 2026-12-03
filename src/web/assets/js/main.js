@@ -4,14 +4,14 @@
 import { h, mount, append } from './core/dom.js';
 import { icon } from './core/icons.js';
 import { t, setLocale, getLocale } from './core/i18n.js';
-import { fmt, isNum, setTimezone, parseDate } from './core/format.js';
+import { fmt, isNum, setTimezone } from './core/format.js';
 import { api, setCsrfToken, setUnauthenticatedHandler, setForbiddenHandler, isAbort } from './core/api.js';
 import {
-  store, on, initState, setRange, setGranularity, setProject, setModel, isModuleEnabled, session, isAdmin, PRESETS, computeRange, availableMonthsFor, setAvailableMonths, monthRange, savePrefs,
+  store, on, initState, setRange, syncRangeToToday, setGranularity, setProject, setModel, isModuleEnabled, session, isAdmin, setAvailableMonths, savePrefs,
 } from './core/state.js';
 import {
-  button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, chip, toast, initTooltips, statusBadge, errorState,
-  alertPermissionRequired, requireAdmin,
+  button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, toast, initTooltips, statusBadge, errorState,
+  alertPermissionRequired, requireAdmin, dateRangeControl,
 } from './core/components.js';
 import { errorText, serverText } from './core/messages.js';
 import { applyAccent, brandMark as brandMarkFor, accountAvatar } from './core/brand.js';
@@ -28,17 +28,13 @@ export const ROUTES = [
   { path: 'model-armor', label: 'Model Armor', icon: 'shield', module: 'model_armor', group: 'Gemini Platform', range: true, load: () => import('./pages/armor.js') },
   { path: 'models', label: 'Models & Tokens', icon: 'layers', module: 'model_usage', group: 'Models & Cost', range: true, load: () => import('./pages/models.js') },
   { path: 'finops', label: 'Cost & FinOps', icon: 'card', module: 'finops', group: 'Models & Cost', range: true, load: () => import('./pages/finops.js') },
-  { path: 'chargeback', label: 'Chargeback', icon: 'pie', module: 'chargeback', group: 'Models & Cost', range: false, load: () => import('./pages/chargeback.js') },
+  { path: 'chargeback', label: 'Chargeback', icon: 'pie', module: 'chargeback', group: 'Models & Cost', range: true, load: () => import('./pages/chargeback.js') },
   { path: 'users', label: 'Users & Access', icon: 'users', module: 'users', group: 'Governance', range: true, load: () => import('./pages/users.js') },
   { path: 'antigravity', label: 'Antigravity Controls', icon: 'sliders', module: 'antigravity', group: 'Governance', range: false, load: () => import('./pages/antigravity.js') },
   { path: 'extensions', label: 'Telemetry Extensions', icon: 'plug', module: 'telemetry', group: 'Extend', range: true, load: () => import('./pages/telemetry.js') },
   { path: 'analyst', label: 'AI Analyst', icon: 'spark', module: 'analyst', group: 'Extend', range: false, load: () => import('./pages/analyst.js') },
   { path: 'settings', label: 'Settings', icon: 'settings', module: null, group: null, range: false, footer: true, load: () => import('./pages/settings.js') },
 ];
-
-const PRESET_LABELS = {
-  '7d': 'Last 7 days', '14d': 'Last 14 days', '30d': 'Last 30 days', '90d': 'Last 90 days', mtd: 'Month to date', prev_month: 'Previous month', custom: 'Custom range',
-};
 
 const app = document.getElementById('app');
 const shell = {};
@@ -124,7 +120,25 @@ async function boot() {
   }
   buildShell();
   window.addEventListener('hashchange', route);
-  on('range', () => { updateRangeControl(); if (current.route && current.route.range) renderPage(); });
+  on('range', () => {
+    updateRangeControl();
+    if (!current.route || !current.route.range) return;
+    if (current.route.path === 'chargeback') {
+      const { query } = parseHash();
+      if (query.get('view') === 'budgets') return;
+      const maxYm = String((store.boot && store.boot.workspace && store.boot.workspace.today) || '').slice(0, 7);
+      let ym = String(store.range.end || '').slice(0, 7);
+      if (/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) {
+        if (/^\d{4}-(0[1-9]|1[0-2])$/.test(maxYm) && ym > maxYm) ym = maxYm;
+        const targetHash = `#/chargeback?month=${ym}`;
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash;
+          return;
+        }
+      }
+    }
+    renderPage();
+  });
   on('project', () => { renderWorkspaceChip(); loadAvailableMonths(); });
   // The filter chip in page headers (components.js) asks the shell to show every connected project again.
   window.addEventListener('cp:clear-project', () => selectProject('all', connectedProjects(store.boot.workspace || {})));
@@ -449,23 +463,6 @@ function renderCrumbs(r) {
 
 /* ------------------------------------------------------------------ date range */
 
-function rangeLabel() {
-  const r = store.range;
-  if (r.preset !== 'custom') return t(PRESET_LABELS[r.preset]);
-  return fmt.dateRange(r.start, r.end);
-}
-
-function updateRangeControl() {
-  if (!current.route || !current.route.range) { mount(shell.rangeSlot); return; }
-  const btn = h('button', {
-    type: 'button', class: 'control', 'aria-haspopup': 'dialog', title: fmt.dateRange(store.range.start, store.range.end),
-    onclick: (e) => openRangePicker(e.currentTarget),
-  }, icon('calendar', { size: 14 }), h('span', null, rangeLabel()), h('span', { class: 'chev' }, icon('chevron-down', { size: 13 })));
-  const gran = segmented([{ value: 'day', label: t('Daily') }, { value: 'week', label: t('Weekly') }], store.granularity, (v) => setGranularity(v), { label: t('Granularity') });
-  gran.classList.add('hide-mobile');
-  mount(shell.rangeSlot, btn, gran);
-}
-
 function rangeMonthScope() {
   const path = (current.route && current.route.path) || '';
   if (path === 'models') return 'models';
@@ -474,51 +471,20 @@ function rangeMonthScope() {
   return 'all';
 }
 
-function openRangePicker(anchor) {
-  openPopover(anchor, (close) => {
-    const startIn = h('input', { class: 'input', type: 'date', value: store.range.start, max: store.boot.workspace.today, 'aria-label': t('Start date') });
-    const endIn = h('input', { class: 'input', type: 'date', value: store.range.end, max: store.boot.workspace.today, 'aria-label': t('End date') });
-    const err = h('div', { class: 'field-error' });
-    const apply = () => {
-      const s = startIn.value;
-      const e = endIn.value;
-      if (!parseDate(s) || !parseDate(e) || s > e) { err.textContent = t('Choose a valid start and end date.'); return; }
-      const span = (parseDate(e) - parseDate(s)) / 86400000;
-      if (span > 399) { err.textContent = t('The maximum range is 400 days.'); return; }
-      close();
-      setRange('custom', s, e);
-    };
-    const scope = rangeMonthScope();
-    const months = availableMonthsFor(scope);
-    const curYm = (store.boot && store.boot.workspace && store.boot.workspace.today || '').slice(0, 7);
-    const prevRng = computeRange('prev_month');
-    const prevYm = prevRng && prevRng.start ? prevRng.start.slice(0, 7) : '';
-    const selectMonth = (ym) => {
-      close();
-      if (ym === curYm) { setRange('mtd'); return; }
-      if (ym === prevYm) { setRange('prev_month'); return; }
-      const mr = monthRange(ym);
-      if (mr) setRange('custom', mr.start, mr.end);
-    };
-    return h('div', { class: 'popover-body' },
-      h('div', { class: 'menu-label' }, t('Quick ranges')),
-      h('div', { class: 'preset-list' }, PRESETS.map((p) => {
-        const r = computeRange(p);
-        return menuItem({ label: t(PRESET_LABELS[p]), desc: fmt.dateRange(r.start, r.end), checked: store.range.preset === p, onClick: () => { close(); setRange(p); } });
-      })),
-      h('div', { class: 'menu-sep' }),
-      h('div', { class: 'menu-label' }, t('By month')),
-      h('div', { class: 'month-grid' }, months.map((ym) => {
-        const mr = monthRange(ym);
-        const pressed = Boolean(mr && store.range.start === mr.start && store.range.end === mr.end);
-        return chip(ym, { pressed, onClick: () => selectMonth(ym) });
-      })),
-      h('div', { class: 'menu-sep' }),
-      h('div', { class: 'menu-label' }, t('Custom range')),
-      h('div', { class: 'date-inputs' }, startIn, endIn),
-      err,
-      button({ label: t('Apply range'), variant: 'primary', size: 'sm', cls: 'btn-block', onClick: apply }));
-  }, { wide: true });
+function updateRangeControl() {
+  if (!current.route || !current.route.range) { mount(shell.rangeSlot); return; }
+  const btn = dateRangeControl({
+    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
+    scope: () => rangeMonthScope(),
+    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
+  });
+  if (current.route.path === 'chargeback') {
+    mount(shell.rangeSlot, btn);
+    return;
+  }
+  const gran = segmented([{ value: 'day', label: t('Daily') }, { value: 'week', label: t('Weekly') }], store.granularity, (v) => setGranularity(v), { label: t('Granularity') });
+  gran.classList.add('hide-mobile');
+  mount(shell.rangeSlot, btn, gran);
 }
 
 /* ------------------------------------------------------------------ health */
@@ -826,6 +792,7 @@ function applyBootPatch(patch) {
   Object.assign(store.boot, patch);
   if (patch.branding) applyAccent(patch.branding.accentColor);
   if (patch.workspace && patch.workspace.timezone) setTimezone(patch.workspace.timezone);
+  if (patch.workspace && patch.workspace.today) syncRangeToToday();
   aiModels = null;
   buildShell();
   renderNav();

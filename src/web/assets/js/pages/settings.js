@@ -204,6 +204,7 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
     let check = null;
     let focusInvalid = null;
     let onMounted = null;
+    let labelExtra = null;
     const set = (v) => setPath(values, f.path, v);
     switch (f.type) {
       case 'switch':
@@ -213,7 +214,24 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
         control = selectInput(f.options, cur === undefined || cur === null ? '' : String(cur), (v) => set(f.numeric ? Number(v) : v), { disabled: !editable || null, 'aria-label': f.label });
         break;
       case 'number': {
-        const input = textInput({ value: isNum(cur) ? String(cur) : '', type: 'number', attrs: { min: f.min, max: f.max, step: f.step || 1, disabled: !editable || null }, onInput: (v) => set(v === '' ? null : Number(v)) });
+        const initNum = isNum(cur) ? cur : (f.emptyZero ? 0 : null);
+        const unlimitedBadge = f.emptyZero ? badge(t('Unlimited'), 'neutral', { size: 'sm' }) : null;
+        if (unlimitedBadge) {
+          unlimitedBadge.hidden = !(initNum === 0);
+          labelExtra = unlimitedBadge;
+        }
+        const input = textInput({
+          value: isNum(initNum) ? String(initNum) : '',
+          type: 'number',
+          placeholder: f.placeholder || '',
+          attrs: { min: f.min, max: f.max, step: f.step || 1, disabled: !editable || null },
+          onInput: (v) => {
+            const trimmed = String(v === undefined || v === null ? '' : v).trim();
+            const parsed = trimmed === '' ? (f.emptyZero ? 0 : null) : Number(trimmed);
+            set(parsed);
+            if (unlimitedBadge) unlimitedBadge.hidden = !(parsed === 0 || (f.emptyZero && trimmed === ''));
+          },
+        });
         check = () => numberError(input.value, f);
         control = input;
         break;
@@ -326,7 +344,11 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
     }
     const def = defaults ? defaultText(f, getPath(defaults, f.path)) : null;
     const help = def ? [f.help || null, h('span', { class: 'field-default' }, t('Default: {value}', { value: def }))] : f.help;
-    const label = h('span', { class: 'row' }, f.label, overridden ? h('span', { class: 'override-tag', title: t('Changed from the deployment default') }, t('Customized')) : null);
+    const label = h('span', { class: 'row' },
+      f.label,
+      f.tip ? infoTip(f.tip, { size: 12 }) : null,
+      labelExtra,
+      overridden ? h('span', { class: 'override-tag', title: t('Changed from the deployment default') }, t('Customized')) : null);
     const el = field({ label, help, control });
     const fieldErr = h('span', { class: 'field-error', role: 'alert' });
     el.append(fieldErr);
@@ -429,6 +451,7 @@ function defaultText(f, v) {
 
 function numberError(raw, f) {
   const text = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (text === '' && f.emptyZero) return '';
   const v = Number(text);
   if (!text || !Number.isFinite(v)) return t('Enter a number.');
   if (f.integer && !Number.isInteger(v)) return t('Enter a whole number.');
@@ -836,13 +859,20 @@ function scopeCard(ctx, data, editable) {
     });
     return h('div', { class: 'stack' },
       field({
-        label: kind === 'folder' ? t('Folders ({n})', { n: fmt.int(rows.length) }) : t('Organizations ({n})', { n: fmt.int(rows.length) }),
-        help: t('Up to {n}. The service account needs Browser (roles/browser) on each of them to list their projects.', { n: MAX_SCOPE_IDS }),
+        label: h('span', { class: 'row' },
+          kind === 'folder' ? t('Folders ({n})', { n: fmt.int(rows.length) }) : t('Organizations ({n})', { n: fmt.int(rows.length) }),
+          infoTip(t('Up to {n}. The service account needs Browser (roles/browser) on each of them to list their projects.', { n: MAX_SCOPE_IDS }), { size: 12 })),
         control: h('div', { class: 'stack-sm' }, table, add ? h('div', null, add) : null),
       }),
       h('div', { class: 'field-row' },
-        field({ label: t('Maximum projects'), help: t('Discovery stops at this many projects (1 to 5,000). The list below says when it was cut short.'), control: maxIn }),
-        field({ label: t('Projects to keep'), help: t('Gemini Enterprise only keeps projects that have a Gemini Enterprise subscription (license configurations in a Gemini Enterprise location). A project whose subscription cannot be read is kept and marked unknown.'), control: filterSel })));
+        field({
+          label: h('span', { class: 'row' }, t('Maximum projects'), infoTip(t('Discovery stops at this many projects (1 to 5,000). The list below says when it was cut short.'), { size: 12 })),
+          control: maxIn,
+        }),
+        field({
+          label: h('span', { class: 'row' }, t('Projects to keep'), infoTip(t('Gemini Enterprise only keeps projects that have a Gemini Enterprise subscription (license configurations in a Gemini Enterprise location). A project whose subscription cannot be read is kept and marked unknown.'), { size: 12 })),
+          control: filterSel,
+        })));
   };
 
   const renderBody = () => {
@@ -943,8 +973,9 @@ function scopeCard(ctx, data, editable) {
       hasCustomAudit ? badge(saved.audit, 'info', { size: 'sm' }) : null),
     h('div', { class: 'period-advanced-body' },
       field({
-        label: t('Central audit project'),
-        help: t('Only set this if an organization or folder aggregated log sink routes audit logs into a dedicated project different from the Hub.'),
+        label: h('span', { class: 'row' },
+          t('Central audit project'),
+          infoTip(t('Only set this if an organization or folder aggregated log sink routes audit logs into a dedicated project different from the Hub.'), { size: 12 })),
         control: h('div', { class: 'input-group' }, auditIn, auditPick),
       })));
   const c = card({
@@ -1181,31 +1212,41 @@ function scopeProjectsCard(ctx, data, { onLoaded } = {}) {
       )
       : null;
     const admin = isAdmin();
+    const capsBoot = (store.boot && store.boot.capsApi) || {};
     const unmanagedList = capsCov && capsCov.known && Array.isArray(capsCov.unmanagedProjects) ? capsCov.unmanagedProjects : [];
-    const unmanagedText = capsCov && capsCov.capsScanAllProjects === true
-      ? (unmanagedList.length
-        ? t('Caps API auto-discovery is active, but its service accounts lack IAM read access on: {projects}. Grant IAM permissions or exclude temporary test projects.', { projects: unmanagedList.join(', ') })
-        : t('Caps API service accounts lack IAM read access on untracked projects. Grant IAM permissions or exclude temporary test projects.'))
-      : (unmanagedList.length
-        ? t('Connect {projects} to Caps API (IAM permissions + SCAN_ALL_PROJECTS) or exclude temporary test projects so caps cover every active workspace project.', { projects: unmanagedList.join(', ') })
-        : t('Connect untracked projects to Caps API or exclude temporary test projects so caps cover every active workspace project.'));
-    const unmanagedAlert = capsCov && capsCov.known && (capsCov.unmanagedCount || 0) > 0
-      ? banner({
-        tone: 'warning',
-        title: t('{n} project(s) not tracked by Caps API', { n: fmt.int(capsCov.unmanagedCount) }),
-        text: unmanagedText,
-        actions: admin ? button({
+    const unmanagedCount = capsCov && capsCov.known ? (capsCov.unmanagedCount || 0) : 0;
+    const showCapsControl = Boolean((capsCov && capsCov.known) || capsBoot.configured);
+    const capsControlRow = showCapsControl ? (() => {
+      const desc = unmanagedCount > 0
+        ? t('Connect uncovered projects to Caps API IAM or exclude temporary test projects from workspace scans.')
+        : (capsCov && capsCov.known
+          ? t('All {n} active workspace projects are covered by Caps API.', { n: fmt.int(capsCov.totalProjects || rows.length) })
+          : t('Connect uncovered projects to Caps API IAM or exclude temporary test projects from workspace scans.'));
+      const rowEl = h('div', { class: 'ws-scope-summary' },
+        h('div', { class: 'stack-sm' },
+          h('div', { class: 'row wrap' },
+            icon('sliders', { size: 14 }),
+            h('span', { class: 'fw-600' }, t('Caps API multi-project management (Connect / Exclude)')),
+            capsPill,
+            unmanagedCount > 0 ? badge(t('{n} project(s) not tracked by Caps API', { n: fmt.int(unmanagedCount) }), 'warning', { size: 'sm', dot: true }) : null),
+          h('span', { class: 'cell-sub' }, desc),
+          unmanagedList.length ? h('div', { class: 'chips' }, ...unmanagedList.map((pid) => chip(pid))) : null),
+        admin ? button({
           label: t('Connect / Exclude'),
           icon: 'sliders',
           size: 'sm',
-          variant: 'primary',
+          variant: unmanagedCount > 0 ? 'primary' : 'secondary',
           onClick: () => openCapsOnboardingModal(ctx, {
             projects: unmanagedList,
             onChanged: () => afterSave(ctx),
           }),
-        }) : null,
-      })
-      : null;
+        }) : null);
+      if (unmanagedCount > 0) {
+        rowEl.style.setProperty('border-color', 'var(--warning-border)');
+        rowEl.style.setProperty('background', 'var(--warning-bg)');
+      }
+      return rowEl;
+    })() : null;
 
     const toggleExclude = async (btn, pid, excludedFlag) => {
       if (!requireAdmin(excludedFlag ? t('Exclude project') : t('Restore project'))) return;
@@ -1249,10 +1290,10 @@ function scopeProjectsCard(ctx, data, { onLoaded } = {}) {
         h('div', { class: 'ws-scope-summary' },
           h('span', { class: 'cell-sub' }, scopeSummary(d)),
           h('div', { class: 'ws-scope-pills' },
-            capsPill,
+            !showCapsControl ? capsPill : null,
             geColumn ? badge(t('Gemini Enterprise: {n}', { n: fmt.int(geCount) }), 'success', { size: 'sm' }) : null,
             geColumn && counts.geUnknown ? badge(t('Subscription unknown: {n}', { n: fmt.int(counts.geUnknown) }), 'warning', { size: 'sm' }) : null)),
-        unmanagedAlert,
+        capsControlRow,
         problem ? banner({ tone: 'warning', title: t('The project list could not be refreshed'), text: `${errorText(problem)} ${t('The last known list is shown.')}` }) : null,
         d.truncated && !truncatedNotice ? banner({ tone: 'warning', title: t('Not every project in the scope is listed'), text: t('Discovery stopped at {n} projects. Raise the maximum or narrow the scope.', { n: fmt.int(d.maxProjects) }) }) : null,
         warningsNotice(warnings)),
@@ -1391,7 +1432,7 @@ async function ai(ctx, panel, data, editable) {
       { path: ['models'], label: t('Allowed models'), type: 'list', mono: true, help: t('Comma separated model IDs users may select.') },
       { path: ['discover_models'], label: t('Discover available models'), type: 'switch', help: t('List Gemini models available to the project through the Gemini Platform Models API.') },
       { path: ['restrict_to_allowed'], label: t('Restrict to allowed models'), type: 'switch', help: t('Reject requests for models that are not in the allowed list.') },
-      { path: ['fallback_models'], label: t('Fallback models'), type: 'list', mono: true, itemCheck: (v) => MODEL_ID_RE.test(v), itemError: (v) => t('"{value}" is not a valid model ID.', { value: v }), help: t('Comma separated model IDs tried in order when a requested model is not available in this project, for example a preview model.') },
+      { path: ['fallback_models'], label: t('Fallback models'), type: 'list', mono: true, itemCheck: (v) => MODEL_ID_RE.test(v), itemError: (v) => t('"{value}" is not a valid model ID.', { value: v }), tip: t('Comma separated model IDs tried in order when a requested model is not available in this project, for example a preview model.') },
     ],
   }));
   const testModel = h('span');
@@ -1501,24 +1542,24 @@ function governance(ctx, panel, data, editable) {
     { path: ['org_paid_budget_month'], label: t('Paid budget for everyone per month (USD)'), type: 'number', min: -1, step: 'any', help: t('-1 = no limit.') },
   ] : [];
   const capFields = [
-    { path: ['enforcement_mode'], label: t('Enforcement mode'), type: 'select', options: [{ value: 'manual', label: t('Manual review') }, { value: 'auto', label: t('Automatic suspension') }], help: t('Automatic suspends users over their cap until the period resets; manual waits for an administrator decision.') },
-    { path: ['cap_scope'], label: t('Multi-project scope'), type: 'select', options: [{ value: 'total', label: t('Total across all managed projects (recommended)') }, { value: 'per_project', label: t('Per project separately') }], help: t('Total sums each person\'s usage across every Caps API managed project against one unified cap.') },
+    { path: ['enforcement_mode'], label: t('Enforcement mode'), type: 'select', options: [{ value: 'manual', label: t('Manual review') }, { value: 'auto', label: t('Automatic suspension') }], tip: t('Automatic suspends users over their cap until the period resets; manual waits for an administrator decision.') },
+    { path: ['cap_scope'], label: t('Multi-project scope'), type: 'select', options: [{ value: 'total', label: t('Total across all managed projects (recommended)') }, { value: 'per_project', label: t('Per project separately') }], tip: t('Total sums each person\'s usage across every Caps API managed project against one unified cap.') },
     { path: ['exclude_included_quota'], label: t('Regular quota billing'), type: 'custom', wide: true, render: excludeIncludedQuotaEditor(ctx) },
     ...legacyCreditFields,
-    { path: ['token_cap'], label: t('Token cap per user'), type: 'number', min: 0, step: 1000, help: t('0 disables the token cap.') },
-    { path: ['request_cap'], label: t('Request cap per user'), type: 'number', min: 0, step: 10, help: t('0 disables the request cap.') },
-    { path: ['cost_cap'], label: t('Cost cap per person'), type: 'number', min: 0, step: 'any', help: t('Amount in the currency below. 0 disables it. Individual amounts are set on the Antigravity Controls page.') },
-    { path: ['currency'], label: t('Currency'), type: 'currency', emptyLabel: t('Billing account currency'), help: t('Cost caps and estimates are shown in this currency') },
+    { path: ['token_cap'], label: t('Token cap per user'), type: 'number', min: 0, step: 1000, emptyZero: true, placeholder: t('0 = No limit (unlimited)'), help: t('0 = No limit (unlimited)') },
+    { path: ['request_cap'], label: t('Request cap per user'), type: 'number', min: 0, step: 10, emptyZero: true, placeholder: t('0 = No limit (unlimited)'), help: t('0 = No limit (unlimited)') },
+    { path: ['cost_cap'], label: t('Cost cap per person'), type: 'number', min: 0, step: 'any', emptyZero: true, placeholder: t('0 = No limit (unlimited)'), help: t('Amount in the currency below. 0 = No limit (unlimited).') },
+    { path: ['currency'], label: t('Currency'), type: 'currency', emptyLabel: t('Billing account currency'), tip: t('Cost caps and estimates are shown in this currency') },
     { path: ['period'], label: t('Settlement period'), type: 'select', options: [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['custom', 'Custom cycle'], ['all', 'Last 90 days']].map(([v, l]) => ({ value: v, label: t(l) })) },
     { path: ['window'], label: t('Window'), type: 'select', options: [{ value: 'calendar', label: t('Calendar (fixed reset)') }, { value: 'rolling', label: t('Rolling') }] },
     { path: ['reset_timezone'], label: t('Reset time zone'), type: 'timezone', keep: [workspaceTz], help: t('Empty uses the workspace time zone') },
-    { path: ['reset_weekday'], label: t('Weekly reset day'), type: 'select', numeric: true, options: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d, i) => ({ value: String(i), label: t(d) })), help: t('Used for weekly fixed caps (every 7 days).') },
-    { path: ['reset_day'], label: t('Monthly start day'), type: 'number', min: 1, max: 31, integer: true, help: t('Day of the month (1-31) when monthly cap periods begin. Shorter months use their last day.') },
-    { path: ['cycle_days'], label: t('Cycle length (days)'), type: 'number', min: 1, max: 92, integer: true, help: t('Used when the settlement period is Custom cycle (1-92 days).') },
-    { path: ['cycle_start'], label: t('Custom cycle start date'), type: 'date', help: t('Anchor date (YYYY-MM-DD) for custom cycles.') },
+    { path: ['reset_weekday'], label: t('Weekly reset day'), type: 'select', numeric: true, options: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d, i) => ({ value: String(i), label: t(d) })), tip: t('Used for weekly fixed caps (every 7 days).') },
+    { path: ['reset_day'], label: t('Monthly start day'), type: 'number', min: 1, max: 31, integer: true, tip: t('Day of the month (1-31) when monthly cap periods begin. Shorter months use their last day.') },
+    { path: ['cycle_days'], label: t('Cycle length (days)'), type: 'number', min: 1, max: 92, integer: true, tip: t('Used when the settlement period is Custom cycle (1-92 days).') },
+    { path: ['cycle_start'], label: t('Custom cycle start date'), type: 'date', tip: t('Anchor date (YYYY-MM-DD) for custom cycles.') },
     { path: ['reset_time'], label: t('Reset time'), mono: true, placeholder: '00:00', help: t('HH:MM in the reset time zone') },
     { path: ['usage_source'], label: t('FinOps token readings'), type: 'select', options: [{ value: 'auto', label: t('Automatic') }, { value: 'bigquery', label: t('BigQuery log sink') }, { value: 'logging', label: t('Cloud Logging API') }] },
-    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, help: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), placeholder: 'https://chat.googleapis.com/...' },
+    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, tip: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), placeholder: 'https://chat.googleapis.com/...' },
   ];
   panel.append(sectionForm(ctx, {
     title: t('Antigravity cap policy'), subtitle: t('Synced to the Caps API policy on save; the Caps API evaluates and enforces the caps.'), section: 'governance', data, editable,
@@ -1526,7 +1567,7 @@ function governance(ctx, panel, data, editable) {
       tone: 'info',
       title: t('Legacy credit-budget cap model'),
       text: t('This workspace still uses the legacy weekly credit + monthly paid budget model. Legacy settings are shown below for upgrade compatibility.'),
-    }) : null,
+    }) : h('p', { class: 'cell-sub' }, t('Default: no cap (unlimited). Limits apply only when set to a value greater than 0.')),
     // Multiple cards share the governance section: this one resets its own keys and the cap keys that no card shows,
     // never the credit or enforcement settings below.
     resetKeys: capFields.map((f) => f.path.join('.')).concat(['model_prices', 'credit_model_prefixes', 'legacy_marker_roles', 'inference_log', 'audit_log_name']),
@@ -1558,7 +1599,7 @@ function governance(ctx, panel, data, editable) {
       { path: ['max_bytes_billed'], label: t('Maximum bytes billed per query'), type: 'number', min: 10000000, step: 1000000000 },
       { path: ['max_rows'], label: t('Maximum rows returned'), type: 'number', min: 10, max: 5000 },
       { path: ['allow_viewers'], label: t('Allow viewers to use AI Analyst'), type: 'switch',
-        help: t('Query results can include free text, such as prompts, that the dashboards hide from viewers. Off by default.') },
+        tip: t('Query results can include free text, such as prompts, that the dashboards hide from viewers. Off by default.') },
     ],
   }));
 }
@@ -1648,8 +1689,8 @@ function enforcementForm(ctx, data, editable) {
   }
   const intro = h('div', { class: 'form-status' },
     h('span', { class: 'form-status-text' }, icon('server', { size: 14 }), h('span', null, t('Caps API')),
-      h('span', { class: caps.configured ? null : 'muted' }, capsText)),
-    h('span', { class: 'muted' }, t('The Caps API applies every suspension and block (its enforcer job, scheduler and real-time usage events). Surge guard and change budget are set in the Caps API.')));
+      h('span', { class: caps.configured ? null : 'muted' }, capsText),
+      infoTip(t('The Caps API applies every suspension and block (its enforcer job, scheduler and real-time usage events). Surge guard and change budget are set in the Caps API.'), { size: 12 })));
   return sectionForm(ctx, {
     title: t('Enforcement'),
     subtitle: t('How a suspension reaches a person, where it is applied and the guards around it. Applies to the Antigravity usage caps.'),
@@ -1666,10 +1707,10 @@ function enforcementForm(ctx, data, editable) {
     },
     fields: [
       { path: ['enforcement_backend'], label: t('Enforcement method'), type: 'custom', wide: true, options: backendOptions(), render: backendChooser },
-      { path: ['deny_ge_app'], label: t('Also deny the Gemini Enterprise app'), type: 'custom', render: geAppToggle, help: t('Used with the IAM deny policy. Off: only Antigravity is denied.') },
-      { path: ['deny_agent_platform'], label: t('Also deny Gemini Platform model calls'), type: 'custom', render: agentPlatformToggle, help: t('Used with the IAM deny policy. Antigravity signed in with Application Default Credentials or pay-as-you-go calls Gemini Platform models directly, which the Antigravity permission does not stop. On: suspended people are denied aiplatform.googleapis.com/endpoints.predict as well.') },
+      { path: ['deny_ge_app'], label: t('Also deny the Gemini Enterprise app'), type: 'custom', render: geAppToggle, tip: t('Used with the IAM deny policy. Off: only Antigravity is denied.') },
+      { path: ['deny_agent_platform'], label: t('Also deny Gemini Platform model calls'), type: 'custom', render: agentPlatformToggle, tip: t('Used with the IAM deny policy. Antigravity signed in with Application Default Credentials or pay-as-you-go calls Gemini Platform models directly, which the Antigravity permission does not stop. On: suspended people are denied aiplatform.googleapis.com/endpoints.predict as well.') },
       { heading: t('Project hard caps') },
-      { path: ['spend_caps'], label: t('Manage project hard caps'), type: 'switch', help: t('Lets project budgets set to Hard cap (Chargeback > Monthly budgets) create a Caps API project hard cap. The Caps API then stops the AI usage of that project when its budget is spent (list prices; not instant). Off: project budgets only notify.') },
+      { path: ['spend_caps'], label: t('Manage project hard caps'), type: 'switch', tip: t('Lets project budgets set to Hard cap (Chargeback > Monthly budgets) create a Caps API project hard cap. The Caps API then stops the AI usage of that project when its budget is spent (list prices; not instant). Off: project budgets only notify.') },
     ],
   });
 }
@@ -1784,7 +1825,7 @@ function creditForm(ctx, data, editable) {
           { value: 'license', label: t('License edition of each person (recommended)') },
           { value: 'fixed', label: t('The same credit for everyone') },
         ],
-        help: t('License edition: the credit follows the edition of the Gemini Enterprise license assigned to each person, with the amounts below. People without a known license, and everyone with the same credit, get the credit per user and month of the cap policy. Individual rules always win.'),
+        tip: t('License edition: the credit follows the edition of the Gemini Enterprise license assigned to each person, with the amounts below. People without a known license, and everyone with the same credit, get the credit per user and month of the cap policy. Individual rules always win.'),
       },
       {
         path: ['credit_by_tier'], label: t('Credit by license edition'), type: 'custom', wide: true,
@@ -1812,22 +1853,22 @@ function chargebackSettings(ctx, panel, data, editable) {
           { value: 'credit_share', label: t('Beyond the free credit of each person (recommended)') },
           { value: 'list', label: t('Full list cost, without credit') },
         ],
-        help: t('Beyond the free credit: each person is charged what they used beyond their weekly free credit share, the same ledger as the Antigravity caps. Full list cost: usage at unit prices, without any credit.'),
+        tip: t('Beyond the free credit: each person is charged what they used beyond their weekly free credit share, the same ledger as the Antigravity caps. Full list cost: usage at unit prices, without any credit.'),
       },
       {
         path: ['project_unit_label'], label: t('Project label for the unit'), mono: true, placeholder: 'cost-center', maxlength: 63,
         check: (v) => (LABEL_KEY_RE.test(v) ? '' : t('Use a lowercase label key: letters, digits, "_" or "-", starting with a letter.')),
-        help: t('Label whose value on a project names an organization unit (its cost center or unit ID). Usage in that project is charged to that unit. Empty = not used.'),
+        tip: t('Label whose value on a project names an organization unit (its cost center or unit ID). Usage in that project is charged to that unit. Empty = not used.'),
       },
       {
         path: ['seat_prices'], label: t('Seat price by license edition'), type: 'custom', wide: true,
         render: (o) => tierAmountEditor({ ...o, unit: t('USD per seat and month') }),
-        help: t('Monthly price of each assigned license seat, in USD. Empty = seats are not charged back.'),
+        tip: t('Monthly price of each assigned license seat, in USD. Empty = seats are not charged back.'),
       },
       {
         path: ['close_dataset'], label: t('Month close copy (BigQuery dataset)'), mono: true, placeholder: 'project.dataset',
         check: (v) => (!v || DATASET_REF_RE.test(v) ? '' : t('Enter dataset or project.dataset, or leave it empty.')),
-        help: t('Optional BigQuery dataset (dataset or project.dataset) that receives a copy of every month close.'),
+        tip: t('Optional BigQuery dataset (dataset or project.dataset) that receives a copy of every month close.'),
       },
     ],
   }));
@@ -1892,21 +1933,21 @@ function dataCollection(ctx, panel, data, editable) {
     extraActions: pricingActions.length ? h('div', { class: 'row wrap' }, pricingActions) : null,
     fields: [
       { heading: t('Currency and schedule') },
-      { path: ['currency'], label: t('Display currency'), type: 'currency', emptyLabel: t('Automatic ({currency})', { currency: capCurrency || 'USD' }), help: t('Currency of cost estimates and price tables, converted from USD with the synced exchange rate. Automatic uses the Antigravity cost cap currency, otherwise USD.') },
-      { path: ['sync_time'], label: t('Daily check time'), type: 'time', help: t('Local time of the automatic price and exchange rate check.') },
+      { path: ['currency'], label: t('Display currency'), type: 'currency', emptyLabel: t('Automatic ({currency})', { currency: capCurrency || 'USD' }), tip: t('Currency of cost estimates and price tables, converted from USD with the synced exchange rate. Automatic uses the Antigravity cost cap currency, otherwise USD.') },
+      { path: ['sync_time'], label: t('Daily check time'), type: 'time', tip: t('Local time of the automatic price and exchange rate check.') },
       { path: ['sync_timezone'], label: t('Check timezone'), type: 'timezone', emptyLabel: t('Workspace timezone ({tz})', { tz: wsTz }), help: t('Empty = workspace timezone.') },
       { heading: t('Official sources') },
-      { path: ['catalog_services'], label: t('Cloud Billing Catalog services'), type: 'lines', rows: 3, help: t('Display names of the services whose list prices are read, one per line.') },
-      { path: ['include_partner_models'], label: t('Include partner models'), type: 'switch', help: t('Also read list prices of partner models that are billed under their own Cloud Billing service.') },
-      { path: ['storage_service'], label: t('Storage price service'), help: t('Cloud Billing Catalog service whose streaming ingestion and storage prices are used for telemetry routing estimates.'), check: (v) => (v.length <= 80 ? '' : t('Enter at most {n} characters.', { n: 80 })) },
-      { path: ['public_sources'], label: t('Google pricing pages'), type: 'lines', mono: true, rows: 3, wide: true, maxItems: 10, itemCheck: isGoogleDocUrl, itemError: (v) => t('"{value}" is not an https address on *.google.com or *.google.dev.', { value: v }), help: t('One https address per line on *.google.com or *.google.dev. Read for models that the Cloud Billing Catalog does not list yet.') },
-      { path: ['fx_sources'], label: t('Exchange rate feeds'), type: 'lines', mono: true, rows: 2, wide: true, maxItems: 5, itemCheck: isHttpsUrl, itemError: httpsError, help: t('One https address per line that returns JSON rates based on USD. Used when the Cloud Billing Catalog has no rate for a currency.') },
+      { path: ['catalog_services'], label: t('Cloud Billing Catalog services'), type: 'lines', rows: 3, tip: t('Display names of the services whose list prices are read, one per line.') },
+      { path: ['include_partner_models'], label: t('Include partner models'), type: 'switch', tip: t('Also read list prices of partner models that are billed under their own Cloud Billing service.') },
+      { path: ['storage_service'], label: t('Storage price service'), tip: t('Cloud Billing Catalog service whose streaming ingestion and storage prices are used for telemetry routing estimates.'), check: (v) => (v.length <= 80 ? '' : t('Enter at most {n} characters.', { n: 80 })) },
+      { path: ['public_sources'], label: t('Google pricing pages'), type: 'lines', mono: true, rows: 3, wide: true, maxItems: 10, itemCheck: isGoogleDocUrl, itemError: (v) => t('"{value}" is not an https address on *.google.com or *.google.dev.', { value: v }), tip: t('One https address per line on *.google.com or *.google.dev. Read for models that the Cloud Billing Catalog does not list yet.') },
+      { path: ['fx_sources'], label: t('Exchange rate feeds'), type: 'lines', mono: true, rows: 2, wide: true, maxItems: 5, itemCheck: isHttpsUrl, itemError: httpsError, tip: t('One https address per line that returns JSON rates based on USD. Used when the Cloud Billing Catalog has no rate for a currency.') },
       { heading: t('Model prices') },
-      { path: ['model_aliases'], label: t('Model aliases'), type: 'lines', mono: true, rows: 3, wide: true, maxItems: 100, placeholder: 'my-tuned-model=gemini-2.5-flash', appendLine: aliasModel ? `${aliasModel}=` : null, itemCheck: isAlias, itemError: (v) => t('"{value}" must look like model=priced-model with lowercase model IDs.', { value: v }), help: t('One per line as model=priced-model. A model without an official price, such as a tuned model, uses the price of the target model listed in Cost & FinOps.') },
-      { path: ['model_overrides'], label: t('Administrator prices'), type: 'prices', wide: true, focusModel: priceModel, help: t('USD per 1M tokens. An administrator price replaces the official price of that model. Leave Cached input empty to use the input price for cached tokens.') },
+      { path: ['model_aliases'], label: t('Model aliases'), type: 'lines', mono: true, rows: 3, wide: true, maxItems: 100, placeholder: 'my-tuned-model=gemini-2.5-flash', appendLine: aliasModel ? `${aliasModel}=` : null, itemCheck: isAlias, itemError: (v) => t('"{value}" must look like model=priced-model with lowercase model IDs.', { value: v }), tip: t('One per line as model=priced-model. A model without an official price, such as a tuned model, uses the price of the target model listed in Cost & FinOps.') },
+      { path: ['model_overrides'], label: t('Administrator prices'), type: 'prices', wide: true, focusModel: priceModel, tip: t('USD per 1M tokens. An administrator price replaces the official price of that model. Leave Cached input empty to use the input price for cached tokens.') },
       { heading: t('Change alerts') },
-      { path: ['alert_price_change_pct'], label: t('Price change alert (%)'), type: 'number', min: 0, max: 1000, step: 0.1, range: true, help: t('Record an alert when a model price changes by at least this percentage between two checks. 0 = every change.') },
-      { path: ['alert_fx_change_pct'], label: t('Exchange rate alert (%)'), type: 'number', min: 0, max: 1000, step: 0.1, range: true, help: t('Record an alert when an exchange rate moves by at least this percentage between two checks. 0 = every change.') },
+      { path: ['alert_price_change_pct'], label: t('Price change alert (%)'), type: 'number', min: 0, max: 1000, step: 0.1, range: true, tip: t('Record an alert when a model price changes by at least this percentage between two checks. 0 = every change.') },
+      { path: ['alert_fx_change_pct'], label: t('Exchange rate alert (%)'), type: 'number', min: 0, max: 1000, step: 0.1, range: true, tip: t('Record an alert when an exchange rate moves by at least this percentage between two checks. 0 = every change.') },
     ],
   }));
 
@@ -1954,7 +1995,7 @@ function dataCollection(ctx, panel, data, editable) {
       { path: ['ai', 'batch_size'], label: t('Sources per request'), type: 'number', min: 5, max: 60, integer: true, range: true, help: t('Sources sent to Gemini in one request.') },
       { path: ['ai', 'max_sources'], label: t('Sources analyzed per run'), type: 'number', min: 0, max: 500, integer: true, range: true, help: t('The busiest sources first. 0 = no Gemini analysis.') },
       { path: ['ai', 'profile_ttl_hours'], label: t('Reuse an analysis for (hours)'), type: 'number', min: 1, max: 2160, integer: true, range: true, help: t('A source is analyzed again after this time, or earlier when its fields change.') },
-      { path: ['ai', 'share_value_examples'], label: t('Share masked value examples'), type: 'switch', help: t('Send up to four masked examples of fields with few distinct values for better labels. Fields that match the sensitive hints are never sampled.') },
+      { path: ['ai', 'share_value_examples'], label: t('Share masked value examples'), type: 'switch', tip: t('Send up to four masked examples of fields with few distinct values for better labels. Fields that match the sensitive hints are never sampled.') },
     ],
   }));
 
@@ -1998,7 +2039,7 @@ function dataCollection(ctx, panel, data, editable) {
       { path: ['routing', 'auto_resume'], label: t('Resume automatically'), type: 'switch', help: t('Paused routes resume at the start of the next local day.') },
       { path: ['routing', 'max_sinks'], label: t('Maximum routes'), type: 'number', min: 1, max: 200, integer: true, range: true, help: t('Log Router sinks that this workspace may create.') },
       { path: ['routing', 'follow_groups'], label: t('Follow log groups'), type: 'switch', help: t('Logs that join a routed group later are added to its route while the volume stays within budget.') },
-      { path: ['routing', 'notify_webhook_url'], label: t('Notification webhook'), mono: true, wide: true, placeholder: 'https://chat.googleapis.com/...', check: (v) => (!v || isHttpsUrl(v) ? '' : t('Enter an https address or leave it empty.')), help: t('Slack or Google Chat webhook (https) notified when a route is paused or over budget. Empty = no notifications.') },
+      { path: ['routing', 'notify_webhook_url'], label: t('Notification webhook'), mono: true, wide: true, placeholder: 'https://chat.googleapis.com/...', check: (v) => (!v || isHttpsUrl(v) ? '' : t('Enter an https address or leave it empty.')), tip: t('Slack or Google Chat webhook (https) notified when a route is paused or over budget. Empty = no notifications.') },
     ],
   }));
 }

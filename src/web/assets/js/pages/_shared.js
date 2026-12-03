@@ -9,7 +9,7 @@ import { api, isAbort } from '../core/api.js';
 import { store, on, rangeParams, computeRange, availableMonthsFor, monthRange, today, isAdmin, session } from '../core/state.js';
 import {
   card, kpi, kpiSkeleton, warningsNotice, errorState, skeleton, openDrawer, openModal, avatar, badge, statusBadge, dataTable,
-  confirmDialog, toast, button, setBusy, codeBlock, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, dropdownSelect, chip, progress, requireAdmin,
+  confirmDialog, toast, button, setBusy, codeBlock, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, dropdownSelect, dateRangeControl, chip, progress, requireAdmin,
 } from '../core/components.js';
 import { errorText, serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES } from '../core/charts.js';
@@ -881,8 +881,15 @@ export function buildPeriodGroups({ initialRange = null, scope = 'all', includeR
 export function openUserDrawer(uid, { onChanged, email, range, scope = null } = {}) {
   const known = typeof email === 'string' && email.includes('@') ? email.trim().toLowerCase() : null;
   const monthScope = scope || (range && range.scope) || (range && range.key === 'cap' ? 'antigravity' : 'users');
-  let periods = buildPeriodGroups({ initialRange: range, scope: monthScope });
-  let activeOpt = periods.active;
+  const initPreset = range && range.start && range.end
+    ? (range.key || range.preset || 'custom')
+    : (store.range.preset || '14d');
+  const initStart = (range && range.start) || store.range.start;
+  const initEnd = (range && range.end) || store.range.end;
+  const capPresets = initPreset === 'cap' && initStart && initEnd
+    ? [{ key: 'cap', label: t('Current cap period'), start: initStart, end: initEnd }]
+    : null;
+  let activeRange = { preset: initPreset, start: initStart, end: initEnd };
   const drawer = openDrawer({
     title: known || t('User details'),
     subtitle: t('Loading'),
@@ -906,11 +913,11 @@ export function openUserDrawer(uid, { onChanged, email, range, scope = null } = 
   const errors = {};
   let view = null;
 
-  const currentRange = () => ({ start: activeOpt.start, end: activeOpt.end });
-  const selectPeriod = (nextKey) => {
-    const next = periods.options.find((o) => o.value === nextKey);
-    if (!next || next.value === activeOpt.value) return;
-    activeOpt = next;
+  const currentRange = () => ({ start: activeRange.start, end: activeRange.end });
+  const selectRange = (next) => {
+    if (!next || !next.start || !next.end) return;
+    if (next.start === activeRange.start && next.end === activeRange.end && next.preset === activeRange.preset) return;
+    activeRange = { preset: next.preset || 'custom', start: next.start, end: next.end };
     controller.abort();
     controller = new AbortController();
     DETAIL_PARTS.forEach((p) => { delete data[p]; delete metas[p]; delete errors[p]; });
@@ -921,12 +928,7 @@ export function openUserDrawer(uid, { onChanged, email, range, scope = null } = 
   };
 
   const unsubMonths = on('availableMonths', () => {
-    periods = buildPeriodGroups({
-      initialRange: { start: activeOpt.start, end: activeOpt.end, key: activeOpt.value },
-      scope: monthScope,
-    });
-    activeOpt = periods.active;
-    if (view) view.updatePeriods(periods.groups, activeOpt.value);
+    if (view) view.syncRange();
   });
   drawer.dialog.addEventListener('close', () => {
     controller.abort();
@@ -937,10 +939,11 @@ export function openUserDrawer(uid, { onChanged, email, range, scope = null } = 
     if (!drawer.dialog.isConnected) return;
     if (!view) {
       view = userDetailView(drawer, onChanged, fetchPart, {
-        groups: periods.groups,
-        getActiveKey: () => activeOpt.value,
+        scope: monthScope,
+        extraPresets: capPresets,
+        getState: () => activeRange,
         getRange: currentRange,
-        onSelectPeriod: selectPeriod,
+        onSelectRange: selectRange,
       });
     }
     const pending = {};
@@ -1006,12 +1009,11 @@ function userDetailView(drawer, onChanged, retry, periodCtrl) {
   const failed = (part, err) => card({ body: errorState(err, { compact: true, onRetry: () => retry(part) }) });
   const headBadges = h('div', { class: 'row wrap' });
   const rangeSpan = h('span', { class: 'cell-sub' });
-  const periodPicker = dropdownSelect({
-    groups: periodCtrl.groups,
-    value: periodCtrl.getActiveKey(),
-    onChange: (v) => periodCtrl.onSelectPeriod(v),
-    iconName: 'calendar',
-    ariaLabel: t('Period'),
+  const periodPicker = dateRangeControl({
+    getState: () => periodCtrl.getState(),
+    scope: periodCtrl.scope,
+    extraPresets: periodCtrl.extraPresets,
+    onSelect: (next) => periodCtrl.onSelectRange(next),
     compact: true,
     align: 'end',
   });
@@ -1021,14 +1023,14 @@ function userDetailView(drawer, onChanged, retry, periodCtrl) {
 
   const syncHeadRange = () => {
     const rng = periodCtrl.getRange();
-    if (periodPicker.getValue() !== periodCtrl.getActiveKey()) periodPicker.setValue(periodCtrl.getActiveKey());
+    periodPicker.sync();
     rangeSpan.textContent = rangeText(rng);
     return rng;
   };
 
   return {
-    updatePeriods(groups, activeKey) {
-      periodPicker.setOptions({ groups }, activeKey);
+    syncRange() {
+      syncHeadRange();
     },
     reset() {
       shown.core = null;
@@ -1688,10 +1690,10 @@ function formatProjectCapLimit(limit, ccy) {
   if (!limit || typeof limit !== 'object') return DASH;
   const limCcy = limit.currency || ccy || 'USD';
   const parts = [];
-  if (isNum(limit.costCap)) parts.push(_formatModelMoney(limit.costCap, limCcy));
-  if (isNum(limit.tokenCap)) parts.push(t('{n} tok', { n: fmt.compact(limit.tokenCap) }));
-  if (isNum(limit.requestCap)) parts.push(t('{n} req', { n: fmt.int(limit.requestCap) }));
-  return parts.length ? parts.join(' \u00b7 ') : DASH;
+  if (isNum(limit.costCap) && limit.costCap > 0) parts.push(_formatModelMoney(limit.costCap, limCcy));
+  if (isNum(limit.tokenCap) && limit.tokenCap > 0) parts.push(t('{n} tok', { n: fmt.compact(limit.tokenCap) }));
+  if (isNum(limit.requestCap) && limit.requestCap > 0) parts.push(t('{n} req', { n: fmt.int(limit.requestCap) }));
+  return parts.length ? parts.join(' \u00b7 ') : t('No limit');
 }
 
 /** User 360 card: per-project usage, Regular/Overage split, cap limit, utilization and enforcement status. */

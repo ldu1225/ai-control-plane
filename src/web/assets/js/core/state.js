@@ -58,6 +58,23 @@ export function savePrefs() {
 }
 
 export const PRESETS = ['7d', '14d', '30d', '90d', 'mtd', 'prev_month'];
+export const PRESET_LABELS = {
+  '7d': 'Last 7 days',
+  '14d': 'Last 14 days',
+  '30d': 'Last 30 days',
+  '90d': 'Last 90 days',
+  mtd: 'Month to date',
+  prev_month: 'Previous month',
+  custom: 'Custom range',
+};
+export const MAX_RANGE_DAYS = 400;
+
+export function isValidCustomRange(start, end) {
+  const s = parseDate(start);
+  const e = parseDate(end);
+  if (!s || !e || start > end) return false;
+  return (e - s) / 86400000 <= MAX_RANGE_DAYS - 1;
+}
 
 export function today() {
   return (store.boot && store.boot.workspace && store.boot.workspace.today) || isoDate(new Date());
@@ -148,7 +165,7 @@ export function initState(boot) {
   const allowed = (boot.aiEngine && boot.aiEngine.models) || [];
   store.model = prefs.model && allowed.includes(prefs.model) ? prefs.model : (boot.aiEngine && boot.aiEngine.defaultModel) || null;
 
-  if (prefs.preset === 'custom' && parseDate(prefs.start) && parseDate(prefs.end) && prefs.start <= prefs.end) {
+  if (prefs.preset === 'custom' && isValidCustomRange(prefs.start, prefs.end)) {
     store.range = { preset: 'custom', start: prefs.start, end: prefs.end };
   } else {
     const preset = PRESETS.includes(prefs.preset) ? prefs.preset : defaultPreset;
@@ -156,11 +173,19 @@ export function initState(boot) {
   }
 }
 
+export function syncRangeToToday() {
+  if (store.range.preset && store.range.preset !== 'custom' && PRESETS.includes(store.range.preset)) {
+    store.range = { preset: store.range.preset, ...computeRange(store.range.preset) };
+  }
+}
+
 export function setRange(preset, start, end) {
   if (preset === 'custom') {
-    store.range = { preset, start, end };
+    if (!isValidCustomRange(start, end)) return;
+    store.range = { preset: 'custom', start, end };
   } else {
-    store.range = { preset, ...computeRange(preset) };
+    const key = PRESETS.includes(preset) ? preset : '14d';
+    store.range = { preset: key, ...computeRange(key) };
   }
   savePrefs();
   emit('range', store.range);

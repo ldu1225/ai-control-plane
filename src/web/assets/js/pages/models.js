@@ -5,16 +5,16 @@ import { h, append, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
-import { store, on, isAdmin, setRange, rangeParams, computeRange, monthRange, today } from '../core/state.js';
+import { store, on, isAdmin, setRange, rangeParams } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, badge, button, banner, segmented, dropdownSelect, openDrawer, openModal,
+  pageHeader, kpi, card, dataTable, badge, button, banner, segmented, dateRangeControl, openDrawer, openModal,
   switchInput, toast, progress, stat, chip, setBusy, tagMatrix, tagLegend, warningsNotice, listCell, skeleton,
   errorState, emptyState, userCell, kv,
 } from '../core/components.js';
 import { errorText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, proportionBar, fromTimeline, colorAt, TONES } from '../core/charts.js';
 import {
-  pageFlow, fetchRange, rangeText, chartCard, mountCharts, buildPeriodGroups, openUserDrawer, surfaceMatrix, surfaceLegend,
+  pageFlow, fetchRange, rangeText, chartCard, mountCharts, openUserDrawer, surfaceMatrix, surfaceLegend,
   extractQuota, quotaBadge, quotaCostCell, costBasisBadge, quotaMiniBar, quotaDetailTip,
 } from './_shared.js';
 
@@ -29,41 +29,14 @@ const MEASURE_LABELS = {
   images: 'Images', seconds: 'Seconds', characters: 'Characters', requests: 'Requests', other: 'Other',
 };
 
-function applyModelPeriod(nextKey) {
-  if (['7d', '14d', '30d', '90d'].includes(nextKey)) {
-    setRange(nextKey);
-    return;
-  }
-  if (nextKey.startsWith('month:')) {
-    const ym = nextKey.slice(6);
-    const curYm = today().slice(0, 7);
-    const prevRng = computeRange('prev_month');
-    const prevYm = prevRng && prevRng.start ? prevRng.start.slice(0, 7) : '';
-    if (ym === curYm) { setRange('mtd'); return; }
-    if (ym === prevYm) { setRange('prev_month'); return; }
-    const mr = monthRange(ym);
-    if (mr) setRange('custom', mr.start, mr.end);
-  }
-}
-
 export default async function render(ctx) {
-  const buildHeaderPeriods = () => buildPeriodGroups({
-    initialRange: { start: store.range.start, end: store.range.end, key: store.range.preset },
+  const periodPicker = dateRangeControl({
+    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
     scope: 'models',
+    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
   });
-  let hdrPeriods = buildHeaderPeriods();
-  const periodPicker = dropdownSelect({
-    groups: hdrPeriods.groups,
-    value: hdrPeriods.active.value,
-    onChange: (v) => applyModelPeriod(v),
-    iconName: 'calendar',
-    ariaLabel: t('Period'),
-    align: 'end',
-  });
-  const unsubMonths = on('availableMonths', () => {
-    hdrPeriods = buildHeaderPeriods();
-    periodPicker.setOptions({ groups: hdrPeriods.groups }, hdrPeriods.active.value);
-  });
+  const unsubMonths = on('availableMonths', () => periodPicker.sync());
+  const unsubRange = on('range', () => periodPicker.sync());
   const actions = h('div', { class: 'row wrap' },
     periodPicker,
     button({ label: isAdmin() ? t('Manage catalog') : t('View catalog'), icon: 'sliders', onClick: () => openCatalog(ctx) }));
@@ -78,7 +51,10 @@ export default async function render(ctx) {
     fetcher: () => fetchRange(ctx, '/api/v1/models/usage'),
     render: (body, d) => renderPage(ctx, body, d),
   });
-  return () => unsubMonths();
+  return () => {
+    unsubMonths();
+    unsubRange();
+  };
 }
 
 function modelQuotaSubtext(q, ccy) {
@@ -307,8 +283,9 @@ function seriesHasData(tl) {
 }
 
 function openModelDrawer(initialModel, { range } = {}) {
-  let periods = buildPeriodGroups({ initialRange: range, scope: 'models' });
-  let activeOpt = periods.active;
+  let activeRange = range && range.start && range.end
+    ? { preset: range.key || range.preset || 'custom', start: range.start, end: range.end }
+    : { preset: store.range.preset || '14d', start: store.range.start, end: store.range.end };
   let controller = new AbortController();
   let chartMode = null;
 
@@ -322,19 +299,17 @@ function openModelDrawer(initialModel, { range } = {}) {
   const headBadges = h('div', { class: 'row wrap' });
   const rangeSpan = h('span', { class: 'cell-sub' });
   const contentHost = h('div', { class: 'drawer-section' });
-  const currentRange = () => ({ start: activeOpt.start, end: activeOpt.end });
+  const currentRange = () => ({ start: activeRange.start, end: activeRange.end });
 
-  const periodPicker = dropdownSelect({
-    groups: periods.groups,
-    value: activeOpt.value,
-    onChange: (nextKey) => {
-      const next = periods.options.find((o) => o.value === nextKey);
-      if (!next || next.value === activeOpt.value) return;
-      activeOpt = next;
+  const periodPicker = dateRangeControl({
+    getState: () => activeRange,
+    scope: 'models',
+    onSelect: (next) => {
+      if (!next || !next.start || !next.end) return;
+      if (next.start === activeRange.start && next.end === activeRange.end && next.preset === activeRange.preset) return;
+      activeRange = { preset: next.preset || 'custom', start: next.start, end: next.end };
       fetchDetail();
     },
-    iconName: 'calendar',
-    ariaLabel: t('Period'),
     compact: true,
     align: 'end',
   });
@@ -345,14 +320,7 @@ function openModelDrawer(initialModel, { range } = {}) {
       h('div', { class: 'drawer-range' }, periodPicker, rangeSpan)),
     contentHost);
 
-  const unsubMonths = on('availableMonths', () => {
-    periods = buildPeriodGroups({
-      initialRange: { start: activeOpt.start, end: activeOpt.end, key: activeOpt.value },
-      scope: 'models',
-    });
-    activeOpt = periods.active;
-    periodPicker.setOptions({ groups: periods.groups }, activeOpt.value);
-  });
+  const unsubMonths = on('availableMonths', () => periodPicker.sync());
   drawer.dialog.addEventListener('close', () => {
     controller.abort();
     unsubMonths();
@@ -366,6 +334,7 @@ function openModelDrawer(initialModel, { range } = {}) {
       m.isNew ? badge(t('New'), 'accent') : null,
       basisEl,
       ...(m.sources || []).map((s) => chip(t(SOURCE_LABELS[s] || s))));
+    periodPicker.sync();
     rangeSpan.textContent = rangeText(currentRange());
   };
 
@@ -549,7 +518,7 @@ function openModelDrawer(initialModel, { range } = {}) {
               },
             ],
             rows: d.topUsers, pageSize: 8, searchable: d.topUsers.length > 8, exportName: `users-${m.key}`, initialSort: { key: 'tokens', dir: 'desc' },
-            onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: { ...rng, key: activeOpt.value }, scope: 'users' }),
+            onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: { ...rng, key: activeRange.preset }, scope: 'users' }),
           }),
         }));
       }
