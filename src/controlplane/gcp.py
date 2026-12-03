@@ -175,7 +175,7 @@ class Gcp:
 
     # -- REST ---------------------------------------------------------------------
     def request(self, method, url, *, quota_project, params=None, json_body=None, data=None,
-                headers=None, timeout=30, expect_json=True):
+                headers=None, timeout=30, expect_json=True, quiet_statuses=()):
         """Performs an authenticated REST call. Returns (payload, response_headers)."""
         import requests
         hdrs = self.auth_headers(quota_project)
@@ -209,8 +209,9 @@ class Gcp:
         if resp.status_code >= 300:
             message, reason = _google_error(payload)
             parsed = urllib.parse.urlsplit(url)
-            LOG.warning("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s", method,
-                        parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
+            log_fn = LOG.debug if resp.status_code in quiet_statuses else LOG.warning
+            log_fn("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s", method,
+                   parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
             raise GcpError(_kind_for_status(resp.status_code, reason), status=resp.status_code,
                            message=message, reason=reason)
         if not expect_json:

@@ -512,7 +512,7 @@ class GcsStore:
             urllib.parse.quote(self.bucket, safe=""), urllib.parse.quote(self.obj, safe=""))
         try:
             content, headers = self.gcp.request("GET", url, quota_project=self.quota_project_fn(),
-                                                params={"alt": "media"}, expect_json=False)
+                                                params={"alt": "media"}, expect_json=False, quiet_statuses=(404,))
         except GcpError as err:
             if err.kind == "not_found":
                 return copy.deepcopy(EMPTY_DOC), 0

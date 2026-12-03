@@ -456,7 +456,7 @@ def mask_for_viewer(payload, restrict_keys=(), ip_keys=("callerIp",), null_keys=
             if restricted:
                 out["restricted"] = True
             return out
-        if isinstance(node, list):
+        if isinstance(node, (list, tuple)):
             return [walk(v) for v in node]
         if isinstance(node, str):
             return mask_text_emails(node)

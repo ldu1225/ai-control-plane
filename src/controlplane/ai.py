@@ -228,8 +228,20 @@ class AiEngine:
                                 if fb2 and fb2 != active_model:
                                     active_model = fb2
                                     _apply_thinking(cfg, types, active_model, thinking_level)
-                                    resp = client.models.generate_content(model=active_model, contents=contents,
-                                                                          config=types.GenerateContentConfig(**cfg))
+                                    try:
+                                        resp = client.models.generate_content(model=active_model, contents=contents,
+                                                                              config=types.GenerateContentConfig(**cfg))
+                                    except Exception as fb2_err:  # pylint: disable=broad-except
+                                        fb2_st = getattr(fb2_err, "code", None) or getattr(fb2_err, "status_code", None)
+                                        if fb2_st == 404:
+                                            with self._lock:
+                                                self._unavailable.add((project, location, active_model))
+                                        LOG.warning("generate_content fallback failed model=%s error=%s status=%s",
+                                                    active_model, type(fb2_err).__name__, fb2_st)
+                                        kind = "denied" if fb2_st in (401, 403) else (
+                                            "not_found" if fb2_st == 404 else "unavailable")
+                                        raise GcpError(kind, status=fb2_st if isinstance(fb2_st, int) else None,
+                                                       message=type(fb2_err).__name__)
                                 else:
                                     raise GcpError("not_found", status=404, message=type(fb_err).__name__)
                             else:

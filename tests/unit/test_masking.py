@@ -48,6 +48,14 @@ class MaskingTest(unittest.TestCase):
         # The input is not modified (cached responses stay unmasked for admins).
         self.assertEqual(payload["items"][0]["text"], "secret prompt")
 
+    def test_mask_for_viewer_masks_tuples(self):
+        payload = {"users": ("alice@example.com", {"email": "bob@example.com", "text": "secret"})}
+        out = security.mask_for_viewer(payload, restrict_keys=("text",))
+        self.assertEqual(out["users"][0], "al***@example.com")
+        self.assertEqual(out["users"][1]["email"], "bo***@example.com")
+        self.assertIsNone(out["users"][1]["text"])
+        self.assertTrue(out["users"][1]["restricted"])
+
     def test_principal_classification(self):
         self.assertTrue(security.is_human("alice@example.com"))
         self.assertFalse(security.is_human("svc@p.iam.gserviceaccount.com"))

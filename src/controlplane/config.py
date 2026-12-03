@@ -439,9 +439,13 @@ def valid_webhook(url):
         return True
     if not isinstance(url, str) or len(url) > 1000 or CONTROL_RE.search(url):
         return False
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
     return (parts.scheme == "https" and (parts.hostname or "").lower() in WEBHOOK_HOSTS
-            and parts.username is None and parts.password is None and parts.port in (None, 443))
+            and parts.username is None and parts.password is None and port in (None, 443))
 
 
 def valid_base_url(url):
@@ -451,14 +455,14 @@ def valid_base_url(url):
         return True
     if not isinstance(url, str) or len(url) > 300 or CONTROL_RE.search(url):
         return False
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port  # noqa: B018 - raises ValueError on an invalid port
+    except ValueError:
+        return False
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
         return False
     if parts.path not in ("", "/") or not parts.hostname:
-        return False
-    try:
-        parts.port  # noqa: B018 - raises ValueError on an invalid port
-    except ValueError:
         return False
     if parts.scheme == "https":
         return True
@@ -485,7 +489,11 @@ def valid_logo_url(url):
         return False
     if url.startswith("/"):
         return bool(ASSET_PATH_RE.match(url)) and ".." not in url
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port  # noqa: B018
+    except ValueError:
+        return False
     return parts.scheme == "https" and bool(parts.hostname) and parts.username is None
 
 
@@ -770,11 +778,15 @@ def public_https_host(url):
     """Host of an https URL on a public DNS name (no IP literal, credentials, ports or internal names)."""
     if not isinstance(url, str) or len(url) > 500 or CONTROL_RE.search(url):
         return None
-    parts = urllib.parse.urlsplit(url.strip())
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
     host = (parts.hostname or "").lower()
     if parts.scheme != "https" or not host or "." not in host or parts.username or parts.password:
         return None
-    if parts.port not in (None, 443) or re.match(r"^[0-9.]+$", host) or ":" in host:
+    if port not in (None, 443) or re.match(r"^[0-9.]+$", host) or ":" in host:
         return None
     if host == "localhost" or host.endswith((".internal", ".local", ".localhost")):
         return None

@@ -276,6 +276,83 @@ class SettingsUpdateTest(unittest.TestCase):
         # Policy values stay visible to viewers.
         self.assertEqual(masked["governance"]["antigravity"]["token_cap"], eff["governance"]["antigravity"]["token_cap"])
 
+    def test_malformed_urls_and_ports_return_bad_request(self):
+        for bad in ("https://hooks.slack.com:99999/services/a/b", "https://hooks.slack.com:abc/services/a/b",
+                    "https://[::1/services/a/b"):
+            self.assertFalse(config.valid_webhook(bad))
+            with self.assertRaises(ApiError) as cm:
+                config.validate_section_update("governance", {"webhook_url": bad}, self.effective, self.base)
+            self.assertEqual(cm.exception.code, "bad_request")
+        for bad in ("https://example.com:99999", "https://example.com:abc", "https://[::1"):
+            self.assertFalse(config.valid_base_url(bad))
+            self.assertFalse(config.valid_logo_url(bad))
+            self.assertIsNone(config.public_https_host(bad))
+            with self.assertRaises(ApiError) as cm:
+                config.validate_section_update("pricing", {"fx_sources": [bad]}, self.effective, self.base)
+            self.assertEqual(cm.exception.code, "bad_request")
+
+
+class GcsStoreAndAiFallbackTest(unittest.TestCase):
+    def test_gcs_store_load_404_uses_quiet_statuses(self):
+        from controlplane.gcp import GcpError
+        from controlplane.settings_store import EMPTY_DOC, GcsStore
+
+        calls = []
+
+        class FakeGcp:
+            def request(self, method, url, *, quota_project, params=None, expect_json=True, quiet_statuses=()):
+                calls.append((method, url, quiet_statuses))
+                raise GcpError("not_found", status=404, message="No such object")
+
+        store = GcsStore(FakeGcp(), "my-bucket", "control-plane/users/0123456789abcdef.json", lambda: "my-proj")
+        doc, gen = store.load()
+        self.assertEqual(doc, EMPTY_DOC)
+        self.assertEqual(gen, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(404, calls[0][2])
+
+    def test_ai_second_fallback_error_raises_gcp_error(self):
+        import sys
+        import types as pytypes
+        from unittest import mock
+        from controlplane.ai import AiEngine
+        from controlplane.gcp import Gcp, GcpError
+
+        class FakeApiErr(Exception):
+            def __init__(self, code):
+                super().__init__("api error %s" % code)
+                self.code = code
+
+        called_models = []
+
+        class FakeModels:
+            def generate_content(self, model, contents, config=None):
+                called_models.append(model)
+                if len(called_models) <= 2:
+                    raise FakeApiErr(404)
+                raise FakeApiErr(503)
+
+        fake_client = pytypes.SimpleNamespace(models=FakeModels())
+        fake_types = pytypes.SimpleNamespace(GenerateContentConfig=lambda **kw: kw)
+        fake_genai = pytypes.SimpleNamespace(types=fake_types)
+        fake_google = pytypes.SimpleNamespace(genai=fake_genai)
+
+        gcp = Gcp.__new__(Gcp)
+        engine = AiEngine(gcp)
+        engine._client = lambda project, location, quota: fake_client
+        settings = copy.deepcopy(config.DEFAULTS)
+        settings["workspace"]["project_id"] = "demo-project"
+        settings["ai_engine"]["discover_models"] = False
+        settings["ai_engine"]["default_model"] = "gemini-3.8-flash"
+        settings["ai_engine"]["fallback_models"] = ["gemini-2.5-flash", "gemini-2.5-pro"]
+
+        with mock.patch.dict(sys.modules, {"google": fake_google, "google.genai": fake_genai}):
+            with self.assertRaises(GcpError) as cm:
+                engine.generate(settings, "gemini-3.8-flash", "hello")
+        self.assertEqual(called_models, ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro"])
+        self.assertEqual(cm.exception.kind, "unavailable")
+        self.assertEqual(cm.exception.status, 503)
+
 
 if __name__ == "__main__":
     unittest.main()
