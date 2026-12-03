@@ -95,6 +95,7 @@ PROJECT_ID="$(normalize_project_id "$PROJECT_ID")"
 validate_project_id "$PROJECT_ID" "--project"
 [[ "$DATASET" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && ${#DATASET} -le 1024 ]] || die "--dataset must be letters, digits and underscores"
 [[ "$SERVICE_NAME" =~ ^[a-z][a-z0-9-]{1,40}[a-z0-9]$ ]] || die "--service-name must be 3-42 lowercase letters, digits and hyphens, starting with a letter and ending with a letter or digit"
+GE_LOCATIONS="$(printf '%s' "$GE_LOCATIONS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
 [[ "$GE_LOCATIONS" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || die "--ge-locations must be a comma-separated list such as global,us,eu"
 
 bootstrap_foundation_apis "$PROJECT_ID"

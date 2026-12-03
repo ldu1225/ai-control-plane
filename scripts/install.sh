@@ -277,20 +277,23 @@ while [[ $# -gt 0 ]]; do
     --maintenance-schedule) need_val "$@"; save_setting MAINTENANCE_SCHEDULE "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --caps-api-url)
       need_val "$@"
-      valid_caps_api_url "${2%/}" || die "$1 must be an https:// URL without credentials, query or fragment"
-      save_setting CAPS_API_BASE_URL "${2%/}"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+      _caps_url="$(trim_ws "$2")"
+      _caps_url="${_caps_url%/}"
+      valid_caps_api_url "$_caps_url" || die "$1 must be an https:// URL without credentials, query or fragment"
+      save_setting CAPS_API_BASE_URL "$_caps_url"; EXTRA_ARGS+=("$1" "$_caps_url"); shift 2 ;;
     --caps-api-project) need_val "$@"; save_setting CAPS_API_PROJECT "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     # Retired local enforcement engine: passed on (deploy.sh warns that they are ignored), never saved.
     --enforcement-schedule|--enforcement-backend|--deny-attachment|--enforcement-job-region)
       need_val "$@"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --worker-pool)
       need_val "$@"
-      if [[ "$(lower_trim "$2")" == "none" ]]; then
+      _wp="$(trim_ws "$2")"
+      if [[ "$(lower_trim "$_wp")" == "none" ]]; then
         save_setting CLOUD_BUILD_WORKER_POOL ""
         EXTRA_ARGS+=(--worker-pool none)
       else
-        save_setting CLOUD_BUILD_WORKER_POOL "$2"
-        EXTRA_ARGS+=("$1" "$2")
+        save_setting CLOUD_BUILD_WORKER_POOL "$_wp"
+        EXTRA_ARGS+=("$1" "$_wp")
       fi
       shift 2 ;;
     # Deploy switches.

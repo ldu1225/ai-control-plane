@@ -3610,6 +3610,120 @@ class VpcScHardeningTest(unittest.TestCase):
         self.assertIn("live readiness verified", res.stdout)
         self.assertIn("responded HTTP 200", res.stdout)
 
+    def test_cloud_run_nic_error_retries_once_with_bilingual_hint_and_recovers(self):
+        nic_err = (
+            "ERROR: (gcloud.run.deploy) Revision 'ai-control-plane-00001-abc' is not ready "
+            "and cannot serve traffic. Failed to prepare network interface."
+        )
+
+        def run_with_nic_failures(tmp, target_service, fail_count, access_mode="password"):
+            FAKE_CAPS.reset()
+            env, log = fake_env(tmp, ACP_VPCSC_POLL_SECONDS="0")
+            counter_file = os.path.join(tmp, f"nic_{target_service}.txt")
+            gc_path = os.path.join(tmp, "fakebin", "gcloud")
+            with open(gc_path, encoding="utf-8") as fh:
+                gc_body = fh.read()
+            inject = (
+                f"if args[:3] == ['run', 'deploy', {target_service!r}]:\n"
+                f"    p = {counter_file!r}\n"
+                "    n = int(open(p).read()) if os.path.exists(p) else 0\n"
+                "    open(p, 'w').write(str(n + 1))\n"
+                f"    if n < {fail_count}:\n"
+                f"        print({nic_err!r})\n"
+                "        sys.exit(1)\n"
+                "    sys.exit(0)\n"
+            )
+            gc_body = gc_body.replace(
+                'existing = [s for s in os.environ.get("FAKE_EXISTING"',
+                inject + 'existing = [s for s in os.environ.get("FAKE_EXISTING"',
+            )
+            with open(gc_path, "w", encoding="utf-8") as fh:
+                fh.write(gc_body)
+            cfg = os.path.join(tmp, "deploy.env")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                fh.write(self.BASE_CFG + f'ACCESS_MODE="{access_mode}"\n')
+            res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", cfg], env)
+            return res, read_log(log).splitlines()
+
+        # 1) Transient failure on attempt 1 -> retries once after 15s, prints EN+KO hint, succeeds on attempt 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls = run_with_nic_failures(tmp, "ai-control-plane", fail_count=1, access_mode="password")
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            deploys = [c for c in calls if c.startswith("run deploy ai-control-plane ")]
+            self.assertEqual(len(deploys), 2, deploys)
+            self.assertTrue(all("--no-invoker-iam-check" in c for c in deploys), deploys)
+            self.assertIn("retrying once in 15s", res.stderr)
+            self.assertIn("--vpc-network none", res.stderr)
+            self.assertIn("[한국어 안내]", res.stderr)
+
+        # 2) Persistent NIC failure (fails both attempts) -> fails fast without falling back to --allow-unauthenticated or --iap.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls = run_with_nic_failures(tmp, "ai-control-plane", fail_count=5, access_mode="password")
+            self.assertNotEqual(res.returncode, 0)
+            deploys = [c for c in calls if c.startswith("run deploy ai-control-plane ")]
+            self.assertEqual(len(deploys), 2, deploys)
+            self.assertNotIn("--allow-unauthenticated", "\n".join(deploys))
+            self.assertIn("--vpc-network none", res.stderr)
+            self.assertIn("[한국어 안내]", res.stderr)
+
+        # 3) Transient NIC failure on sign-in bridge in ACCESS_MODE=google -> retries once and recovers.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, calls = run_with_nic_failures(tmp, "ai-control-plane-signin", fail_count=1, access_mode="google")
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            bridge_deploys = [c for c in calls if c.startswith("run deploy ai-control-plane-signin ")]
+            self.assertEqual(len(bridge_deploys), 2, bridge_deploys)
+            self.assertIn("--vpc-network none", res.stderr)
+
+    def test_clear_vpc_network_handles_partial_service_existence(self):
+        # 1) Only main exists -> --clear-network passed ONLY to ai-control-plane, NOT ai-control-plane-signin.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, _ = self._deploy(
+                tmp, "--access-mode", "google", "--vpc-network", "none", "--dry-run",
+                FAKE_EXISTING="ai-control-plane",
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            main_lines = [l for l in res.stderr.splitlines() if "gcloud run deploy ai-control-plane --" in l]
+            bridge_lines = [l for l in res.stderr.splitlines() if "gcloud run deploy ai-control-plane-signin --" in l]
+            self.assertTrue(main_lines and all("--clear-network" in l for l in main_lines), res.stderr)
+            self.assertTrue(bridge_lines and all("--clear-network" not in l for l in bridge_lines), res.stderr)
+
+        # 2) Only signin bridge exists -> --clear-network passed ONLY to ai-control-plane-signin, NOT ai-control-plane.
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, _ = self._deploy(
+                tmp, "--access-mode", "google", "--vpc-network", "none", "--dry-run",
+                FAKE_EXISTING="ai-control-plane-signin",
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            main_lines = [l for l in res.stderr.splitlines() if "gcloud run deploy ai-control-plane --" in l]
+            bridge_lines = [l for l in res.stderr.splitlines() if "gcloud run deploy ai-control-plane-signin --" in l]
+            self.assertTrue(main_lines and all("--clear-network" not in l for l in main_lines), res.stderr)
+            self.assertTrue(bridge_lines and all("--clear-network" in l for l in bridge_lines), res.stderr)
+
+    def test_short_worker_pool_underscore_and_whitespace_trim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            copy_scripts(ws, *SCRIPT_FILES)
+            env, _ = fake_env(tmp, ACP_SAVE_ENV_ON_DRY_RUN="1")
+            res = run_script(
+                os.path.join(ws, "scripts/install.sh"),
+                [
+                    "--project", "demo-hub-proj",
+                    "--region", "asia-northeast3",
+                    "--worker-pool", " corp_pool_1 ",
+                    "--caps-api-url", f" {os.environ['CAPS_API_BASE_URL']}/ ",
+                    "--dry-run",
+                ],
+                env, cwd=ws,
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertIn(
+                "Cloud Build private pool: projects/demo-hub-proj/locations/asia-northeast3/workerPools/corp_pool_1",
+                res.stdout,
+            )
+            with open(os.path.join(ws, "deploy.demo-hub-proj.env"), encoding="utf-8") as fh:
+                saved = fh.read()
+            self.assertIn('CLOUD_BUILD_WORKER_POOL="corp_pool_1"', saved)
+
 
 if __name__ == "__main__":
     unittest.main()

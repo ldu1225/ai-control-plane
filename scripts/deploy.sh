@@ -477,7 +477,7 @@ POOL_REGION=""
 if [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then
   [[ "$CLOUD_BUILD_WORKER_POOL" == */* ]] \
     || CLOUD_BUILD_WORKER_POOL="projects/${PROJECT_ID}/locations/${REGION}/workerPools/${CLOUD_BUILD_WORKER_POOL}"
-  [[ "$CLOUD_BUILD_WORKER_POOL" =~ ^projects/[a-z0-9.:-]+/locations/([a-z0-9-]+)/workerPools/[a-z0-9-]+$ ]] \
+  [[ "$CLOUD_BUILD_WORKER_POOL" =~ ^projects/[a-z0-9.:-]+/locations/([a-z0-9-]+)/workerPools/[a-zA-Z0-9_-]+$ ]] \
     || die "CLOUD_BUILD_WORKER_POOL (--worker-pool) must be a private pool name or projects/PROJECT/locations/REGION/workerPools/POOL"
   POOL_REGION="${BASH_REMATCH[1]}"
 fi
@@ -735,7 +735,7 @@ fi
 if [[ -z "$CAPS_KEY_SOURCE" ]]; then
   if [[ -z "$CAPS_API_PROJECT" ]]; then
     [[ "$ROTATE_CAPS_API_KEY" == "1" ]] && die "--rotate-caps-api-key needs --caps-api-project (the project of the Caps API, whose bootstrap key issues the new key)"
-    die "no Caps API key: ${CAPS_KEY_SECRET_NAME} holds none yet. Either pass --caps-api-project CAPS_PROJECT (issues a key with ${CAPS_BOOTSTRAP_SECRET}; your account needs roles/secretmanager.secretAccessor on that secret), or export CAPS_API_KEY with a key issued by your Caps API (scopes usage:read caps:read caps:write users:write models:read), then re-run."
+    die "no Caps API key: ${CAPS_KEY_SECRET_NAME} holds none yet. Either pass --caps-api-project CAPS_PROJECT (issues a key with ${CAPS_BOOTSTRAP_SECRET}; your account needs roles/secretmanager.secretAccessor on that secret), or export CAPS_API_KEY with a key issued by your Caps API (scopes usage:read caps:read caps:write users:write models:read), then re-run. [한국어] Caps API 키가 아직 Secret Manager(${CAPS_KEY_SECRET_NAME})에 없습니다. --caps-api-project <Caps API 프로젝트>를 함께 지정해 자동 발급하거나, 발급받은 키를 CAPS_API_KEY 환경변수로 export한 뒤 다시 실행하세요."
   fi
   CAPS_KEY_SOURCE="issued"
 fi
@@ -1645,6 +1645,51 @@ ${err_tail}
     - Direct VPC 없이 배포하려면 --vpc-network none 을 넣어 다시 실행하세요."
 }
 
+# Detects transient Cloud Run network interface provisioning failures ('Failed to prepare network interface').
+is_transient_network_interface_error() {
+  grep -Eiq 'Failed to prepare network interface|preparing network interface' "$1" 2>/dev/null
+}
+
+die_nic_deploy_error() {
+  local err_tail
+  err_tail="$(tail -n 10 "$1" 2>/dev/null || true)"
+  rm -f "$1"
+  die "Cloud Run deployment failed after retrying transient 'Failed to prepare network interface' for ${PROJECT_ID} (region=${REGION}${VPC_NETWORK:+, network=${VPC_NETWORK}, subnet=${VPC_SUBNET}}):
+${err_tail}
+
+  If your project uses VPC-SC Ingress exceptions instead of Direct VPC egress, re-run with:
+    --vpc-network none
+
+  [한국어 안내] Cloud Run 'Failed to prepare network interface' 오류가 15초 후 재시도에서도 지속되어 배포를 중단했습니다.
+    - VPC-SC Ingress 예외 방식을 사용하는 환경이라면 --vpc-network none 옵션을 추가해 다시 실행하세요.
+    - Direct VPC / Shared VPC를 계속 사용한다면 서브넷 IP 여유(/26 이상) 및 Cloud Run 서비스 에이전트(${RUN_SERVICE_AGENT})의 roles/compute.networkUser 권한을 확인하세요."
+}
+
+# Runs `gcloud run deploy` capturing output to LOG_FILE. If Cloud Run fails with a transient
+# 'Failed to prepare network interface' error, prints a clear English+Korean hint, waits 15s,
+# and retries once. If the retry still fails with the same error, stops immediately instead of
+# triggering misleading access-mode fallbacks.
+run_gcloud_deploy_with_nic_retry() {
+  local log_file="$1"
+  shift
+  if gcloud run deploy "$@" 2>&1 | tee "$log_file"; then
+    return 0
+  fi
+  if is_transient_network_interface_error "$log_file"; then
+    warn "Cloud Run hit a transient 'Failed to prepare network interface' error; retrying once in 15s..."
+    warn "  Hint: If your project uses VPC-SC Ingress exceptions instead of Direct VPC, re-run with --vpc-network none."
+    warn "  [한국어 안내] Cloud Run 네트워크 인터페이스 준비 중 일시적 오류('Failed to prepare network interface')가 발생해 15초 후 1회 재시도합니다. VPC-SC Ingress 예외 방식을 사용 중이라면 --vpc-network none 옵션을 추가해 다시 실행하세요."
+    _retry_sleep 15
+    if gcloud run deploy "$@" 2>&1 | tee "$log_file"; then
+      return 0
+    fi
+    if is_transient_network_interface_error "$log_file"; then
+      die_nic_deploy_error "$log_file"
+    fi
+  fi
+  return 1
+}
+
 # Deploys the public-entry dashboard service (which enforces signed session cookies on every route).
 # 1) Tries --no-invoker-iam-check (succeeds under Domain Restricted Sharing without allUsers).
 # 2) Falls back to --allow-unauthenticated.
@@ -1661,9 +1706,9 @@ deploy_main_resilient() {
   fi
   deploy_log="$(mktemp)"
   if [[ "$RUN_DEPLOY_HELP" == *"--no-invoker-iam-check"* && "$ORGPOL_REQUIRE_INVOKER_IAM" != "1" ]]; then
-    if gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} --no-invoker-iam-check \
+    if run_gcloud_deploy_with_nic_retry "$deploy_log" "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} --no-invoker-iam-check \
         --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-        --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$deploy_log"; then
+        --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"; then
       rm -f "$deploy_log"
       return 0
     fi
@@ -1672,9 +1717,9 @@ deploy_main_resilient() {
   fi
   if [[ "$ORGPOL_DRS" == "1" && "$ORGPOL_REQUIRE_INVOKER_IAM" == "1" ]]; then
     info "organization policies allow neither --no-invoker-iam-check nor allUsers; deploying with Cloud Run IAP"
-  elif gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --allow-unauthenticated \
+  elif run_gcloud_deploy_with_nic_retry "$deploy_log" "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --allow-unauthenticated \
       --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-      --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$deploy_log"; then
+      --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"; then
     rm -f "$deploy_log"
     return 0
   else
@@ -1686,9 +1731,9 @@ deploy_main_resilient() {
   local iap_attempt iap_ok=0
   deploy_log="$(mktemp)"
   for iap_attempt in 1 2 3 4 5 6; do
-    if gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
+    if run_gcloud_deploy_with_nic_retry "$deploy_log" "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
         --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-        --set-env-vars "$iap_env" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$deploy_log"; then
+        --set-env-vars "$iap_env" --set-secrets "$MAIN_SECRETS"; then
       iap_ok=1
       break
     fi
@@ -1718,10 +1763,10 @@ case "$ACCESS_MODE" in
     else
       BRIDGE_LOG="$(mktemp)"
       for bridge_attempt in 1 2 3; do
-        if gcloud run deploy "$BRIDGE_NAME" "${COMMON[@]}" ${BRIDGE_NET_ARGS[@]+"${BRIDGE_NET_ARGS[@]}"} --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
+        if run_gcloud_deploy_with_nic_retry "$BRIDGE_LOG" "$BRIDGE_NAME" "${COMMON[@]}" ${BRIDGE_NET_ARGS[@]+"${BRIDGE_NET_ARGS[@]}"} --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
             --memory 512Mi --cpu 1 --max-instances 3 --timeout 60 \
             --set-env-vars "^##^AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${BRIDGE_NAME}##BRIDGE_RETURN_URL=${BASE_URL}##ORGANIZATION_NAME=${ORGANIZATION_NAME}" \
-            --set-secrets "$SECRETS" 2>&1 | tee "$BRIDGE_LOG"; then
+            --set-secrets "$SECRETS"; then
           BRIDGE_READY=1
           break
         fi
@@ -1780,9 +1825,9 @@ case "$ACCESS_MODE" in
       IAP_DEPLOY_LOG="$(mktemp)"
       IAP_DEPLOY_OK=0
       for iap_attempt in 1 2 3 4 5 6; do
-        if gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
+        if run_gcloud_deploy_with_nic_retry "$IAP_DEPLOY_LOG" "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
             --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-            --set-env-vars "$IAP_ENV" --set-secrets "$MAIN_SECRETS" 2>&1 | tee "$IAP_DEPLOY_LOG"; then
+            --set-env-vars "$IAP_ENV" --set-secrets "$MAIN_SECRETS"; then
           IAP_DEPLOY_OK=1
           break
         fi
