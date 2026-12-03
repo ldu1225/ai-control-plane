@@ -429,6 +429,17 @@ def caps_state(row):
     return EA
 
 
+def _clamped_restore_at(row, cw, next_reset):
+    """Clamps a suspended row's restore_at to the active period's next_reset so UI views never show a stale restore
+    date beyond the current settlement period."""
+    raw_until = (row or {}).get("restore_at")
+    if (row or {}).get("status") == "suspended" and next_reset is not None:
+        dt_u = parse_rfc3339(raw_until) if raw_until else None
+        if dt_u is None or dt_u > next_reset:
+            return (cw or {}).get("next_reset") or iso(next_reset)
+    return raw_until
+
+
 def _temporary_block(row):
     return (row or {}).get("status") == "blocked" and caps_state(row) == CAPPED
 
@@ -871,18 +882,27 @@ def project_coverage(ctx, client=None, policy=None):
         return {"capScope": cap_scope, "workspaceProjects": [], "covered": [], "uncovered": [], "unknown": [],
                 "coveredCount": 0, "uncoveredCount": 0, "unknownCount": 0, "totalProjects": 0, "allCovered": True}
 
+    health_info = caps_api_status(ctx, probe=True)
+    raw_managed = health_info.get("managedProjects")
+    managed_set = {str(p).strip().lower() for p in raw_managed if isinstance(p, str) and p.strip()} \
+        if isinstance(raw_managed, list) else None
+    probe_projects = [pid for pid in ws_projects if managed_set is None or pid.lower() in managed_set]
+
     def probe_cap(pid):
         path = CAPABILITIES_PATH.replace("{project_id}", CapsClient.quote(pid))
         return client.get(path)
 
     tasks = {}
-    for pid in ws_projects:
+    for pid in probe_projects:
         tasks[("cap", pid)] = lambda p=pid: probe_cap(p)
         tasks[("vl", pid)] = lambda p=pid: vertex_logging_status(ctx, p, client=client)
-    res = client.run_parallel(tasks)
+    res = client.run_parallel(tasks) if tasks else {}
     covered, uncovered, unknown = [], [], []
     any_ok = False
     for pid in ws_projects:
+        if managed_set is not None and pid.lower() not in managed_set:
+            uncovered.append(pid)
+            continue
         ok, val = res[("cap", pid)]
         vl_ok, vl_val = res[("vl", pid)]
         vl_info = vl_val if (vl_ok and isinstance(vl_val, dict)) else None
@@ -905,7 +925,6 @@ def project_coverage(ctx, client=None, policy=None):
             uncovered.append(pid)
         else:
             unknown.append(pid)
-    health_info = caps_api_status(ctx, probe=True)
     return {
         "capScope": cap_scope,
         "capsScanAllProjects": health_info.get("scanAllProjects"),
@@ -1602,11 +1621,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         unit_suspend, unit_review = bool(flags.get("suspend")), bool(flags.get("review"))
         susp = None
         if state == CAPPED:
-            raw_until = (row or {}).get("restore_at")
-            if (row or {}).get("status") == "suspended" and next_reset is not None:
-                dt_u = parse_rfc3339(raw_until) if raw_until else None
-                if dt_u is None or dt_u > next_reset:
-                    raw_until = cw.get("next_reset") or iso(next_reset)
+            raw_until = _clamped_restore_at(row, cw, next_reset)
             susp = {"since": None, "until": raw_until,
                     "trigger": "auto" if (row or {}).get("status") == "suspended" else "admin", "by": None,
                     "reasons": list((row or {}).get("over_cap_reasons") or []), "tokens": None, "requests": None,
@@ -1748,7 +1763,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         if flags:
             out["unitBudget"] = {"suspend": list(flags.get("suspend") or []), "review": list(flags.get("review") or [])}
         out["resetAt"] = iso(reset_at) if (out["overCap"] and reset_at is not None) else None
-        out["restoreAt"] = (row or {}).get("restore_at") if state == CAPPED else None
+        out["restoreAt"] = susp["until"] if susp is not None else None
         users.append(out)
 
     records = sum(u["requests"] or 0 for u in users) if usage_ok else 0
@@ -2291,9 +2306,11 @@ def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, pr
     util = row.get("utilization_pct")
     cap_usage = round(float(util) / 100.0, 4) if isinstance(util, (int, float)) else None
     reasons = [r for r in (row.get("over_cap_reasons") or ()) if isinstance(r, str)]
+    next_reset = parse_rfc3339(cw.get("next_reset"))
     susp = None
     if state == CAPPED:
-        susp = {"since": None, "until": row.get("restore_at"),
+        raw_until = _clamped_restore_at(row, cw, next_reset)
+        susp = {"since": None, "until": raw_until,
                 "trigger": "auto" if row.get("status") == "suspended" else "admin", "by": None,
                 "reasons": list(reasons), "tokens": None, "requests": None, "cost": None}
     row_projects = [pr for pr in (row.get("projects") or ()) if isinstance(pr, dict)]
@@ -2315,7 +2332,7 @@ def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, pr
         "state": state,
         "reason": None,
         "capsStatus": view["capsStatus"],
-        "restoreAt": row.get("restore_at") if state == CAPPED else view["restoreAt"],
+        "restoreAt": susp["until"] if susp is not None else view["restoreAt"],
         "blockedServices": view["blockedServices"],
         "enforcementStatus": view["enforcementStatus"],
         "exception": governance.public_exception(exc),
@@ -3193,6 +3210,8 @@ def policy_update(ag, keys, workspace_tz="UTC"):
         fields.update(_POLICY_FIELDS.get(str(key), ()))
     if governance.credit_mode(ag) and fields & {"period", "window", "cost_cap"}:
         fields.update({"period", "window", "cost_cap"})
+    elif full.get("period") == "custom" and fields & {"period", "cycle_days", "cycle_start"}:
+        fields.update({"period", "cycle_days", "cycle_start"})
     return {name: full[name] for name in sorted(fields) if name in full}
 
 

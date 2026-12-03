@@ -42,10 +42,11 @@ def _path(template, project):
     return template.replace("{project_id}", CapsClient.quote(project))
 
 
-def caps_projects(ctx, fresh=False):
+def caps_projects(ctx, fresh=None):
     """The GET /v1/caps/projects answer (dict)."""
     client = caps_governance._require_client(ctx)
-    reply = client.get(PROJECTS_PATH, {"fresh": True if fresh else None}, fresh=fresh)
+    use_fresh = caps_governance._fresh(client) if fresh is None else bool(fresh)
+    reply = client.get(PROJECTS_PATH, {"fresh": True if use_fresh else None}, fresh=use_fresh)
     caps_governance._note(ctx, PROJECTS_PATH, reply)
     return reply.data if isinstance(reply.data, dict) else {}
 

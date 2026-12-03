@@ -1154,9 +1154,16 @@ def save_group(ctx):
 
     # Native Caps API mode
     action = "group_update" if is_update else "group_create"
-    group_payload = {"name": name or gid, "description": description, "priority": priority}
-    if not is_update:
-        group_payload["id"] = gid
+    if is_update:
+        group_payload = {}
+        if name:
+            group_payload["name"] = name
+        if "description" in body:
+            group_payload["description"] = description
+        if "priority" in body:
+            group_payload["priority"] = priority
+    else:
+        group_payload = {"id": gid, "name": name or gid, "description": description, "priority": priority}
     if members is not None:
         group_payload["members"] = members
     elif not is_update:
@@ -1169,10 +1176,12 @@ def save_group(ctx):
         group_payload["google_group"] = google_group
 
     reconciliation = None
+    saved = {}
     try:
         if is_update:
-            saved = _fw_call(fw, "PATCH", GROUP_PATH, gid, group_payload)
-            reconciliation = _reconcile_summary(saved)
+            if group_payload:
+                saved = _fw_call(fw, "PATCH", GROUP_PATH, gid, group_payload)
+                reconciliation = _reconcile_summary(saved)
         else:
             saved = _fw_call(fw, "POST", GROUPS_PATH, body=group_payload)
         if cap_rule is not None:

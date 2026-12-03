@@ -272,6 +272,23 @@ class CapsOnboardingAndExcludeTest(unittest.TestCase):
         self.assertIsNone(g["priority"])
         self.assertEqual(g["effectiveMembers"], ["alice@example.com", "bob@example.com"])
 
+    def test_project_coverage_skips_unmanaged_projects_without_403_fanout(self):
+        _, ctx = self._app_and_ctx(projects=["acme-spoke", "acme-temp-e2e"])
+        seen_paths = []
+        orig_get = self.client.get
+
+        def spy_get(path, params=None, fresh=False):
+            seen_paths.append(path)
+            return orig_get(path, params=params, fresh=fresh)
+
+        with mock.patch.object(self.client, "get", side_effect=spy_get):
+            cov = caps_governance.project_coverage(ctx, client=self.client)
+        self.assertEqual([c["project"] for c in cov["covered"]], ["acme-hub", "acme-spoke"])
+        self.assertEqual(cov["uncovered"], ["acme-temp-e2e"])
+        self.assertFalse(cov["allCovered"])
+        # Unmanaged project must never trigger doomed /capabilities or /vertex-logging 403/404 fanout calls.
+        self.assertFalse(any("acme-temp-e2e" in p for p in seen_paths), seen_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

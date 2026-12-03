@@ -1137,6 +1137,70 @@ class CapsGovernanceTelemetryAndHistoryTest(CapsWriteBase):
                     caps_governance.historical_usage(self.ctx(params=bad))
                 self.assertEqual(cm.exception.code, "bad_request", bad)
 
+    def test_policy_update_custom_period_always_includes_cycle_fields(self):
+        ag = {"period": "custom", "window": "calendar", "cycle_days": 14, "cycle_start": "2026-11-01"}
+        # Switching only 'period' to 'custom' must also send cycle_days and cycle_start.
+        body = caps_governance.policy_update(ag, ["period"], "UTC")
+        self.assertEqual(body["period"], "custom")
+        self.assertEqual(body["cycle_days"], 14)
+        self.assertEqual(body["cycle_start"], "2026-11-01")
+        # Updating only 'cycle_days' while period is 'custom' also keeps period and cycle_start coherent.
+        body2 = caps_governance.policy_update(ag, ["cycle_days"], "UTC")
+        self.assertEqual(body2["period"], "custom")
+        self.assertEqual(body2["cycle_days"], 14)
+        self.assertEqual(body2["cycle_start"], "2026-11-01")
+
+    def test_suspended_restore_at_clamped_in_status_and_single_user_iam(self):
+        # Policy window ends Dec 1, but stale suspension record has restore_at Dec 31.
+        self.state.window = ("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")
+        self.state.suspensions[ALICE] = {"restore_at": "2026-12-31T00:00:00Z", "reasons": ["tokens"]}
+        payload, _ = caps_governance.compute_status(
+            self.ctx(), now=dt.datetime(2026, 11, 20, 12, 0, tzinfo=dt.timezone.utc))
+        u = next(row for row in payload["users"] if row["email"] == ALICE)
+        self.assertEqual(u["suspension"]["until"], "2026-12-01T00:00:00Z")
+        self.assertEqual(u["restoreAt"], "2026-12-01T00:00:00Z")
+
+        # User drawer single_user_iam must clamp both suspension.until and restoreAt identically.
+        single = caps_governance.single_user_iam(self.ctx(), ALICE, fresh=True)
+        self.assertIsNotNone(single)
+        self.assertEqual(single["iamState"]["suspension"]["until"], "2026-12-01T00:00:00Z")
+        self.assertEqual(single["iamState"]["restoreAt"], "2026-12-01T00:00:00Z")
+
+    def test_save_group_partial_update_preserves_name_description_and_priority(self):
+        from controlplane.services import caps_groups
+        # Create group with custom display name, description, and priority 10.
+        caps_groups.save_group(self.ctx(body={
+            "id": "vip-devs", "name": "VIP Developers", "description": "Core AI team",
+            "priority": 10, "members": [ALICE],
+        }))
+        # Partial update changing only capRule must not overwrite name, description, or priority.
+        res = caps_groups.save_group(self.ctx(body={
+            "id": "vip-devs", "update": True,
+            "capRule": {"type": "limit", "pool": "per_member", "costCap": 250.0},
+        }))
+        grp = res["group"]
+        self.assertEqual(grp["name"], "VIP Developers")
+        self.assertEqual(grp["description"], "Core AI team")
+        self.assertEqual(grp["priority"], 10)
+        self.assertEqual(grp["capRule"]["costCap"], 250.0)
+
+    def test_caps_projects_uses_fresh_after_write(self):
+        # Simulate a recent write on the CapsClient.
+        self.client.last_write_at = self.client._clock()
+        seen = []
+        orig_get = self.client.get
+
+        def spy_get(path, params=None, fresh=False):
+            if path == caps_budgets.PROJECTS_PATH:
+                seen.append((dict(params or {}), fresh))
+            return orig_get(path, params=params, fresh=fresh)
+
+        with mock.patch.object(self.client, "get", side_effect=spy_get):
+            caps_budgets.spend_caps_status(self.ctx())
+        self.assertTrue(seen)
+        self.assertTrue(seen[-1][1])
+        self.assertIs(seen[-1][0].get("fresh"), True)
+
 
 if __name__ == "__main__":
     unittest.main()
