@@ -33,7 +33,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 # gcloud answers the bootstrap key secret with CAPS_BOOTSTRAP_KEY. None of these keys is real.
 CAPS_BOOTSTRAP_KEY = "gcpai_bootstrap_test_key_not_a_secret"
 CAPS_REVOKED_KEY = "gcpai_revoked_test_key_not_a_secret"
-CAPS_KEY_SCOPES = ["usage:read", "caps:read", "caps:write", "users:write", "models:read"]
+CAPS_KEY_SCOPES = ["usage:read", "caps:read", "caps:write", "users:write", "models:read", "models:write"]
 
 
 class FakeCaps:
@@ -1463,7 +1463,7 @@ class CapsApiDeployTest(unittest.TestCase):
         self.assertIn("[dry-run] reuse the key stored in %s" % CAPS_KEY_SECRET, res.stdout)
         self.assertNotIn("secrets versions access", calls)  # a dry run reads no secret value
         issue = ("[dry-run] issue the API key ai-control-plane@demo-hub-proj (scopes usage:read caps:read caps:write "
-                 "users:write models:read) at %s/v1/admin/api-keys with %s of demo-caps-proj, and store it in %s")
+                 "users:write models:read models:write) at %s/v1/admin/api-keys with %s of demo-caps-proj, and store it in %s")
         res, calls = self.deploy()
         self.assertIn(issue % (os.environ["CAPS_API_BASE_URL"], "gcp-ai-usage-caps-api-bootstrap-key", CAPS_KEY_SECRET),
                       res.stdout)

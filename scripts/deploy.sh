@@ -714,7 +714,7 @@ caps_check_key() {  # caps_check_key [fresh]: GET /v1/caps/policy with the key: 
   done
   case "$code" in
     200) info "Caps API key accepted (GET /v1/caps/policy: HTTP 200)" ;;
-    401|403) die "the Caps API refused the key (GET /v1/caps/policy returned HTTP ${code}): it is invalid, revoked or lacks the scope caps:read. Issue a new one with --rotate-caps-api-key --caps-api-project CAPS_PROJECT, or export CAPS_API_KEY with a key that has the scopes usage:read caps:read caps:write users:write models:read, then re-run." ;;
+    401|403) die "the Caps API refused the key (GET /v1/caps/policy returned HTTP ${code}): it is invalid, revoked or lacks the scope caps:read. Issue a new one with --rotate-caps-api-key --caps-api-project CAPS_PROJECT, or export CAPS_API_KEY with a key that has the scopes usage:read caps:read caps:write users:write models:read models:write, then re-run." ;;
     *) die "Caps API key check failed: GET ${CAPS_API_BASE_URL}/v1/caps/policy returned HTTP ${code}; fix the Caps API, then re-run." ;;
   esac
 }
@@ -735,12 +735,12 @@ fi
 if [[ -z "$CAPS_KEY_SOURCE" ]]; then
   if [[ -z "$CAPS_API_PROJECT" ]]; then
     [[ "$ROTATE_CAPS_API_KEY" == "1" ]] && die "--rotate-caps-api-key needs --caps-api-project (the project of the Caps API, whose bootstrap key issues the new key)"
-    die "no Caps API key: ${CAPS_KEY_SECRET_NAME} holds none yet. Either pass --caps-api-project CAPS_PROJECT (issues a key with ${CAPS_BOOTSTRAP_SECRET}; your account needs roles/secretmanager.secretAccessor on that secret), or export CAPS_API_KEY with a key issued by your Caps API (scopes usage:read caps:read caps:write users:write models:read), then re-run. [한국어] Caps API 키가 아직 Secret Manager(${CAPS_KEY_SECRET_NAME})에 없습니다. --caps-api-project <Caps API 프로젝트>를 함께 지정해 자동 발급하거나, 발급받은 키를 CAPS_API_KEY 환경변수로 export한 뒤 다시 실행하세요."
+    die "no Caps API key: ${CAPS_KEY_SECRET_NAME} holds none yet. Either pass --caps-api-project CAPS_PROJECT (issues a key with ${CAPS_BOOTSTRAP_SECRET}; your account needs roles/secretmanager.secretAccessor on that secret), or export CAPS_API_KEY with a key issued by your Caps API (scopes usage:read caps:read caps:write users:write models:read models:write), then re-run. [한국어] Caps API 키가 아직 Secret Manager(${CAPS_KEY_SECRET_NAME})에 없습니다. --caps-api-project <Caps API 프로젝트>를 함께 지정해 자동 발급하거나, 발급받은 키를 CAPS_API_KEY 환경변수로 export한 뒤 다시 실행하세요."
   fi
   CAPS_KEY_SOURCE="issued"
 fi
 CAPS_KEY_NAME="ai-control-plane@${PROJECT_ID}"
-CAPS_KEY_SCOPES="usage:read caps:read caps:write users:write models:read"
+CAPS_KEY_SCOPES="usage:read caps:read caps:write users:write models:read models:write"
 if [[ "$DRY_RUN" == "1" ]]; then
   case "$CAPS_KEY_SOURCE" in
     env) info "[dry-run] store CAPS_API_KEY from the environment as a new version of ${CAPS_KEY_SECRET_NAME}" ;;
