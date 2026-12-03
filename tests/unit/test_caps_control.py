@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 import unittest
+from unittest import mock
 
 import support
 
 from controlplane import app as app_mod
 from controlplane.caps_client import CapsApiError, CapsReply
 from controlplane.httpkit import ApiError
-from controlplane.services import caps_control, caps_governance
+from controlplane.services import caps_control, caps_governance, governance
 
 
 class _StubCapsClient:
@@ -85,11 +88,23 @@ def _make_ctx(client, body=None, params=None):
 class RouteRegistrationTest(unittest.TestCase):
     def test_all_eight_routes_registered_with_expected_options(self):
         expected = [
-            ("GET", "/api/v1/governance/antigravity/project-caps", {"module": "antigravity", "cache": True, "ttl": 30}),
+            ("GET", "/api/v1/governance/antigravity/project-caps", {
+                "module": "antigravity",
+                "cache": True,
+                "ttl": 30,
+                "mask": {"nulls": ("budget", "etag")},
+                "viewer_view": caps_control.project_caps_viewer_view,
+            }),
             ("POST", "/api/v1/governance/antigravity/project-caps", {"module": "antigravity", "admin": True, "rate": "governance"}),
             ("POST", "/api/v1/governance/antigravity/project-caps/delete", {"module": "antigravity", "admin": True, "rate": "governance"}),
             ("POST", "/api/v1/governance/antigravity/project-caps/lift", {"module": "antigravity", "admin": True, "rate": "governance"}),
-            ("GET", "/api/v1/governance/antigravity/model-control", {"module": "antigravity", "cache": True, "ttl": 60}),
+            ("GET", "/api/v1/governance/antigravity/model-control", {
+                "module": "antigravity",
+                "cache": True,
+                "ttl": 60,
+                "mask": {"nulls": ("budget", "etag")},
+                "viewer_view": caps_control.model_control_viewer_view,
+            }),
             ("POST", "/api/v1/governance/antigravity/model-rules/group", {"module": "antigravity", "admin": True, "rate": "governance"}),
             ("POST", "/api/v1/governance/antigravity/model-rules/default", {"module": "antigravity", "admin": True, "rate": "governance"}),
             ("POST", "/api/v1/governance/antigravity/model-rules/evaluate", {"module": "antigravity", "admin": True, "rate": "governance"}),
@@ -283,6 +298,242 @@ class ProjectCapsTest(unittest.TestCase):
         with self.assertRaises(ApiError) as cm:
             caps_control.lift_project_cap(_make_ctx(client, body={"projectId": "demo-project", "reason": 123}))
         self.assertEqual(cm.exception.code, "bad_request")
+
+    def test_project_caps_drilldown_models_groups_users_and_no_raw_leak(self):
+        client = _StubCapsClient(responses={
+            "/v1/health": {"status": "ok", "hub_project": "hub-proj", "managed_projects": ["hub-proj", "spoke-a"]},
+            "/v1/caps/policy": {"currency": "USD"},
+            "/v1/caps/projects": {
+                "data": [
+                    {
+                        "project_id": "hub-proj",
+                        "configured": {
+                            "amount": 200.0,
+                            "currency": "USD",
+                            "services": ["antigravity"],
+                            "updated_by": "secret-admin@example.com",
+                            "exceptions": [{"email": "vip@example.com"}],
+                        },
+                        "iam_deny_cap": {
+                            "state": "CONFIGURED",
+                            "enforcement_status": "none",
+                            "current_spend": 36.0,
+                            "utilization_pct": 18.0,
+                            "etag": "sensitive-etag-123",
+                        },
+                        "cloud_billing_spend_cap": {
+                            "budget": "billingAccounts/012345-6789AB-CDEF01/budgets/abc",
+                            "amount": 200.0,
+                        },
+                    },
+                ],
+            },
+            "/v1/groups": {
+                "data": [
+                    {
+                        "id": "eng-core",
+                        "name": "Engineering Core",
+                        "priority": 10,
+                        "members": ["alice@example.com", "bob@example.com", "idle@example.com"],
+                        "effective_members": ["alice@example.com", "bob@example.com", "idle@example.com"],
+                    },
+                ],
+            },
+            "/v1/groups/discover": {
+                "data": [
+                    {
+                        "email": "org-team@example.com",
+                        "display_name": "ORG_TEAM",
+                        "member_count": 2,
+                        "members": ["alice@example.com", "other@example.com"],
+                    },
+                ],
+            },
+            "/v1/usage/facts": {
+                "data": [
+                    {
+                        "bucket_start": "2026-11-18T00:00:00Z",
+                        "project": "hub-proj",
+                        "email": "alice@example.com",
+                        "model": "gemini-2.5-pro",
+                        "requests": 2,
+                        "total_tokens": 1000,
+                        "list_cost": 10.0,
+                    },
+                    {
+                        "bucket_start": "2026-11-18T00:00:00Z",
+                        "project": "hub-proj",
+                        "email": "alice@example.com",
+                        "model": "claude-sonnet-4",
+                        "requests": 1,
+                        "total_tokens": 500,
+                        "list_cost": 5.0,
+                    },
+                    {
+                        "bucket_start": "2026-11-18T00:00:00Z",
+                        "project": "hub-proj",
+                        "email": "bob@example.com",
+                        "model": "gemini-2.5-pro",
+                        "requests": 4,
+                        "total_tokens": 2000,
+                        "list_cost": 20.0,
+                    },
+                    {
+                        "bucket_start": "2026-11-18T00:00:00Z",
+                        "project": "hub-proj",
+                        "email": "carol@example.com",
+                        "model": "gemini-2.5-flash",
+                        "requests": 1,
+                        "total_tokens": 300,
+                        "list_cost": 1.0,
+                    },
+                    {
+                        "bucket_start": "2026-11-18T00:00:00Z",
+                        "project": "spoke-a",
+                        "email": "bob@example.com",
+                        "model": "gemini-2.5-flash",
+                        "requests": 3,
+                        "total_tokens": 900,
+                        "list_cost": 4.5,
+                    },
+                ],
+            },
+        })
+        with mock.patch.object(governance, "utcnow", return_value=dt.datetime(2026, 11, 20, 3, 0, tzinfo=dt.timezone.utc)):
+            out = caps_control.project_caps(_make_ctx(client))
+
+        by_id = {p["projectId"]: p for p in out["projects"]}
+        hub = by_id["hub-proj"]
+        spoke = by_id["spoke-a"]
+
+        # HIGH-2: raw upstream payload (billing account ID, etag, exceptions, updated_by) must never be emitted
+        self.assertNotIn("raw", hub)
+        dumped = json.dumps(out)
+        self.assertNotIn("012345-6789AB-CDEF01", dumped)
+        self.assertNotIn("sensitive-etag-123", dumped)
+        self.assertNotIn("secret-admin@example.com", dumped)
+
+        # topModels sorted by cost desc
+        self.assertEqual(hub["tokens"], 3800)
+        self.assertEqual(hub["requests"], 8)
+        self.assertEqual(hub["topModels"], [
+            {"model": "gemini-2.5-pro", "tokens": 3000, "requests": 6, "cost": 30.0},
+            {"model": "claude-sonnet-4", "tokens": 500, "requests": 1, "cost": 5.0},
+            {"model": "gemini-2.5-flash", "tokens": 300, "requests": 1, "cost": 1.0},
+        ])
+
+        # users sorted by cost desc with groups & per-model breakdown
+        self.assertEqual([u["email"] for u in hub["users"]], ["bob@example.com", "alice@example.com", "carol@example.com"])
+        alice = hub["users"][1]
+        self.assertEqual(alice["cost"], 15.0)
+        self.assertEqual(alice["groups"], ["Engineering Core", "ORG_TEAM"])
+        self.assertEqual(alice["models"], [
+            {"model": "gemini-2.5-pro", "tokens": 1000, "requests": 2, "cost": 10.0},
+            {"model": "claude-sonnet-4", "tokens": 500, "requests": 1, "cost": 5.0},
+        ])
+        self.assertEqual(hub["users"][2]["groups"], [])  # carol ungrouped
+
+        # groups include both manual Caps group and inherited Cloud Identity group
+        self.assertEqual([g["groupId"] for g in hub["groups"]], ["eng-core", "org-team"])
+        eng = hub["groups"][0]
+        self.assertEqual(eng["groupName"], "Engineering Core")
+        self.assertFalse(eng["inherited"])
+        self.assertEqual(eng["memberCount"], 2)
+        self.assertEqual(eng["totalMembers"], 3)
+        self.assertEqual(eng["spent"], 35.0)
+        self.assertEqual(eng["tokens"], 3500)
+        self.assertEqual([u["email"] for u in eng["users"]], ["bob@example.com", "alice@example.com"])
+        org = hub["groups"][1]
+        self.assertEqual(org["groupName"], "ORG_TEAM")
+        self.assertTrue(org["inherited"])
+        self.assertEqual(org["spent"], 15.0)
+        self.assertEqual(org["memberCount"], 1)
+
+        # Uncapped spoke project picks up spend from facts cleanly
+        self.assertEqual(spoke["spent"], 4.5)
+        self.assertEqual(spoke["topModels"], [{"model": "gemini-2.5-flash", "tokens": 900, "requests": 3, "cost": 4.5}])
+
+        # Custom date range (?start=&end=) overrides spent with drill-down cost and tags range.custom=True
+        with mock.patch.object(governance, "utcnow", return_value=dt.datetime(2026, 11, 20, 3, 0, tzinfo=dt.timezone.utc)):
+            custom_out = caps_control.project_caps(_make_ctx(client, params={"start": "2026-11-10", "end": "2026-11-18"}))
+        self.assertEqual(custom_out["range"], {
+            "start": "2026-11-10", "end": "2026-11-18", "custom": True, "timezone": "UTC",
+        })
+        facts_call = [c for c in client.get_calls if c[0] == "/v1/usage/facts"][-1]
+        self.assertEqual(facts_call[1]["start_time"], "2026-11-10T00:00:00Z")
+        self.assertEqual(facts_call[1]["end_time"], "2026-11-19T00:00:00Z")
+
+        # Invalid custom date range returns 400 bad_request
+        with mock.patch.object(governance, "utcnow", return_value=dt.datetime(2026, 11, 20, 3, 0, tzinfo=dt.timezone.utc)):
+            with self.assertRaises(ApiError) as cm_bad:
+                caps_control.project_caps(_make_ctx(client, params={"start": "2026-11-19", "end": "2026-11-10"}))
+            self.assertEqual(cm_bad.exception.code, "bad_request")
+
+        # Route cache key MUST distinguish different start/end params when rng is None!
+        k1 = app_mod._cache_key("/api/v1/governance/antigravity/project-caps",
+                                {"start": "2026-11-01", "end": "2026-11-10"}, None, 1)
+        k2 = app_mod._cache_key("/api/v1/governance/antigravity/project-caps",
+                                {"start": "2026-11-11", "end": "2026-11-20"}, None, 1)
+        self.assertNotEqual(k1, k2)
+
+    def test_project_caps_falls_back_to_usage_users_when_facts_unavailable(self):
+        client = _StubCapsClient(responses={
+            "/v1/health": {"status": "ok", "hub_project": "hub-proj", "managed_projects": ["hub-proj"]},
+            "/v1/caps/policy": {"currency": "USD"},
+            "/v1/caps/projects": {"data": []},
+            "/v1/groups": {"data": []},
+            "/v1/usage/facts": CapsApiError(404, "not_found", "No facts endpoint"),
+            "/v1/usage/users": {
+                "data": [
+                    {
+                        "email": "alice@example.com",
+                        "by_project": [{"project": "hub-proj", "requests": 4, "total_tokens": 1200, "estimated_cost": 6.25}],
+                        "by_model": [
+                            {"model": "gemini-2.5-pro", "surface": "antigravity", "requests": 4, "total_tokens": 1200, "estimated_cost": 6.25},
+                        ],
+                    },
+                ],
+            },
+        })
+        ctx = _make_ctx(client)
+        out = caps_control.project_caps(ctx)
+        self.assertEqual(ctx.warnings, [])
+        hub = out["projects"][0]
+        self.assertEqual(hub["spent"], 6.25)
+        self.assertEqual(hub["topModels"], [{"model": "gemini-2.5-pro", "tokens": 1200, "requests": 4, "cost": 6.25}])
+        self.assertEqual(hub["users"][0]["email"], "alice@example.com")
+
+    def test_viewer_views_redact_project_ids_scopes_and_raw_warnings(self):
+        pc_payload = {
+            "currency": "USD",
+            "hubProject": "hub-proj",
+            "range": {"start": "2026-11-01", "end": "2026-11-20", "custom": False, "timezone": "UTC"},
+            "projects": [{"projectId": "hub-proj", "spent": 42.0, "users": [{"email": "alice@example.com"}]}],
+            "summary": {"total": 1, "capped": 1, "paused": 0, "warning": 0, "totalBudget": 100.0, "totalSpent": 42.0},
+        }
+        pc_viewer = caps_control.project_caps_viewer_view(pc_payload)
+        self.assertTrue(pc_viewer["adminOnly"])
+        self.assertIsNone(pc_viewer["hubProject"])
+        self.assertEqual(pc_viewer["projects"], [])
+        self.assertEqual(pc_viewer["summary"]["totalSpent"], 42.0)
+        self.assertNotIn("hub-proj", json.dumps(pc_viewer))
+        self.assertNotIn("alice@example.com", json.dumps(pc_viewer))
+
+        mc_payload = {
+            "models": [{"id": "gemini-2.5-pro"}],
+            "orgPolicies": [{"scopeType": "projects", "scopeId": "secret-proj-123", "mode": "allow_list"}],
+            "defaultRule": {"mode": "denylist", "deniedModels": ["claude-sonnet-4"]},
+            "groupRules": [{"groupId": "eng-core", "groupName": "Engineering Core"}],
+            "violations": [{"user": "dev@example.com", "model": "claude-sonnet-4", "project": "secret-proj-123"}],
+            "warnings": ["/v1/model-access: Internal upstream path (HTTP 403)"],
+        }
+        mc_viewer = caps_control.model_control_viewer_view(mc_payload)
+        self.assertTrue(mc_viewer["adminOnly"])
+        self.assertIsNone(mc_viewer["orgPolicies"][0]["scopeId"])
+        self.assertEqual(mc_viewer["violations"][0]["project"], "")
+        self.assertEqual(mc_viewer["warnings"], [])
+        self.assertNotIn("secret-proj-123", json.dumps(mc_viewer))
+        self.assertNotIn("/v1/model-access", json.dumps(mc_viewer))
 
 
 class ModelControlTest(unittest.TestCase):

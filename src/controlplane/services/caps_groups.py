@@ -19,15 +19,16 @@ Fallback mode (`local_fanout`):
 from __future__ import annotations
 
 import logging
+import math
 import re
 
-from .. import config, identity
+from .. import config, identity, timeutil
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
 from ..security import is_admin_email, uid_for
 from ..settings_store import StoreError, aux_docs
 from . import caps_governance, caps_usage, governance
-from .base import iso, to_int
+from .base import iso, parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.caps_groups")
 
@@ -465,6 +466,8 @@ def _public_group(g, gcap=None, policy=None, mode="caps_api"):
             "blocked": to_int(ms.get("blocked")),
         } if ms else None,
         "memberDetails": _public_group_members(gcap, gid, cap_rule_raw=cap_rule_raw, policy=policy),
+        "models": [],
+        "memberUsage": [],
         "updatedAt": g.get("updated_at") or None,
         "updatedBy": g.get("updated_by") or None,
         "source": mode,
@@ -551,10 +554,166 @@ def _reconcile_local_members(ctx, fw, affected_emails, groups_map, mirror, force
 # Snapshot & read paths
 # ---------------------------------------------------------------------------------------------------------------
 
-def _merge_inherited_groups(ctx, managed_groups, policy=None):
+def _num_or_none(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_range=False):
+    """Hydrates every group (Caps-managed AND inherited GCP IAM groups) with aggregated `models[]` and per-member
+    `memberUsage[]` drill-down rows. Preserves all existing fields and backfills `usage` on inherited/local groups
+    (or overrides `usage` when a custom date range is requested)."""
+    u_map = {}
+    if isinstance(usage_rows, dict):
+        for email, row in usage_rows.items():
+            if isinstance(row, dict):
+                u_map[str(email).strip().lower()] = row
+    c_map = {}
+    if isinstance(cap_rows, dict):
+        for email, row in cap_rows.items():
+            if isinstance(row, dict):
+                c_map[str(email).strip().lower()] = row
+
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        details_by_email = {
+            str(md.get("email") or "").strip().lower(): md
+            for md in (g.get("memberDetails") or ())
+            if isinstance(md, dict) and md.get("email")
+        }
+        member_emails = []
+        seen = set()
+        for em in list(g.get("effectiveMembers") or ()) + list(details_by_email.keys()):
+            norm = str(em or "").strip().lower()
+            if norm and norm not in seen:
+                seen.add(norm)
+                member_emails.append(norm)
+
+        grp_models = {}
+        member_usage = []
+        tot_reqs = 0
+        tot_toks = 0
+        tot_cost = 0.0
+
+        for email in member_emails:
+            urow = u_map.get(email) or {}
+            crow = c_map.get(email) or {}
+            md = details_by_email.get(email) or {}
+            c_usage = crow.get("usage") if isinstance(crow.get("usage"), dict) else {}
+
+            # Extract per-model rows for this member (preferring Antigravity models; include all if surface omitted).
+            per_model = {}
+            raw_models = [
+                m for m in (urow.get("by_model") or ())
+                if isinstance(m, dict) and str(m.get("surface") or caps_governance.SURFACE) == caps_governance.SURFACE
+            ]
+            for m in raw_models:
+                mname = str(m.get("model") or "").strip()
+                if not mname:
+                    continue
+                mtoks = to_int(m.get("total_tokens"))
+                mreqs = to_int(m.get("requests"))
+                mcost = _num_or_none(m.get("estimated_cost")) or 0.0
+                rec = per_model.setdefault(mname, {"model": mname, "tokens": 0, "requests": 0, "cost": 0.0})
+                rec["tokens"] += mtoks
+                rec["requests"] += mreqs
+                rec["cost"] += mcost
+
+            models_list = sorted(
+                (
+                    {
+                        "model": m["model"],
+                        "tokens": m["tokens"],
+                        "requests": m["requests"],
+                        "cost": round(m["cost"], 4),
+                    }
+                    for m in per_model.values()
+                    if m["tokens"] > 0 or m["requests"] > 0 or m["cost"] > 0
+                ),
+                key=lambda m: (-m["cost"], -m["tokens"], -m["requests"], m["model"]),
+            )
+            for m in per_model.values():
+                if m["tokens"] == 0 and m["requests"] == 0 and m["cost"] == 0.0:
+                    continue
+                gm = grp_models.setdefault(m["model"], {"model": m["model"], "tokens": 0, "requests": 0, "cost": 0.0})
+                gm["tokens"] += m["tokens"]
+                gm["requests"] += m["requests"]
+                gm["cost"] += m["cost"]
+
+            if urow:
+                sc = caps_usage.surface_counts(urow, caps_governance.SURFACE)
+                toks = sc["tokens"] or sum(m["tokens"] for m in models_list)
+                reqs = sc["requests"] or sum(m["requests"] for m in models_list)
+                if raw_models:
+                    cost = sum(_num_or_none(m.get("estimated_cost")) or 0.0 for m in raw_models)
+                else:
+                    cost = _num_or_none(urow.get("estimated_cost")) or 0.0
+            elif not is_custom_range and c_usage:
+                toks = to_int(c_usage.get("total_tokens"))
+                reqs = to_int(c_usage.get("requests"))
+                cost = _num_or_none(c_usage.get("estimated_cost")) or 0.0
+            else:
+                toks = 0
+                reqs = 0
+                cost = 0.0 if is_custom_range else (_num_or_none(md.get("estimatedCost")) or 0.0)
+
+            util = _num_or_none(md.get("utilizationPct"))
+            if util is None:
+                util = _num_or_none(crow.get("utilization_pct"))
+            util_out = round(util, 1) if util is not None else None
+            status_out = md.get("status") or crow.get("status") or "active"
+
+            tot_reqs += reqs
+            tot_toks += toks
+            tot_cost += cost
+            member_usage.append({
+                "email": email,
+                "uid": uid_for(email),
+                "tokens": toks,
+                "requests": reqs,
+                "cost": round(cost, 4),
+                "utilizationPct": util_out,
+                "status": status_out,
+                "models": models_list,
+            })
+
+        member_usage.sort(key=lambda u: (-u["cost"], -u["tokens"], -u["requests"], u["email"]))
+        models_out = sorted(
+            (
+                {
+                    "model": m["model"],
+                    "tokens": m["tokens"],
+                    "requests": m["requests"],
+                    "cost": round(m["cost"], 4),
+                }
+                for m in grp_models.values()
+            ),
+            key=lambda m: (-m["cost"], -m["tokens"], -m["requests"], m["model"]),
+        )
+        g["models"] = models_out
+        g["memberUsage"] = member_usage
+        if is_custom_range:
+            g["usage"] = {
+                "requests": tot_reqs,
+                "tokens": tot_toks,
+                "estimatedCost": round(tot_cost, 4),
+            }
+        elif g.get("usage") is None and (tot_reqs > 0 or tot_toks > 0 or tot_cost > 0):
+            g["usage"] = {
+                "requests": tot_reqs,
+                "tokens": tot_toks,
+                "estimatedCost": round(tot_cost, 4),
+            }
+
+
+def _merge_inherited_groups(ctx, managed_groups, policy=None, disc=None):
     """Merges discovered GCP IAM / Cloud Identity groups directly with Caps-managed groups.
     Returns (unified_groups, discovery_dict, all_iam_emails)."""
-    disc = _discover_iam_groups_core(ctx, existing_groups=managed_groups)
+    if disc is None:
+        disc = _discover_iam_groups_core(ctx, existing_groups=managed_groups)
     disc_by_email = {str(g.get("email") or "").strip().lower(): g for g in (disc.get("groups") or ()) if g.get("email")}
 
     groups = []
@@ -572,6 +731,8 @@ def _merge_inherited_groups(ctx, managed_groups, policy=None):
         row["discoverySources"] = list((dmeta or {}).get("sources") or (["cloud_identity"] if gg else []))
         row["iamProjects"] = list((dmeta or {}).get("projects") or [])
         row["iamRoles"] = list((dmeta or {}).get("roles") or [])
+        row.setdefault("models", [])
+        row.setdefault("memberUsage", [])
         groups.append(row)
 
     # Inherit every discovered GCP IAM / Cloud Identity group directly into the list (follows default policy until set).
@@ -608,6 +769,8 @@ def _merge_inherited_groups(ctx, managed_groups, policy=None):
             "overProjects": [],
             "memberStatus": None,
             "memberDetails": [],
+            "models": [],
+            "memberUsage": [],
             "updatedAt": None,
             "updatedBy": None,
             "source": "cloud_identity" if "cloud_identity" in sources else "iam_binding",
@@ -624,8 +787,18 @@ def _merge_inherited_groups(ctx, managed_groups, policy=None):
     return groups, disc, sorted(disc_by_email.keys())
 
 
-def groups_snapshot(ctx, client=None, fresh=False, policy=None, include_inherited=False):
-    """Reads all groups + group caps for compute_status and list_groups.
+def inherited_groups_overlay(ctx, managed_groups, fresh=False):
+    """Fast helper for caps_control (project-caps / model-control) that merges cached IAM/Cloud Identity groups
+    on top of already-fetched Caps API groups without re-fetching /v1/caps/groups or /v1/caps/policy."""
+    disc = _discover_iam_groups_core(ctx, existing_groups=managed_groups, fresh=fresh)
+    unified, _, _ = _merge_inherited_groups(ctx, managed_groups, policy=None, disc=disc)
+    return unified
+
+
+def groups_snapshot(ctx, client=None, fresh=False, policy=None, include_inherited=False,
+                    preloaded_groups_reply=None, preloaded_caps_reply=None, preloaded_disc=None,
+                    usage_rows=None, cap_rows=None, is_custom_range=False):
+    """Reads all groups + group caps (in parallel!) for compute_status and list_groups.
     When include_inherited=True, also inherits discovered GCP IAM / Cloud Identity groups (managed=False, priority=None)
     so Users tab badges, filter dropdowns, and Groups tab counters stay 100% consistent with console IAM groups.
     Returns {"mode", "groups", "byId", "memberGroups", "readable"} without failing the caller page."""
@@ -634,42 +807,64 @@ def groups_snapshot(ctx, client=None, fresh=False, policy=None, include_inherite
     raw_groups = []
     caps_by_id = {}
     readable = True
-    try:
-        g_reply = client.get_all(GROUPS_PATH, {"limit": GROUPS_PAGE}, max_pages=GROUPS_MAX_PAGES, fresh=fresh)
-        caps_governance._note(ctx, GROUPS_PATH, g_reply)
-        raw_groups = [g for g in ((g_reply.data or {}).get("data") or ()) if isinstance(g, dict)]
-    except CapsApiError as err:
-        if err.status == 404:
-            mode = "local_fanout"
-            doc = _local_load(ctx)
-            raw_groups = [g for g in (doc.get("groups") or {}).values() if isinstance(g, dict)]
-        else:
-            readable = False
-            caps_governance._warn(ctx, GROUPS_PATH, err)
-            return {"mode": mode, "groups": [], "byId": {}, "memberGroups": {}, "readable": False}
+
+    tasks = {}
+    if preloaded_groups_reply is None:
+        tasks["groups"] = lambda: client.get_all(GROUPS_PATH, {"limit": GROUPS_PAGE},
+                                                 max_pages=GROUPS_MAX_PAGES, fresh=fresh)
+    if preloaded_caps_reply is None:
+        tasks["caps"] = lambda: client.get_all(
+            CAPS_GROUPS_PATH,
+            {"limit": GROUPS_PAGE, "fresh": True if fresh else None},
+            max_pages=GROUPS_MAX_PAGES,
+            fresh=fresh,
+        )
+    if include_inherited and preloaded_disc is None:
+        tasks["disc"] = lambda: _discover_iam_groups_core(ctx, existing_groups=(), fresh=fresh)
+
+    res = caps_governance._run_concurrent(tasks, max_workers=4) if tasks else {}
+
+    g_outcome = preloaded_groups_reply if preloaded_groups_reply is not None else res.get("groups", (False, None))
+    ok_g, g_val = g_outcome
+    if ok_g:
+        caps_governance._note(ctx, GROUPS_PATH, g_val)
+        raw_groups = [g for g in ((g_val.data or {}).get("data") or ()) if isinstance(g, dict)]
+    elif isinstance(g_val, CapsApiError) and g_val.status == 404:
+        mode = "local_fanout"
+        doc = _local_load(ctx)
+        raw_groups = [g for g in (doc.get("groups") or {}).values() if isinstance(g, dict)]
+    else:
+        readable = False
+        if g_val is not None:
+            caps_governance._warn(ctx, GROUPS_PATH, g_val)
+        return {"mode": mode, "groups": [], "byId": {}, "memberGroups": {}, "readable": False}
 
     if mode == "caps_api":
-        try:
-            c_reply = client.get_all(
-                CAPS_GROUPS_PATH,
-                {"limit": GROUPS_PAGE, "fresh": True if fresh else None},
-                max_pages=GROUPS_MAX_PAGES,
-                fresh=fresh,
-            )
-            caps_governance._note(ctx, CAPS_GROUPS_PATH, c_reply)
-            for row in (c_reply.data or {}).get("data") or ():
+        c_outcome = preloaded_caps_reply if preloaded_caps_reply is not None else res.get("caps", (False, None))
+        ok_c, c_val = c_outcome
+        if ok_c:
+            caps_governance._note(ctx, CAPS_GROUPS_PATH, c_val)
+            for row in (c_val.data or {}).get("data") or ():
                 if isinstance(row, dict) and row.get("group"):
                     caps_by_id[str(row["group"])] = row
-        except CapsApiError as err:
-            if err.status != 404:
-                caps_governance._warn(ctx, CAPS_GROUPS_PATH, err)
+        elif isinstance(c_val, CapsApiError) and c_val.status != 404:
+            caps_governance._warn(ctx, CAPS_GROUPS_PATH, c_val)
 
     public = [_public_group(g, caps_by_id.get(str(g.get("id") or "")), policy=policy, mode=mode) for g in raw_groups]
     public.sort(key=lambda g: (g["priority"], g["id"]))
     disc = {}
     iam_emails = []
     if include_inherited:
-        public, disc, iam_emails = _merge_inherited_groups(ctx, public, policy=policy)
+        if preloaded_disc is not None:
+            disc_in = preloaded_disc
+        else:
+            d_ok, d_val = res.get("disc", (False, None))
+            disc_in = d_val if (d_ok and isinstance(d_val, dict)) else None
+        public, disc, iam_emails = _merge_inherited_groups(ctx, public, policy=policy, disc=disc_in)
+
+    if usage_rows is not None or cap_rows is not None:
+        _enrich_groups_with_usage(public, usage_rows=usage_rows, cap_rows=cap_rows, is_custom_range=is_custom_range)
+
     by_id = {g["id"]: g for g in public}
     member_groups = {}
     for g in public:
@@ -720,17 +915,101 @@ def _slug_group_id(email, used_ids):
 
 def list_groups(ctx):
     """GET /api/v1/governance/antigravity/groups — unified list of Caps-managed groups AND automatically inherited
-    GCP IAM / Cloud Identity groups so console-created groups appear directly with their members & default policy."""
+    GCP IAM / Cloud Identity groups enriched with per-model (`models[]`) and per-member (`memberUsage[]`) drill-down."""
     client = caps_governance._require_client(ctx)
     fresh = caps_governance._fresh(client)
-    try:
-        policy = caps_governance.caps_policy(ctx, client=client, fresh=fresh)
-    except CapsApiError as err:
-        caps_governance._warn(ctx, caps_governance.POLICY_PATH, err)
-        policy = {}
-    snap = groups_snapshot(ctx, client=client, fresh=fresh, policy=policy, include_inherited=True)
     cfg = governance.gov_config(ctx.settings)
-    elig = caps_governance.eligible_users(ctx, cfg)
+    ag = ctx.settings["governance"]["antigravity"]
+    anchors = governance.period_anchor(ctx.settings)
+    zone = timeutil.get_zone(anchors["tz"])
+    now = governance.utcnow()
+    today = now.astimezone(zone).date()
+
+    params = getattr(ctx, "params", None) or {}
+    has_custom = any(str(params.get(k) or "").strip() for k in ("start", "end", "month", "days"))
+    if has_custom:
+        _, pred_first, pred_today = caps_governance._resolve_history_dates(params, today)
+    else:
+        pred_first, pred_today = caps_governance._predict_period_dates(ag, anchors, now, zone)
+        if pred_first is None:
+            pred_first, pred_today = today.replace(day=1), today
+
+    # Fetch policy, groups, group caps, user caps, user model usage, eligible users, and IAM discovery in ONE batch.
+    batch = {
+        "policy": lambda: client.get(caps_governance.POLICY_PATH, fresh=fresh),
+        "groups": lambda: client.get_all(GROUPS_PATH, {"limit": GROUPS_PAGE},
+                                         max_pages=GROUPS_MAX_PAGES, fresh=fresh),
+        "group_caps": lambda: client.get_all(
+            CAPS_GROUPS_PATH,
+            {"limit": GROUPS_PAGE, "fresh": True if fresh else None},
+            max_pages=GROUPS_MAX_PAGES,
+            fresh=fresh,
+        ),
+        "caps_users": lambda: client.get_all(
+            caps_governance.USERS_PATH,
+            {"limit": caps_governance.USERS_PAGE, "fresh": True if fresh else None},
+            max_pages=caps_governance.USERS_MAX_PAGES,
+            fresh=fresh,
+        ),
+        "usage_users": lambda pf=pred_first, pt=pred_today: caps_governance._usage_rows(client, pf, pt),
+        "eligible": lambda: caps_governance.eligible_users(ctx, cfg),
+        "disc": lambda: _discover_iam_groups_core(ctx, existing_groups=(), fresh=fresh),
+    }
+    res = caps_governance._run_concurrent(batch, max_workers=8)
+
+    ok_p, p_reply = res["policy"]
+    if ok_p:
+        caps_governance._note(ctx, caps_governance.POLICY_PATH, p_reply)
+        policy = p_reply.data if isinstance(p_reply.data, dict) else {}
+    else:
+        caps_governance._warn(ctx, caps_governance.POLICY_PATH, p_reply)
+        policy = {}
+
+    cap_rows = {}
+    ok_cu, cu_reply = res["caps_users"]
+    if ok_cu and isinstance(getattr(cu_reply, "data", None), dict):
+        caps_governance._note(ctx, caps_governance.USERS_PATH, cu_reply)
+        for row in cu_reply.data.get("data") or ():
+            if isinstance(row, dict) and row.get("email"):
+                cap_rows[str(row["email"]).strip().lower()] = row
+
+    range_first, range_last = pred_first, pred_today
+    usage_rows = {}
+    ok_uu, uu_val = res["usage_users"]
+    # If default (non-custom) mode and policy window start differs from prediction, re-fetch exact window.
+    if not has_custom:
+        cw = policy.get("current_window") if isinstance(policy.get("current_window"), dict) else {}
+        cw_start = parse_rfc3339(cw.get("start"))
+        if cw_start is not None:
+            pol_zone = timeutil.get_zone(policy.get("reset_timezone") or anchors["tz"])
+            actual_first = cw_start.astimezone(pol_zone).date()
+            actual_today = now.astimezone(pol_zone).date()
+            if (actual_first != pred_first or actual_today != pred_today) and (
+                actual_first <= actual_today and (actual_today - actual_first).days <= caps_governance.MAX_BYMODEL_DAYS
+            ):
+                try:
+                    uu_val = caps_governance._usage_rows(client, actual_first, actual_today)
+                    ok_uu = True
+                    range_first, range_last = actual_first, actual_today
+                except CapsApiError:
+                    pass
+    if ok_uu and isinstance(uu_val, tuple) and len(uu_val) == 2:
+        caps_governance._note(ctx, caps_governance.USAGE_USERS_PATH, uu_val[0])
+        usage_rows = uu_val[1] if isinstance(uu_val[1], dict) else {}
+
+    disc_ok, disc_val = res["disc"]
+    preloaded_disc = disc_val if (disc_ok and isinstance(disc_val, dict)) else None
+
+    snap = groups_snapshot(
+        ctx, client=client, fresh=fresh, policy=policy, include_inherited=True,
+        preloaded_groups_reply=res["groups"],
+        preloaded_caps_reply=res["group_caps"],
+        preloaded_disc=preloaded_disc,
+        usage_rows=usage_rows,
+        cap_rows=cap_rows,
+        is_custom_range=has_custom,
+    )
+    elig = res["eligible"][1] if (res["eligible"][0] and isinstance(res["eligible"][1], dict)) else {}
     groups = snap["groups"]
     disc = snap.get("discovery") or {}
 
@@ -739,6 +1018,12 @@ def list_groups(ctx):
     return {
         "mode": snap["mode"],
         "readable": snap["readable"],
+        "range": {
+            "start": range_first.isoformat(),
+            "end": range_last.isoformat(),
+            "custom": has_custom,
+            "timezone": anchors["tz"],
+        },
         "groups": groups,
         "policy": {
             "costCap": float(policy.get("cost_cap") or 0.0),
@@ -809,23 +1094,15 @@ def _reconcile_summary(res):
 
 
 MAX_IAM_GROUP_SCAN_PROJECTS = 300
+IAM_DISCOVERY_TTL = 300
 
 
 def _read_project_iam(ctx, project):
-    """Reads project IAM policy for group discovery; isolates per-project 403/404/network errors."""
-    gcp = getattr(getattr(ctx, "app", None), "gcp", None)
-    if gcp is None or not hasattr(gcp, "request"):
-        return False, None
-    url = "https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy" % project
-    try:
-        data, _ = gcp.request("POST", url, json_body={"options": {"requestedPolicyVersion": 3}},
-                              quota_project=getattr(ctx, "quota_project", None))
-        if isinstance(data, dict):
-            return True, data
-        return False, None
-    except Exception as err:  # pylint: disable=broad-except
-        LOG.debug("iam group discovery skipped project=%s: %s", project, type(err).__name__)
-        return False, None
+    """Reads project IAM policy for group discovery (reusing the shared single-flight IAM cache)."""
+    data = caps_governance.cached_project_iam_policy(ctx, project)
+    if isinstance(data, dict):
+        return True, data
+    return False, None
 
 
 _CI_V1 = "https://cloudidentity.googleapis.com/v1"
@@ -913,7 +1190,150 @@ def _discover_local_cloud_identity(ctx, customer_id=None):
     return out
 
 
-def _discover_iam_groups_core(ctx, existing_groups=None):
+def _discover_iam_groups_raw(ctx, ws_projects, fresh=False):
+    """Runs project IAM policy reads concurrently with Cloud Identity discovery, caching the raw discovery
+    snapshot in app.cache (keyed by workspace projects + Caps client generation) so status/groups/project-caps
+    do not repeat expensive IAM & Cloud Identity calls."""
+    def compute():
+        def _run_ci():
+            cid = _resolve_directory_customer_id(ctx)
+            ci_res = caps_governance._run_concurrent({
+                "ci_caps": lambda: _discover_caps_cloud_identity(ctx, customer_id=cid, fresh=fresh),
+                "ci_local": lambda: _discover_local_cloud_identity(ctx, customer_id=cid),
+            }, max_workers=2)
+            return cid, ci_res.get("ci_caps", (False, None)), ci_res.get("ci_local", (False, None))
+
+        tasks = {("iam", proj): (lambda p=proj: _read_project_iam(ctx, p)) for proj in ws_projects}
+        tasks[("ci", "")] = _run_ci
+        res = caps_governance._run_concurrent(tasks, max_workers=min(12, max(2, len(tasks))))
+
+        discovered = {}
+
+        def ensure_rec(email_addr):
+            return discovered.setdefault(email_addr, {
+                "displayName": None,
+                "sources": set(),
+                "memberCount": None,
+                "members": None,
+                "projects": set(),
+                "roles": set(),
+            })
+
+        # 1. Project IAM policy `group:<email>` bindings
+        scanned = 0
+        unreadable = []
+        for proj in ws_projects:
+            ok, outcome = res.get(("iam", proj), (False, None))
+            if not ok or not isinstance(outcome, tuple):
+                unreadable.append(proj)
+                continue
+            read_ok, policy = outcome
+            if not read_ok or not isinstance(policy, dict):
+                unreadable.append(proj)
+                continue
+            scanned += 1
+            for binding in policy.get("bindings") or ():
+                if not isinstance(binding, dict):
+                    continue
+                role = str(binding.get("role") or "").strip()
+                for member in binding.get("members") or ():
+                    if not isinstance(member, str):
+                        continue
+                    low = member.strip().lower()
+                    if not low.startswith("group:"):
+                        continue
+                    gaddr = low[6:]
+                    if "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
+                        continue
+                    rec = ensure_rec(gaddr)
+                    rec["sources"].add("iam_binding")
+                    rec["projects"].add(proj)
+                    if role:
+                        rec["roles"].add(role)
+
+        # 2 & 3. Caps API + Control Plane SA Cloud Identity discovery
+        ci_bundle_ok, ci_bundle = res.get(("ci", ""), (False, None))
+        if ci_bundle_ok and isinstance(ci_bundle, tuple) and len(ci_bundle) == 3:
+            customer_id, (ci_ok, ci_caps), (loc_ok, ci_local) = ci_bundle
+        else:
+            customer_id, ci_ok, ci_caps, loc_ok, ci_local = None, False, None, False, None
+
+        cloud_identity_checked = False
+        caps_sa = None
+        if ci_ok and isinstance(ci_caps, dict):
+            cloud_identity_checked = True
+            caps_sa = ci_caps.get("service_account") or None
+            for item in ci_caps.get("data") or ():
+                if not isinstance(item, dict):
+                    continue
+                gaddr = str(item.get("email") or "").strip().lower()
+                if not gaddr or "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
+                    continue
+                rec = ensure_rec(gaddr)
+                rec["sources"].add("cloud_identity")
+                dname = str(item.get("display_name") or "").strip()
+                if dname and dname != gaddr:
+                    rec["displayName"] = dname
+                if isinstance(item.get("member_count"), int):
+                    rec["memberCount"] = item["member_count"]
+                if isinstance(item.get("members"), list):
+                    rec["members"] = [str(m) for m in item["members"] if isinstance(m, str)][:MAX_GROUP_MEMBERS]
+
+        if loc_ok and isinstance(ci_local, list) and ci_local:
+            cloud_identity_checked = True
+            for item in ci_local:
+                gaddr = str(item.get("email") or "").strip().lower()
+                if not gaddr or "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
+                    continue
+                rec = ensure_rec(gaddr)
+                rec["sources"].add("cloud_identity")
+                dname = str(item.get("display_name") or "").strip()
+                if dname and dname != gaddr and not rec["displayName"]:
+                    rec["displayName"] = dname
+
+        if not caps_sa:
+            caps_sa = caps_governance.caps_api_status(ctx, probe=False).get("runtimeServiceAccount")
+
+        raw_items = []
+        for email in sorted(discovered):
+            rec = discovered[email]
+            raw_items.append({
+                "email": email,
+                "displayName": rec["displayName"] or email,
+                "sources": sorted(rec["sources"]),
+                "memberCount": rec["memberCount"],
+                "members": list(rec["members"]) if isinstance(rec["members"], list) else None,
+                "projects": sorted(rec["projects"]),
+                "roles": sorted(rec["roles"]),
+            })
+        return {
+            "items": raw_items,
+            "scannedProjects": scanned,
+            "totalProjects": len(ws_projects),
+            "unreadableProjects": unreadable,
+            "cloudIdentityChecked": cloud_identity_checked,
+            "capsServiceAccount": caps_sa,
+            "customerId": customer_id,
+        }
+
+    gcp = getattr(getattr(ctx, "app", None), "gcp", None)
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    client = caps_governance.caps_client.client_for(ctx)
+    gen = getattr(client, "_generation", 0) if client is not None else 0
+    use_cache = (
+        not fresh
+        and cache is not None
+        and hasattr(cache, "get_or_compute")
+        and type(gcp).__name__ == "Gcp"
+    )
+    if not use_cache:
+        return compute()
+    key = ("agy_iam_groups_disc", tuple(ws_projects), ctx.project, gen)
+    got, _ = cache.get_or_compute(key, IAM_DISCOVERY_TTL, compute)
+    return got
+
+
+def _discover_iam_groups_core(ctx, existing_groups=None, fresh=False):
     """Shared discovery core combining Caps API Cloud Identity groups, Control Plane SA Cloud Identity listing,
     and workspace projects' IAM `group:<email>` bindings."""
     ws_projects = list(getattr(ctx, "projects", None) or getattr(ctx, "all_projects", None) or [ctx.project])
@@ -937,130 +1357,33 @@ def _discover_iam_groups_core(ctx, existing_groups=None):
         except Exception as err:  # pylint: disable=broad-except
             LOG.debug("iam group discovery managed-group lookup skipped: %s", type(err).__name__)
 
-    customer_id = _resolve_directory_customer_id(ctx)
-    tasks = {("iam", proj): (lambda p=proj: _read_project_iam(ctx, p)) for proj in ws_projects}
-    tasks[("ci_caps", "")] = lambda: _discover_caps_cloud_identity(ctx, customer_id=customer_id)
-    tasks[("ci_local", "")] = lambda: _discover_local_cloud_identity(ctx, customer_id=customer_id)
-    if tasks and hasattr(ctx, "run") and hasattr(getattr(ctx, "gcp", None), "run_parallel"):
-        res = ctx.run(tasks)
-    else:
-        res = {}
-        for k, fn in tasks.items():
-            try:
-                res[k] = (True, fn())
-            except Exception as err:  # pylint: disable=broad-except
-                res[k] = (False, err)
-
-    discovered = {}
-
-    def ensure_rec(email_addr):
-        return discovered.setdefault(email_addr, {
-            "displayName": None,
-            "sources": set(),
-            "memberCount": None,
-            "members": None,
-            "projects": set(),
-            "roles": set(),
-        })
-
-    # 1. Project IAM policy `group:<email>` bindings
-    scanned = 0
-    unreadable = []
-    for proj in ws_projects:
-        ok, outcome = res.get(("iam", proj), (False, None))
-        if not ok or not isinstance(outcome, tuple):
-            unreadable.append(proj)
-            continue
-        read_ok, policy = outcome
-        if not read_ok or not isinstance(policy, dict):
-            unreadable.append(proj)
-            continue
-        scanned += 1
-        for binding in policy.get("bindings") or ():
-            if not isinstance(binding, dict):
-                continue
-            role = str(binding.get("role") or "").strip()
-            for member in binding.get("members") or ():
-                if not isinstance(member, str):
-                    continue
-                low = member.strip().lower()
-                if not low.startswith("group:"):
-                    continue
-                gaddr = low[6:]
-                if "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
-                    continue
-                rec = ensure_rec(gaddr)
-                rec["sources"].add("iam_binding")
-                rec["projects"].add(proj)
-                if role:
-                    rec["roles"].add(role)
-
-    # 2. Caps API Cloud Identity discovery (v1.5.0+)
-    ci_ok, ci_caps = res.get(("ci_caps", ""), (False, None))
-    cloud_identity_checked = False
-    caps_sa = None
-    if ci_ok and isinstance(ci_caps, dict):
-        cloud_identity_checked = True
-        caps_sa = ci_caps.get("service_account") or None
-        for item in ci_caps.get("data") or ():
-            if not isinstance(item, dict):
-                continue
-            gaddr = str(item.get("email") or "").strip().lower()
-            if not gaddr or "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
-                continue
-            rec = ensure_rec(gaddr)
-            rec["sources"].add("cloud_identity")
-            dname = str(item.get("display_name") or "").strip()
-            if dname and dname != gaddr:
-                rec["displayName"] = dname
-            if isinstance(item.get("member_count"), int):
-                rec["memberCount"] = item["member_count"]
-            if isinstance(item.get("members"), list):
-                rec["members"] = [str(m) for m in item["members"] if isinstance(m, str)][:25]
-
-    # 3. Control Plane SA Cloud Identity listing (when accessible)
-    loc_ok, ci_local = res.get(("ci_local", ""), (False, None))
-    if loc_ok and isinstance(ci_local, list) and ci_local:
-        cloud_identity_checked = True
-        for item in ci_local:
-            gaddr = str(item.get("email") or "").strip().lower()
-            if not gaddr or "@" not in gaddr or not config.EMAIL_RE.match(gaddr):
-                continue
-            rec = ensure_rec(gaddr)
-            rec["sources"].add("cloud_identity")
-            dname = str(item.get("display_name") or "").strip()
-            if dname and dname != gaddr and not rec["displayName"]:
-                rec["displayName"] = dname
-
-    if not caps_sa:
-        caps_sa = caps_governance.caps_api_status(ctx, probe=False).get("runtimeServiceAccount")
-
+    raw = _discover_iam_groups_raw(ctx, ws_projects, fresh=fresh)
     groups = []
-    for email in sorted(discovered):
-        rec = discovered[email]
+    for item in raw.get("items") or ():
+        email = item["email"]
         gid = managed_by_gg.get(email)
         local_part = email.split("@", 1)[0]
-        if local_part in _SYSTEM_GROUP_LOCALS and not rec["projects"] and gid is None:
+        if local_part in _SYSTEM_GROUP_LOCALS and not item["projects"] and gid is None:
             continue
         groups.append({
             "email": email,
-            "displayName": rec["displayName"] or email,
-            "sources": sorted(rec["sources"]),
-            "memberCount": rec["memberCount"],
-            "members": rec["members"],
-            "projects": sorted(rec["projects"]),
-            "roles": sorted(rec["roles"]),
+            "displayName": item["displayName"],
+            "sources": list(item["sources"]),
+            "memberCount": item["memberCount"],
+            "members": list(item["members"]) if isinstance(item["members"], list) else None,
+            "projects": list(item["projects"]),
+            "roles": list(item["roles"]),
             "alreadyManaged": gid is not None,
             "groupId": gid,
         })
     return {
         "groups": groups,
-        "scannedProjects": scanned,
-        "totalProjects": len(ws_projects),
-        "unreadableProjects": unreadable,
-        "cloudIdentityChecked": cloud_identity_checked,
-        "capsServiceAccount": caps_sa,
-        "customerId": customer_id,
+        "scannedProjects": raw["scannedProjects"],
+        "totalProjects": raw["totalProjects"],
+        "unreadableProjects": list(raw["unreadableProjects"]),
+        "cloudIdentityChecked": raw["cloudIdentityChecked"],
+        "capsServiceAccount": raw["capsServiceAccount"],
+        "customerId": raw["customerId"],
     }
 
 

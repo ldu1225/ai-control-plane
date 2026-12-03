@@ -199,7 +199,7 @@ _route("POST", "/api/v1/governance/antigravity/bulk-action", _CAPS(caps_groups.b
        admin=True, rate="governance")
 # Project spend caps and model access / user model rules (Caps API v1.5+).
 _route("GET", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.project_caps), module="antigravity",
-       cache=True, ttl=30)
+       mask={"nulls": ("budget", "etag")}, cache=True, ttl=30, viewer_view=caps_control.project_caps_viewer_view)
 _route("POST", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.save_project_cap),
        module="antigravity", admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/project-caps/delete", _CAPS(caps_control.delete_project_cap),
@@ -207,7 +207,7 @@ _route("POST", "/api/v1/governance/antigravity/project-caps/delete", _CAPS(caps_
 _route("POST", "/api/v1/governance/antigravity/project-caps/lift", _CAPS(caps_control.lift_project_cap),
        module="antigravity", admin=True, rate="governance")
 _route("GET", "/api/v1/governance/antigravity/model-control", _CAPS(caps_control.model_control), module="antigravity",
-       cache=True, ttl=60)
+       mask={"nulls": ("budget", "etag")}, cache=True, ttl=60, viewer_view=caps_control.model_control_viewer_view)
 _route("POST", "/api/v1/governance/antigravity/model-rules/group", _CAPS(caps_control.save_group_model_rule),
        module="antigravity", admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/model-rules/default", _CAPS(caps_control.save_default_model_rule),
@@ -331,7 +331,10 @@ class App:
 
 
 def _cache_key(path, params, rng, version):
-    rest = tuple(sorted((k, v) for k, v in params.items() if k not in RANGE_PARAMS and k != REFRESH_PARAM))
+    # Preserve start/end/granularity in `rest` for routes that parse custom date ranges without `range=True`
+    # (e.g. /api/v1/governance/antigravity/usage and /api/v1/governance/antigravity/project-caps).
+    skip = (RANGE_PARAMS | {REFRESH_PARAM}) if rng else {REFRESH_PARAM}
+    rest = tuple(sorted((k, v) for k, v in params.items() if k not in skip))
     window = (rng.start.isoformat(), rng.end.isoformat(), rng.granularity, rng.tz_name) if rng else None
     return ("route", path, window, rest, version)
 

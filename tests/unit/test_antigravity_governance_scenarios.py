@@ -29,6 +29,7 @@ from controlplane.httpkit import ApiError
 from controlplane.security import Identity, uid_for
 from controlplane.settings_store import AuxDocStore, MemoryStore, SettingsManager
 from controlplane.services import (
+    caps_control,
     caps_governance,
     caps_groups,
     gemini_enterprise,
@@ -770,6 +771,169 @@ class BulkActionsAndRbacScenarioTest(ScenarioBase):
                                         role="admin", email=ADMIN, csrf=True)
         self.assertEqual(code_ok, 200)
         self.assertEqual(payload_ok["data"]["group"]["id"], "http-grp")
+
+
+class DrillDownCustomRangeAndPerfScenarioTest(ScenarioBase):
+    """Scenario 7: Project/Group hierarchical drill-downs (including inherited IAM groups), custom date ranges on
+    project-caps/groups/usage, and concurrent status + shared IAM cache performance."""
+
+    MANAGED_PROJECTS = ("hub-proj", "spoke-a")
+    WORKSPACE_PROJECTS = ("hub-proj", "spoke-a")
+
+    def test_project_caps_and_groups_drilldown_and_custom_date_ranges(self):
+        # Window 1 (Nov 5): Alice uses gemini-3.8-flash on hub-proj ($10 = 4M output tokens)
+        self.state.atoms.append(fact(
+            ALICE, "antigravity", "gemini-3.8-flash", "2026-11-05T08:00:00Z",
+            requests=4, input_tokens=0, output_tokens=4_000_000, project="hub-proj",
+        ))
+        # Window 2 (Nov 18): Alice uses gemini-2.5-pro on hub-proj ($25 = 10M output), Bob uses gemini-3.8-flash on spoke-a ($15 = 6M output)
+        self.state.atoms.append(fact(
+            ALICE, "antigravity", "gemini-2.5-pro", "2026-11-18T08:00:00Z",
+            requests=10, input_tokens=0, output_tokens=10_000_000, project="hub-proj",
+        ))
+        self.state.atoms.append(fact(
+            BOB, "antigravity", "gemini-3.8-flash", "2026-11-18T09:00:00Z",
+            requests=6, input_tokens=0, output_tokens=6_000_000, project="spoke-a",
+        ))
+
+        # Manual Caps group containing Alice & Bob
+        caps_groups.save_group(self.ctx(body={
+            "id": "eng-core",
+            "name": "Engineering Core",
+            "priority": 20,
+            "members": [ALICE, BOB],
+            "capRule": {"type": "limit", "costCap": 200.0},
+        }))
+        # Inherited GCP IAM / Cloud Identity group (not materialized in /v1/groups) containing Alice
+        self.state.discovered_cloud_identity_groups = [{
+            "email": "corp-org@example.com",
+            "display_name": "CORP_ORG",
+            "member_count": 2,
+            "members": [ALICE, CAROL],
+        }]
+        self.iam_policies = {
+            "hub-proj": {
+                "bindings": [{"role": "roles/discoveryengine.user", "members": ["group:corp-org@example.com"]}],
+            },
+        }
+
+        # 1. Project drill-down (default calendar month = Nov 1..20)
+        pc = caps_control.project_caps(self.ctx())
+        by_pid = {p["projectId"]: p for p in pc["projects"]}
+        hub = by_pid["hub-proj"]
+        spoke = by_pid["spoke-a"]
+
+        self.assertEqual([m["model"] for m in hub["topModels"]], ["gemini-2.5-pro", "gemini-3.8-flash"])
+        self.assertAlmostEqual(hub["topModels"][0]["cost"], 25.0, places=4)
+        self.assertAlmostEqual(hub["topModels"][1]["cost"], 10.0, places=4)
+        self.assertEqual([u["email"] for u in hub["users"]], [ALICE])
+        self.assertEqual(hub["users"][0]["groups"], ["Engineering Core", "CORP_ORG"])
+        self.assertEqual({g["groupId"] for g in hub["groups"]}, {"eng-core", "corp-org"})
+        corp_hub = next(g for g in hub["groups"] if g["groupId"] == "corp-org")
+        self.assertTrue(corp_hub["inherited"])
+        self.assertTrue(corp_hub["iamBound"])
+        self.assertAlmostEqual(corp_hub["spent"], 35.0, places=4)
+        self.assertEqual([u["email"] for u in corp_hub["users"]], [ALICE])
+
+        self.assertAlmostEqual(spoke["spent"], 15.0, places=4)
+        self.assertEqual([u["email"] for u in spoke["users"]], [BOB])
+
+        # 2. Custom date range on project-caps (Nov 1..10 isolates ONLY Nov 5 fact!)
+        pc_early = caps_control.project_caps(self.ctx(params={"start": "2026-11-01", "end": "2026-11-10"}))
+        early_by_pid = {p["projectId"]: p for p in pc_early["projects"]}
+        self.assertTrue(pc_early["range"]["custom"])
+        self.assertAlmostEqual(early_by_pid["hub-proj"]["spent"], 10.0, places=4)
+        self.assertEqual([m["model"] for m in early_by_pid["hub-proj"]["topModels"]], ["gemini-3.8-flash"])
+        self.assertEqual(early_by_pid["spoke-a"]["spent"], 0.0)
+        self.assertEqual(early_by_pid["spoke-a"]["users"], [])
+
+        # 3. Group drill-down (both manual eng-core AND inherited CORP_ORG have models[] and memberUsage[])
+        grp = caps_groups.list_groups(self.ctx())
+        g_by_id = {g["id"]: g for g in grp["groups"]}
+        self.assertIn("eng-core", g_by_id)
+        self.assertIn("corp-org", g_by_id)
+
+        eng = g_by_id["eng-core"]
+        self.assertEqual([m["model"] for m in eng["models"]], ["gemini-2.5-pro", "gemini-3.8-flash"])
+        self.assertAlmostEqual(eng["models"][0]["cost"], 25.0, places=4)
+        self.assertAlmostEqual(eng["models"][1]["cost"], 25.0, places=4)  # Alice $10 + Bob $15
+        self.assertEqual([mu["email"] for mu in eng["memberUsage"]], [ALICE, BOB])
+        self.assertAlmostEqual(eng["memberUsage"][0]["cost"], 35.0, places=4)
+        self.assertEqual([m["model"] for m in eng["memberUsage"][0]["models"]], ["gemini-2.5-pro", "gemini-3.8-flash"])
+
+        corp = g_by_id["corp-org"]
+        self.assertTrue(corp["inherited"])
+        self.assertIsNotNone(corp["usage"])
+        self.assertAlmostEqual(corp["usage"]["estimatedCost"], 35.0, places=4)
+        self.assertEqual([m["model"] for m in corp["models"]], ["gemini-2.5-pro", "gemini-3.8-flash"])
+        self.assertEqual([mu["email"] for mu in corp["memberUsage"]], [ALICE, CAROL])
+        self.assertAlmostEqual(corp["memberUsage"][0]["cost"], 35.0, places=4)
+        self.assertEqual(corp["memberUsage"][1]["cost"], 0.0)
+
+        # 4. Custom date range on /groups (Nov 1..10 shows only Nov 5 spend for eng-core and corp-org)
+        grp_early = caps_groups.list_groups(self.ctx(params={"start": "2026-11-01", "end": "2026-11-10"}))
+        g_early = {g["id"]: g for g in grp_early["groups"]}
+        self.assertTrue(grp_early["range"]["custom"])
+        self.assertAlmostEqual(g_early["eng-core"]["usage"]["estimatedCost"], 10.0, places=4)
+        self.assertEqual([m["model"] for m in g_early["eng-core"]["models"]], ["gemini-3.8-flash"])
+        self.assertAlmostEqual(g_early["corp-org"]["usage"]["estimatedCost"], 10.0, places=4)
+
+        # 5. Historical usage custom date range returns per-user + per-model (byModel) + per-project (byProject)
+        hist = caps_governance.historical_usage(self.ctx(params={"start": "2026-11-15", "end": "2026-11-20"}))
+        self.assertEqual(hist["start"], "2026-11-15")
+        self.assertEqual(hist["end"], "2026-11-20")
+        self.assertEqual([u["email"] for u in hist["users"]], [ALICE, BOB])
+        self.assertEqual([m["model"] for m in hist["byModel"]], ["gemini-2.5-pro", "gemini-3.8-flash"])
+        self.assertAlmostEqual(hist["byModel"][0]["cost"], 25.0, places=4)
+        self.assertAlmostEqual(hist["byModel"][1]["cost"], 15.0, places=4)
+        p_map = {p["projectId"]: p for p in hist["byProject"]}
+        self.assertEqual(set(p_map.keys()), {"hub-proj", "spoke-a"})
+        self.assertAlmostEqual(p_map["hub-proj"]["cost"], 25.0, places=4)
+        self.assertEqual(p_map["hub-proj"]["topModels"][0]["model"], "gemini-2.5-pro")
+        self.assertAlmostEqual(p_map["spoke-a"]["cost"], 15.0, places=4)
+        self.assertEqual(hist["users"][0]["projects"], ["hub-proj"])
+        self.assertEqual(hist["users"][1]["projects"], ["spoke-a"])
+
+    def test_status_runs_metadata_logging_concurrently_and_caches_iam_policy(self):
+        # Verify status() overlaps compute_status() and dev_tools_logging_status() in parallel threads
+        started = threading.Event()
+        overlapped = {"yes": False}
+        orig_compute = caps_governance.compute_status
+
+        def slow_meta(_ctx):
+            started.wait(timeout=2.0)
+            overlapped["yes"] = True
+            return {"checked": True, "missingLocations": [], "enabledLocations": ["global"]}
+
+        def signaling_compute(ctx):
+            started.set()
+            return orig_compute(ctx)
+
+        with mock.patch.object(caps_governance, "compute_status", side_effect=signaling_compute), \
+             mock.patch.object(governance, "dev_tools_logging_status", side_effect=slow_meta):
+            st = caps_governance.status(self.ctx())
+        self.assertTrue(overlapped["yes"])
+        self.assertTrue(st["prerequisites"]["metadataLogging"]["checked"])
+
+        # Verify cached_project_iam_policy deduplicates getIamPolicy calls across eligible_users & group discovery
+        iam_calls = []
+
+        class Gcp:  # Name matches live Gcp client so single-flight IAM cache activates
+            eligible_discovery_enabled = True
+
+            @staticmethod
+            def request(method, url, **_kwargs):
+                iam_calls.append(url)
+                return {"bindings": [{"role": "roles/discoveryengine.user", "members": ["group:eng@example.com"]}]}, {}
+
+        from controlplane.cache import TTLCache
+        c = self.ctx(eligible_discovery=True)
+        c.app.gcp = Gcp()
+        c.app.cache = TTLCache()
+        caps_governance.eligible_users(c)
+        caps_groups._discover_iam_groups_core(c, existing_groups=())  # pylint: disable=protected-access
+        # Two workspace projects -> exactly 2 getIamPolicy calls total (zero duplicates on second caller!)
+        self.assertEqual(len(iam_calls), 2)
 
 
 if __name__ == "__main__":

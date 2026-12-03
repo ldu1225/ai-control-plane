@@ -21,10 +21,10 @@ import logging
 import math
 import re
 
-from .. import config
+from .. import config, timeutil
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
-from . import caps_governance, caps_groups
+from . import caps_governance, caps_groups, caps_usage, governance
 from .base import to_int
 
 LOG = logging.getLogger("controlplane.caps_control")
@@ -50,6 +50,9 @@ ENDPOINTS = (
     ("POST", PROJECT_LIFT_PATH),
     ("GET", POLICY_PATH),
     ("GET", HEALTH_PATH),
+    ("GET", caps_usage.FACTS_PATH),
+    ("GET", caps_usage.USERS_PATH),
+    ("GET", caps_governance.USERS_PATH),
     ("GET", MODELS_PATH),
     ("GET", MODEL_ACCESS_PATH),
     ("GET", DEFAULT_MODEL_RULE_PATH),
@@ -275,8 +278,121 @@ def _float_or_none(val):
     return f if math.isfinite(f) else None
 
 
-def _project_cap_row(pid, raw_row, hub_project):
-    """Normalizes one project's Caps API project-cap row into the BFF contract."""
+def _sorted_model_list(models_map):
+    out = [
+        {
+            "model": m["model"],
+            "tokens": to_int(m.get("tokens")),
+            "requests": to_int(m.get("requests")),
+            "cost": round(float(m.get("cost") or 0.0), 4),
+        }
+        for m in (models_map or {}).values()
+    ]
+    out.sort(key=lambda r: (-r["cost"], -r["tokens"], -r["requests"], r["model"]))
+    return out
+
+
+def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
+    """Builds hierarchical (topModels, users, groups) drill-down lists for one project."""
+    entry = drill_entry if isinstance(drill_entry, dict) else {}
+    top_models = _sorted_model_list(entry.get("models"))
+
+    raw_users = entry.get("users") if isinstance(entry.get("users"), dict) else {}
+    proj_users = []
+    user_view_by_email = {}
+    for email, urec in raw_users.items():
+        u_models = _sorted_model_list(urec.get("models"))
+        u_groups = user_groups_map.get(email) or ()
+        g_names = []
+        g_ids = []
+        for g in u_groups:
+            gid = g["id"]
+            gname = g["name"]
+            if gid not in g_ids:
+                g_ids.append(gid)
+            if gname not in g_names:
+                g_names.append(gname)
+        u_cost = round(float(urec.get("cost") or 0.0), 4)
+        u_tokens = to_int(urec.get("tokens"))
+        u_reqs = to_int(urec.get("requests"))
+        row = {
+            "email": email,
+            "tokens": u_tokens,
+            "requests": u_reqs,
+            "cost": u_cost,
+            "groups": g_names,
+            "groupIds": g_ids,
+            "models": u_models,
+        }
+        proj_users.append(row)
+        user_view_by_email[email] = {
+            "email": email,
+            "spent": u_cost,
+            "cost": u_cost,
+            "tokens": u_tokens,
+            "requests": u_reqs,
+            "models": u_models,
+        }
+    proj_users.sort(key=lambda r: (-r["cost"], -r["tokens"], -r["requests"], r["email"]))
+
+    proj_groups = []
+    for g in all_groups or ():
+        gid = str(g.get("id") or "").strip()
+        if not gid:
+            continue
+        gname = str(g.get("name") or gid)
+        eff_members = g.get("effectiveMembers") or ()
+        iam_projects = {str(p).strip().lower() for p in (g.get("iamProjects") or ()) if isinstance(p, str)}
+        iam_bound = pid in iam_projects
+        active_members = [m for m in eff_members if m in user_view_by_email]
+        if not active_members and not iam_bound:
+            continue
+        g_users = [user_view_by_email[m] for m in active_members]
+        g_users.sort(key=lambda r: (-r["spent"], -r["tokens"], -r["requests"], r["email"]))
+        g_models_map = {}
+        g_spent = 0.0
+        g_tokens = 0
+        g_reqs = 0
+        for m in active_members:
+            urec = raw_users[m]
+            g_spent += float(urec.get("cost") or 0.0)
+            g_tokens += to_int(urec.get("tokens"))
+            g_reqs += to_int(urec.get("requests"))
+            for mname, mrec in (urec.get("models") or {}).items():
+                agg = g_models_map.setdefault(mname, {"model": mname, "tokens": 0, "requests": 0, "cost": 0.0})
+                agg["tokens"] += to_int(mrec.get("tokens"))
+                agg["requests"] += to_int(mrec.get("requests"))
+                agg["cost"] += float(mrec.get("cost") or 0.0)
+        total_members = max(len(g_users), to_int(g.get("memberCount")), len(eff_members))
+        proj_groups.append({
+            "groupId": gid,
+            "groupName": gname,
+            "inherited": bool(g.get("inherited")),
+            "googleGroup": g.get("googleGroup") or None,
+            "iamBound": iam_bound,
+            "memberCount": len(g_users),
+            "totalMembers": total_members,
+            "spent": round(g_spent, 4),
+            "tokens": g_tokens,
+            "requests": g_reqs,
+            "models": _sorted_model_list(g_models_map),
+            "users": g_users,
+        })
+    proj_groups.sort(key=lambda r: (-r["spent"], -r["tokens"], -r["requests"], -r["memberCount"], r["groupName"].lower()))
+
+    return {
+        "tokens": to_int(entry.get("tokens")),
+        "requests": to_int(entry.get("requests")),
+        "cost": round(float(entry.get("cost") or 0.0), 4),
+        "topModels": top_models,
+        "users": proj_users,
+        "groups": proj_groups,
+    }
+
+
+def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=False):
+    """Normalizes one project's Caps API project-cap row into the BFF contract (with hierarchical drill-down).
+    Never exposes raw upstream payloads (cloud_billing_spend_cap.budget, etag, exceptions, updated_by)."""
     row = raw_row if isinstance(raw_row, dict) else {}
     configured = row.get("configured") if isinstance(row.get("configured"), dict) else None
     iam = row.get("iam_deny_cap") if isinstance(row.get("iam_deny_cap"), dict) else None
@@ -291,12 +407,20 @@ def _project_cap_row(pid, raw_row, hub_project):
         amount = _float_or_none((billing or {}).get("amount"))
 
     has_cap = configured is not None or amount is not None
-    spent = _float_or_none((iam or {}).get("current_spend"))
-    if spent is None:
-        spent = _float_or_none((iam or {}).get("current_spend_usd"))
-    spent = round(spent, 4) if spent is not None else 0.0
+    drill = drilldown if isinstance(drilldown, dict) else {}
+    drill_cost = _float_or_none(drill.get("cost")) or 0.0
 
-    util = _float_or_none((iam or {}).get("utilization_pct"))
+    spent_raw = _float_or_none((iam or {}).get("current_spend"))
+    if spent_raw is None:
+        spent_raw = _float_or_none((iam or {}).get("current_spend_usd"))
+    if is_custom_range:
+        spent = round(drill_cost, 4)
+    elif spent_raw is not None:
+        spent = round(spent_raw, 4)
+    else:
+        spent = round(drill_cost, 4)
+
+    util = None if is_custom_range else _float_or_none((iam or {}).get("utilization_pct"))
     if util is not None:
         util = round(util, 1)
     elif has_cap and amount is not None and amount > 0:
@@ -331,13 +455,61 @@ def _project_cap_row(pid, raw_row, hub_project):
         "hasCap": has_cap,
         "amount": round(amount, 2) if amount is not None else None,
         "spent": spent,
+        "tokens": to_int(drill.get("tokens")),
+        "requests": to_int(drill.get("requests")),
         "utilizationPct": util,
         "state": state,
         "paused": paused,
         "services": services,
         "updatedAt": updated_at,
-        "raw": row,
+        "topModels": list(drill.get("topModels") or []),
+        "users": list(drill.get("users") or []),
+        "groups": list(drill.get("groups") or []),
     }
+
+
+def project_caps_viewer_view(data):
+    """GET .../project-caps for viewers and guests (applied after the route cache): keeps only aggregate summary
+    counts and totals. Project IDs, billing metadata, and per-project drill-down lists stay admin-only."""
+    if not isinstance(data, dict):
+        return data
+    out = {
+        "currency": data.get("currency"),
+        "hubProject": None,
+        "projects": [],
+        "summary": data.get("summary"),
+        "adminOnly": True,
+    }
+    if "range" in data:
+        out["range"] = data.get("range")
+    return out
+
+
+def model_control_viewer_view(data):
+    """GET .../model-control for viewers and guests: redacts project/folder/org scope IDs from orgPolicies,
+    project IDs from violations, and raw upstream error paths from warnings."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    org_policies = []
+    for p in data.get("orgPolicies") or ():
+        if not isinstance(p, dict):
+            continue
+        row = dict(p)
+        row["scopeId"] = None
+        org_policies.append(row)
+    out["orgPolicies"] = org_policies
+    violations = []
+    for v in data.get("violations") or ():
+        if not isinstance(v, dict):
+            continue
+        row = dict(v)
+        row["project"] = ""
+        violations.append(row)
+    out["violations"] = violations
+    out["warnings"] = []
+    out["adminOnly"] = True
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -345,14 +517,50 @@ def _project_cap_row(pid, raw_row, hub_project):
 # ---------------------------------------------------------------------------------------------------------------
 
 def project_caps(ctx):
-    """GET /api/v1/governance/antigravity/project-caps"""
+    """GET /api/v1/governance/antigravity/project-caps — returns per-project caps plus hierarchical
+    (topModels, groups, users) drill-down for the current calendar month or optional ?start=YYYY-MM-DD&end=YYYY-MM-DD."""
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
     fresh = caps_governance._fresh(client)  # pylint: disable=protected-access
+
+    params = getattr(ctx, "params", None) or {}
+    anchors = governance.period_anchor(ctx.settings)
+    tz_name = anchors["tz"]
+    zone = timeutil.get_zone(tz_name)
+    now = governance.utcnow()
+    today = now.astimezone(zone).date()
+
+    has_custom = any(str(params.get(k) or "").strip() for k in ("start", "end", "month", "days"))
+    if has_custom:
+        _, start_date, end_date = caps_governance._resolve_history_dates(params, today)  # pylint: disable=protected-access
+    else:
+        start_date, end_date = today.replace(day=1), today
+    start_iso, end_iso = caps_usage.utc_day_window(start_date, end_date, zone)
+
+    def _iam_disc_safe():
+        try:
+            return caps_groups._discover_iam_groups_core(ctx, existing_groups=(), fresh=fresh)  # pylint: disable=protected-access
+        except Exception:  # pylint: disable=broad-except
+            return None
 
     outcomes = client.run_parallel({
         "projects": lambda: client.get(PROJECTS_PATH, {"fresh": True if fresh else None}, fresh=fresh),
         "policy": lambda: client.get(POLICY_PATH, fresh=fresh),
         "health": lambda: client.get(HEALTH_PATH, fresh=fresh),
+        "groups": lambda: client.get_all(GROUPS_PATH, {"limit": 500}, max_pages=5, fresh=fresh),
+        "facts": lambda: client.get_all(
+            caps_usage.FACTS_PATH,
+            {
+                "start_time": start_iso,
+                "end_time": end_iso,
+                "granularity": "day",
+                "group_by": "user,project,model",
+                "include": "none",
+                "limit": 1000,
+            },
+            max_pages=10,
+            fresh=fresh,
+        ),
+        "iam_disc": _iam_disc_safe,
     })
 
     projects_data = {}
@@ -379,16 +587,95 @@ def project_caps(ctx):
     elif res is not None:
         caps_governance._warn(ctx, HEALTH_PATH, res)  # pylint: disable=protected-access
 
+    # Best-effort groups (Caps-managed + local fallback + inherited GCP IAM / Cloud Identity groups).
+    raw_groups = []
+    groups_mode = "caps_api"
+    ok_g, g_res = outcomes.get("groups", (False, None))
+    if ok_g and isinstance(getattr(g_res, "data", None), dict):
+        caps_governance._note(ctx, GROUPS_PATH, g_res)  # pylint: disable=protected-access
+        raw_groups = [g for g in (g_res.data.get("data") or ()) if isinstance(g, dict) and g.get("id")]
+    elif isinstance(g_res, CapsApiError) and g_res.status == 404:
+        groups_mode = "local_fanout"
+        try:
+            doc = caps_groups._local_load(ctx)  # pylint: disable=protected-access
+            raw_groups = [g for g in (doc.get("groups") or {}).values() if isinstance(g, dict) and g.get("id")]
+        except Exception:  # pylint: disable=broad-except
+            raw_groups = []
+    managed_groups = [
+        caps_groups._public_group(g, policy=policy_data, mode=groups_mode)  # pylint: disable=protected-access
+        for g in raw_groups
+    ]
+    ok_iam, iam_val = outcomes.get("iam_disc", (False, None))
+    disc_in = iam_val if (ok_iam and isinstance(iam_val, dict)) else {"groups": []}
+    unified_groups, _, _ = caps_groups._merge_inherited_groups(  # pylint: disable=protected-access
+        ctx, managed_groups, policy=policy_data, disc=disc_in,
+    )
+    user_groups_map = {}
+    for g in unified_groups:
+        for email in g.get("effectiveMembers") or ():
+            user_groups_map.setdefault(email, []).append(g)
+
+    # Best-effort usage facts for exact per-project (model, user) drill-down, with fallback to /v1/usage/users.
+    facts_rows = []
+    facts_has_data_key = False
+    ok_f, f_res = outcomes.get("facts", (False, None))
+    if ok_f and isinstance(getattr(f_res, "data", None), dict):
+        if "data" in f_res.data:
+            facts_has_data_key = True
+            caps_governance._note(ctx, caps_usage.FACTS_PATH, f_res)  # pylint: disable=protected-access
+            facts_rows = [r for r in (f_res.data.get("data") or ()) if isinstance(r, dict)]
+
     hub_project = str(health_data.get("hub_project") or getattr(ctx, "project", "") or "").strip().lower()
 
     by_pid = {}
+    any_reported_spend = False
     for row in projects_data.get("data") or ():
         if isinstance(row, dict) and row.get("project_id"):
             pid = str(row["project_id"]).strip().lower()
             if pid:
                 by_pid[pid] = row
+                iam_row = row.get("iam_deny_cap") if isinstance(row.get("iam_deny_cap"), dict) else {}
+                sp = _float_or_none(iam_row.get("current_spend"))
+                if sp is None:
+                    sp = _float_or_none(iam_row.get("current_spend_usd"))
+                if sp is not None and sp > 0:
+                    any_reported_spend = True
 
-    all_pids = set(by_pid.keys())
+    usage_rows = None
+    cap_rows = None
+    if not facts_rows and (not ok_f or not facts_has_data_key or any_reported_spend):
+        fb_tasks = {
+            "usage_users": lambda: client.get_all(
+                caps_usage.USERS_PATH,
+                {"start": start_date.isoformat(), "end": end_date.isoformat(), "limit": 1000},
+                max_pages=5,
+                fresh=fresh,
+            ),
+        }
+        if not has_custom:
+            fb_tasks["caps_users"] = lambda: client.get_all(
+                caps_governance.USERS_PATH,
+                {"limit": 500, "fresh": True if fresh else None},
+                max_pages=5,
+                fresh=fresh,
+            )
+        fb_out = client.run_parallel(fb_tasks)
+        ok_uu, uu_res = fb_out.get("usage_users", (False, None))
+        if ok_uu and isinstance(getattr(uu_res, "data", None), dict) and "data" in uu_res.data:
+            caps_governance._note(ctx, caps_usage.USERS_PATH, uu_res)  # pylint: disable=protected-access
+            usage_rows = uu_res.data.get("data") or []
+        ok_cu, cu_res = fb_out.get("caps_users", (False, None))
+        if ok_cu and isinstance(getattr(cu_res, "data", None), dict) and "data" in cu_res.data:
+            caps_governance._note(ctx, caps_governance.USERS_PATH, cu_res)  # pylint: disable=protected-access
+            cap_rows = cu_res.data.get("data") or []
+
+    drilldown_by_pid = caps_usage.aggregate_project_drilldown(
+        facts_rows=facts_rows,
+        usage_rows=usage_rows,
+        cap_rows=cap_rows,
+    )
+
+    all_pids = set(by_pid.keys()) | set(drilldown_by_pid.keys())
     for p in health_data.get("managed_projects") or ():
         if isinstance(p, str) and p.strip():
             all_pids.add(p.strip().lower())
@@ -400,7 +687,16 @@ def project_caps(ctx):
                 all_pids.add(p.strip().lower())
 
     ordered_pids = sorted(all_pids, key=lambda p: (0 if p == hub_project else 1, p))
-    projects = [_project_cap_row(pid, by_pid.get(pid), hub_project) for pid in ordered_pids]
+    projects = [
+        _project_cap_row(
+            pid,
+            by_pid.get(pid),
+            hub_project,
+            drilldown=_build_project_drilldown(pid, drilldown_by_pid.get(pid), unified_groups, user_groups_map),
+            is_custom_range=has_custom,
+        )
+        for pid in ordered_pids
+    ]
 
     currency = str(
         projects_data.get("billing_currency")
@@ -423,6 +719,12 @@ def project_caps(ctx):
     return {
         "currency": currency,
         "hubProject": hub_project,
+        "range": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+            "custom": has_custom,
+            "timezone": tz_name,
+        },
         "projects": projects,
         "summary": {
             "total": len(projects),
@@ -550,12 +852,19 @@ def model_control(ctx):
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
     fresh = caps_governance._fresh(client)  # pylint: disable=protected-access
 
+    def _iam_disc_safe():
+        try:
+            return caps_groups._discover_iam_groups_core(ctx, existing_groups=(), fresh=fresh)  # pylint: disable=protected-access
+        except Exception:  # pylint: disable=broad-except
+            return None
+
     outcomes = client.run_parallel({
         "models": lambda: client.get_all(MODELS_PATH, {"limit": 500}, max_pages=5, fresh=fresh),
         "model_access": lambda: client.get_all(MODEL_ACCESS_PATH, {"limit": 200}, max_pages=5, fresh=fresh),
         "default_rule": lambda: client.get(DEFAULT_MODEL_RULE_PATH, fresh=fresh),
         "groups": lambda: client.get_all(GROUPS_PATH, {"limit": 500}, max_pages=5, fresh=fresh),
         "violations": lambda: client.get_all(MODEL_VIOLATIONS_PATH, {"limit": 200}, max_pages=2, fresh=fresh),
+        "iam_disc": _iam_disc_safe,
     })
 
     warnings = []
@@ -644,9 +953,17 @@ def model_control(ctx):
         })
 
     # Include inherited GCP IAM / Cloud Identity groups (not yet materialized in /v1/groups)
-    # so admins can attach model rules directly to them from the Model Control tab.
+    # without re-fetching /v1/caps/policy, /v1/caps/users, or /v1/usage/users.
+    ok_iam, iam_val = outcomes.get("iam_disc", (False, None))
+    disc_in = iam_val if (ok_iam and isinstance(iam_val, dict)) else {"groups": []}
+    managed_stub = [
+        {"id": str(g["id"]), "name": str(g.get("name") or g["id"]), "googleGroup": g.get("google_group") or None}
+        for g in raw_groups
+    ]
     try:
-        merged_groups = (caps_groups.list_groups(ctx) or {}).get("groups") or ()
+        merged_groups, _, _ = caps_groups._merge_inherited_groups(  # pylint: disable=protected-access
+            ctx, managed_stub, policy=None, disc=disc_in,
+        )
     except Exception:  # pylint: disable=broad-except
         merged_groups = ()
     for mg in merged_groups:
@@ -721,7 +1038,7 @@ def save_group_model_rule(ctx):
             try:
                 inherited_match = next(
                     (
-                        mg for mg in ((caps_groups.list_groups(ctx) or {}).get("groups") or ())
+                        mg for mg in (caps_groups.inherited_groups_overlay(ctx, []) or ())
                         if isinstance(mg, dict) and str(mg.get("id") or "").strip() == gid
                     ),
                     None,

@@ -1002,6 +1002,198 @@ def usage_object(ctx, rng, surface="antigravity"):
 # Usage facts (GET /v1/usage/facts), re-bucketed into the workspace time zone
 # ---------------------------------------------------------------------------------------------------------------
 
+def fact_cost(item):
+    """Returns finite billed cost (float) of a Caps API UsageFact dict, honoring quota_breakdown when present."""
+    if not isinstance(item, dict):
+        return 0.0
+    qb = item.get("quota_breakdown")
+    if isinstance(qb, dict):
+        inc = qb.get("included_quota") if isinstance(qb.get("included_quota"), dict) else {}
+        ov = qb.get("overage") if isinstance(qb.get("overage"), dict) else {}
+        inc_b = _num_or_none(inc.get("billed_cost"))
+        ov_b = _num_or_none(ov.get("billed_cost"))
+        if inc_b is not None or ov_b is not None:
+            return max(0.0, (inc_b or 0.0) + (ov_b or 0.0))
+    val = _num_or_none(item.get("list_cost"))
+    if val is None:
+        val = _num_or_none(item.get("estimated_cost"))
+    return max(0.0, val) if val is not None else 0.0
+
+
+def utc_day_window(start_date, end_date, tz=UTC):
+    """(start_time_iso, end_time_iso) covering inclusive local dates [start_date, end_date] for /v1/usage/facts."""
+    zone = tz or UTC
+    start_dt = dt.datetime.combine(start_date, dt.time.min, tzinfo=zone).astimezone(UTC)
+    end_dt = dt.datetime.combine(end_date + dt.timedelta(days=1), dt.time.min, tzinfo=zone).astimezone(UTC)
+    return _iso_z(start_dt), _iso_z(end_dt)
+
+
+def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
+                                project_filter=None, surface_filter=None):
+    """Builds exact per-project (tokens, requests, cost, models, users) aggregates from Caps API rows.
+
+    Prefers /v1/usage/facts (group_by=user,project,model) for 100% exact cross-project model attribution, and falls
+    back cleanly to /v1/usage/users (by_project + by_model) or /v1/caps/users (projects[]) when facts are absent.
+    Returns {project_id: {"tokens", "requests", "cost", "models": {model: ...}, "users": {email: ...}}}."""
+    proj_filter = str(project_filter).strip().lower() if (project_filter and project_filter != "all") else None
+    surf_filter = str(surface_filter).strip().lower() if (surface_filter and surface_filter != "all") else None
+
+    projects = {}
+
+    def _touch_proj(pid):
+        return projects.setdefault(pid, {
+            "tokens": 0,
+            "requests": 0,
+            "cost": 0.0,
+            "models": {},
+            "users": {},
+        })
+
+    def _add_slice(pid, email, model, reqs, toks, cost):
+        if not pid:
+            return
+        if proj_filter and pid != proj_filter:
+            return
+        if reqs == 0 and toks == 0 and cost == 0.0:
+            return
+        prec = _touch_proj(pid)
+        prec["tokens"] += toks
+        prec["requests"] += reqs
+        prec["cost"] += cost
+        if model:
+            mrec = prec["models"].setdefault(model, {"model": model, "tokens": 0, "requests": 0, "cost": 0.0})
+            mrec["tokens"] += toks
+            mrec["requests"] += reqs
+            mrec["cost"] += cost
+        if email:
+            urec = prec["users"].setdefault(email, {
+                "email": email,
+                "tokens": 0,
+                "requests": 0,
+                "cost": 0.0,
+                "models": {},
+            })
+            urec["tokens"] += toks
+            urec["requests"] += reqs
+            urec["cost"] += cost
+            if model:
+                um = urec["models"].setdefault(model, {"model": model, "tokens": 0, "requests": 0, "cost": 0.0})
+                um["tokens"] += toks
+                um["requests"] += reqs
+                um["cost"] += cost
+
+    used_facts = False
+    for item in facts_rows or ():
+        if not isinstance(item, dict):
+            continue
+        if surf_filter:
+            row_surf = str(item.get("surface") or "").strip().lower()
+            if row_surf and row_surf != surf_filter:
+                continue
+        pid = str(item.get("project") or "").strip().lower()
+        if not pid:
+            continue
+        used_facts = True
+        email = str(item.get("email") or "").strip().lower()
+        model = str(item.get("model") or "").strip()
+        reqs = to_int(item.get("requests"))
+        toks = to_int(item.get("total_tokens"))
+        cost = fact_cost(item)
+        _add_slice(pid, email, model, reqs, toks, cost)
+
+    if not used_facts and usage_rows:
+        iter_rows = usage_rows.values() if isinstance(usage_rows, dict) else usage_rows
+        for row in iter_rows or ():
+            if not isinstance(row, dict):
+                continue
+            email = str(row.get("email") or "").strip().lower()
+            raw_models = [
+                m for m in (row.get("by_model") or ())
+                if isinstance(m, dict)
+                and (not surf_filter or str(m.get("surface") or "antigravity").strip().lower() == surf_filter)
+            ]
+            by_proj = [p for p in (row.get("by_project") or ()) if isinstance(p, dict) and p.get("project")]
+            if not by_proj:
+                projs = [str(p).strip().lower() for p in (row.get("projects") or ()) if isinstance(p, str) and p.strip()]
+                if len(projs) == 1:
+                    pid = projs[0]
+                    if raw_models:
+                        for m in raw_models:
+                            mname = str(m.get("model") or "").strip()
+                            mcost = _num_or_none(m.get("estimated_cost")) or 0.0
+                            _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost)
+                    else:
+                        sc = surface_counts(row, surf_filter) if surf_filter else {
+                            "requests": to_int(row.get("requests")),
+                            "tokens": to_int(row.get("total_tokens")),
+                        }
+                        rcost = _num_or_none(row.get("estimated_cost")) or 0.0
+                        _add_slice(pid, email, "", sc["requests"], sc["tokens"], rcost)
+                continue
+
+            if len(by_proj) == 1:
+                pr = by_proj[0]
+                pid = str(pr.get("project") or "").strip().lower()
+                pr_models = [m for m in (pr.get("models") or pr.get("by_model") or ()) if isinstance(m, dict)] or raw_models
+                if pr_models:
+                    for m in pr_models:
+                        mname = str(m.get("model") or "").strip()
+                        mcost = _num_or_none(m.get("estimated_cost")) or 0.0
+                        _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost)
+                else:
+                    _add_slice(pid, email, "", to_int(pr.get("requests")), to_int(pr.get("total_tokens")),
+                               _num_or_none(pr.get("estimated_cost")) or 0.0)
+                continue
+
+            tot_ptoks = sum(to_int(pr.get("total_tokens")) for pr in by_proj)
+            tot_preqs = sum(to_int(pr.get("requests")) for pr in by_proj)
+            tot_pcost = sum(_num_or_none(pr.get("estimated_cost")) or 0.0 for pr in by_proj)
+            for pr in by_proj:
+                pid = str(pr.get("project") or "").strip().lower()
+                if not pid:
+                    continue
+                pr_models = [m for m in (pr.get("models") or pr.get("by_model") or ()) if isinstance(m, dict)]
+                if pr_models:
+                    for m in pr_models:
+                        mname = str(m.get("model") or "").strip()
+                        mcost = _num_or_none(m.get("estimated_cost")) or 0.0
+                        _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost)
+                    continue
+                ptoks = to_int(pr.get("total_tokens"))
+                preqs = to_int(pr.get("requests"))
+                pcost = _num_or_none(pr.get("estimated_cost")) or 0.0
+                if raw_models and (tot_ptoks > 0 or tot_pcost > 0 or tot_preqs > 0):
+                    share = (pcost / tot_pcost) if tot_pcost > 0 else (
+                        (ptoks / tot_ptoks) if tot_ptoks > 0 else (preqs / tot_preqs)
+                    )
+                    for m in raw_models:
+                        mname = str(m.get("model") or "").strip()
+                        mcost = (_num_or_none(m.get("estimated_cost")) or 0.0) * share
+                        mtoks = int(round(to_int(m.get("total_tokens")) * share))
+                        mreqs = int(round(to_int(m.get("requests")) * share))
+                        _add_slice(pid, email, mname, mreqs, mtoks, mcost)
+                else:
+                    _add_slice(pid, email, "", preqs, ptoks, pcost)
+
+    if not projects and cap_rows:
+        iter_caps = cap_rows.values() if isinstance(cap_rows, dict) else cap_rows
+        for row in iter_caps or ():
+            if not isinstance(row, dict):
+                continue
+            email = str(row.get("email") or "").strip().lower()
+            for pr in row.get("projects") or ():
+                if not isinstance(pr, dict):
+                    continue
+                pid = str(pr.get("project") or "").strip().lower()
+                u = pr.get("usage") if isinstance(pr.get("usage"), dict) else pr
+                reqs = to_int(u.get("requests"))
+                toks = to_int(u.get("total_tokens"))
+                cost = _num_or_none(u.get("estimated_cost")) or 0.0
+                _add_slice(pid, email, "", reqs, toks, cost)
+
+    return projects
+
+
 def fact_windows(rng):
     """[(start_utc, end_utc, granularity)] covering the range's local days: hour windows of at most 31 days (local
     midnight to local midnight) for up to 93 days, else one day-granularity window (UTC days)."""
