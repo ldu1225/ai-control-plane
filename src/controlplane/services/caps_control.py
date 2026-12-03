@@ -24,7 +24,7 @@ import re
 from .. import config
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
-from . import caps_governance
+from . import caps_governance, caps_groups
 from .base import to_int
 
 LOG = logging.getLogger("controlplane.caps_control")
@@ -627,8 +627,10 @@ def model_control(ctx):
                 warnings.append("%s (%s): %s" % (GROUP_MODEL_RULE_PATH, gid, res.message))
 
     group_rules = []
+    seen_gids = set()
     for g in raw_groups:
         gid = str(g["id"])
+        seen_gids.add(gid)
         raw_rule = g.get("model_rule") if "model_rule" in g else fetched_rules.get(gid)
         mcount = g.get("member_count")
         if mcount is None:
@@ -639,6 +641,27 @@ def model_control(ctx):
             "memberCount": to_int(mcount),
             "source": "google_group" if g.get("google_group") else "manual",
             "rule": _normalize_rule(raw_rule),
+        })
+
+    # Include inherited GCP IAM / Cloud Identity groups (not yet materialized in /v1/groups)
+    # so admins can attach model rules directly to them from the Model Control tab.
+    try:
+        merged_groups = (caps_groups.list_groups(ctx) or {}).get("groups") or ()
+    except Exception:  # pylint: disable=broad-except
+        merged_groups = ()
+    for mg in merged_groups:
+        if not isinstance(mg, dict):
+            continue
+        gid = str(mg.get("id") or "").strip()
+        if not gid or gid in seen_gids:
+            continue
+        seen_gids.add(gid)
+        group_rules.append({
+            "groupId": gid,
+            "groupName": str(mg.get("name") or gid),
+            "memberCount": to_int(mg.get("memberCount") or len(mg.get("members") or ())),
+            "source": "google_group" if (mg.get("googleGroup") or mg.get("inherited") or mg.get("source") == "iam_group") else "manual",
+            "rule": None,
         })
 
     violations = []
@@ -693,7 +716,31 @@ def save_group_model_rule(ctx):
     try:
         data = _fw_call(fw, "PUT", GROUP_MODEL_RULE_PATH, group_id=gid, body=payload)
     except CapsApiError as err:
-        raise fw.fail("group_model_rule_save", gid, err, {"mode": payload["mode"]})
+        if err.status == 404:
+            # Materialize an inherited GCP IAM / Cloud Identity group in Caps API before saving its model rule.
+            try:
+                inherited_match = next(
+                    (
+                        mg for mg in ((caps_groups.list_groups(ctx) or {}).get("groups") or ())
+                        if isinstance(mg, dict) and str(mg.get("id") or "").strip() == gid
+                    ),
+                    None,
+                )
+            except Exception:  # pylint: disable=broad-except
+                inherited_match = None
+            if inherited_match:
+                create_body = {"id": gid, "name": str(inherited_match.get("name") or gid)}
+                if inherited_match.get("googleGroup"):
+                    create_body["google_group"] = str(inherited_match["googleGroup"])
+                try:
+                    _fw_call(fw, "POST", GROUPS_PATH, body=create_body, ok_statuses=(409,))
+                    data = _fw_call(fw, "PUT", GROUP_MODEL_RULE_PATH, group_id=gid, body=payload)
+                except CapsApiError as retry_err:
+                    raise fw.fail("group_model_rule_save", gid, retry_err, {"mode": payload["mode"]})
+            else:
+                raise fw.fail("group_model_rule_save", gid, err, {"mode": payload["mode"]})
+        else:
+            raise fw.fail("group_model_rule_save", gid, err, {"mode": payload["mode"]})
 
     fw.audit("group_model_rule_save", {
         "result": "success",
