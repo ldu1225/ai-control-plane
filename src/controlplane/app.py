@@ -30,7 +30,7 @@ from .services import (agents, analyst, finops, gateway, gemini_enterprise, gove
                        model_armor, models, notebooklm, overview, pricing_sync, system, telemetry, telemetry_routing,
                        users)
 from .services import chargeback, org_model, scope
-from .services import caps_budgets, caps_chargeback, caps_governance, caps_groups
+from .services import caps_budgets, caps_chargeback, caps_control, caps_governance, caps_groups
 from .services import ge_features
 
 LOG = logging.getLogger("controlplane.app")
@@ -197,6 +197,23 @@ _route("POST", "/api/v1/governance/antigravity/groups/action", _CAPS(caps_groups
        admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/bulk-action", _CAPS(caps_groups.bulk_user_action), module="antigravity",
        admin=True, rate="governance")
+# Project spend caps and model access / user model rules (Caps API v1.5+).
+_route("GET", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.project_caps), module="antigravity",
+       cache=True, ttl=30)
+_route("POST", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.save_project_cap),
+       module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/project-caps/delete", _CAPS(caps_control.delete_project_cap),
+       module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/project-caps/lift", _CAPS(caps_control.lift_project_cap),
+       module="antigravity", admin=True, rate="governance")
+_route("GET", "/api/v1/governance/antigravity/model-control", _CAPS(caps_control.model_control), module="antigravity",
+       cache=True, ttl=60)
+_route("POST", "/api/v1/governance/antigravity/model-rules/group", _CAPS(caps_control.save_group_model_rule),
+       module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/model-rules/default", _CAPS(caps_control.save_default_model_rule),
+       module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/model-rules/evaluate", _CAPS(caps_control.evaluate_model_rules),
+       module="antigravity", admin=True, rate="governance")
 # Current and next cap periods for period settings being edited (computation only, no data).
 _route("GET", "/api/v1/governance/antigravity/period-preview", caps_governance.period_preview, module="antigravity",
        mask=False)

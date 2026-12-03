@@ -1,0 +1,545 @@
+"""Unit tests for Project Spend Caps and Model Control BFF routes (services/caps_control.py)."""
+
+from __future__ import annotations
+
+import unittest
+
+import support
+
+from controlplane import app as app_mod
+from controlplane.caps_client import CapsApiError, CapsReply
+from controlplane.httpkit import ApiError
+from controlplane.services import caps_control, caps_governance
+
+
+class _StubCapsClient:
+    """In-memory CapsClient stand-in for deterministic unit tests."""
+
+    def __init__(self, responses=None, write_responses=None):
+        self.configured = True
+        self.responses = dict(responses or {})
+        self.write_responses = dict(write_responses or {})
+        self.get_calls = []
+        self.write_calls = []
+        self.invalidations = 0
+        self._written_recently = False
+
+    def written_within(self, _seconds):
+        return self._written_recently
+
+    def invalidate(self, _prefix=None):
+        self.invalidations += 1
+
+    def get(self, path, params=None, fresh=False):
+        self.get_calls.append((path, params, fresh))
+        val = self.responses.get(path)
+        if callable(val):
+            val = val(path, params, fresh)
+        if isinstance(val, Exception):
+            raise val
+        if isinstance(val, CapsReply):
+            return val
+        return CapsReply(val if val is not None else {}, False, 0)
+
+    def get_all(self, path, params=None, data_key="data", max_pages=20, fresh=False):  # pylint: disable=unused-argument
+        return self.get(path, params=params, fresh=fresh)
+
+    def write_ex(self, method, path, body=None, headers=None):  # pylint: disable=unused-argument
+        self.write_calls.append((method, path, body))
+        self._written_recently = True
+        self.invalidate()
+        val = self.write_responses.get((method, path))
+        if val is None:
+            val = self.write_responses.get(path)
+        if callable(val):
+            val = val(method, path, body)
+        if isinstance(val, Exception):
+            raise val
+        return (val if isinstance(val, dict) else {}), "req-test-123"
+
+    def run_parallel(self, tasks, max_workers=6):  # pylint: disable=unused-argument
+        out = {}
+        for name, fn in tasks.items():
+            try:
+                out[name] = (True, fn())
+            except Exception as err:  # pylint: disable=broad-except
+                out[name] = (False, err)
+        return out
+
+
+def _make_ctx(client, body=None, params=None):
+    ctx = support.FakeCtx(body=body or {}, params=params or {})
+    ctx.app.caps_client = client
+    ctx.audit_entries = []
+
+    def _rest(method, url, json_body=None, **_kwargs):
+        if method == "POST" and url.endswith("/entries:write"):
+            ctx.audit_entries.append(json_body)
+            return {}
+        raise AssertionError("unexpected REST call %s %s" % (method, url))
+
+    ctx.rest = _rest
+    return ctx
+
+
+class RouteRegistrationTest(unittest.TestCase):
+    def test_all_eight_routes_registered_with_expected_options(self):
+        expected = [
+            ("GET", "/api/v1/governance/antigravity/project-caps", {"module": "antigravity", "cache": True, "ttl": 30}),
+            ("POST", "/api/v1/governance/antigravity/project-caps", {"module": "antigravity", "admin": True, "rate": "governance"}),
+            ("POST", "/api/v1/governance/antigravity/project-caps/delete", {"module": "antigravity", "admin": True, "rate": "governance"}),
+            ("POST", "/api/v1/governance/antigravity/project-caps/lift", {"module": "antigravity", "admin": True, "rate": "governance"}),
+            ("GET", "/api/v1/governance/antigravity/model-control", {"module": "antigravity", "cache": True, "ttl": 60}),
+            ("POST", "/api/v1/governance/antigravity/model-rules/group", {"module": "antigravity", "admin": True, "rate": "governance"}),
+            ("POST", "/api/v1/governance/antigravity/model-rules/default", {"module": "antigravity", "admin": True, "rate": "governance"}),
+            ("POST", "/api/v1/governance/antigravity/model-rules/evaluate", {"module": "antigravity", "admin": True, "rate": "governance"}),
+        ]
+        for method, path, opts in expected:
+            self.assertIn((method, path), app_mod.ROUTER.routes, "Missing route %s %s" % (method, path))
+            fn, route_opts = app_mod.ROUTER.routes[(method, path)]
+            self.assertTrue(hasattr(fn, "caps"), "Route %s %s must be wrapped with _CAPS" % (method, path))
+            for key, val in opts.items():
+                self.assertEqual(route_opts.get(key), val, "Route %s %s option %s mismatch" % (method, path, key))
+
+    def test_require_wrapper_returns_503_when_caps_unconfigured(self):
+        ctx = support.FakeCtx()
+        ctx.app.caps_client = None
+        fn, _ = app_mod.ROUTER.routes[("GET", "/api/v1/governance/antigravity/project-caps")]
+        with self.assertRaises(ApiError) as cm:
+            fn(ctx)
+        self.assertEqual(cm.exception.code, "caps_api_not_configured")
+
+
+class ProjectCapsTest(unittest.TestCase):
+    def test_project_caps_happy_path_states_and_summary(self):
+        client = _StubCapsClient(responses={
+            "/v1/health": {
+                "status": "ok",
+                "hub_project": "hub-proj",
+                "managed_projects": ["hub-proj", "spoke-warn", "spoke-paused", "spoke-prov", "spoke-uncapped"],
+            },
+            "/v1/caps/policy": {"currency": "USD"},
+            "/v1/caps/projects": {
+                "period": "2026-12",
+                "data": [
+                    {
+                        "project_id": "hub-proj",
+                        "configured": {"amount": 200.0, "currency": "USD", "services": ["antigravity"], "updated_at": "2026-12-01T00:00:00Z"},
+                        "iam_deny_cap": {"state": "CONFIGURED", "enforcement_status": "none", "current_spend": 25.0, "utilization_pct": 12.5},
+                    },
+                    {
+                        "project_id": "spoke-warn",
+                        "configured": {"amount": 100.0, "currency": "USD", "services": ["antigravity", "gemini_platform"]},
+                        "iam_deny_cap": {"state": "CONFIGURED", "enforcement_status": "none", "current_spend": 85.0, "utilization_pct": 85.0},
+                    },
+                    {
+                        "project_id": "spoke-paused",
+                        "configured": {"amount": 50.0, "currency": "USD", "services": ["antigravity"]},
+                        "iam_deny_cap": {"state": "ENFORCED", "enforcement_status": "enforced", "policy_exists": True, "current_spend": 52.5, "utilization_pct": 105.0},
+                    },
+                    {
+                        "project_id": "spoke-prov",
+                        "configured": {"amount": 100.0, "currency": "USD", "services": ["antigravity"]},
+                        "iam_deny_cap": {"state": "ENFORCED", "enforcement_status": "propagating", "current_spend": 100.0, "utilization_pct": 100.0},
+                    },
+                ],
+            },
+        })
+        ctx = _make_ctx(client)
+        out = caps_control.project_caps(ctx)
+
+        self.assertEqual(out["currency"], "USD")
+        self.assertEqual(out["hubProject"], "hub-proj")
+        self.assertEqual(out["projects"][0]["projectId"], "hub-proj")
+        self.assertEqual(out["projects"][0]["role"], "hub")
+
+        by_id = {p["projectId"]: p for p in out["projects"]}
+        self.assertEqual(by_id["hub-proj"]["state"], "active")
+        self.assertFalse(by_id["hub-proj"]["paused"])
+        self.assertEqual(by_id["spoke-warn"]["state"], "warning")
+        self.assertEqual(by_id["spoke-paused"]["state"], "paused")
+        self.assertTrue(by_id["spoke-paused"]["paused"])
+        self.assertEqual(by_id["spoke-prov"]["state"], "provisioning")
+        self.assertEqual(by_id["spoke-uncapped"]["state"], "uncapped")
+        self.assertFalse(by_id["spoke-uncapped"]["hasCap"])
+        self.assertIsNone(by_id["spoke-uncapped"]["amount"])
+
+        self.assertEqual(out["summary"]["total"], 5)
+        self.assertEqual(out["summary"]["capped"], 4)
+        self.assertEqual(out["summary"]["paused"], 2)  # spoke-paused + spoke-prov (state ENFORCED)
+        self.assertEqual(out["summary"]["warning"], 1)
+        self.assertEqual(out["summary"]["totalBudget"], 450.0)
+        self.assertEqual(out["summary"]["totalSpent"], 262.5)
+
+    def test_project_caps_graceful_degradation_on_403_and_404(self):
+        client = _StubCapsClient(responses={
+            "/v1/caps/projects": CapsApiError(403, "forbidden", "Denied"),
+            "/v1/caps/policy": CapsApiError(404, "not_found", "Missing"),
+            "/v1/health": {"status": "ok", "hub_project": "demo-project", "managed_projects": ["demo-project"]},
+        })
+        ctx = _make_ctx(client)
+        out = caps_control.project_caps(ctx)
+        self.assertEqual(out["hubProject"], "demo-project")
+        self.assertEqual(len(out["projects"]), 1)
+        self.assertEqual(out["projects"][0]["state"], "uncapped")
+        self.assertEqual(len(ctx.warnings), 2)
+
+    def test_save_project_cap_usd_and_non_usd_and_cache_invalidation(self):
+        client = _StubCapsClient(write_responses={
+            ("PUT", "/v1/caps/projects/demo-project"): {
+                "object": "project_cap",
+                "project_id": "demo-project",
+                "enforcement_mode": "log_iam_deny",
+                "configured": {"amount": 150.0, "currency": "USD", "action": "hard_cap", "services": ["antigravity"]},
+                "apply_result": {"status": "configured"},
+            },
+            ("PUT", "/v1/caps/projects/spoke-krw"): {
+                "object": "project_cap",
+                "project_id": "spoke-krw",
+                "enforcement_mode": "log_iam_deny",
+                "configured": {"amount": 500000.0, "currency": "KRW", "action": "notify", "services": ["antigravity"]},
+                "apply_result": {"status": "notify_only"},
+            },
+        })
+        ctx = _make_ctx(client, body={
+            "projectId": "demo-project",
+            "amount": 150,
+            "currency": "USD",
+            "services": ["antigravity"],
+        })
+        out = caps_control.save_project_cap(ctx)
+        self.assertEqual(out["projectId"], "demo-project")
+        self.assertEqual(out["amount"], 150.0)
+        method, path, payload = client.write_calls[0]
+        self.assertEqual((method, path), ("PUT", "/v1/caps/projects/demo-project"))
+        self.assertEqual(payload["monthly_usd"], 150.0)
+        self.assertEqual(payload["amount"], 150.0)
+        self.assertEqual(payload["currency"], "USD")
+        self.assertEqual(payload["services"], ["antigravity"])
+        self.assertTrue(payload["apply"])
+        self.assertFalse(payload["dryRun"])
+        self.assertGreaterEqual(client.invalidations, 1)
+        self.assertEqual(ctx.app.invalidations, 1)
+
+        # Non-USD should omit monthly_usd
+        ctx2 = _make_ctx(client, body={
+            "projectId": "spoke-krw",
+            "amount": 500000,
+            "currency": "krw",
+            "action": "notify",
+        })
+        caps_control.save_project_cap(ctx2)
+        _, path2, payload2 = client.write_calls[1]
+        self.assertEqual(path2, "/v1/caps/projects/spoke-krw")
+        self.assertNotIn("monthly_usd", payload2)
+        self.assertEqual(payload2["currency"], "KRW")
+        self.assertEqual(payload2["action"], "notify")
+
+    def test_save_project_cap_validation_400s(self):
+        client = _StubCapsClient()
+        bad_bodies = [
+            {"amount": 100},                                     # missing projectId
+            {"projectId": "INVALID PROJECT!", "amount": 100},    # bad projectId
+            {"projectId": "demo-project", "amount": 0},          # non-positive amount
+            {"projectId": "demo-project", "amount": -5},         # negative amount
+            {"projectId": "demo-project", "amount": True},       # bool amount
+            {"projectId": "demo-project", "amount": 10, "currency": "US"},
+            {"projectId": "demo-project", "amount": 10, "services": []},
+            {"projectId": "demo-project", "amount": 10, "services": ["unknown_svc"]},
+            {"projectId": "demo-project", "amount": 10, "action": "destroy"},
+        ]
+        for body in bad_bodies:
+            with self.assertRaises(ApiError, msg="Expected 400 for %r" % (body,)) as cm:
+                caps_control.save_project_cap(_make_ctx(client, body=body))
+            self.assertEqual(cm.exception.code, "bad_request")
+        self.assertEqual(client.write_calls, [])
+
+    def test_delete_and_lift_project_cap(self):
+        client = _StubCapsClient(write_responses={
+            ("DELETE", "/v1/caps/projects/demo-project"): {"deleted": True, "enforcement": {"result": "applied"}},
+            ("POST", "/v1/caps/projects/demo-project/lift"): {
+                "status": "lifted",
+                "state": "AWAITING_NEXT_PERIOD",
+                "message": "Lifted until next period.",
+            },
+        })
+        ctx_del = _make_ctx(client, body={"projectId": "demo-project"})
+        res_del = caps_control.delete_project_cap(ctx_del)
+        self.assertTrue(res_del["deleted"])
+        self.assertEqual(client.write_calls[0], ("DELETE", "/v1/caps/projects/demo-project", None))
+        self.assertEqual(ctx_del.app.invalidations, 1)
+
+        ctx_lift = _make_ctx(client, body={"projectId": "demo-project", "reason": "Month-end release"})
+        res_lift = caps_control.lift_project_cap(ctx_lift)
+        self.assertEqual(res_lift["status"], "lifted")
+        self.assertEqual(res_lift["state"], "AWAITING_NEXT_PERIOD")
+        self.assertEqual(client.write_calls[1], ("POST", "/v1/caps/projects/demo-project/lift", {"reason": "Month-end release"}))
+        self.assertEqual(ctx_lift.app.invalidations, 1)
+
+        with self.assertRaises(ApiError) as cm:
+            caps_control.delete_project_cap(_make_ctx(client, body={"projectId": ""}))
+        self.assertEqual(cm.exception.code, "bad_request")
+
+        with self.assertRaises(ApiError) as cm:
+            caps_control.lift_project_cap(_make_ctx(client, body={"projectId": "demo-project", "reason": 123}))
+        self.assertEqual(cm.exception.code, "bad_request")
+
+
+class ModelControlTest(unittest.TestCase):
+    def test_model_control_happy_path_and_group_rule_fallback(self):
+        client = _StubCapsClient(responses={
+            "/v1/models": {
+                "data": [
+                    {
+                        "id": "gemini-2.5-pro",
+                        "display_name": "Gemini 2.5 Pro",
+                        "publisher": "google",
+                        "lifecycle": {"stage": "ga"},
+                    },
+                    {
+                        "id": "claude-sonnet-4",
+                        "display_name": "Claude Sonnet 4",
+                        "publisher": "anthropic",
+                        "source": "observed",
+                    },
+                ],
+            },
+            "/v1/model-access": {
+                "data": [
+                    {
+                        "scope_type": "projects",
+                        "scope_id": "demo-project",
+                        "mode": "allow_list",
+                        "allowed_values": ["publishers/google/models/gemini-2.5-pro:predict"],
+                        "denied_values": [],
+                        "update_time": "2026-12-01T10:00:00Z",
+                    },
+                ],
+            },
+            "/v1/model-rules/default": {
+                "rule": {
+                    "mode": "deny_list",
+                    "models": ["claude-sonnet-4"],
+                    "on_violation": "block_service",
+                    "updated_at": "2026-12-01T11:00:00Z",
+                },
+            },
+            "/v1/groups": {
+                "data": [
+                    {
+                        "id": "eng-core",
+                        "name": "Engineering Core",
+                        "member_count": 5,
+                        "google_group": "eng-core@example.com",
+                        "model_rule": {
+                            "mode": "allow_list",
+                            "models": ["gemini-2.5-pro"],
+                            "on_violation": "notify",
+                        },
+                    },
+                    {
+                        "id": "interns",
+                        "name": "Interns",
+                        "members": ["a@example.com", "b@example.com"],
+                        # No embedded model_rule -> triggers parallel GET /v1/groups/interns/model-rules
+                    },
+                ],
+            },
+            "/v1/groups/interns/model-rules": {
+                "rule": {
+                    "mode": "deny_list",
+                    "models": ["claude-*"],
+                    "on_violation": "block_service",
+                },
+            },
+            "/v1/model-violations": {
+                "data": [
+                    {
+                        "detected_at": "2026-12-02T09:00:00Z",
+                        "email": "dev@example.com",
+                        "model": "claude-sonnet-4",
+                        "projects": ["demo-project"],
+                        "action": "block_service",
+                        "rule_source": "default",
+                    },
+                ],
+            },
+        })
+        ctx = _make_ctx(client)
+        out = caps_control.model_control(ctx)
+
+        self.assertEqual(len(out["models"]), 2)
+        self.assertEqual(out["models"][0], {
+            "id": "gemini-2.5-pro",
+            "displayName": "Gemini 2.5 Pro",
+            "publisher": "google",
+            "status": "ga",
+        })
+        self.assertEqual(out["orgPolicies"][0]["allowedModels"], ["gemini-2.5-pro"])
+        self.assertEqual(out["defaultRule"]["mode"], "denylist")
+        self.assertEqual(out["defaultRule"]["deniedModels"], ["claude-sonnet-4"])
+        self.assertEqual(out["defaultRule"]["action"], "block")
+
+        by_gid = {g["groupId"]: g for g in out["groupRules"]}
+        self.assertEqual(by_gid["eng-core"]["source"], "google_group")
+        self.assertEqual(by_gid["eng-core"]["rule"]["mode"], "allowlist")
+        self.assertEqual(by_gid["eng-core"]["rule"]["action"], "notify")
+        self.assertEqual(by_gid["interns"]["source"], "manual")
+        self.assertEqual(by_gid["interns"]["memberCount"], 2)
+        self.assertEqual(by_gid["interns"]["rule"]["mode"], "denylist")
+        self.assertEqual(by_gid["interns"]["rule"]["deniedModels"], ["claude-*"])
+
+        self.assertEqual(out["violations"][0], {
+            "time": "2026-12-02T09:00:00Z",
+            "user": "dev@example.com",
+            "model": "claude-sonnet-4",
+            "project": "demo-project",
+            "action": "block",
+            "ruleSource": "default",
+        })
+        self.assertEqual(out["warnings"], [])
+
+    def test_model_control_graceful_403_404_degradation(self):
+        client = _StubCapsClient(responses={
+            "/v1/models": {"data": [{"id": "gemini-2.5-flash", "publisher": "google"}]},
+            "/v1/model-access": CapsApiError(403, "forbidden", "Org policy reader missing"),
+            "/v1/model-rules/default": CapsApiError(404, "not_found", "Not supported"),
+            "/v1/groups": {"data": []},
+            "/v1/model-violations": CapsApiError(404, "not_found", "No violations endpoint"),
+        })
+        ctx = _make_ctx(client)
+        out = caps_control.model_control(ctx)
+        self.assertEqual(len(out["models"]), 1)
+        self.assertEqual(out["orgPolicies"], [])
+        self.assertIsNone(out["defaultRule"])
+        self.assertEqual(out["violations"], [])
+        self.assertEqual(len(out["warnings"]), 3)
+        self.assertEqual(len(ctx.warnings), 3)
+
+    def test_save_and_delete_group_model_rule(self):
+        client = _StubCapsClient(write_responses={
+            ("PUT", "/v1/groups/eng-core/model-rules"): {
+                "rule": {"mode": "allow_list", "models": ["gemini-2.5-pro"], "on_violation": "block_service"},
+            },
+            ("DELETE", "/v1/groups/eng-core/model-rules"): {"deleted": True},
+            ("DELETE", "/v1/groups/no-rule/model-rules"): CapsApiError(404, "not_found", "No rule"),
+        })
+        ctx = _make_ctx(client, body={
+            "groupId": "eng-core",
+            "allowedModels": ["gemini-2.5-pro"],
+            "action": "block",
+        })
+        res = caps_control.save_group_model_rule(ctx)
+        self.assertEqual(res["groupId"], "eng-core")
+        self.assertEqual(res["rule"]["mode"], "allowlist")
+        self.assertEqual(client.write_calls[0], (
+            "PUT",
+            "/v1/groups/eng-core/model-rules",
+            {"mode": "allow_list", "models": ["gemini-2.5-pro"], "on_violation": "block_service"},
+        ))
+        self.assertEqual(ctx.app.invalidations, 1)
+
+        ctx_del = _make_ctx(client, body={"groupId": "eng-core", "delete": True})
+        res_del = caps_control.save_group_model_rule(ctx_del)
+        self.assertTrue(res_del["deleted"])
+        self.assertTrue(res_del["existed"])
+
+        # Idempotent 404 delete
+        ctx_del_missing = _make_ctx(client, body={"groupId": "no-rule", "delete": True})
+        res_del_missing = caps_control.save_group_model_rule(ctx_del_missing)
+        self.assertTrue(res_del_missing["deleted"])
+        self.assertFalse(res_del_missing["existed"])
+
+    def test_save_and_delete_default_model_rule(self):
+        client = _StubCapsClient(write_responses={
+            ("PUT", "/v1/model-rules/default"): {
+                "rule": {"mode": "deny_list", "models": ["anthropic/*"], "on_violation": "notify"},
+            },
+            ("DELETE", "/v1/model-rules/default"): {"deleted": True},
+        })
+        ctx = _make_ctx(client, body={
+            "deniedModels": ["anthropic/*"],
+            "action": "notify",
+        })
+        res = caps_control.save_default_model_rule(ctx)
+        self.assertEqual(res["rule"]["mode"], "denylist")
+        self.assertEqual(res["rule"]["action"], "notify")
+        self.assertEqual(client.write_calls[0], (
+            "PUT",
+            "/v1/model-rules/default",
+            {"mode": "deny_list", "models": ["anthropic/*"], "on_violation": "notify"},
+        ))
+        self.assertEqual(ctx.app.invalidations, 1)
+
+        ctx_del = _make_ctx(client, body={"delete": True})
+        res_del = caps_control.save_default_model_rule(ctx_del)
+        self.assertTrue(res_del["deleted"])
+        self.assertIsNone(res_del["rule"])
+
+    def test_model_rule_validation_400s(self):
+        client = _StubCapsClient()
+        with self.assertRaises(ApiError) as cm:
+            caps_control.save_group_model_rule(_make_ctx(client, body={"groupId": "BAD ID"}))
+        self.assertEqual(cm.exception.code, "bad_request")
+
+        with self.assertRaises(ApiError) as cm:
+            caps_control.save_group_model_rule(_make_ctx(client, body={
+                "groupId": "eng-core",
+                "allowedModels": ["gemini-2.5-pro"],
+                "deniedModels": ["claude-sonnet-4"],
+            }))
+        self.assertEqual(cm.exception.code, "bad_request")
+
+        with self.assertRaises(ApiError) as cm:
+            caps_control.save_default_model_rule(_make_ctx(client, body={
+                "allowedModels": ["gemini-2.5-pro"],
+                "action": "terminate",
+            }))
+        self.assertEqual(cm.exception.code, "bad_request")
+
+        with self.assertRaises(ApiError) as cm:
+            caps_control.save_default_model_rule(_make_ctx(client, body={"delete": "yes"}))
+        self.assertEqual(cm.exception.code, "bad_request")
+
+    def test_evaluate_model_rules(self):
+        client = _StubCapsClient(write_responses={
+            ("POST", "/v1/model-rules/evaluate"): {
+                "evaluated": 12,
+                "violations": [{"email": "dev@example.com", "model": "claude-sonnet-4"}],
+                "blocked": ["dev@example.com"],
+                "deferred": [],
+                "dry_run": False,
+            },
+        })
+        ctx = _make_ctx(client, body={})
+        res = caps_control.evaluate_model_rules(ctx)
+        self.assertEqual(res["evaluated"], 12)
+        self.assertEqual(res["blocked"], ["dev@example.com"])
+        self.assertFalse(res["dryRun"])
+        self.assertEqual(client.write_calls[0], ("POST", "/v1/model-rules/evaluate", {"dryRun": False}))
+        self.assertEqual(ctx.app.invalidations, 1)
+
+        with self.assertRaises(ApiError) as cm:
+            caps_control.evaluate_model_rules(_make_ctx(client, body={"dryRun": "false"}))
+        self.assertEqual(cm.exception.code, "bad_request")
+
+    def test_upstream_write_failure_maps_error_and_invalidates_cache(self):
+        client = _StubCapsClient(write_responses={
+            ("PUT", "/v1/caps/projects/demo-project"): CapsApiError(503, "unavailable", "Down"),
+            ("PUT", "/v1/groups/eng-core/model-rules"): CapsApiError(404, "not_found", "Unknown group"),
+        })
+        ctx1 = _make_ctx(client, body={"projectId": "demo-project", "amount": 50})
+        with self.assertRaises(ApiError) as cm1:
+            caps_control.save_project_cap(ctx1)
+        self.assertEqual(cm1.exception.code, "unavailable")
+        self.assertEqual(ctx1.app.invalidations, 1)
+
+        ctx2 = _make_ctx(client, body={"groupId": "eng-core", "allowedModels": ["gemini-2.5-pro"]})
+        with self.assertRaises(ApiError) as cm2:
+            caps_control.save_group_model_rule(ctx2)
+        self.assertEqual(cm2.exception.code, "not_found")
+        self.assertEqual(ctx2.app.invalidations, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
