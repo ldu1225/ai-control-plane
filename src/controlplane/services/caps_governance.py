@@ -1602,7 +1602,12 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         unit_suspend, unit_review = bool(flags.get("suspend")), bool(flags.get("review"))
         susp = None
         if state == CAPPED:
-            susp = {"since": None, "until": (row or {}).get("restore_at"),
+            raw_until = (row or {}).get("restore_at")
+            if (row or {}).get("status") == "suspended" and next_reset is not None:
+                dt_u = parse_rfc3339(raw_until) if raw_until else None
+                if dt_u is None or dt_u > next_reset:
+                    raw_until = cw.get("next_reset") or iso(next_reset)
+            susp = {"since": None, "until": raw_until,
                     "trigger": "auto" if (row or {}).get("status") == "suspended" else "admin", "by": None,
                     "reasons": list((row or {}).get("over_cap_reasons") or []), "tokens": None, "requests": None,
                     "cost": None}
