@@ -203,11 +203,14 @@ class XYChart extends BaseChart {
     });
     const yFmt = o.yFormat || fmt.compact;
     const vFmt = o.valueFormat || yFmt;
-    const dom = niceDomain(max, o.ticks || 4, Boolean(o.integer));
+    const refLine = o.referenceLine && isNum(o.referenceLine.value) && o.referenceLine.value > 0 ? o.referenceLine : null;
+    const refInPlot = refLine && max > 0 && refLine.value <= max * 2.5;
+    const domMaxInput = refInPlot ? Math.max(max, refLine.value) : max;
+    const dom = niceDomain(domMaxInput, o.ticks || 4, Boolean(o.integer));
     const ticks = [];
     for (let v = 0; v <= dom.max + dom.step / 2; v += dom.step) ticks.push(v);
     const maxLabelLen = Math.max(...ticks.map((v) => yFmt(v).length));
-    const m = { top: 10, right: 8, bottom: 26, left: Math.min(80, 12 + maxLabelLen * 6.6) };
+    const m = { top: refLine ? 18 : 10, right: 8, bottom: 26, left: Math.min(80, 12 + maxLabelLen * 6.6) };
     const pw = width - m.left - m.right;
     const ph = height - m.top - m.bottom;
     const n = buckets.length;
@@ -326,6 +329,27 @@ class XYChart extends BaseChart {
       });
     }
     svg.append(plot);
+
+    if (refLine) {
+      const refColor = refLine.color || TONES.danger;
+      const refG = s('g', { class: 'chart-ref-line' });
+      if (refInPlot) {
+        const ry = Math.round(yAt(refLine.value)) + 0.5;
+        const rl = s('line', { x1: m.left, x2: width - m.right, y1: ry, y2: ry, 'stroke-width': 1.5, 'stroke-dasharray': '5 4' });
+        paint(rl, 'stroke', refColor);
+        refG.append(rl);
+        if (refLine.label) {
+          const rt = s('text', { x: width - m.right - 2, y: Math.max(12, ry - 5), 'text-anchor': 'end', class: 'chart-ref-label' }, refLine.label);
+          paint(rt, 'fill', refColor);
+          refG.append(rt);
+        }
+      } else if (refLine.label) {
+        const rt = s('text', { x: width - m.right - 2, y: 12, 'text-anchor': 'end', class: 'chart-ref-label' }, `\u2191 ${refLine.label}`);
+        paint(rt, 'fill', refColor);
+        refG.append(rt);
+      }
+      svg.append(refG);
+    }
 
     const guide = s('line', { class: 'chart-guide', y1: m.top, y2: m.top + ph, x1: -10, x2: -10 });
     const focusDots = s('g');

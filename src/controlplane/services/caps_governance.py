@@ -1262,6 +1262,10 @@ def caps_onboarding_plan(ctx):
         "totalProjects": cov.get("totalProjects", 0),
         "allCovered": bool(cov.get("allCovered")),
         "projects": project_rows,
+        "roles": {
+            "api": list(CAPS_API_MANAGED_ROLES),
+            "enforcer": list(CAPS_ENFORCER_MANAGED_ROLES),
+        },
         "commands": commands,
     }
 

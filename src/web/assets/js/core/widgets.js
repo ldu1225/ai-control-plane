@@ -155,11 +155,13 @@ function renderView(body, sub, w, conn, d) {
  * otherwise the board only shows an "Add a widget" link until the page has widgets.
  * Returns null when the Telemetry Extensions module is off.
  */
-export function widgetBoard({ page, signal, navigate, prominent = false }) {
+export function widgetBoard({ page, signal, navigate, prominent = false, hideWhenEmpty = false }) {
   if (!isModuleEnabled('telemetry')) return null;
   const root = h('section', { class: ['wb', prominent ? 'wb-prominent' : 'wb-quiet'], 'aria-label': t('My widgets') });
+  if (hideWhenEmpty) root.hidden = true;
   const live = h('div', { class: 'sr-only', 'aria-live': 'polite' });
   const st = { widgets: [], connectors: null, byId: new Map(), data: new Map(), dragId: null };
+  let readyPromise = null;
 
   const dataFor = (id) => {
     if (!st.data.has(id)) st.data.set(id, api.get('/api/v1/telemetry/connectors/data', rangeParams({ id }), { signal }).then((res) => res.data));
@@ -341,6 +343,7 @@ export function widgetBoard({ page, signal, navigate, prominent = false }) {
       if (st.widgets.length >= MAX_WIDGETS) { toast({ title: t('A page holds at most {n} widgets.', { n: MAX_WIDGETS }), tone: 'warning' }); return; }
       m.close();
       persist([...st.widgets, { id: newWidgetId(), connector: pick.id, view: pick.view, size: pick.size }], t('Widget added'));
+      if (hideWhenEmpty) requestAnimationFrame(() => root.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
     });
   };
 
@@ -348,6 +351,12 @@ export function widgetBoard({ page, signal, navigate, prominent = false }) {
     const connectorsKnown = Array.isArray(st.connectors);
     const hasWidgets = st.widgets.length > 0;
     const add = editable && connectorsKnown ? button({ label: t('Add widget'), icon: 'plus', size: 'sm', variant: prominent ? 'secondary' : 'ghost', onClick: openPicker }) : null;
+    if (!hasWidgets && hideWhenEmpty) {
+      root.hidden = true;
+      mount(root, live);
+      return;
+    }
+    if (hideWhenEmpty) root.hidden = false;
     if (!hasWidgets && !prominent) {
       // Other pages stay clean until a widget is pinned to them.
       mount(root, editable && connectorsKnown && st.connectors.length ? h('div', { class: 'wb-quiet-bar' }, button({ label: t('Add a widget to this page'), icon: 'plus', size: 'sm', variant: 'ghost', onClick: openPicker })) : null, live);
@@ -373,19 +382,30 @@ export function widgetBoard({ page, signal, navigate, prominent = false }) {
     mount(root, head, grid, live);
   };
 
-  const reload = () => Promise.all([
-    loadLayouts(),
-    api.get('/api/v1/telemetry/connectors', null, { signal }).then((res) => res.data.connectors || []).catch((err) => { if (isAbort(err)) throw err; return null; }),
-  ]).then(([all, connectors]) => {
-    if (signal.aborted) return;
-    st.widgets = all[page] || [];
-    st.connectors = connectors;
-    st.byId = new Map((connectors || []).map((c) => [c.id, c]));
-    draw();
-  }).catch((err) => {
-    if (isAbort(err) || signal.aborted) return;
-    if (prominent) mount(root, h('div', { class: 'wb-empty' }, h('span', null, t('Widgets could not be loaded.')), h('span', { class: 'muted' }, errorText(err))));
-  });
+  const reload = () => {
+    readyPromise = Promise.all([
+      loadLayouts(),
+      api.get('/api/v1/telemetry/connectors', null, { signal }).then((res) => res.data.connectors || []).catch((err) => { if (isAbort(err)) throw err; return null; }),
+    ]).then(([all, connectors]) => {
+      if (signal.aborted) return;
+      st.widgets = all[page] || [];
+      st.connectors = connectors;
+      st.byId = new Map((connectors || []).map((c) => [c.id, c]));
+      draw();
+    }).catch((err) => {
+      if (isAbort(err) || signal.aborted) return;
+      if (prominent) mount(root, h('div', { class: 'wb-empty' }, h('span', null, t('Widgets could not be loaded.')), h('span', { class: 'muted' }, errorText(err))));
+    });
+    return readyPromise;
+  };
   reload();
+  root.openPicker = async () => {
+    if (!Array.isArray(st.connectors) && readyPromise) await readyPromise;
+    if (!editable) {
+      toast({ title: t('Widget layouts are read-only in this session'), tone: 'info' });
+      return;
+    }
+    openPicker();
+  };
   return root;
 }

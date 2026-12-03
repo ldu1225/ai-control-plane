@@ -1885,9 +1885,64 @@ export function filterName(key) {
  * - Copy-ready gcloud (projects), gcloud (organization), and prepare.sh commands
  * - One-click Re-check coverage (refreshes Caps API discovery cache)
  */
+/**
+ * Project Caps API onboarding modal:
+ * - Step 1: Choose connection method (Selected projects via Project Owner vs Organization-wide once via Org Admin)
+ * - Step 2: Check/uncheck uncovered projects to dynamically build the exact copy-ready gcloud command, or apply/exclude directly
+ * - Step 3: Clear 1-2-3 Cloud Shell walkthrough with copyable command (zero horizontal clipping) + collapsible advanced details
+ */
+const _SAFE_PROJ_RE = /^[a-z][a-z0-9-]{4,29}$/;
+const _SAFE_ROLE_RE = /^roles\/[a-zA-Z0-9._-]+$/;
+const _SAFE_SA_RE = /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.iam\.gserviceaccount\.com$/;
+const _SAFE_TOKEN_RE = /^[a-z][a-z0-9-]{1,62}$/;
+
+function _buildDynamicProjectsCommand(d, selectedPids) {
+  const hub = (d && d.hub) || {};
+  const roles = (d && d.roles) || {};
+  const apiRoles = (Array.isArray(roles.api) ? roles.api : []).filter((r) => _SAFE_ROLE_RE.test(String(r)));
+  const enfRoles = (Array.isArray(roles.enforcer) ? roles.enforcer : []).filter((r) => _SAFE_ROLE_RE.test(String(r)));
+  const apiSa = _SAFE_SA_RE.test(String(hub.runtimeServiceAccount || '')) ? hub.runtimeServiceAccount : '';
+  const enfSa = _SAFE_SA_RE.test(String(hub.enforcerServiceAccount || '')) ? hub.enforcerServiceAccount : '';
+  const pids = (selectedPids || []).filter((p) => _SAFE_PROJ_RE.test(String(p)));
+  if (!pids.length) return '';
+  if (!apiRoles.length || !enfRoles.length || !apiSa || !enfSa) {
+    return (d && d.commands && d.commands.gcloudProjects) || '';
+  }
+  const lines = [
+    `for P in ${pids.join(' ')}; do`,
+    '  echo "==> [$P] Caps API IAM 권한 부여 및 Vertex 로깅 활성화 중..."',
+    `  for R in ${apiRoles.join(' ')}; do`,
+    `    gcloud projects add-iam-policy-binding "$P" --member="serviceAccount:${apiSa}" --role="$R" --condition=None --quiet --format=none >/dev/null`,
+    '  done',
+    `  for R in ${enfRoles.join(' ')}; do`,
+    `    gcloud projects add-iam-policy-binding "$P" --member="serviceAccount:${enfSa}" --role="$R" --condition=None --quiet --format=none >/dev/null`,
+    '  done',
+    '  curl -sS -o /dev/null -X POST -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "x-goog-user-project: $P" -H "Content-Type: application/json" "https://aiplatform.googleapis.com/v1beta1/projects/$P:setPublisherModelConfig" -d \'{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}\' || true',
+    '  echo "    ✓ $P 완료"',
+    'done',
+  ];
+  if (d.capsScanAllProjects !== true) {
+    const hubProj = _SAFE_PROJ_RE.test(String(hub.projectId || '')) ? hub.projectId : '';
+    const region = _SAFE_TOKEN_RE.test(String(hub.region || '')) ? hub.region : 'asia-northeast3';
+    const svc = _SAFE_TOKEN_RE.test(String(hub.serviceName || '')) ? hub.serviceName : 'gcp-ai-usage-caps-api';
+    const job = _SAFE_TOKEN_RE.test(String(hub.enforcerJob || '')) ? hub.enforcerJob : 'gcp-ai-usage-caps-api-enforcer';
+    if (hubProj) {
+      lines.push(
+        '',
+        '# Caps API 자동 프로젝트 탐색 활성화',
+        `gcloud run services update ${svc} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`,
+        `gcloud run jobs update ${job} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
 export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null } = {}) {
   const host = h('div', { class: 'stack' }, skeleton('lines'));
-  let activeTab = 'gcloudProjects';
+  let mode = 'projects'; // 'projects' | 'org'
+  const selected = new Set();
+  let initializedSelection = false;
   let latestPlan = null;
   let dirty = false;
 
@@ -1907,6 +1962,14 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     try {
       const res = await api.get('/api/v1/governance/antigravity/caps-onboarding', params, { signal: ctx && ctx.signal });
       latestPlan = res.data || {};
+      const validIds = new Set((latestPlan.projects || []).map((p) => p.id));
+      if (!initializedSelection) {
+        validIds.forEach((id) => selected.add(id));
+        initializedSelection = true;
+      } else {
+        Array.from(selected).forEach((id) => { if (!validIds.has(id)) selected.delete(id); });
+        if (selected.size === 0) validIds.forEach((id) => selected.add(id));
+      }
       renderPlan(latestPlan);
     } catch (err) {
       if (isAbort(err)) return;
@@ -1983,6 +2046,8 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const hub = d.hub || {};
     const cmds = d.commands || {};
     const admin = isAdmin();
+    const hasOrgCmd = Boolean(cmds.gcloudOrg && hub.orgId);
+    if (mode === 'org' && !hasOrgCmd) mode = 'projects';
 
     if (!projs.length) {
       mount(host,
@@ -1997,56 +2062,152 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
       return;
     }
 
-    const causeBanner = d.cause === 'iam_missing'
-      ? banner({
-        tone: 'info',
-        title: t('Caps API auto-discovery is active — IAM permissions missing'),
-        text: t('Caps API already has SCAN_ALL_PROJECTS=true enabled. Grant IAM read/discovery roles to the Caps API service accounts on these projects (or once at the organization level) and they will join automatically without redeploying — or exclude test projects below.'),
-      })
-      : banner({
-        tone: 'warning',
-        title: t('Caps API IAM permissions and project discovery update required'),
-        text: t('Grant the Caps API service accounts IAM roles on these projects and enable SCAN_ALL_PROJECTS=true (or add them to SCAN_PROJECTS) — or exclude test projects below.'),
-      });
+    const introNote = h('div', { class: 'onboard-intro' },
+      icon('info', { size: 15 }),
+      h('span', null, d.cause === 'iam_missing'
+        ? t('Grant IAM read roles to the Caps API service accounts once, and uncovered projects join automatically without redeploying. Exclude temporary test projects anytime.')
+        : t('Grant IAM roles to the Caps API service accounts and enable automatic project discovery so uncovered projects join cap tracking.')));
 
-    const saFacts = h('div', { class: 'onboard-sa-strip' },
-      hub.runtimeServiceAccount ? h('div', { class: 'onboard-sa-item' },
-        h('span', { class: 'ws-scope-fact-label' }, t('Caps API SA')),
-        h('span', { class: 'cell-mono' }, hub.runtimeServiceAccount)) : null,
-      hub.enforcerServiceAccount ? h('div', { class: 'onboard-sa-item' },
-        h('span', { class: 'ws-scope-fact-label' }, t('Enforcer SA')),
-        h('span', { class: 'cell-mono' }, hub.enforcerServiceAccount)) : null,
-      hub.orgId ? h('div', { class: 'onboard-sa-item' },
-        h('span', { class: 'ws-scope-fact-label' }, t('Organization')),
-        h('span', { class: 'cell-mono' }, `organizations/${hub.orgId}`)) : null);
+    // Step 1: Clear 2-option connection mode picker
+    const modeCards = h('div', { class: ['onboard-mode-grid', hasOrgCmd ? '' : 'single'], role: 'radiogroup', 'aria-label': t('Connection method') });
+    const makeModeCard = (key, titleText, roleBadgeText, descText, recommended = false) => {
+      const active = mode === key;
+      const el = h('button', {
+        type: 'button',
+        role: 'radio',
+        'aria-checked': active ? 'true' : 'false',
+        class: ['onboard-mode-card', active ? 'active' : ''],
+        onclick: () => {
+          if (mode === key) return;
+          mode = key;
+          renderPlan(d);
+        },
+      },
+        h('div', { class: 'onboard-mode-top' },
+          h('span', { class: 'onboard-mode-radio', 'aria-hidden': 'true' }),
+          h('span', { class: 'onboard-mode-title' }, titleText),
+          recommended ? badge(t('Recommended'), 'info', { size: 'sm' }) : null),
+        h('div', { class: 'onboard-mode-role' }, badge(roleBadgeText, active ? 'info' : 'neutral', { size: 'sm' })),
+        h('p', { class: 'onboard-mode-desc' }, descText));
+      return el;
+    };
+    modeCards.append(
+      makeModeCard(
+        'projects',
+        t('Connect selected projects only'),
+        t('For Project Owner'),
+        t('Check the projects you want to connect below. Grants IAM roles and enables Vertex AI logging only on checked projects.'),
+      ),
+    );
+    if (hasOrgCmd) {
+      modeCards.append(
+        makeModeCard(
+          'org',
+          t('Connect entire organization once'),
+          t('For Organization Admin'),
+          t('Run one command on organizations/{org} so all current and future projects connect automatically via IAM inheritance.', { org: hub.orgId }),
+          true,
+        ),
+      );
+    }
+
+    const step1 = h('div', { class: 'onboard-step-block' },
+      h('div', { class: 'onboard-step-head' },
+        h('span', { class: 'onboard-step-num' }, '1'),
+        h('span', { class: 'onboard-step-title' }, t('Choose connection method'))),
+      modeCards);
+
+    // Step 3 slot (command + 1-2-3 Cloud Shell guide) — updated dynamically whenever checkboxes change
+    const cmdSlot = h('div', { class: 'onboard-cmd-box' });
+    const selCountEl = h('span', { class: 'onboard-sel-count' });
+
+    const renderCommandArea = () => {
+      const picked = projs.map((p) => p.id).filter((id) => selected.has(id));
+      selCountEl.textContent = t('{selected} of {total} selected', { selected: fmt.int(picked.length), total: fmt.int(projs.length) });
+
+      const isOrg = mode === 'org' && hasOrgCmd;
+      const code = isOrg ? (cmds.gcloudOrg || '') : _buildDynamicProjectsCommand(d, picked);
+      const reqRole = isOrg ? t('Organization IAM Admin') : t('Project Owner');
+
+      const cloudShellLink = h('a', {
+        href: 'https://shell.cloud.google.com/',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        class: 'btn btn-secondary btn-xs onboard-shell-link',
+      }, icon('terminal', { size: 13 }), t('Open Cloud Shell'), icon('external', { size: 12 }));
+
+      const guide = h('ol', { class: 'onboard-guide' },
+        h('li', null,
+          h('span', { class: 'onboard-guide-step' }, t('Open Cloud Shell in Google Cloud Console')),
+          h('span', { class: 'onboard-guide-meta' }, badge(t('Required: {role}', { role: reqRole }), 'neutral', { size: 'sm' }), cloudShellLink)),
+        h('li', null,
+          h('span', { class: 'onboard-guide-step' }, isOrg
+            ? t('Copy the command below, paste it into Cloud Shell, and press Enter (applies once across organizations/{org}).', { org: hub.orgId })
+            : t('Copy the command below, paste it into Cloud Shell, and press Enter (grants IAM roles and enables Vertex AI logging quietly).'))),
+        h('li', null,
+          h('span', { class: 'onboard-guide-step' }, t('After seeing the done message, click "Re-check coverage" at the bottom left.'))));
+
+      if (!isOrg && !picked.length) {
+        mount(cmdSlot,
+          guide,
+          banner({
+            tone: 'warning',
+            title: t('No projects selected'),
+            text: t('Check at least one project in step 2 to generate the Cloud Shell command.'),
+          }));
+        return;
+      }
+
+      const orgDirectBtn = (isOrg && admin && d.canApplyOrg && hub.orgId)
+        ? button({
+          label: t('Apply directly from dashboard'),
+          icon: 'globe',
+          size: 'sm',
+          variant: 'primary',
+          onClick: (ev) => applyIam(ev.currentTarget, { scope: 'organization' }),
+        })
+        : null;
+
+      mount(cmdSlot,
+        orgDirectBtn ? h('div', { class: 'onboard-direct-bar' },
+          h('span', { class: 'cell-sub' }, t('The dashboard service account already has Organization IAM Admin permission.')),
+          orgDirectBtn) : null,
+        guide,
+        codeBlock(code, { copy: true, wrap: false }));
+    };
+
+    // Step 2: Interactive project checklist (with live checkbox binding to Step 3 command!)
+    const allChecked = projs.every((p) => selected.has(p.id));
+    const selectAllInput = h('input', { type: 'checkbox', checked: allChecked, 'aria-label': t('Select all uncovered projects') });
+    const rowInputs = [];
+    selectAllInput.addEventListener('change', () => {
+      if (selectAllInput.checked) projs.forEach((p) => selected.add(p.id));
+      else selected.clear();
+      rowInputs.forEach(({ id, input, row }) => {
+        const on = selected.has(id);
+        input.checked = on;
+        row.classList.toggle('checked', on);
+      });
+      renderCommandArea();
+    });
 
     const authPids = projs.filter((p) => p.canApplyIam).map((p) => p.id);
     const bulkActions = [];
     if (admin && authPids.length) {
       const btn = button({
-        label: t('Apply IAM now ({n})', { n: fmt.int(authPids.length) }),
+        label: t('Connect directly ({n})', { n: fmt.int(authPids.length) }),
         icon: 'check',
-        size: 'sm',
+        size: 'xs',
         variant: 'primary',
       });
       btn.addEventListener('click', () => applyIam(btn, { projects: authPids, scope: 'projects' }));
-      bulkActions.push(btn);
-    }
-    if (admin && d.canApplyOrg && hub.orgId) {
-      const btn = button({
-        label: t('Apply to organization'),
-        icon: 'globe',
-        size: 'sm',
-        variant: 'primary',
-      });
-      btn.addEventListener('click', () => applyIam(btn, { scope: 'organization' }));
       bulkActions.push(btn);
     }
     if (admin && projs.length > 1) {
       const btn = button({
         label: t('Exclude all ({n})', { n: fmt.int(projs.length) }),
         icon: 'eye-off',
-        size: 'sm',
+        size: 'xs',
         variant: 'ghost',
       });
       btn.addEventListener('click', () => excludeList(btn, projs.map((p) => p.id)));
@@ -2054,62 +2215,88 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     }
 
     const projRows = projs.map((p) => {
+      const isChecked = selected.has(p.id);
+      const cb = mode === 'projects'
+        ? h('input', { type: 'checkbox', checked: isChecked, 'aria-label': t('Select {id}', { id: p.id }) })
+        : null;
       const rowBtns = [];
       if (admin && p.canApplyIam) {
-        const applyBtn = button({ label: t('Apply IAM'), icon: 'check', size: 'sm', variant: 'primary' });
-        applyBtn.addEventListener('click', () => applyIam(applyBtn, { projects: [p.id], scope: 'projects' }));
+        const applyBtn = button({ label: t('Connect now'), icon: 'check', size: 'xs', variant: 'primary' });
+        applyBtn.addEventListener('click', (ev) => { ev.stopPropagation(); applyIam(applyBtn, { projects: [p.id], scope: 'projects' }); });
         rowBtns.push(applyBtn);
       } else {
-        rowBtns.push(badge(t('Needs gcloud / Owner'), 'neutral', {
+        rowBtns.push(badge(mode === 'org' ? t('Covered by org command') : t('Cloud Shell required'), 'neutral', {
           size: 'sm',
-          title: t('The dashboard service account does not have resourcemanager.projects.setIamPolicy on this project. Run the command below as a Project or Org Admin.'),
+          title: t('Run the command below in Cloud Shell to grant IAM roles on this project.'),
         }));
       }
       if (admin) {
-        const exBtn = button({ label: t('Exclude'), size: 'sm', variant: 'ghost', title: t('Exclude {id} from workspace scan', { id: p.id }) });
-        exBtn.addEventListener('click', () => excludeList(exBtn, [p.id]));
+        const exBtn = button({ label: t('Exclude'), size: 'xs', variant: 'ghost', title: t('Exclude {id} from workspace scan', { id: p.id }) });
+        exBtn.addEventListener('click', (ev) => { ev.stopPropagation(); excludeList(exBtn, [p.id]); });
         rowBtns.push(exBtn);
       }
-      return h('div', { class: 'onboard-proj-row' },
-        h('div', { class: 'onboard-proj-info' },
-          h('span', { class: 'cell-mono fw-600' }, p.id),
-          p.displayName && p.displayName !== p.id ? h('span', { class: 'cell-sub' }, p.displayName) : null),
+      const row = h('div', { class: ['onboard-proj-row', mode === 'projects' && isChecked ? 'checked' : ''] },
+        h('label', { class: 'onboard-proj-label' },
+          cb,
+          h('span', { class: 'onboard-proj-info' },
+            h('span', { class: 'cell-mono fw-600' }, p.id),
+            p.displayName && p.displayName !== p.id ? h('span', { class: 'cell-sub' }, p.displayName) : null)),
         h('div', { class: 'row wrap' }, ...rowBtns));
+      if (cb) {
+        rowInputs.push({ id: p.id, input: cb, row });
+        cb.addEventListener('change', () => {
+          if (cb.checked) selected.add(p.id);
+          else selected.delete(p.id);
+          row.classList.toggle('checked', cb.checked);
+          selectAllInput.checked = projs.every((x) => selected.has(x.id));
+          selectAllInput.indeterminate = selected.size > 0 && selected.size < projs.length;
+          renderCommandArea();
+        });
+      }
+      return row;
     });
 
-    const cmdTabs = [
-      { value: 'gcloudProjects', label: t('gcloud (Projects)') },
-      cmds.gcloudOrg ? { value: 'gcloudOrg', label: t('gcloud (Org — all projects)') } : null,
-      { value: 'prepareScript', label: t('prepare.sh (IAM + Sinks)') },
-    ].filter(Boolean);
-    if (!cmdTabs.some((x) => x.value === activeTab)) activeTab = cmdTabs[0].value;
-    const cmdSlot = h('div', { class: 'onboard-cmd-box' });
-    const renderCmd = () => {
-      const code = cmds[activeTab] || '';
-      const hint = activeTab === 'gcloudOrg'
-        ? t('Run once as Organization Admin so every current and future project in the organization is covered automatically (quiet output, no policy YAML spam).')
-        : (activeTab === 'prepareScript'
-          ? t('Run from the gcp-ai-usage-caps-api repo to also configure BigQuery Log Router sinks and Vertex AI inference logging.')
-          : t('GCP security blocks the dashboard service account from self-granting IAM on other projects. Run this quiet command once in Cloud Shell as a Project Owner (also enables Vertex logging), then click Re-check coverage.'));
-      mount(cmdSlot,
-        h('p', { class: 'cell-sub' }, hint),
-        codeBlock(code, { copy: true, wrap: false }));
-    };
-    renderCmd();
+    const step2 = h('div', { class: 'onboard-step-block' },
+      h('div', { class: 'onboard-step-head' },
+        h('span', { class: 'onboard-step-num' }, '2'),
+        h('span', { class: 'onboard-step-title' }, mode === 'org'
+          ? t('Uncovered projects to be included ({n})', { n: fmt.int(projs.length) })
+          : t('Select projects to connect ({n})', { n: fmt.int(projs.length) })),
+        h('span', { class: 'spacer' }),
+        mode === 'projects' ? selCountEl : null,
+        bulkActions.length ? h('div', { class: 'row wrap' }, ...bulkActions) : null),
+      mode === 'projects' && projs.length > 1
+        ? h('label', { class: 'onboard-select-all' }, selectAllInput, h('span', null, t('Select all')))
+        : null,
+      h('div', { class: 'onboard-proj-list' }, ...projRows));
 
-    mount(host,
-      causeBanner,
-      saFacts,
-      h('div', { class: 'stack-sm' },
-        h('div', { class: 'row between wrap' },
-          h('span', { class: 'field-label' }, t('Uncovered workspace projects ({n})', { n: fmt.int(projs.length) })),
-          bulkActions.length ? h('div', { class: 'row wrap' }, ...bulkActions) : null),
-        h('div', { class: 'onboard-proj-list' }, ...projRows)),
-      h('div', { class: 'stack-sm' },
-        h('div', { class: 'row between wrap' },
-          h('span', { class: 'field-label' }, t('Onboarding command (one-click copy)')),
-          segmented(cmdTabs, activeTab, (v) => { activeTab = v; renderCmd(); }, { label: t('Command type') })),
-        cmdSlot));
+    renderCommandArea();
+
+    const step3 = h('div', { class: 'onboard-step-block' },
+      h('div', { class: 'onboard-step-head' },
+        h('span', { class: 'onboard-step-num' }, '3'),
+        h('span', { class: 'onboard-step-title' }, t('Run in Cloud Shell (copy & paste)'))),
+      cmdSlot);
+
+    // Collapsible Advanced Details (service accounts + prepare.sh) — hidden by default so UI stays clean!
+    const advDetails = h('details', { class: 'onboard-advanced' },
+      h('summary', null, t('Advanced: service account details & deployment script (prepare.sh)')),
+      h('div', { class: 'onboard-advanced-body' },
+        h('div', { class: 'onboard-sa-strip' },
+          hub.runtimeServiceAccount ? h('div', { class: 'onboard-sa-item' },
+            h('span', { class: 'ws-scope-fact-label' }, t('Caps API SA')),
+            h('span', { class: 'cell-mono' }, hub.runtimeServiceAccount)) : null,
+          hub.enforcerServiceAccount ? h('div', { class: 'onboard-sa-item' },
+            h('span', { class: 'ws-scope-fact-label' }, t('Enforcer SA')),
+            h('span', { class: 'cell-mono' }, hub.enforcerServiceAccount)) : null,
+          hub.orgId ? h('div', { class: 'onboard-sa-item' },
+            h('span', { class: 'ws-scope-fact-label' }, t('Organization')),
+            h('span', { class: 'cell-mono' }, `organizations/${hub.orgId}`)) : null),
+        cmds.prepareScript ? h('div', { class: 'onboard-cmd-box' },
+          h('p', { class: 'onboard-hint' }, t('Run from the gcp-ai-usage-caps-api repo to also configure BigQuery Log Router sinks and Vertex AI inference logging.')),
+          codeBlock(cmds.prepareScript, { copy: true, wrap: false })) : null));
+
+    mount(host, introNote, step1, step2, step3, advDetails);
   };
 
   const recheckBtn = button({ label: t('Re-check coverage'), icon: 'refresh' });
@@ -2122,7 +2309,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
   const closeBtn = button({ label: t('Close'), variant: 'primary' });
   const m = openModal({
     title: t('Connect projects to Caps API'),
-    subtitle: t('Apply IAM permissions directly where authorized, copy ready-to-run gcloud commands, or exclude temporary test projects.'),
+    subtitle: t('Select uncovered projects or connect your entire organization in 3 quick steps.'),
     wide: true,
     body: (el) => append(el, [host]),
     footer: (el) => append(el, [recheckBtn, h('span', { class: 'spacer' }), closeBtn]),

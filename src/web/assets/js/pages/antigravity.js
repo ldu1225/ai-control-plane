@@ -926,14 +926,13 @@ function renderStatus(ctx, body, s, hooks) {
       onClick: () => goTab('review'),
     })));
 
-  const validTabs = ['usage', 'groups', 'projects', 'models', 'review', 'report', 'operations'];
+  const validTabs = ['usage', 'groups', 'projects', 'review', 'report', 'operations'];
   if (!validTabs.includes(activeTab)) activeTab = 'usage';
 
   const panels = {
     usage: h('div', { id: 'agy-panel-usage', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-usage' }),
     groups: h('div', { id: 'agy-panel-groups', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-groups' }),
     projects: h('div', { id: 'agy-panel-projects', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-projects' }),
-    models: h('div', { id: 'agy-panel-models', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-models' }),
     review: h('div', { id: 'agy-panel-review', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-review' }),
     report: h('div', { id: 'agy-panel-report', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-report' }),
     operations: h('div', { id: 'agy-panel-operations', class: ['agy-tab-panel', 'stack-lg'], role: 'tabpanel', 'aria-labelledby': 'agy-tab-operations' }),
@@ -1537,14 +1536,6 @@ function renderStatus(ctx, body, s, hooks) {
     panels.projects.append(projectCapsTabSection(ctx, s));
   };
 
-  /* ---- Tab 2c (lazy): Model access control ---- */
-  let modelsMounted = false;
-  const mountModelsTab = () => {
-    if (modelsMounted) return;
-    modelsMounted = true;
-    panels.models.append(modelControlTabSection(ctx, s));
-  };
-
   /* ---- Tab 3: Review & access ---- */
   panels.review.append(queueCard(ctx, s), suspendedCard(ctx, s), exceptionsCard(ctx, s));
   const manual = s.manualActions || [];
@@ -1688,7 +1679,6 @@ function renderStatus(ctx, body, s, hooks) {
     Object.entries(panels).forEach(([k, p]) => { p.hidden = k !== id; });
     if (id === 'groups') mountGroupsTab();
     if (id === 'projects') mountProjectsTab();
-    if (id === 'models') mountModelsTab();
     if (id === 'report') mountReportTab();
     if (id === 'operations') mountOpsTab();
   };
@@ -1703,7 +1693,6 @@ function renderStatus(ctx, body, s, hooks) {
       tone: groupsSum.blocked > 0 ? 'danger' : '',
     },
     { id: 'projects', tabId: 'agy-tab-projects', controls: 'agy-panel-projects', label: t('Project caps') },
-    { id: 'models', tabId: 'agy-tab-models', controls: 'agy-panel-models', label: t('Model control') },
     {
       id: 'review', tabId: 'agy-tab-review', controls: 'agy-panel-review', label: t('Review & access'),
       count: reviewCount + suspendedCount + (s.exceptions || []).length, tone: reviewCount > 0 ? 'warning' : '',
@@ -1717,7 +1706,7 @@ function renderStatus(ctx, body, s, hooks) {
   tabBar.classList.add('agy-tabs');
   syncTabs(activeTab);
 
-  body.append(tabBar, panels.usage, panels.groups, panels.projects, panels.models, panels.review, panels.report, panels.operations);
+  body.append(tabBar, panels.usage, panels.groups, panels.projects, panels.review, panels.report, panels.operations);
 }
 
 function flattenUserModels(users) {
@@ -5789,18 +5778,17 @@ function agCalm(title, sub) {
       sub ? h('span', { class: 'ag-calm-sub' }, sub) : null));
 }
 
-/* ------------------------------------------------------------------ operations 4-axis quick guide */
+/* ------------------------------------------------------------------ operations quick guide */
 
 function opsFourAxisGuideCard(goTab) {
   const axes = [
     { tab: 'usage', iconName: 'user', tone: 'accent', title: t('User caps'), desc: t('Per-user token, request & cost caps with automatic or manual suspension.') },
-    { tab: 'groups', iconName: 'users', tone: 'violet', title: t('Group caps & models'), desc: t('Priority group tiers and inherited GCP IAM / Cloud Identity groups.') },
+    { tab: 'groups', iconName: 'users', tone: 'violet', title: t('Group caps'), desc: t('Priority group tiers and inherited GCP IAM / Cloud Identity groups.') },
     { tab: 'projects', iconName: 'shield', tone: 'cyan', title: t('Project hard caps'), desc: t('Monthly project spend hard caps enforced via IAM Deny v2 with 1-click lift.') },
-    { tab: 'models', iconName: 'cpu', tone: 'emerald', title: t('Model access control'), desc: t('Org Policy allowedModels status, default & group model rules, and violations.') },
   ];
   return card({
-    title: t('Governance 4-axis quick guide'),
-    subtitle: t('Jump directly to each control axis to configure caps, groups, project hard limits, or model access.'),
+    title: t('Governance quick guide'),
+    subtitle: t('Jump directly to each control axis to configure user caps, groups, or project hard limits.'),
     body: h('div', { class: 'ag-axis-grid' }, axes.map((a, i) => {
       const tile = h('button', { type: 'button', class: ['ag-axis-tile', `tone-${a.tone}`], onclick: () => goTab(a.tab) },
         h('span', { class: 'ag-axis-num', 'aria-hidden': 'true' }, `0${i + 1}`),
@@ -6657,397 +6645,5 @@ async function confirmDeleteProjectCap(proj, onDone) {
   } catch (err) {
     toast({ title: t('Delete failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
   }
-}
-
-/* ------------------------------------------------------------------ tab: model access control */
-
-function normalizeModelRule(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const allowed = Array.isArray(raw.allowedModels) ? raw.allowedModels.filter(Boolean)
-    : (Array.isArray(raw.allowed_models) ? raw.allowed_models.filter(Boolean) : []);
-  const denied = Array.isArray(raw.deniedModels) ? raw.deniedModels.filter(Boolean)
-    : (Array.isArray(raw.denied_models) ? raw.denied_models.filter(Boolean) : []);
-  let mode = raw.mode || '';
-  if (!mode) {
-    if (allowed.length) mode = 'allowlist';
-    else if (denied.length) mode = 'denylist';
-    else mode = 'none';
-  }
-  if (mode === 'none' && !allowed.length && !denied.length) return null;
-  return {
-    mode,
-    allowedModels: allowed,
-    deniedModels: denied,
-    action: raw.action === 'notify' ? 'notify' : 'block',
-  };
-}
-
-function modelRuleModeBadge(rule) {
-  if (!rule || rule.mode === 'none') return badge(t('No restriction'), 'neutral', { size: 'sm' });
-  if (rule.mode === 'allowlist') return badge(t('Allowlist'), 'info', { size: 'sm' });
-  return badge(t('Denylist'), 'danger', { size: 'sm' });
-}
-
-function modelRuleActionBadge(rule) {
-  if (!rule || rule.mode === 'none') return null;
-  return rule.action === 'notify'
-    ? badge(t('Notify only'), 'warning', { size: 'sm' })
-    : badge(t('Block'), 'danger', { size: 'sm' });
-}
-
-function modelControlTabSection(ctx) {
-  const admin = isAdmin();
-  const root = h('div', { class: 'stack-lg' });
-  const contentHost = h('div', { class: 'stack-lg' });
-
-  const evalBtn = button({
-    label: t('Evaluate rules now'),
-    icon: 'play',
-    size: 'sm',
-    variant: 'primary',
-    onClick: async () => {
-      if (!requireAdmin(t('Evaluate rules now'))) return;
-      setBusy(evalBtn, true, t('Evaluating'));
-      try {
-        const res = await api.post('/api/v1/governance/antigravity/model-rules/evaluate', {});
-        const ev = (res && res.data) || {};
-        const vCount = isNum(ev.violations) ? ev.violations : (Array.isArray(ev.violations) ? ev.violations.length : null);
-        toast({
-          title: t('Model rules evaluated'),
-          text: vCount !== null ? t('{n} violation(s) detected.', { n: fmt.int(vCount) }) : t('Evaluation completed.'),
-          tone: vCount && vCount > 0 ? 'warning' : 'success',
-        });
-        fetchModelControl();
-      } catch (err) {
-        toast({ title: t('Evaluation failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
-      } finally {
-        setBusy(evalBtn, false);
-      }
-    },
-  });
-  const refreshBtn = button({
-    label: t('Refresh'),
-    icon: 'refresh',
-    size: 'sm',
-    variant: 'ghost',
-    onClick: () => fetchModelControl(),
-  });
-
-  root.append(agHowItWorks({
-    iconName: 'cpu',
-    title: t('Model access control'),
-    text: t('Inspect Org Policy (allowedModels) status and manage global default or per-group model allow/deny rules, logging or blocking violations immediately.'),
-    steps: [
-      t('Org Policy sets the organization-wide model boundary'),
-      t('Default rule applies to every user without a group rule'),
-      t('Group rules override the default for their members'),
-      t('Violations are logged or blocked on the next evaluation'),
-    ],
-    actions: [refreshBtn, admin ? evalBtn : null],
-  }), contentHost);
-
-  const renderModelRuleCard = ({ isDefault, groupId, title, sub, source, rule, discoveredModels, index }) => {
-    const norm = normalizeModelRule(rule);
-    const list = norm ? (norm.mode === 'allowlist' ? norm.allowedModels : norm.deniedModels) : [];
-    const modeCls = !norm ? 'mode-none' : (norm.mode === 'allowlist' ? 'mode-allow' : 'mode-deny');
-    const isInherited = source && /google_group|iam|cloud_identity|gcp|inherited/i.test(String(source));
-
-    const pills = list.length
-      ? h('div', { class: 'ag-mpills' },
-        ...list.slice(0, 8).map((mid) => h('span', { class: ['ag-mpill', norm.mode === 'allowlist' ? 'allow' : 'deny'] },
-          h('span', { class: 'ag-mpill-dot', 'aria-hidden': 'true' }), mid)),
-        list.length > 8 ? h('span', { class: 'ag-mpill more', title: list.slice(8).join(', ') }, `+${list.length - 8}`) : null)
-      : h('span', { class: 'ag-mrule-empty' }, icon('check', { size: 12 }), t('All models allowed (no rule configured).'));
-
-    const el = h('article', { class: ['ag-mrule', modeCls, isDefault ? 'is-default' : ''] },
-      h('div', { class: 'ag-mrule-head' },
-        h('span', { class: 'ag-mrule-avatar', 'aria-hidden': 'true' }, icon(isDefault ? 'globe' : 'users', { size: 16 })),
-        h('div', { class: 'ag-mrule-title' },
-          h('div', { class: 'ag-mrule-name' },
-            h('span', { class: 'ag-mrule-name-text' }, title),
-            isDefault ? h('span', { class: 'ag-tag accent' }, t('Default')) : null,
-            isInherited ? h('span', { class: 'ag-tag info' }, t('Inherited from GCP')) : null),
-          sub ? h('span', { class: 'ag-mrule-sub' }, sub) : null),
-        h('div', { class: 'ag-mrule-badges' }, modelRuleModeBadge(norm), modelRuleActionBadge(norm))),
-      pills,
-      h('div', { class: 'ag-mrule-foot' },
-        h('span', { class: 'ag-mrule-scope' }, isDefault ? t('Applies to users without a group model rule') : t('Overrides global default rule for group members')),
-        admin ? button({
-          label: t('Configure rule'),
-          icon: 'sliders',
-          size: 'xs',
-          variant: norm ? 'secondary' : 'primary',
-          onClick: () => openModelRuleModal(ctx, {
-            isDefault,
-            groupId,
-            title,
-            rule: norm,
-            models: discoveredModels,
-            onDone: () => fetchModelControl(),
-          }),
-        }) : null));
-    el.style.setProperty('--i', String(index || 0));
-    return el;
-  };
-
-  const renderData = (res) => {
-    const d = (res && res.data) || {};
-    const metaWarnings = (res && res.meta && res.meta.warnings) || [];
-    const bodyWarnings = Array.isArray(d.warnings) ? d.warnings : [];
-    const notice = warningsNotice([...metaWarnings, ...bodyWarnings]);
-    const discoveredModels = Array.isArray(d.models) ? d.models : [];
-    const orgPolicies = Array.isArray(d.orgPolicies) ? d.orgPolicies : [];
-    const defaultRule = d.defaultRule || null;
-    const groupRules = Array.isArray(d.groupRules) ? d.groupRules : [];
-    const violations = Array.isArray(d.violations) ? d.violations : [];
-    const restrictedScopes = orgPolicies.filter((op) => (op.allowedModels || []).length || (op.restrictedModels || []).length).length;
-    const ruledGroups = groupRules.filter((g) => normalizeModelRule(g.rule)).length + (normalizeModelRule(defaultRule) ? 1 : 0);
-    const blockedViolations = violations.filter((v) => v.action === 'block').length;
-
-    const kpis = h('div', { class: 'ag-kpi-grid' },
-      agKpi({ index: 0, iconName: 'cpu', tone: 'accent', label: t('Discovered models'), value: fmt.int(discoveredModels.length), sub: t('From the Gemini Platform model catalog') }),
-      agKpi({ index: 1, iconName: 'globe', tone: 'cyan', label: t('Org Policy scopes'), value: fmt.int(orgPolicies.length), sub: restrictedScopes ? t('{n} with model restrictions', { n: fmt.int(restrictedScopes) }) : t('No model restrictions') }),
-      agKpi({ index: 2, iconName: 'sliders', tone: 'violet', label: t('Active model rules'), value: fmt.int(ruledGroups), sub: t('{n} groups available', { n: fmt.int(groupRules.length) }) }),
-      agKpi({ index: 3, iconName: 'activity', tone: violations.length ? (blockedViolations ? 'danger' : 'warn') : 'emerald', label: t('Recent violations'), value: fmt.int(violations.length), sub: violations.length ? t('{n} blocked', { n: fmt.int(blockedViolations) }) : t('No recent model rule violations') }));
-
-    const orgBody = orgPolicies.length
-      ? h('div', { class: 'ag-scope-grid' }, orgPolicies.map((op, i) => {
-        const allowed = Array.isArray(op.allowedModels) ? op.allowedModels : [];
-        const restricted = Array.isArray(op.restrictedModels) ? op.restrictedModels : [];
-        const restrictedMode = allowed.length || restricted.length;
-        const scopeKind = String(op.scopeType || '').toLowerCase().replace(/s$/, '');
-        const el = h('div', { class: ['ag-scope', restrictedMode ? 'is-restricted' : 'is-open'] },
-          h('div', { class: 'ag-scope-head' },
-            h('span', { class: 'ag-scope-icon', 'aria-hidden': 'true' }, icon(scopeKind === 'organization' ? 'globe' : (scopeKind === 'folder' ? 'folder' : 'box'), { size: 14 })),
-            h('div', { class: 'ag-scope-title' },
-              h('span', { class: 'ag-scope-type' }, scopeKind === 'organization' ? t('Organization') : (scopeKind === 'folder' ? t('Folder') : t('Project'))),
-              h('span', { class: 'ag-scope-id', title: op.scopeId || '' }, op.scopeId || DASH)),
-            h('span', { class: ['ag-tag', restrictedMode ? 'warn' : 'ok'] }, restrictedMode ? t('Restricted') : t('Unrestricted'))),
-          h('div', { class: 'ag-scope-stats' },
-            h('span', null, h('strong', null, fmt.int(allowed.length)), ' ', t('allowed')),
-            h('span', null, h('strong', null, fmt.int(restricted.length)), ' ', t('restricted'))),
-          allowed.length ? h('div', { class: 'ag-mpills' },
-            ...allowed.slice(0, 4).map((mid) => h('span', { class: ['ag-mpill', 'allow'] }, h('span', { class: 'ag-mpill-dot' }), mid)),
-            allowed.length > 4 ? h('span', { class: 'ag-mpill more', title: allowed.slice(4).join(', ') }, `+${allowed.length - 4}`) : null) : null);
-        el.style.setProperty('--i', String(i));
-        return el;
-      }))
-      : agCalm(t('No Org Policy restrictions configured \u2014 all models allowed'), t('Add constraints/vertexai.allowedModels to set an organization-wide boundary.'));
-
-    const sectionA = card({
-      title: t('Org Policy model access'),
-      subtitle: t('Organization and project-level allowedModels constraints'),
-      body: orgBody,
-    });
-
-    const ruleCards = [
-      renderModelRuleCard({
-        index: 0, isDefault: true, groupId: null,
-        title: t('Global default rule'), sub: t('Baseline model access rule for all workspace users'),
-        source: null, rule: defaultRule, discoveredModels,
-      }),
-      ...groupRules.map((g, i) => renderModelRuleCard({
-        index: i + 1, isDefault: false, groupId: g.groupId || g.id,
-        title: g.groupName || g.name || g.groupId || DASH,
-        sub: isNum(g.memberCount) ? t('{n} members', { n: fmt.int(g.memberCount) }) : null,
-        source: g.source || null, rule: g.rule || null, discoveredModels,
-      })),
-    ];
-
-    const sectionB = card({
-      title: t('Default & group model rules'),
-      subtitle: t('Allowlist or denylist specific models globally or per group (including inherited GCP IAM groups)'),
-      body: h('div', { class: 'ag-mrule-grid' }, ...ruleCards),
-    });
-
-    const sectionC = card({
-      title: t('Recent model rule violations'),
-      subtitle: t('Detected calls to disallowed models and enforcement actions taken'),
-      flush: violations.length > 0,
-      body: violations.length
-        ? dataTable({
-          columns: [
-            { key: 'time', label: t('Time'), render: (v) => (v.time ? fmt.dateTime(v.time, true) : DASH), value: (v) => v.time || '' },
-            { key: 'user', label: t('User'), render: (v) => userCell(v.user) },
-            { key: 'model', label: t('Model'), render: (v) => h('span', { class: ['ag-mpill', v.action === 'block' ? 'deny' : 'warn'] }, h('span', { class: 'ag-mpill-dot' }), v.model || DASH), value: (v) => v.model || '' },
-            { key: 'project', label: t('Project'), render: (v) => h('span', { class: 'cell-mono' }, v.project || DASH), value: (v) => v.project || '' },
-            {
-              key: 'action', label: t('Action'),
-              render: (v) => badge(v.action === 'block' ? t('Block') : (v.action === 'notify' ? t('Notify only') : (v.action || DASH)), v.action === 'block' ? 'danger' : 'warning', { size: 'sm', dot: true }),
-              value: (v) => v.action || '',
-            },
-            { key: 'ruleSource', label: t('Rule source'), render: (v) => h('span', { class: 'cell-sub' }, v.ruleSource || DASH), value: (v) => v.ruleSource || '' },
-          ],
-          rows: violations,
-          pageSize: 8,
-          searchable: violations.length > 8,
-          exportName: 'antigravity-model-violations',
-        })
-        : agCalm(t('No recent model rule violations'), t('Every metered call matched the configured model rules.')),
-    });
-
-    mount(contentHost, notice, kpis, sectionA, sectionB, sectionC);
-  };
-
-  const fetchModelControl = () => {
-    load(contentHost, () => api.get('/api/v1/governance/antigravity/model-control', null, { signal: ctx.signal }), renderData, {
-      skeletonKind: 'cards',
-      signal: ctx.signal,
-    });
-  };
-
-  fetchModelControl();
-  return root;
-}
-
-function openModelRuleModal(ctx, { isDefault, groupId, title, rule, models, onDone }) {
-  if (!requireAdmin(t('Configure model rule'))) return;
-  let mode = (rule && rule.mode === 'denylist') ? 'denylist' : 'allowlist';
-  let action = (rule && rule.action === 'notify') ? 'notify' : 'block';
-  const selected = new Set(
-    rule ? (rule.mode === 'denylist' ? rule.deniedModels : rule.allowedModels) : [],
-  );
-
-  const modelCatalog = [];
-  const seenIds = new Set();
-  (models || []).forEach((m) => {
-    const id = typeof m === 'string' ? m : (m && (m.id || m.name));
-    if (!id || seenIds.has(id)) return;
-    seenIds.add(id);
-    modelCatalog.push({
-      id,
-      displayName: typeof m === 'object' && m.displayName ? m.displayName : id,
-      publisher: typeof m === 'object' ? (m.publisher || '') : '',
-    });
-  });
-  selected.forEach((id) => {
-    if (!seenIds.has(id)) {
-      seenIds.add(id);
-      modelCatalog.push({ id, displayName: id, publisher: '' });
-    }
-  });
-
-  const modeSeg = segmented([
-    { value: 'allowlist', label: t('Allowlist (only selected models allowed)') },
-    { value: 'denylist', label: t('Denylist (selected models blocked)') },
-  ], mode, (v) => { mode = v; }, { label: t('Rule mode') });
-
-  const actionSeg = segmented([
-    { value: 'block', label: t('Block') },
-    { value: 'notify', label: t('Notify only') },
-  ], action, (v) => { action = v; }, { label: t('Violation action') });
-
-  const pickerHost = h('div', { class: 'ag-model-picker' });
-  const renderPicker = () => {
-    if (!modelCatalog.length) {
-      mount(pickerHost, h('div', { class: 'agy-member-empty' }, t('No discovered models yet. Add a custom model ID below.')));
-      return;
-    }
-    mount(pickerHost, modelCatalog.map((m) => {
-      const cb = h('input', {
-        type: 'checkbox',
-        class: 'agy-row-check',
-        checked: selected.has(m.id) ? true : null,
-        onchange: () => {
-          if (cb.checked) selected.add(m.id);
-          else selected.delete(m.id);
-        },
-      });
-      return h('label', { class: 'ag-model-opt' },
-        h('span', { class: 'ag-model-opt-left' }, cb, h('span', { class: 'ag-model-opt-id' }, m.id)),
-        m.publisher ? h('span', { class: 'cell-sub' }, m.publisher) : null);
-    }));
-  };
-  renderPicker();
-
-  const customIn = textInput({ value: '', mono: true, placeholder: t('Custom model ID (e.g. gemini-2.5-pro)') });
-  const addCustomBtn = button({
-    label: t('Add'),
-    icon: 'plus',
-    size: 'sm',
-    onClick: () => {
-      const ids = customIn.value.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
-      if (!ids.length) return;
-      ids.forEach((id) => {
-        selected.add(id);
-        if (!seenIds.has(id)) {
-          seenIds.add(id);
-          modelCatalog.push({ id, displayName: id, publisher: '' });
-        }
-      });
-      customIn.value = '';
-      renderPicker();
-    },
-  });
-
-  const err = h('div', { class: 'field-error', role: 'alert' });
-  const saveBtn = button({ label: t('Save rule'), variant: 'primary' });
-  const resetBtn = rule ? button({
-    label: t('Reset rule'),
-    variant: 'danger',
-    onClick: async () => {
-      setBusy(resetBtn, true, t('Resetting'));
-      try {
-        const endpoint = isDefault ? '/api/v1/governance/antigravity/model-rules/default' : '/api/v1/governance/antigravity/model-rules/group';
-        const payload = isDefault ? { delete: true } : { groupId, delete: true };
-        await api.post(endpoint, payload);
-        toast({ title: t('Model rule reset'), text: title, tone: 'success' });
-        m.close();
-        if (onDone) onDone();
-      } catch (e) {
-        setBusy(resetBtn, false);
-        err.textContent = errorText(e);
-      }
-    },
-  }) : null;
-
-  const m = openModal({
-    title: t('Model rule: {name}', { name: title }),
-    subtitle: isDefault
-      ? t('Controls which models are allowed or blocked by default across the workspace.')
-      : t('Controls which models are allowed or blocked for members of this group.'),
-    body: (el) => append(el, [
-      field({ label: t('Rule mode'), control: modeSeg }),
-      field({ label: t('Models'), control: pickerHost }),
-      h('div', { class: 'row' }, customIn, addCustomBtn),
-      field({ label: t('Violation action'), control: actionSeg }),
-      err,
-    ]),
-    footer: (el) => append(el, [
-      resetBtn,
-      h('span', { style: 'flex:1' }),
-      button({ label: t('Cancel'), onClick: () => m.close() }),
-      saveBtn,
-    ]),
-  });
-
-  saveBtn.addEventListener('click', async () => {
-    err.textContent = '';
-    const extra = customIn.value.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
-    extra.forEach((id) => selected.add(id));
-    const list = [...selected];
-    if (!list.length) {
-      err.textContent = t('Select or enter at least one model ID, or click Reset rule to remove restrictions.');
-      return;
-    }
-    const endpoint = isDefault ? '/api/v1/governance/antigravity/model-rules/default' : '/api/v1/governance/antigravity/model-rules/group';
-    const payload = {
-      ...(isDefault ? {} : { groupId }),
-      delete: false,
-      allowedModels: mode === 'allowlist' ? list : [],
-      deniedModels: mode === 'denylist' ? list : [],
-      action,
-    };
-    setBusy(saveBtn, true, t('Saving'));
-    try {
-      await api.post(endpoint, payload);
-      toast({ title: t('Model rule saved'), text: title, tone: 'success' });
-      m.close();
-      if (onDone) onDone();
-    } catch (e) {
-      setBusy(saveBtn, false);
-      err.textContent = errorText(e);
-    }
-  });
 }
 

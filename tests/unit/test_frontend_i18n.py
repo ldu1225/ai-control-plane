@@ -306,13 +306,15 @@ class FrontendHygieneTest(unittest.TestCase):
         finops = (JS_ROOT / "pages" / "finops.js").read_text(encoding="utf-8")
         main_js = (JS_ROOT / "main.js").read_text(encoding="utf-8")
 
-        # Overview Caps & Access Control must recognize real backend states (CAPPED_BY_TOOL, BLOCKED_BY_ADMIN, ALL_AI_BLOCKED)
-        # and real per-user cap fields (u.capUsage, u.caps.costCap), and mount (not append) modHost on retry.
+        # Overview Governance Command Center must recognize real backend states (CAPPED_BY_TOOL, BLOCKED_BY_ADMIN,
+        # ALL_AI_BLOCKED), real per-user cap fields (u.capUsage, u.caps.costCap), hide empty widgets at bottom,
+        # and mount (not append) bodyHost cleanly on refresh/retry.
         for state in ("CAPPED_BY_TOOL", "BLOCKED_BY_ADMIN", "ALL_AI_BLOCKED", "aiBlocked"):
             self.assertIn(state, overview)
         self.assertIn("u.capUsage", overview)
         self.assertIn("u.caps || u.effectiveCap", overview)
-        self.assertIn("mount(modHost,", overview)
+        self.assertIn("mount(bodyHost,", overview)
+        self.assertIn("hideWhenEmpty: true", overview)
 
         # donutChart must clamp gap to avoid inverted SVG arcs on tiny slices (< 0.38%).
         self.assertIn("Math.min(gap, sweep * 0.25)", charts)
@@ -357,19 +359,12 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertIn(".ag-bar-fill.is-prov", css)
         self.assertIn(".ag-ring", css)
 
-        # 3. Model control tab & all 4 BFF endpoints
-        for ep in (
-            "/api/v1/governance/antigravity/model-control",
-            "/api/v1/governance/antigravity/model-rules/group",
-            "/api/v1/governance/antigravity/model-rules/default",
-            "/api/v1/governance/antigravity/model-rules/evaluate",
-        ):
-            self.assertIn(ep, agy)
-        self.assertIn("modelControlTabSection(", agy)
-        self.assertIn("openModelRuleModal(", agy)
-        self.assertIn("google_group", agy)
+        # 3. Post-hoc IAM-Deny model-blocking UI is intentionally removed (GCP IAM Deny cannot block a single model
+        # without suspending the entire Antigravity service for the user).
+        self.assertNotIn("modelControlTabSection(", agy)
+        self.assertNotIn("openModelRuleModal(", agy)
 
-        # 4. Operations 4-axis quick guide card
+        # 4. Operations quick guide card
         self.assertIn("opsFourAxisGuideCard(", agy)
         self.assertIn("ag-axis-grid", agy)
         self.assertIn(".ag-axis-tile", css)

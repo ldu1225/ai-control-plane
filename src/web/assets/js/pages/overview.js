@@ -2,28 +2,42 @@
  * Overview: cross-module governance posture.
  */
 import { h, append, mount } from '../core/dom.js';
+import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
 import { api } from '../core/api.js';
-import { isModuleEnabled } from '../core/state.js';
-import { pageHeader, kpi, card, badge, button, dataTable, statusBadge, userCell, emptyState, load } from '../core/components.js';
+import { isModuleEnabled, rangeParams } from '../core/state.js';
+import { pageHeader, kpi, card, badge, button, segmented, dataTable, statusBadge, userCell, emptyState, load } from '../core/components.js';
 import { serverText } from '../core/messages.js';
-import { lineChart, barChart, donutChart, fromTimeline, TONES, colorAt } from '../core/charts.js';
+import { lineChart, barChart, donutChart, proportionBar, fromTimeline, TONES, colorAt } from '../core/charts.js';
 import { pageFlow, fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer, actionCell } from './_shared.js';
 import { widgetBoard } from '../core/widgets.js';
 
 export default async function render(ctx) {
+  // Personal widgets board lives cleanly at the bottom and stays hidden until at least one widget is pinned.
+  const board = widgetBoard({ page: 'overview', signal: ctx.signal, navigate: ctx.navigate, hideWhenEmpty: true });
+  const headerActions = [
+    board ? button({
+      label: t('Add widget'),
+      icon: 'plus',
+      variant: 'secondary',
+      title: t('Add a Telemetry Extensions widget to the bottom of Overview'),
+      onClick: () => board.openPicker(),
+    }) : null,
+    isModuleEnabled('analyst') ? button({ label: t('Ask AI Analyst'), icon: 'spark', onClick: () => ctx.navigate('#/analyst') }) : null,
+  ].filter(Boolean);
+
   const header = pageHeader({
     title: t('Overview'),
     desc: t('Governance posture across Gemini Enterprise, Gemini Platform, models and cloud spend.'),
-    actions: isModuleEnabled('analyst') ? button({ label: t('Ask AI Analyst'), icon: 'spark', onClick: () => ctx.navigate('#/analyst') }) : null,
+    actions: headerActions.length ? headerActions : null,
   });
   return pageFlow(ctx, {
     header,
     kpiCount: 8,
     blocks: 2,
     fetcher: () => fetchRange(ctx, '/api/v1/overview/summary'),
-    render: (body, d) => renderOverview(ctx, body, d),
+    render: (body, d) => renderOverview(ctx, body, d, board),
   });
 }
 
@@ -40,7 +54,7 @@ function seriesValues(timeline, key) {
   return sr ? sr.values : [];
 }
 
-function renderOverview(ctx, body, d) {
+function renderOverview(ctx, body, d, board) {
   const k = d.kpis || {};
   const spend = k.aiSpend || {};
   const ccy = spend.currency || 'USD';
@@ -102,13 +116,10 @@ function renderOverview(ctx, body, d) {
       onClick: nav('#/antigravity'),
     }) : null);
   body.append(kpis);
-  // Personal widgets: Telemetry Extensions dashboards each person pins here and arranges by drag and drop.
-  const board = widgetBoard({ page: 'overview', signal: ctx.signal, navigate: ctx.navigate, prominent: true });
-  if (board) body.append(board);
 
-  // Executive live Governance & Model Usage row (Caps, Blocked/Suspended Users, Current Period Model Breakdown)
+  // Unified commercial-grade AI Budget & Caps Governance Command Center
   if (isModuleEnabled('antigravity')) {
-    body.append(governanceControlRow(ctx, nav));
+    body.append(governanceCommandCenter(ctx, nav));
   }
 
   const row1 = h('div', { class: 'grid' });
@@ -199,6 +210,7 @@ function renderOverview(ctx, body, d) {
   healthCard.classList.add('span-4');
   append(row3, [actionsCard, healthCard]);
   body.append(row3);
+  if (board) body.append(board);
   load(healthHost, () => api.get('/api/v1/health', null, { signal: ctx.signal }), (res) => {
     const checks = res.data.checks || [];
     append(healthHost, [h('div', { class: 'checklist' }, checks.map((c) => h('div', { class: 'check-item' },
@@ -208,263 +220,618 @@ function renderOverview(ctx, body, d) {
   return null;
 }
 
-function aggregateCurrentModels(users) {
-  const map = new Map();
-  (Array.isArray(users) ? users : []).forEach((u) => {
-    const list = Array.isArray(u && u.byModel) ? u.byModel : (Array.isArray(u && u.models) ? u.models : []);
-    list.forEach((m) => {
-      const name = String((m && m.model) || '').trim();
-      if (!name) return;
-      const cur = map.get(name) || { model: name, tokens: 0, requests: 0, cost: 0 };
-      cur.tokens += Number(m.tokens || 0);
-      cur.requests += Number(m.requests || 0);
-      cur.cost += isNum(m.cost) ? Number(m.cost) : 0;
-      map.set(name, cur);
-    });
-  });
-  return Array.from(map.values()).sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens));
+function isBlockedUser(u) {
+  const st = u && u.state;
+  return st === 'CAPPED_BY_TOOL' || st === 'BLOCKED_BY_ADMIN' || st === 'ALL_AI_BLOCKED'
+    || st === 'CAPPED' || st === 'BLOCKED' || st === 'ENFORCEABLE_CAPPED' || st === 'ENFORCEABLE_BLOCKED'
+    || Boolean(u && u.aiBlocked && u.aiBlocked.active);
+}
+
+function effectiveUserCostCap(u, policy) {
+  const userCaps = (u && (u.caps || u.effectiveCap)) || null;
+  if (userCaps && isNum(userCaps.costCap) && userCaps.costCap > 0) return Number(userCaps.costCap);
+  if (policy && isNum(policy.costCap) && policy.costCap > 0) return Number(policy.costCap);
+  return 0;
 }
 
 function userCapPct(u, policy) {
   if (isNum(u && u.utilizationPct)) return u.utilizationPct;
   if (isNum(u && u.capUtilization)) return u.capUtilization * 100;
   if (isNum(u && u.capUsage)) return u.capUsage * 100;
-  const userCaps = (u && (u.caps || u.effectiveCap)) || null;
-  const effCost = (userCaps && isNum(userCaps.costCap) && userCaps.costCap > 0)
-    ? userCaps.costCap
-    : (policy && isNum(policy.costCap) && policy.costCap > 0 ? policy.costCap : 0);
+  const effCost = effectiveUserCostCap(u, policy);
   if (effCost > 0 && isNum(u && u.estimatedCost)) return (u.estimatedCost / effCost) * 100;
   return null;
 }
 
-function governanceControlRow(ctx, nav) {
-  const row = h('div', { class: 'grid' });
-  const govHost = h('div');
-  const modHost = h('div');
+function governanceCommandCenter(ctx, nav) {
+  const bodyHost = h('div', { class: 'ov-gcc-host' });
+  const headerMeta = h('div', { class: 'ov-gcc-meta' });
 
-  const govCard = card({
-    title: t('Caps & access control'),
-    subtitle: t('Cap budget utilization, policy posture and user access state'),
-    actions: button({ label: t('Manage caps'), size: 'xs', variant: 'ghost', iconRight: 'arrow-right', onClick: nav('#/antigravity') }),
-    body: govHost,
+  const c = card({
+    cls: 'ov-gcc-card',
+    title: t('AI budget & cap governance'),
+    subtitle: headerMeta,
+    actions: button({ label: t('Manage caps'), size: 'xs', variant: 'secondary', iconRight: 'arrow-right', onClick: nav('#/antigravity') }),
+    body: bodyHost,
   });
-  govCard.classList.add('span-7');
 
-  const modCard = card({
-    title: t('Current period model usage'),
-    subtitle: t('Estimated cost share and token volume by model'),
-    actions: button({ label: t('Models'), size: 'xs', variant: 'ghost', iconRight: 'arrow-right', onClick: nav('#/models') }),
-    body: modHost,
-  });
-  modCard.classList.add('span-5');
+  const fetcher = async () => {
+    const rp = rangeParams();
+    const projParams = {};
+    if (rp.start) projParams.start = rp.start;
+    if (rp.end) projParams.end = rp.end;
+    const [stRes, pcRes] = await Promise.allSettled([
+      api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal }),
+      api.get('/api/v1/governance/antigravity/project-caps', projParams, { signal: ctx.signal }),
+    ]);
+    if (stRes.status === 'rejected' && pcRes.status === 'rejected') {
+      throw stRes.reason;
+    }
+    return {
+      data: {
+        status: stRes.status === 'fulfilled' ? (stRes.value && stRes.value.data) || {} : null,
+        projectCaps: pcRes.status === 'fulfilled' ? (pcRes.value && pcRes.value.data) || {} : null,
+      },
+    };
+  };
 
-  append(row, [govCard, modCard]);
-
-  load(govHost, () => api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal }), (res) => {
-    const s = (res && res.data) || {};
+  load(bodyHost, fetcher, (res) => {
+    const payload = (res && res.data) || {};
+    const s = payload.status || {};
+    const pc = payload.projectCaps || {};
     const policy = s.policy || {};
     const totals = s.totals || {};
     const enf = s.enforcement || {};
-    const ccy = policy.currency || 'USD';
+    const ccy = pc.currency || policy.currency || 'USD';
     const users = Array.isArray(s.users) ? s.users : [];
+    const userByEmail = new Map(users.map((u) => [String(u.email || '').toLowerCase(), u]));
+    const projects = Array.isArray(pc.projects) ? pc.projects : [];
+    const projById = new Map(projects.map((p) => [String(p.projectId || '').toLowerCase(), p]));
+    const projSummary = pc.summary || {};
+    const trends = pc.trends && Array.isArray(pc.trends.buckets) ? pc.trends : null;
     const groupsTotal = (s.groupsSummary && isNum(s.groupsSummary.total)) ? s.groupsSummary.total : 0;
 
-    const isBlockedState = (st, u) => st === 'CAPPED_BY_TOOL' || st === 'BLOCKED_BY_ADMIN' || st === 'ALL_AI_BLOCKED'
-      || st === 'CAPPED' || st === 'BLOCKED' || st === 'ENFORCEABLE_CAPPED' || st === 'ENFORCEABLE_BLOCKED'
-      || Boolean(u && u.aiBlocked && u.aiBlocked.active);
-    const capText = isNum(policy.costCap) && policy.costCap > 0
-      ? fmt.currency(policy.costCap, ccy)
-      : (isNum(policy.tokenCap) && policy.tokenCap > 0 ? `${fmt.compact(policy.tokenCap)} ${t('tokens')}` : t('No cost cap'));
-    const modeLabel = (enf.mode || policy.enforcementMode) === 'auto' ? t('Automatic suspension') : t('Manual review');
-    const nextReset = policy.nextReset || (s.period && s.period.resetAt) || null;
-
-    // Top compact policy pill strip
-    const policyBar = h('div', { class: 'ov-policy-bar' },
-      h('div', { class: 'ov-policy-pill' },
-        h('span', { class: 'ov-policy-k' }, t('Default cap')),
-        h('span', { class: 'ov-policy-v tabular' }, capText)),
-      h('div', { class: 'ov-policy-pill' },
-        h('span', { class: 'ov-policy-k' }, t('Enforcement')),
-        h('span', { class: 'ov-policy-v' }, modeLabel)),
-      h('div', { class: 'ov-policy-pill' },
-        h('span', { class: 'ov-policy-k' }, t('Groups')),
-        h('span', { class: 'ov-policy-v tabular' }, t('{n} groups', { n: fmt.int(groupsTotal) }))),
-      nextReset ? h('div', { class: 'ov-policy-pill' },
-        h('span', { class: 'ov-policy-k' }, t('Next reset')),
-        h('span', { class: 'ov-policy-v tabular' }, fmt.dateTime(nextReset))) : null);
-
-    // Donut 1: Total Cap Budget Utilization (Used vs Remaining)
+    // Header policy metadata pills (compact, unambiguous)
     const defaultCostCap = isNum(policy.costCap) && policy.costCap > 0 ? Number(policy.costCap) : 0;
-    let totalCapBudget = 0;
-    let totalUsedCost = 0;
-    users.forEach((u) => {
-      const userCaps = u.caps || u.effectiveCap || null;
-      const uCap = (userCaps && isNum(userCaps.costCap) && userCaps.costCap > 0)
-        ? Number(userCaps.costCap)
-        : defaultCostCap;
-      totalCapBudget += uCap;
-      totalUsedCost += isNum(u.estimatedCost) ? Number(u.estimatedCost) : 0;
-    });
-    if (isNum(totals.estimatedCost) && totals.estimatedCost > totalUsedCost) {
-      totalUsedCost = Number(totals.estimatedCost);
-    }
+    const capPolicyLabel = defaultCostCap > 0
+      ? t('Default cap {cap}/user', { cap: fmt.currency(defaultCostCap, ccy) })
+      : (isNum(policy.tokenCap) && policy.tokenCap > 0
+        ? t('Default cap {cap}', { cap: `${fmt.compact(policy.tokenCap)} ${t('tokens')}` })
+        : t('Default cap: Unlimited'));
+    const enfAuto = (enf.mode || policy.enforcementMode) === 'auto';
+    const nextReset = policy.nextReset || (s.period && s.period.resetAt) || null;
+    mount(headerMeta,
+      badge(enfAuto ? t('Auto-suspend active') : t('Manual review mode'), enfAuto ? 'success' : 'warning', { dot: true, size: 'sm' }),
+      h('span', { class: 'ov-gcc-meta-sep' }, '\u00b7'),
+      h('span', { class: 'ov-gcc-meta-item tabular' }, capPolicyLabel),
+      groupsTotal > 0 ? h('span', { class: 'ov-gcc-meta-sep' }, '\u00b7') : null,
+      groupsTotal > 0 ? h('span', { class: 'ov-gcc-meta-item tabular' }, t('{n} groups', { n: fmt.int(groupsTotal) })) : null,
+      nextReset ? h('span', { class: 'ov-gcc-meta-sep' }, '\u00b7') : null,
+      nextReset ? h('span', { class: 'ov-gcc-meta-item tabular' }, `${t('Next reset')} ${fmt.dateTime(nextReset)}`) : null);
 
-    const budgetDonutHost = h('div', { class: 'ov-donut-box' });
-    if (totalCapBudget > 0) {
-      const usedPct = (totalUsedCost / totalCapBudget) * 100;
-      const usedTone = usedPct >= 100 ? TONES.danger : (usedPct >= 80 ? TONES.warning : TONES.info);
-      const budgetItems = totalUsedCost > totalCapBudget
-        ? [
-            { label: t('Within cap'), value: totalCapBudget, color: TONES.warning },
-            { label: t('Over cap'), value: totalUsedCost - totalCapBudget, color: TONES.danger },
-          ]
-        : [
-            { label: t('Used'), value: totalUsedCost > 0 ? totalUsedCost : 0.0001, color: usedTone },
-            { label: t('Remaining'), value: Math.max(0, totalCapBudget - totalUsedCost), color: TONES.neutral },
-          ];
-      donutChart(budgetDonutHost, {
-        items: budgetItems,
-        size: 138,
-        thickness: 18,
-        centerValue: `${Math.round(usedPct)}%`,
-        centerLabel: t('cap used'),
-        format: (v) => fmt.currency(v < 0.001 && totalUsedCost === 0 ? 0 : v, ccy),
-      });
-    } else {
-      budgetDonutHost.append(emptyState({ icon: 'sliders', compact: true, title: t('No cost cap') }));
-    }
-
-    // Donut 2: User Access Posture (Blocked / Near cap / Active / Inactive)
+    // ------------------------------------------------------------------
+    // Section A: 4 Executive Governance KPI Tiles (Crystal-clear scope!)
+    // ------------------------------------------------------------------
+    let totalUserBudget = 0;
+    let totalUserSpent = 0;
+    let cappedUserCount = 0;
+    let uniformDefaultCap = defaultCostCap > 0;
     let blockedUsers = 0;
     let nearCapUsers = 0;
     let activeUsers = 0;
     let inactiveUsers = 0;
+
     users.forEach((u) => {
+      const uCap = effectiveUserCostCap(u, policy);
+      if (uCap > 0) {
+        totalUserBudget += uCap;
+        cappedUserCount += 1;
+        if (Math.abs(uCap - defaultCostCap) > 0.005) uniformDefaultCap = false;
+      } else if (defaultCostCap > 0) {
+        uniformDefaultCap = false;
+      }
+      totalUserSpent += isNum(u.estimatedCost) ? Number(u.estimatedCost) : 0;
       const pct = userCapPct(u, policy);
-      if (isBlockedState(u.state, u)) blockedUsers += 1;
+      if (isBlockedUser(u)) blockedUsers += 1;
       else if (u.overCap || (isNum(pct) && pct >= 80)) nearCapUsers += 1;
       else if ((Number(u.tokens || 0) > 0) || (Number(u.requests || 0) > 0) || (Number(u.estimatedCost || 0) > 0)) activeUsers += 1;
       else inactiveUsers += 1;
     });
+    if (isNum(totals.estimatedCost) && totals.estimatedCost > totalUserSpent) {
+      totalUserSpent = Number(totals.estimatedCost);
+    }
 
-    const stateDonutHost = h('div', { class: 'ov-donut-box' });
-    donutChart(stateDonutHost, {
-      items: [
+    const makeGauge = (ratio, tone) => {
+      const fill = h('div', { class: ['ov-gcc-gauge-fill', tone] });
+      fill.style.setProperty('width', `${Math.max(0, Math.min(100, ratio * 100))}%`);
+      return h('div', { class: 'ov-gcc-gauge', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(Math.min(100, ratio * 100)) }, fill);
+    };
+
+    // Tile 1: Personal Cap Budget Remaining (with explicit formula so customers ALWAYS know what the budget is!)
+    let tile1;
+    if (totalUserBudget > 0) {
+      const usedPct = (totalUserSpent / totalUserBudget) * 100;
+      const rem = totalUserBudget - totalUserSpent;
+      const over = rem < 0;
+      const tone = over ? 'danger' : (usedPct >= 80 ? 'warning' : 'info');
+      const scopeDesc = uniformDefaultCap && cappedUserCount > 0
+        ? t('{n} users \u00d7 {cap} default cap \u00b7 current period', { n: fmt.int(cappedUserCount), cap: fmt.currency(defaultCostCap, ccy) })
+        : t('Sum of {n} capped users \u00b7 current period', { n: fmt.int(cappedUserCount) });
+      tile1 = h('div', { class: ['ov-gcc-tile', over ? 'tone-danger' : ''] },
+        h('div', { class: 'ov-gcc-tile-head' },
+          h('span', { class: 'ov-gcc-tile-label' }, over ? t('User cap budget exceeded') : t('User cap budget remaining')),
+          badge(`${usedPct < 1 && totalUserSpent > 0 ? usedPct.toFixed(1) : Math.round(usedPct)}% ${t('used')}`, tone, { size: 'sm' })),
+        h('div', { class: ['ov-gcc-tile-val tabular', over ? 'is-danger' : ''] },
+          over ? `+${fmt.currency(Math.abs(rem), ccy)}` : fmt.currency(rem, ccy)),
+        makeGauge(totalUserSpent / totalUserBudget, tone),
+        h('div', { class: 'ov-gcc-tile-sub tabular' },
+          `${t('Used')} ${fmt.currency(totalUserSpent, ccy)} / ${t('Total cap')} ${fmt.currency(totalUserBudget, ccy)}`),
+        h('div', { class: 'ov-gcc-tile-scope' }, scopeDesc));
+    } else {
+      tile1 = h('div', { class: 'ov-gcc-tile' },
+        h('div', { class: 'ov-gcc-tile-head' },
+          h('span', { class: 'ov-gcc-tile-label' }, t('User cap budget')),
+          badge(t('No limit'), 'neutral', { size: 'sm' })),
+        h('div', { class: 'ov-gcc-tile-val' }, t('Unlimited')),
+        h('div', { class: 'ov-gcc-tile-sub tabular' }, `${t('Current period usage')} ${fmt.currency(totalUserSpent, ccy)}`),
+        h('div', { class: 'ov-gcc-tile-scope' }, t('No per-user cost cap set \u00b7 {n} users tracked', { n: fmt.int(users.length) })));
+    }
+
+    // Tile 2: Project Monthly Hard Caps
+    const projCapped = Number(projSummary.capped || 0);
+    const projTotal = Number(projSummary.total || projects.length || 0);
+    const projPaused = Number(projSummary.paused || 0);
+    const projBudget = Number(projSummary.totalBudget || 0);
+    const projSpent = Number(projSummary.totalSpent || 0);
+    let tile2;
+    if (projCapped > 0 && projBudget > 0) {
+      const pPct = (projSpent / projBudget) * 100;
+      const pRem = projBudget - projSpent;
+      const pOver = pRem < 0 || projPaused > 0;
+      const pTone = pOver ? 'danger' : (pPct >= 80 ? 'warning' : 'teal');
+      tile2 = h('div', { class: ['ov-gcc-tile', pOver ? 'tone-danger' : ''] },
+        h('div', { class: 'ov-gcc-tile-head' },
+          h('span', { class: 'ov-gcc-tile-label' }, t('Project monthly hard caps')),
+          projPaused > 0
+            ? badge(t('{n} paused', { n: fmt.int(projPaused) }), 'danger', { dot: true, size: 'sm' })
+            : badge(`${Math.round(pPct)}% ${t('used')}`, pTone, { size: 'sm' })),
+        h('div', { class: ['ov-gcc-tile-val tabular', pOver ? 'is-danger' : ''] },
+          pRem < 0 ? `+${fmt.currency(Math.abs(pRem), ccy)}` : fmt.currency(pRem, ccy)),
+        makeGauge(projSpent / projBudget, pTone),
+        h('div', { class: 'ov-gcc-tile-sub tabular' },
+          `${t('Used')} ${fmt.currency(projSpent, ccy)} / ${t('Cap')} ${fmt.currency(projBudget, ccy)}`),
+        h('div', { class: 'ov-gcc-tile-scope' },
+          t('{capped} of {total} projects have a monthly hard cap', { capped: fmt.int(projCapped), total: fmt.int(projTotal) })));
+    } else {
+      tile2 = h('div', { class: 'ov-gcc-tile' },
+        h('div', { class: 'ov-gcc-tile-head' },
+          h('span', { class: 'ov-gcc-tile-label' }, t('Project monthly hard caps')),
+          badge(t('{n} projects', { n: fmt.int(projTotal) }), 'neutral', { size: 'sm' })),
+        h('div', { class: 'ov-gcc-tile-val' }, t('Unlimited')),
+        h('div', { class: 'ov-gcc-tile-sub tabular' },
+          `${t('Selected range spend')} ${fmt.currency(trends ? trends.totals.cost : projSpent, ccy)}`),
+        h('div', { class: 'ov-gcc-tile-scope ov-gcc-tile-scope-row' },
+          h('span', null, t('No project hard cap configured')),
+          h('button', { type: 'button', class: 'ov-gcc-inline-link', onclick: nav('#/antigravity') }, `${t('Configure')} \u2192`)));
+    }
+
+    // Tile 3: Blocked Users & Access Posture (Explicit visibility!)
+    const tile3 = h('div', { class: ['ov-gcc-tile', blockedUsers > 0 ? 'tone-danger' : ''] },
+      h('div', { class: 'ov-gcc-tile-head' },
+        h('span', { class: 'ov-gcc-tile-label' }, t('Blocked users')),
+        blockedUsers > 0
+          ? badge(t('{n} blocked', { n: fmt.int(blockedUsers) }), 'danger', { dot: true, size: 'sm' })
+          : badge(t('All clear'), 'success', { dot: true, size: 'sm' })),
+      h('div', { class: ['ov-gcc-tile-val tabular', blockedUsers > 0 ? 'is-danger' : 'is-success'] },
+        t('{n} users', { n: fmt.int(blockedUsers) })),
+      proportionBar([
         { label: t('Blocked / suspended'), value: blockedUsers, color: TONES.danger },
         { label: t('Near / over cap'), value: nearCapUsers, color: TONES.warning },
         { label: t('Active'), value: activeUsers, color: TONES.success },
         { label: t('Inactive'), value: inactiveUsers, color: TONES.neutral },
-      ],
-      size: 138,
-      thickness: 18,
-      centerValue: blockedUsers > 0 ? fmt.int(blockedUsers) : fmt.int(users.length),
-      centerLabel: blockedUsers > 0 ? t('blocked') : t('users'),
-      format: fmt.int,
-      emptyText: t('No active cap usage yet'),
-    });
+      ]),
+      h('div', { class: 'ov-gcc-tile-sub tabular' },
+        t('Active {a} \u00b7 Near cap {w} \u00b7 Inactive {i}', { a: fmt.int(activeUsers), w: fmt.int(nearCapUsers), i: fmt.int(inactiveUsers) })),
+      h('div', { class: 'ov-gcc-tile-scope' },
+        t('Total {n} governed users \u00b7 IAM Deny enforcement', { n: fmt.int(users.length) })));
 
-    const donutGrid = h('div', { class: 'ov-gov-donuts' },
-      h('div', { class: 'ov-gov-panel' },
-        h('div', { class: 'ov-gov-panel-head' },
-          h('span', { class: 'ov-gov-panel-title' }, t('Cap budget utilization')),
-          totalCapBudget > 0 ? h('span', { class: 'cell-sub tabular' }, `${fmt.currency(totalUsedCost, ccy)} / ${fmt.currency(totalCapBudget, ccy)}`) : null),
-        budgetDonutHost),
-      h('div', { class: 'ov-gov-panel' },
-        h('div', { class: 'ov-gov-panel-head' },
-          h('span', { class: 'ov-gov-panel-title' }, t('User access posture')),
-          h('span', { class: 'cell-sub tabular' }, t('{n} users', { n: fmt.int(users.length) }))),
-        stateDonutHost));
+    // Tile 4: Selected Period AI Estimated Cost (100% synchronized with the interactive chart below!)
+    const tCost = trends ? Number(trends.totals.cost || 0) : totalUserSpent;
+    const tTok = trends ? Number(trends.totals.tokens || 0) : Number(totals.tokens || 0);
+    const tReqs = trends ? Number(trends.totals.requests || 0) : Number(totals.requests || 0);
+    const cntP = trends && trends.counts ? trends.counts.projects : projects.length;
+    const cntU = trends && trends.counts ? trends.counts.users : activeUsers;
+    const cntM = trends && trends.counts ? trends.counts.models : 0;
 
-    // Bottom compact alert strip (blocked/over-cap chips OR clean status + top user)
-    const attention = users.filter((u) => isBlockedState(u.state, u) || u.overCap || (isNum(userCapPct(u, policy)) && userCapPct(u, policy) >= 80))
-      .sort((a, b) => (isBlockedState(b.state, b) ? 1 : 0) - (isBlockedState(a.state, a) ? 1 : 0) || (Number(b.estimatedCost || 0) - Number(a.estimatedCost || 0)));
+    const tile4 = h('div', { class: 'ov-gcc-tile' },
+      h('div', { class: 'ov-gcc-tile-head' },
+        h('span', { class: 'ov-gcc-tile-label' }, t('Estimated AI spend (period)')),
+        badge(`${fmt.compact(tTok)} ${t('tokens')}`, 'info', { size: 'sm' })),
+      h('div', { class: 'ov-gcc-tile-val tabular' }, fmt.currency(tCost, ccy)),
+      h('div', { class: 'ov-gcc-tile-sub tabular' },
+        t('{p} projects \u00b7 {u} users \u00b7 {m} models', { p: fmt.int(cntP), u: fmt.int(cntU), m: fmt.int(cntM) })),
+      h('div', { class: 'ov-gcc-tile-scope' },
+        `${rangeText()} \u00b7 ${t('{n} requests', { n: fmt.int(tReqs) })}`));
+
+    const kpiStrip = h('div', { class: 'ov-gcc-kpis' }, tile1, tile2, tile3, tile4);
+
+    // ------------------------------------------------------------------
+    // Section B: Interactive Multi-Axis Governance Explorer
+    // Switch dynamically between Project / User / Model × Cost / Tokens / Requests × Bar / Line / Area
+    // and cherry-pick individual items to compare or isolate!
+    // ------------------------------------------------------------------
+    const dimMap = {
+      project: { label: t('By project'), items: trends ? (trends.byProject || []) : [] },
+      user: { label: t('By user'), items: trends ? (trends.byUser || []) : [] },
+      model: { label: t('By model'), items: trends ? (trends.byModel || []) : [] },
+    };
+    const defaultDim = dimMap.project.items.length ? 'project'
+      : (dimMap.user.items.length ? 'user' : 'model');
+
+    const expState = {
+      dim: defaultDim,
+      metric: 'cost', // 'cost' | 'tokens' | 'requests'
+      chartStyle: 'stackedBar', // 'stackedBar' | 'line' | 'stackedArea'
+      selected: new Set(), // empty = all items
+    };
+
+    const explorerHost = h('div', { class: 'ov-gcc-explorer' });
+    const toolbarHost = h('div', { class: 'ov-gcc-toolbar' });
+    const pickerHost = h('div', { class: 'ov-gcc-picker' });
+    const stageHost = h('div', { class: 'ov-gcc-stage' });
+    const chartPane = h('div', { class: 'ov-gcc-chart-pane' });
+    const rankPane = h('div', { class: 'ov-gcc-rank-pane' });
+    stageHost.append(chartPane, rankPane);
+    explorerHost.append(toolbarHost, pickerHost, stageHost);
+
+    const metricTotalKey = (m) => (m === 'cost' ? 'totalCost' : (m === 'tokens' ? 'totalTokens' : 'totalRequests'));
+    const fmtMetric = (v, m, compact = false) => {
+      if (m === 'cost') return fmt.currency(v, ccy, compact ? { compact: true } : {});
+      if (m === 'tokens') return fmt.compact(v);
+      return fmt.int(v);
+    };
+
+    const renderExplorer = () => {
+      // Toolbar: Dimension + Metric + Chart Style segmented controls
+      const dimSeg = segmented([
+        { value: 'project', label: t('By project') },
+        { value: 'user', label: t('By user') },
+        { value: 'model', label: t('By model') },
+      ], expState.dim, (v) => {
+        expState.dim = v;
+        expState.selected.clear();
+        renderExplorer();
+      }, { label: t('Breakdown dimension') });
+
+      const metricSeg = segmented([
+        { value: 'cost', label: t('Cost') },
+        { value: 'tokens', label: t('Tokens') },
+        { value: 'requests', label: t('Requests') },
+      ], expState.metric, (v) => {
+        expState.metric = v;
+        renderExplorer();
+      }, { label: t('Metric') });
+
+      const styleSeg = segmented([
+        { value: 'stackedBar', label: t('Stacked bar') },
+        { value: 'line', label: t('Trend line') },
+        { value: 'stackedArea', label: t('Stacked area') },
+      ], expState.chartStyle, (v) => {
+        expState.chartStyle = v;
+        renderExplorer();
+      }, { label: t('Chart type') });
+
+      mount(toolbarHost,
+        h('div', { class: 'ov-gcc-tb-left' }, dimSeg),
+        h('div', { class: 'ov-gcc-tb-right' }, metricSeg, styleSeg));
+
+      const rawItems = (dimMap[expState.dim] && dimMap[expState.dim].items) || [];
+      const tKey = metricTotalKey(expState.metric);
+      // Sort items by active metric while preserving deterministic color assignment
+      const coloredItems = rawItems
+        .map((it, idx) => ({
+          ...it,
+          displayName: it.isOther ? t('Other') : (it.name || it.key),
+          color: it.isOther ? TONES.neutral : colorAt(idx),
+          metricTotal: Number(it[tKey] || 0),
+        }))
+        .sort((a, b) => (a.isOther ? 1 : 0) - (b.isOther ? 1 : 0) || (b.metricTotal - a.metricTotal));
+
+      const toggleKey = (key) => {
+        if (expState.selected.size === 0) {
+          expState.selected.add(key);
+        } else if (expState.selected.has(key)) {
+          expState.selected.delete(key);
+        } else {
+          expState.selected.add(key);
+        }
+        renderExplorer();
+      };
+
+      // Interactive Series Picker Bar (cherry-pick items to isolate or compare!)
+      if (coloredItems.length) {
+        const allBtn = h('button', {
+          type: 'button',
+          class: ['ov-gcc-chip', expState.selected.size === 0 ? 'active' : ''],
+          'aria-pressed': expState.selected.size === 0 ? 'true' : 'false',
+          onclick: () => { expState.selected.clear(); renderExplorer(); },
+        }, t('All ({n})', { n: fmt.int(coloredItems.length) }));
+
+        const itemChips = coloredItems.slice(0, 10).map((it) => {
+          const active = expState.selected.size === 0 || expState.selected.has(it.key);
+          const isolated = expState.selected.has(it.key);
+          const sw = h('span', { class: 'ov-gcc-swatch' });
+          sw.style.setProperty('background', it.color);
+          return h('button', {
+            type: 'button',
+            class: ['ov-gcc-chip', isolated ? 'isolated' : (active ? 'in-scope' : 'dimmed')],
+            'aria-pressed': isolated ? 'true' : 'false',
+            title: `${it.displayName} \u00b7 ${fmtMetric(it.metricTotal, expState.metric)}`,
+            onclick: () => toggleKey(it.key),
+          },
+            sw,
+            h('span', { class: 'ov-gcc-chip-name' }, it.displayName),
+            h('span', { class: 'ov-gcc-chip-val tabular' }, fmtMetric(it.metricTotal, expState.metric, true)));
+        });
+
+        mount(pickerHost,
+          h('div', { class: 'ov-gcc-picker-chips' }, allBtn, ...itemChips),
+          h('span', { class: 'ov-gcc-picker-hint' }, t('Click items to filter or compare')));
+      } else {
+        pickerHost.replaceChildren();
+      }
+
+      // Active series for chart
+      const activeItems = expState.selected.size > 0
+        ? coloredItems.filter((it) => expState.selected.has(it.key))
+        : coloredItems;
+      const totalVisible = activeItems.reduce((acc, it) => acc + it.metricTotal, 0);
+      const totalAll = coloredItems.reduce((acc, it) => acc + it.metricTotal, 0);
+
+      // Compute optional reference line when a single capped project or capped user is isolated in Cost mode
+      let refLine = null;
+      if (expState.metric === 'cost' && activeItems.length === 1) {
+        const only = activeItems[0];
+        if (expState.dim === 'project') {
+          const pm = projById.get(only.key);
+          const capAmt = isNum(only.capAmount) ? only.capAmount : (pm && isNum(pm.amount) ? pm.amount : null);
+          if (isNum(capAmt) && capAmt > 0) {
+            refLine = { value: capAmt, label: t('Monthly cap {v}', { v: fmt.currency(capAmt, ccy) }), color: TONES.danger };
+          }
+        } else if (expState.dim === 'user') {
+          const uRow = userByEmail.get(only.key);
+          const uCap = uRow ? effectiveUserCostCap(uRow, policy) : 0;
+          if (uCap > 0) {
+            refLine = { value: uCap, label: t('Personal cap {v}', { v: fmt.currency(uCap, ccy) }), color: TONES.danger };
+          }
+        }
+      }
+
+      // Left Chart Pane
+      const dimTitles = {
+        project: { cost: t('Daily AI spend by project'), tokens: t('Daily token usage by project'), requests: t('Daily requests by project') },
+        user: { cost: t('Daily AI spend by user'), tokens: t('Daily token usage by user'), requests: t('Daily requests by user') },
+        model: { cost: t('Daily AI spend by model'), tokens: t('Daily token usage by model'), requests: t('Daily requests by model') },
+      };
+      const chartTitle = dimTitles[expState.dim][expState.metric];
+      const chartHead = h('div', { class: 'ov-gcc-pane-head' },
+        h('div', { class: 'ov-gcc-pane-title-wrap' },
+          h('span', { class: 'ov-gcc-pane-title' }, chartTitle),
+          expState.selected.size > 0
+            ? badge(t('{n} selected', { n: fmt.int(expState.selected.size) }), 'info', { size: 'sm' })
+            : null,
+          refLine ? badge(refLine.label, 'danger', { size: 'sm' }) : null),
+        h('div', { class: 'ov-gcc-pane-right' },
+          expState.selected.size > 0
+            ? button({ label: t('Reset selection'), size: 'xs', variant: 'ghost', onClick: () => { expState.selected.clear(); renderExplorer(); } })
+            : null,
+          h('span', { class: 'ov-gcc-pane-sum tabular' }, fmtMetric(totalVisible, expState.metric))));
+
+      const chartCanvas = h('div', { class: 'ov-gcc-chart-canvas' });
+      mount(chartPane, chartHead, chartCanvas);
+
+      if (!trends || !activeItems.length) {
+        mount(chartCanvas, emptyState({
+          icon: 'bar-chart',
+          compact: true,
+          title: pc.adminOnly ? t('Detailed breakdown is admin-only') : t('No usage trend in selected period'),
+          body: pc.adminOnly
+            ? t('Sign in as an administrator to explore per-project, per-user and per-model governance trends.')
+            : t('Select a wider date range above or wait for inference usage logs to arrive.'),
+        }));
+      } else {
+        const series = activeItems.map((it) => ({
+          key: it.key,
+          name: it.displayName,
+          values: it[expState.metric] || [],
+          color: it.color,
+        }));
+        const commonOpts = {
+          buckets: trends.buckets,
+          granularity: trends.granularity || 'day',
+          series,
+          height: 268,
+          legend: false,
+          integer: expState.metric === 'requests',
+          yFormat: (v) => fmtMetric(v, expState.metric, true),
+          valueFormat: (v) => fmtMetric(v, expState.metric, false),
+          referenceLine: refLine,
+        };
+        if (expState.chartStyle === 'stackedBar') {
+          barChart(chartCanvas, { ...commonOpts, stacked: true });
+        } else if (expState.chartStyle === 'stackedArea') {
+          lineChart(chartCanvas, { ...commonOpts, stacked: true, area: true });
+        } else {
+          lineChart(chartCanvas, { ...commonOpts, stacked: false, area: series.length <= 2 });
+        }
+      }
+
+      // Right Synchronized Breakdown & Cap Progress Pane
+      const rankTitles = {
+        project: t('Project breakdown & caps'),
+        user: t('User breakdown & caps'),
+        model: t('Model breakdown'),
+      };
+      const rankList = h('div', { class: 'ov-gcc-rank-list' });
+      if (!coloredItems.length) {
+        rankList.append(emptyState({ icon: 'layers', compact: true, title: t('No breakdown data') }));
+      } else {
+        coloredItems.slice(0, 8).forEach((it) => {
+          const isSel = expState.selected.size === 0 || expState.selected.has(it.key);
+          const isIsolated = expState.selected.has(it.key);
+          const sharePct = totalAll > 0 ? (it.metricTotal / totalAll) * 100 : 0;
+
+          const sw = h('span', { class: 'ov-gcc-swatch' });
+          sw.style.setProperty('background', it.color);
+
+          // Context-rich right-hand status & bar per dimension
+          let barRatio = totalAll > 0 ? (it.metricTotal / totalAll) : 0;
+          let barColor = it.color;
+          let metaEl = null;
+          let actionBtn = null;
+
+          if (expState.dim === 'project' && !it.isOther) {
+            const pm = projById.get(it.key);
+            const capAmt = isNum(it.capAmount) ? it.capAmount : (pm && isNum(pm.amount) ? pm.amount : null);
+            const paused = Boolean(it.paused || (pm && pm.paused));
+            if (isNum(capAmt) && capAmt > 0 && expState.metric === 'cost') {
+              const pSpend = pm && isNum(pm.spent) ? pm.spent : it.totalCost;
+              const uPct = (pSpend / capAmt) * 100;
+              barRatio = Math.min(1, uPct / 100);
+              barColor = paused || uPct >= 100 ? TONES.danger : (uPct >= 80 ? TONES.warning : it.color);
+              metaEl = h('span', { class: ['ov-gcc-rank-sub tabular', paused || uPct >= 100 ? 'is-danger' : ''] },
+                paused
+                  ? `${t('Paused')} \u00b7 ${fmt.currency(capAmt, ccy)}`
+                  : `${Math.round(uPct)}% / ${fmt.currency(capAmt, ccy)}`);
+            } else {
+              metaEl = h('span', { class: 'ov-gcc-rank-sub tabular' },
+                `${t('No limit')} \u00b7 ${sharePct >= 1 ? `${Math.round(sharePct)}%` : `${sharePct.toFixed(1)}%`}`);
+            }
+          } else if (expState.dim === 'user' && !it.isOther) {
+            const uRow = userByEmail.get(it.key);
+            const uBlocked = uRow && isBlockedUser(uRow);
+            const uPct = uRow ? userCapPct(uRow, policy) : null;
+            const uCap = uRow ? effectiveUserCostCap(uRow, policy) : 0;
+            if (uBlocked) {
+              barColor = TONES.danger;
+              metaEl = h('span', { class: 'ov-gcc-rank-sub is-danger' }, t('Blocked'));
+            } else if (uCap > 0 && isNum(uPct)) {
+              metaEl = h('span', { class: ['ov-gcc-rank-sub tabular', uPct >= 80 ? 'is-warning' : ''] },
+                `${t('Cap')} ${Math.round(uPct)}% \u00b7 ${sharePct >= 1 ? `${Math.round(sharePct)}%` : `${sharePct.toFixed(1)}%`}`);
+            } else {
+              metaEl = h('span', { class: 'ov-gcc-rank-sub tabular' },
+                `${fmt.compact(it.totalTokens)} ${t('tokens')} \u00b7 ${sharePct >= 1 ? `${Math.round(sharePct)}%` : `${sharePct.toFixed(1)}%`}`);
+            }
+            if (uRow && uRow.uid) {
+              actionBtn = h('button', {
+                type: 'button',
+                class: 'ov-gcc-rank-open',
+                title: t('Inspect user details'),
+                'aria-label': t('Inspect {email}', { email: it.displayName }),
+                onclick: (ev) => {
+                  ev.stopPropagation();
+                  openUserDrawer(uRow.uid, { email: uRow.email, scope: 'antigravity', onChanged: () => ctx.rerender() });
+                },
+              }, icon('external', { size: 12 }));
+            }
+          } else {
+            metaEl = h('span', { class: 'ov-gcc-rank-sub tabular' },
+              `${fmt.compact(it.totalTokens)} \u00b7 ${sharePct >= 1 ? `${Math.round(sharePct)}%` : `${sharePct.toFixed(1)}%`}`);
+          }
+
+          const fill = h('div', { class: 'ov-gcc-rank-fill' });
+          fill.style.setProperty('width', `${Math.max(it.metricTotal > 0 ? 2 : 0, Math.min(100, barRatio * 100))}%`);
+          fill.style.setProperty('background', barColor);
+
+          const rowEl = h('div', {
+            class: ['ov-gcc-rank-row', isIsolated ? 'isolated' : (isSel ? '' : 'dimmed')],
+            role: 'button',
+            tabindex: '0',
+            onclick: () => toggleKey(it.key),
+            onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleKey(it.key); } },
+          },
+            h('div', { class: 'ov-gcc-rank-top' },
+              sw,
+              h('span', { class: 'ov-gcc-rank-name', title: it.displayName }, it.displayName),
+              h('span', { class: 'ov-gcc-rank-val tabular' }, fmtMetric(it.metricTotal, expState.metric)),
+              actionBtn),
+            h('div', { class: 'ov-gcc-rank-bar-row' },
+              h('div', { class: 'ov-gcc-rank-track' }, fill),
+              metaEl));
+          rankList.append(rowEl);
+        });
+      }
+
+      mount(rankPane,
+        h('div', { class: 'ov-gcc-pane-head' },
+          h('span', { class: 'ov-gcc-pane-title' }, rankTitles[expState.dim]),
+          h('span', { class: 'cell-sub tabular' }, t('{n} items', { n: fmt.int(coloredItems.length) }))),
+        rankList);
+    };
+
+    renderExplorer();
+
+    // ------------------------------------------------------------------
+    // Section C: Actionable Alert / Posture Footer Strip
+    // ------------------------------------------------------------------
+    const attentionUsers = users
+      .filter((u) => isBlockedUser(u) || u.overCap || (isNum(userCapPct(u, policy)) && userCapPct(u, policy) >= 80))
+      .sort((a, b) => (isBlockedUser(b) ? 1 : 0) - (isBlockedUser(a) ? 1 : 0) || (Number(b.estimatedCost || 0) - Number(a.estimatedCost || 0)));
+    const attentionProjects = projects.filter((p) => p.paused || p.state === 'warning');
 
     let footerEl;
-    if (attention.length) {
+    if (attentionUsers.length || attentionProjects.length) {
+      const chips = [];
+      attentionProjects.slice(0, 3).forEach((p) => {
+        chips.push(h('button', {
+          type: 'button',
+          class: ['ov-gov-chip', p.paused ? 'danger' : 'warning'],
+          onclick: nav('#/antigravity'),
+        },
+          h('span', { class: 'ov-chip-dot' }),
+          h('span', { class: 'truncate' }, p.projectId),
+          h('span', { class: 'fw-600 tabular' }, p.paused ? t('Paused') : `${Math.round(p.utilizationPct || 0)}%`)));
+      });
+      attentionUsers.slice(0, 4).forEach((u) => {
+        const blocked = isBlockedUser(u);
+        const pct = userCapPct(u, policy);
+        chips.push(h('button', {
+          type: 'button',
+          class: ['ov-gov-chip', blocked ? 'danger' : 'warning'],
+          onclick: () => u.uid && openUserDrawer(u.uid, { email: u.email, scope: 'antigravity', onChanged: () => ctx.rerender() }),
+        },
+          h('span', { class: 'ov-chip-dot' }),
+          h('span', { class: 'truncate' }, u.email),
+          isNum(pct) ? h('span', { class: 'fw-600 tabular' }, `${Math.round(pct)}%`) : null,
+          isNum(u.estimatedCost) ? h('span', { class: 'cell-sub tabular' }, fmt.currency(u.estimatedCost, ccy)) : null));
+      });
       footerEl = h('div', { class: 'ov-gov-alerts' },
         h('span', { class: 'ov-gov-alerts-label' }, t('Attention needed')),
-        h('div', { class: 'ov-gov-chips' }, attention.slice(0, 4).map((u) => {
-          const blocked = isBlockedState(u.state, u);
-          const pct = userCapPct(u, policy);
-          const chip = h('button', {
-            type: 'button',
-            class: ['ov-gov-chip', blocked ? 'danger' : 'warning'],
-            onclick: () => u.uid && openUserDrawer(u.uid, { email: u.email, scope: 'antigravity', onChanged: () => ctx.rerender() }),
-          },
-            h('span', { class: 'ov-chip-dot' }),
-            h('span', { class: 'truncate' }, u.email),
-            isNum(pct) ? h('span', { class: 'fw-600 tabular' }, `${Math.round(pct)}%`) : null,
-            isNum(u.estimatedCost) ? h('span', { class: 'cell-sub tabular' }, fmt.currency(u.estimatedCost, ccy)) : null);
-          return chip;
-        })));
+        h('div', { class: 'ov-gov-chips' }, chips));
     } else {
       const topUser = [...users].sort((a, b) => (Number(b.estimatedCost || 0) - Number(a.estimatedCost || 0)) || (Number(b.tokens || 0) - Number(a.tokens || 0)))[0];
       const topPct = topUser ? userCapPct(topUser, policy) : null;
       footerEl = h('div', { class: 'ov-gov-ok-foot' },
-        badge(t('No blocked users'), 'success', { dot: true, size: 'sm' }),
+        h('div', { class: 'row wrap' },
+          badge(t('No blocked users'), 'success', { dot: true, size: 'sm' }),
+          badge(t('All projects active'), 'success', { dot: true, size: 'sm' })),
         topUser && (Number(topUser.estimatedCost || 0) > 0 || Number(topUser.tokens || 0) > 0)
           ? h('button', {
               type: 'button',
               class: 'ov-top-user-btn',
               onclick: () => topUser.uid && openUserDrawer(topUser.uid, { email: topUser.email, scope: 'antigravity', onChanged: () => ctx.rerender() }),
             },
-              h('span', { class: 'cell-sub' }, t('Top usage')),
+              h('span', { class: 'cell-sub' }, t('Top current-period user')),
               h('span', { class: 'fw-600 truncate' }, topUser.email),
               h('span', { class: 'tabular' }, `${fmt.currency(topUser.estimatedCost || 0, ccy)}${isNum(topPct) ? ` (${Math.round(topPct)}%)` : ''}`))
           : h('span', { class: 'cell-sub' }, t('All users within cap')));
     }
 
-    append(govHost, [policyBar, donutGrid, footerEl]);
-
-    // Populate Right Card: Current Period Model Usage Donut Chart
-    const models = aggregateCurrentModels(users);
-    const totalCost = models.reduce((acc, m) => acc + m.cost, 0);
-    const totalToks = models.reduce((acc, m) => acc + m.tokens, 0);
-    const totalReqs = models.reduce((acc, m) => acc + m.requests, 0);
-    if (!models.length) {
-      mount(modHost, emptyState({
-        icon: 'cpu',
-        compact: true,
-        title: t('No model usage in current period'),
-        body: t('Model token and cost breakdown appears here once inference logs arrive.'),
-      }));
-    } else {
-      const useCost = totalCost > 0;
-      const top = models.slice(0, 5);
-      const rest = models.slice(5);
-      const donutItems = top.map((m, idx) => ({
-        label: m.model,
-        value: useCost ? m.cost : m.tokens,
-        color: colorAt(idx),
-      }));
-      if (rest.length) {
-        donutItems.push({
-          label: t('Other'),
-          value: rest.reduce((acc, m) => acc + (useCost ? m.cost : m.tokens), 0),
-          color: TONES.neutral,
-        });
-      }
-      const modDonutHost = h('div', { class: 'ov-model-donut' });
-      donutChart(modDonutHost, {
-        items: donutItems,
-        size: 164,
-        thickness: 22,
-        centerValue: useCost ? fmt.currency(totalCost, ccy, { compact: true }) : fmt.compact(totalToks),
-        centerLabel: useCost ? fmt.compact(totalToks) : t('tokens'),
-        format: (v) => (useCost ? fmt.currency(v, ccy) : fmt.compact(v)),
-      });
-      const foot = h('div', { class: 'ov-model-foot' },
-        h('span', { class: 'cell-sub' }, `${t('{n} models active', { n: fmt.int(models.length) })} · ${t('{n} requests', { n: fmt.int(totalReqs) })}`),
-        h('span', { class: 'fw-600 tabular' }, `${fmt.compact(totalToks)} · ${fmt.currency(totalCost, ccy)}`));
-      mount(modHost, modDonutHost, foot);
-    }
+    mount(bodyHost, kpiStrip, explorerHost, footerEl);
   }, {
     skeletonKind: 'chart',
     signal: ctx.signal,
-    onError: () => {
-      mount(modHost, emptyState({ icon: 'alert-triangle', tone: 'warning', compact: true, title: t('Data source unavailable') }));
-    },
   });
 
-  return row;
+  return c;
 }

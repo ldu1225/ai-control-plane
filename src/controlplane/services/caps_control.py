@@ -17,6 +17,7 @@ caps_governance.after_write(ctx) to invalidate both the Caps client cache and AC
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import math
 import re
@@ -25,7 +26,7 @@ from .. import config, timeutil
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
 from . import caps_governance, caps_groups, caps_usage, governance
-from .base import to_int
+from .base import parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.caps_control")
 
@@ -476,6 +477,154 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
     }
 
 
+TREND_TOP_SERIES = 12
+
+
+def _fact_day(item, zone):
+    raw = item.get("bucket_start") or item.get("date") or item.get("day")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            return dt.date.fromisoformat(text)
+        except ValueError:
+            return None
+    ts = parse_rfc3339(text)
+    if ts is None:
+        return None
+    return ts.astimezone(zone).date()
+
+
+def _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=None):
+    """Builds dense daily time-series grouped simultaneously by project, user and model from already-fetched
+    /v1/usage/facts rows (0 extra upstream RPCs)."""
+    days = []
+    cur = start_date
+    while cur <= end_date and len(days) < 370:
+        days.append(cur)
+        cur += dt.timedelta(days=1)
+    buckets = [d.isoformat() for d in days]
+    idx_by_day = {d: i for i, d in enumerate(days)}
+    n = len(buckets)
+
+    def _empty_bucket():
+        return {
+            "cost": [0.0] * n,
+            "tokens": [0] * n,
+            "requests": [0] * n,
+            "totalCost": 0.0,
+            "totalTokens": 0,
+            "totalRequests": 0,
+        }
+
+    dims = {"project": {}, "user": {}, "model": {}}
+    total_cost = 0.0
+    total_tokens = 0
+    total_requests = 0
+
+    for item in facts_rows or ():
+        if not isinstance(item, dict):
+            continue
+        day = _fact_day(item, zone)
+        if day is None or day not in idx_by_day:
+            continue
+        bi = idx_by_day[day]
+        reqs = to_int(item.get("requests"))
+        toks = to_int(item.get("total_tokens"))
+        cost = caps_usage.fact_cost(item)
+        if reqs == 0 and toks == 0 and cost == 0.0:
+            continue
+        total_cost += cost
+        total_tokens += toks
+        total_requests += reqs
+
+        pid = str(item.get("project") or "").strip().lower()
+        email = str(item.get("email") or "").strip().lower()
+        model = str(item.get("model") or "").strip()
+
+        for dim_name, key in (("project", pid), ("user", email), ("model", model)):
+            if not key:
+                continue
+            rec = dims[dim_name].get(key)
+            if rec is None:
+                rec = dims[dim_name][key] = _empty_bucket()
+            rec["cost"][bi] += cost
+            rec["tokens"][bi] += toks
+            rec["requests"][bi] += reqs
+            rec["totalCost"] += cost
+            rec["totalTokens"] += toks
+            rec["totalRequests"] += reqs
+
+    proj_meta = {p["projectId"]: p for p in (project_rows or ()) if isinstance(p, dict) and p.get("projectId")}
+
+    def _finalize(dim_map, *, is_project=False):
+        ranked = sorted(
+            dim_map.items(),
+            key=lambda kv: (-kv[1]["totalCost"], -kv[1]["totalTokens"], -kv[1]["totalRequests"], kv[0]),
+        )
+        top = ranked[:TREND_TOP_SERIES]
+        rest = ranked[TREND_TOP_SERIES:]
+        out = []
+        for key, rec in top:
+            entry = {
+                "key": key,
+                "name": key,
+                "cost": [round(v, 4) for v in rec["cost"]],
+                "tokens": list(rec["tokens"]),
+                "requests": list(rec["requests"]),
+                "totalCost": round(rec["totalCost"], 4),
+                "totalTokens": rec["totalTokens"],
+                "totalRequests": rec["totalRequests"],
+            }
+            if is_project:
+                pm = proj_meta.get(key) or {}
+                entry["hasCap"] = bool(pm.get("hasCap"))
+                entry["capAmount"] = pm.get("amount")
+                entry["paused"] = bool(pm.get("paused"))
+                entry["state"] = pm.get("state") or "uncapped"
+            out.append(entry)
+        if rest:
+            o_cost = [0.0] * n
+            o_tok = [0] * n
+            o_req = [0] * n
+            for _, rec in rest:
+                for i in range(n):
+                    o_cost[i] += rec["cost"][i]
+                    o_tok[i] += rec["tokens"][i]
+                    o_req[i] += rec["requests"][i]
+            out.append({
+                "key": "other",
+                "name": "Other",
+                "isOther": True,
+                "cost": [round(v, 4) for v in o_cost],
+                "tokens": o_tok,
+                "requests": o_req,
+                "totalCost": round(sum(o_cost), 4),
+                "totalTokens": sum(o_tok),
+                "totalRequests": sum(o_req),
+            })
+        return out
+
+    return {
+        "buckets": buckets,
+        "granularity": "day",
+        "totals": {
+            "cost": round(total_cost, 4),
+            "tokens": total_tokens,
+            "requests": total_requests,
+        },
+        "counts": {
+            "projects": len(dims["project"]),
+            "users": len(dims["user"]),
+            "models": len(dims["model"]),
+        },
+        "byProject": _finalize(dims["project"], is_project=True),
+        "byUser": _finalize(dims["user"]),
+        "byModel": _finalize(dims["model"]),
+    }
+
+
 def project_caps_viewer_view(data):
     """GET .../project-caps for viewers and guests (applied after the route cache): keeps only aggregate summary
     counts and totals. Project IDs, billing metadata, and per-project drill-down lists stay admin-only."""
@@ -485,6 +634,7 @@ def project_caps_viewer_view(data):
         "currency": data.get("currency"),
         "hubProject": None,
         "projects": [],
+        "trends": None,
         "summary": data.get("summary"),
         "adminOnly": True,
     }
@@ -723,6 +873,7 @@ def project_caps(ctx):
 
     total_budget = round(sum(p["amount"] for p in projects if p["hasCap"] and p["amount"] is not None), 2)
     total_spent = round(sum(p["spent"] for p in projects if p["spent"] is not None), 2)
+    trends = _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=projects)
 
     return {
         "currency": currency,
@@ -734,6 +885,7 @@ def project_caps(ctx):
             "timezone": tz_name,
         },
         "projects": projects,
+        "trends": trends,
         "summary": {
             "total": len(projects),
             "capped": sum(1 for p in projects if p["hasCap"]),

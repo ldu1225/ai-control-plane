@@ -794,6 +794,68 @@ class ModelControlTest(unittest.TestCase):
         self.assertEqual(cm2.exception.code, "not_found")
         self.assertEqual(ctx2.app.invalidations, 1)
 
+    def test_project_caps_builds_multi_axis_daily_trends_and_viewer_view_redacts_them(self):
+        client = _StubCapsClient(responses={
+            "/v1/health": {"status": "ok", "hub_project": "hub-proj", "managed_projects": ["hub-proj", "spoke-a"]},
+            "/v1/caps/policy": {"currency": "USD"},
+            "/v1/caps/projects": {
+                "data": [
+                    {
+                        "project_id": "hub-proj",
+                        "configured": {"amount": 100.0, "currency": "USD", "services": ["antigravity"]},
+                        "iam_deny_cap": {"state": "CONFIGURED", "enforcement_status": "none", "current_spend": 15.0},
+                    },
+                ],
+            },
+            "/v1/usage/facts": {
+                "data": [
+                    {
+                        "bucket_start": "2026-12-01T00:00:00Z",
+                        "project": "hub-proj",
+                        "email": "alice@example.com",
+                        "model": "gemini-2.5-pro",
+                        "requests": 4,
+                        "total_tokens": 12000,
+                        "estimated_cost": 1.25,
+                    },
+                    {
+                        "bucket_start": "2026-12-02T00:00:00Z",
+                        "project": "spoke-a",
+                        "email": "bob@example.com",
+                        "model": "gemini-2.5-flash",
+                        "requests": 10,
+                        "total_tokens": 30000,
+                        "estimated_cost": 0.75,
+                    },
+                ],
+            },
+        })
+        ctx = _make_ctx(client, params={"start": "2026-12-01", "end": "2026-12-03"})
+        out = caps_control.project_caps(ctx)
+        trends = out["trends"]
+        self.assertEqual(trends["buckets"], ["2026-12-01", "2026-12-02", "2026-12-03"])
+        self.assertAlmostEqual(trends["totals"]["cost"], 2.0)
+        self.assertEqual(trends["totals"]["tokens"], 42000)
+        self.assertEqual(trends["totals"]["requests"], 14)
+        self.assertEqual(trends["counts"], {"projects": 2, "users": 2, "models": 2})
+
+        proj_by_k = {p["key"]: p for p in trends["byProject"]}
+        self.assertEqual(proj_by_k["hub-proj"]["cost"], [1.25, 0.0, 0.0])
+        self.assertEqual(proj_by_k["hub-proj"]["capAmount"], 100.0)
+        self.assertEqual(proj_by_k["spoke-a"]["cost"], [0.0, 0.75, 0.0])
+        self.assertIsNone(proj_by_k["spoke-a"]["capAmount"])
+
+        user_by_k = {u["key"]: u for u in trends["byUser"]}
+        self.assertEqual(user_by_k["alice@example.com"]["tokens"], [12000, 0, 0])
+        model_by_k = {m["key"]: m for m in trends["byModel"]}
+        self.assertEqual(model_by_k["gemini-2.5-flash"]["requests"], [0, 10, 0])
+
+        # Viewer view MUST redact trends (contains project IDs and user emails)
+        viewer = caps_control.project_caps_viewer_view(out)
+        self.assertIsNone(viewer["trends"])
+        self.assertEqual(viewer["projects"], [])
+        self.assertTrue(viewer["adminOnly"])
+
 
 if __name__ == "__main__":
     unittest.main()
