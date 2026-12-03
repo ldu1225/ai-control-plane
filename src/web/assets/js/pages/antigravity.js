@@ -69,6 +69,8 @@ const SUSPENDED = 'CAPPED_BY_TOOL';
 let activeTab = 'usage';
 
 export default async function render(ctx) {
+  const qTab = ctx.query && typeof ctx.query.get === 'function' ? ctx.query.get('tab') : null;
+  if (qTab) activeTab = qTab;
   const admin = isAdmin();
   let status = null;
   // Shared with the enforcement status card: its latest data, its refresh and a callback for the gates card.
@@ -5004,7 +5006,10 @@ function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
   const enforcement = s.enforcement || {};
   const plan = s.plan || {};
   const prereq = s.prerequisites || {};
+  const totals = s.totals || {};
+  const users = Array.isArray(s.users) ? s.users : [];
   const mode = policy.enforcementMode || 'manual';
+  const live = mode === 'auto';
   const backend = backendOf(s);
   const last = enforcement.lastRun || null;
   const gates = Array.isArray(s.gates) && s.gates.length
@@ -5012,57 +5017,104 @@ function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
     : (Array.isArray(enforcement.gates) ? enforcement.gates : []);
   const gateFails = gates.filter((g) => g && g.status && g.status !== 'pass' && g.status !== 'warn').length;
   const gateWarns = gates.filter((g) => g && g.status === 'warn').length;
+  const gatePass = gates.filter((g) => g && g.status === 'pass').length;
   const usageUnavailable = s.usageSource === 'unavailable';
   const telemetryMissing = prereq.telemetryDetected === false;
+  const overCap = isNum(totals.overCap) ? totals.overCap : users.filter((u) => u && u.overCap).length;
+  const suspended = users.filter((u) => u && (u.state === SUSPENDED || u.state === 'BLOCKED_BY_ADMIN'
+    || u.state === 'ALL_AI_BLOCKED' || (u.aiBlocked && u.aiBlocked.active))).length;
+
+  const stages = [
+    {
+      iconName: 'database',
+      label: t('Log ingestion'),
+      tone: usageUnavailable ? 'danger' : (telemetryMissing ? 'warn' : 'ok'),
+      sub: usageUnavailable ? t('Usage source unavailable')
+        : (telemetryMissing ? t('Waiting for telemetry') : t('{n} users metered', { n: fmt.int(users.length) })),
+    },
+    {
+      iconName: 'gauge',
+      label: t('Cap evaluation'),
+      tone: overCap > 0 ? 'warn' : 'ok',
+      sub: overCap > 0 ? t('{n} over cap', { n: fmt.int(overCap) }) : t('All within caps'),
+    },
+    {
+      iconName: 'shield',
+      label: t('Safety gates G1\u2013G7'),
+      tone: (plan.aborted || gateFails > 0) ? 'danger' : (gateWarns > 0 ? 'warn' : 'ok'),
+      sub: gates.length ? t('{p}/{n} passed', { p: fmt.int(gatePass), n: fmt.int(gates.length) }) : t('Safety gates pending'),
+    },
+    {
+      iconName: 'lock',
+      label: t('IAM Deny enforce / restore'),
+      tone: backend === 'notify_only' ? 'muted' : (live ? (suspended > 0 ? 'danger' : 'ok') : 'warn'),
+      sub: backend === 'notify_only' ? t('Notify only')
+        : (live ? t('{n} suspended', { n: fmt.int(suspended) }) : t('Awaiting review')),
+    },
+  ];
+
+  const flow = h('div', { class: 'ag-flow', role: 'list', 'aria-label': t('Enforcement pipeline') });
+  stages.forEach((st, i) => {
+    if (i > 0) {
+      const link = h('div', { class: ['ag-flow-link', stages[i - 1].tone === 'danger' ? 'broken' : ''], 'aria-hidden': 'true' },
+        h('span', { class: 'ag-flow-packet' }));
+      link.style.setProperty('--i', String(i));
+      flow.append(link);
+    }
+    const node = h('div', { class: ['ag-flow-node', st.tone], role: 'listitem' },
+      h('span', { class: 'ag-flow-icon' }, icon(st.iconName, { size: 17 })),
+      h('div', { class: 'ag-flow-text' },
+        h('span', { class: 'ag-flow-step' }, t('Step {n}', { n: i + 1 })),
+        h('span', { class: 'ag-flow-label' }, st.label),
+        h('span', { class: 'ag-flow-sub' }, st.sub)));
+    node.style.setProperty('--i', String(i));
+    flow.append(node);
+  });
+
+  const gateGrid = h('div', { class: 'ag-gate-grid', role: 'list', 'aria-label': t('Safety gates') });
+  if (gates.length) {
+    gates.forEach((g, i) => {
+      const key = g.id === 'G1_POLICY_READABLE' && backend === 'iam_deny' ? 'G1_DENY_POLICY_READABLE' : g.id;
+      const txt = GATE_TEXT[key] || [g.id, ''];
+      const tone = gateTone(g.status);
+      const detail = g.detail ? serverText(g.detail) : t(txt[1]);
+      const tile = h('button', {
+        type: 'button',
+        role: 'listitem',
+        class: ['ag-gate-tile', tone],
+        title: `${g.id} \u00b7 ${t(txt[0])}${detail ? ` \u2014 ${detail}` : ''}`,
+        onclick: () => goTab('operations'),
+      },
+      h('span', { class: 'ag-gate-top' },
+        h('span', { class: 'ag-gate-code' }, shortGateCode(g.id)),
+        h('span', { class: 'ag-gate-ico', 'aria-hidden': 'true' }, icon(tone === 'pass' ? 'check' : (tone === 'warn' ? 'info' : 'x'), { size: 11 }))),
+      h('span', { class: 'ag-gate-name' }, t(txt[0])));
+      tile.style.setProperty('--i', String(i));
+      gateGrid.append(tile);
+    });
+  } else {
+    gateGrid.append(h('span', { class: 'ag-cc-meta' }, t('Safety gates pending')));
+  }
 
   const livePill = h('span', {
-    class: ['ag-live-pill', mode === 'auto' ? 'auto' : 'manual'],
-    title: mode === 'auto'
+    class: ['ag-live-pill', live ? 'auto' : 'manual'],
+    title: live
       ? t('Automatic enforcement engine is active')
       : t('Manual review mode: over-cap users wait for administrator review'),
   },
   h('span', { class: 'ag-pulse-dot', 'aria-hidden': 'true' }),
-  mode === 'auto' ? t('Enforcement engine active') : t('Manual review mode'));
-
-  const stepTone1 = usageUnavailable ? 'danger' : (telemetryMissing ? 'warn' : 'ok');
-  const stepTone3 = (plan.aborted || gateFails > 0) ? 'danger' : (gateWarns > 0 ? 'warn' : 'ok');
-  const stepTone4 = backend === 'notify_only' ? 'muted' : (mode === 'auto' ? 'ok' : 'warn');
-
-  const pipeSteps = h('div', { class: 'ag-pipe-steps', 'aria-label': t('Enforcement pipeline') },
-    h('span', { class: ['ag-pipe-step', stepTone1] }, t('Log ingestion')),
-    h('span', { class: 'ag-pipe-arrow', 'aria-hidden': 'true' }, '\u2192'),
-    h('span', { class: ['ag-pipe-step', 'ok'] }, t('Cap evaluation')),
-    h('span', { class: 'ag-pipe-arrow', 'aria-hidden': 'true' }, '\u2192'),
-    h('span', { class: ['ag-pipe-step', stepTone3] }, t('Safety gates G1\u2013G7')),
-    h('span', { class: 'ag-pipe-arrow', 'aria-hidden': 'true' }, '\u2192'),
-    h('span', { class: ['ag-pipe-step', stepTone4] }, t('IAM Deny enforce / restore')));
-
-  const gateBadges = h('div', { class: 'ag-gates-strip', role: 'list', 'aria-label': t('Safety gates') },
-    gates.length
-      ? gates.map((g) => {
-        const key = g.id === 'G1_POLICY_READABLE' && backend === 'iam_deny' ? 'G1_DENY_POLICY_READABLE' : g.id;
-        const txt = GATE_TEXT[key] || [g.id, ''];
-        const tone = gateTone(g.status);
-        const detail = g.detail ? serverText(g.detail) : t(txt[1]);
-        return h('button', {
-          type: 'button',
-          role: 'listitem',
-          class: ['ag-gate-badge', tone],
-          title: `${g.id} \u00b7 ${t(txt[0])}${detail ? ` \u2014 ${detail}` : ''}`,
-          onclick: () => goTab('operations'),
-        }, shortGateCode(g.id));
-      })
-      : h('span', { class: 'ag-pipeline-meta' }, t('Safety gates pending')));
+  live ? t('Enforcement engine active') : t('Manual review mode'));
 
   const lastRunMeta = h('span', {
-    class: 'ag-pipeline-meta',
+    class: 'ag-cc-meta',
     title: last ? runSummary(last) : t('No enforcement run recorded yet'),
-  }, last ? t('Last run {when}', { when: fmt.relative(last.at) }) : t('Not run yet'));
+  }, icon('clock', { size: 12 }), last ? t('Last run {when}', { when: fmt.relative(last.at) }) : t('Not run yet'));
 
   const quickRunBtn = button({
     label: t('Enforce now'),
     icon: 'zap',
-    size: 'xs',
+    size: 'sm',
+    variant: 'primary',
     disabled: Boolean(isAdmin() && plan.aborted),
     title: plan.aborted ? t('A safety gate failed. Resolve it before running enforcement.') : t('Run enforcement now'),
     onClick: () => {
@@ -5073,58 +5125,107 @@ function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
   const guideBtn = button({
     label: t('Policy guide'),
     icon: 'info',
-    size: 'xs',
+    size: 'sm',
     variant: 'ghost',
     onClick: () => goTab('operations'),
   });
 
-  return h('section', { class: 'ag-pipeline-strip', 'aria-label': t('Live enforcement pipeline') },
-    h('div', { class: 'ag-pipeline-left' }, livePill, pipeSteps),
-    h('div', { class: 'ag-pipeline-right' }, gateBadges, lastRunMeta, quickRunBtn, guideBtn));
+  return h('section', { class: ['ag-cc', live ? 'is-live' : 'is-manual'], 'aria-label': t('Live enforcement pipeline') },
+    h('span', { class: 'ag-cc-aurora', 'aria-hidden': 'true' }, h('span', { class: 'ag-orb a' }), h('span', { class: 'ag-orb b' })),
+    h('div', { class: 'ag-cc-head' },
+      h('div', { class: 'ag-cc-title' },
+        livePill,
+        h('div', { class: 'ag-cc-title-text' },
+          h('span', { class: 'ag-cc-eyebrow' }, t('Live enforcement pipeline')),
+          h('span', { class: 'ag-cc-headline' }, live
+            ? t('Caps are enforced automatically through IAM Deny v2')
+            : t('Over-cap users wait for administrator review')))),
+      h('div', { class: 'ag-cc-actions' }, lastRunMeta, guideBtn, quickRunBtn)),
+    flow,
+    h('div', { class: 'ag-cc-gates' },
+      h('span', { class: 'ag-cc-gates-label' }, icon('shield', { size: 12 }), t('Safety gates')),
+      gateGrid));
+}
+
+/* ------------------------------------------------------------------ shared visual primitives */
+
+/** "How it works" banner: one-line explanation plus numbered flow so customers see where and how a control acts. */
+function agHowItWorks({ iconName, title, text, steps = [], actions = [] }) {
+  const acts = (actions || []).filter(Boolean);
+  return h('section', { class: 'ag-how' },
+    h('div', { class: 'ag-how-main' },
+      h('span', { class: 'ag-how-icon', 'aria-hidden': 'true' }, icon(iconName, { size: 18 })),
+      h('div', { class: 'ag-how-text' },
+        h('span', { class: 'ag-how-title' }, title),
+        h('span', { class: 'ag-how-desc' }, text)),
+      acts.length ? h('div', { class: 'ag-how-actions' }, ...acts) : null),
+    steps.length ? h('ol', { class: 'ag-how-steps' }, steps.map((st, i) => {
+      const li = h('li', { class: 'ag-how-step' },
+        h('span', { class: 'ag-how-num' }, String(i + 1)),
+        h('span', { class: 'ag-how-label' }, st));
+      li.style.setProperty('--i', String(i));
+      return li;
+    })) : null);
+}
+
+function agKpi({ label, value, sub, iconName, tone = 'accent', extra = null, index = 0 }) {
+  const el = h('div', { class: ['ag-kpi', `tone-${tone}`] },
+    h('div', { class: 'ag-kpi-main' },
+      h('div', { class: 'ag-kpi-top' },
+        h('span', { class: 'ag-kpi-label' }, label),
+        h('span', { class: 'ag-kpi-icon', 'aria-hidden': 'true' }, icon(iconName, { size: 15 }))),
+      h('div', { class: 'ag-kpi-value' }, value),
+      sub ? h('div', { class: 'ag-kpi-sub' }, sub) : null),
+    extra);
+  el.style.setProperty('--i', String(index));
+  return el;
+}
+
+function agPctText(pct) {
+  const v = Number(pct) || 0;
+  if (v > 0 && v < 1) return '<1%';
+  return `${Math.round(v)}%`;
+}
+
+/** Animated conic ring gauge (0-100). */
+function agRing(pct, tone, label, size = 'md') {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  const ring = h('div', { class: ['ag-ring', `tone-${tone}`, `size-${size}`], role: 'img', 'aria-label': label },
+    h('span', { class: 'ag-ring-val' }, label));
+  ring.style.setProperty('--p', String(clamped));
+  return ring;
+}
+
+function agCalm(title, sub) {
+  return h('div', { class: 'ag-calm' },
+    h('span', { class: 'ag-calm-icon', 'aria-hidden': 'true' }, icon('check', { size: 18 })),
+    h('div', { class: 'ag-calm-text' },
+      h('span', { class: 'ag-calm-title' }, title),
+      sub ? h('span', { class: 'ag-calm-sub' }, sub) : null));
 }
 
 /* ------------------------------------------------------------------ operations 4-axis quick guide */
 
 function opsFourAxisGuideCard(goTab) {
   const axes = [
-    {
-      tab: 'usage',
-      iconName: 'user',
-      title: t('User caps'),
-      desc: t('Per-user token, request & cost caps with automatic or manual suspension.'),
-    },
-    {
-      tab: 'groups',
-      iconName: 'users',
-      title: t('Group caps & models'),
-      desc: t('Priority group tiers and inherited GCP IAM / Cloud Identity groups.'),
-    },
-    {
-      tab: 'projects',
-      iconName: 'shield',
-      title: t('Project hard caps'),
-      desc: t('Monthly project spend hard caps enforced via IAM Deny v2 with 1-click lift.'),
-    },
-    {
-      tab: 'models',
-      iconName: 'cpu',
-      title: t('Model access control'),
-      desc: t('Org Policy allowedModels status, default & group model rules, and violations.'),
-    },
+    { tab: 'usage', iconName: 'user', tone: 'accent', title: t('User caps'), desc: t('Per-user token, request & cost caps with automatic or manual suspension.') },
+    { tab: 'groups', iconName: 'users', tone: 'violet', title: t('Group caps & models'), desc: t('Priority group tiers and inherited GCP IAM / Cloud Identity groups.') },
+    { tab: 'projects', iconName: 'shield', tone: 'cyan', title: t('Project hard caps'), desc: t('Monthly project spend hard caps enforced via IAM Deny v2 with 1-click lift.') },
+    { tab: 'models', iconName: 'cpu', tone: 'emerald', title: t('Model access control'), desc: t('Org Policy allowedModels status, default & group model rules, and violations.') },
   ];
   return card({
     title: t('Governance 4-axis quick guide'),
     subtitle: t('Jump directly to each control axis to configure caps, groups, project hard limits, or model access.'),
-    body: h('div', { class: 'ag-axis-grid' }, axes.map((a) => h('button', {
-      type: 'button',
-      class: 'ag-axis-tile',
-      onclick: () => goTab(a.tab),
-    },
-    h('div', { class: 'ag-axis-tile-head' },
-      h('span', null, a.title),
-      h('span', { class: 'ag-axis-tile-icon', 'aria-hidden': 'true' }, icon(a.iconName, { size: 14 }))),
-    h('span', { class: 'ag-axis-tile-desc' }, a.desc),
-    h('span', { class: 'ag-axis-tile-link' }, t('Open tab'), icon('arrow-right', { size: 12 }))))),
+    body: h('div', { class: 'ag-axis-grid' }, axes.map((a, i) => {
+      const tile = h('button', { type: 'button', class: ['ag-axis-tile', `tone-${a.tone}`], onclick: () => goTab(a.tab) },
+        h('span', { class: 'ag-axis-num', 'aria-hidden': 'true' }, `0${i + 1}`),
+        h('span', { class: 'ag-axis-tile-icon', 'aria-hidden': 'true' }, icon(a.iconName, { size: 18 })),
+        h('span', { class: 'ag-axis-tile-title' }, a.title),
+        h('span', { class: 'ag-axis-tile-desc' }, a.desc),
+        h('span', { class: 'ag-axis-tile-link' }, t('Open tab'), icon('arrow-right', { size: 12 })));
+      tile.style.setProperty('--i', String(i));
+      return tile;
+    })),
   });
 }
 
@@ -5204,6 +5305,7 @@ function projectCapsTabSection(ctx, s) {
     label: t('Refresh'),
     icon: 'refresh',
     size: 'sm',
+    variant: 'ghost',
     onClick: () => fetchProjects(),
   });
   const addCapBtn = admin ? button({
@@ -5214,13 +5316,18 @@ function projectCapsTabSection(ctx, s) {
     onClick: () => openProjectCapModal(ctx, null, fallbackCcy, () => fetchProjects()),
   }) : null;
 
-  const guide = h('div', { class: 'ag-guide-banner' },
-    h('div', { class: 'ag-guide-main' },
-      h('span', { class: 'ag-guide-icon', 'aria-hidden': 'true' }, icon('shield', { size: 15 })),
-      h('span', null, t('When total project AI spend exceeds the monthly hard cap, IAM Deny v2 is automatically applied to that project; set caps or lift pauses here in one click.'))),
-    h('div', { class: 'ag-guide-actions' }, addCapBtn, refreshBtn));
-
-  root.append(guide, contentHost);
+  root.append(agHowItWorks({
+    iconName: 'shield',
+    title: t('Project hard caps'),
+    text: t('When total project AI spend exceeds the monthly hard cap, IAM Deny v2 is automatically applied to that project; set caps or lift pauses here in one click.'),
+    steps: [
+      t('Spend is metered per project from logs \u00d7 official SKU prices'),
+      t('Compared against the monthly hard cap every few minutes'),
+      t('Over the cap: AI services are paused with IAM Deny v2'),
+      t('Lift instantly here, or it restores at the next month'),
+    ],
+    actions: [refreshBtn, addCapBtn],
+  }), contentHost);
 
   const renderData = (res) => {
     const d = (res && res.data) || {};
@@ -5233,120 +5340,122 @@ function projectCapsTabSection(ctx, s) {
     const pausedCount = isNum(sum.paused) ? sum.paused : items.filter((x) => x.paused || x.state === 'paused').length;
     const totalBudget = isNum(sum.totalBudget) ? sum.totalBudget : items.reduce((acc, x) => acc + (x.hasCap && isNum(x.amount) ? x.amount : 0), 0);
     const totalSpent = isNum(sum.totalSpent) ? sum.totalSpent : items.reduce((acc, x) => acc + (isNum(x.spent) ? x.spent : 0), 0);
-    const budgetPct = totalBudget > 0 ? Math.round((totalSpent / totalBudget) * 100) : null;
+    const cappedSpent = items.reduce((acc, x) => acc + (x.hasCap && isNum(x.spent) ? x.spent : 0), 0);
+    const budgetPct = totalBudget > 0 ? (cappedSpent / totalBudget) * 100 : null;
+    const budgetTone = budgetPct === null ? 'neutral' : (budgetPct >= 100 ? 'danger' : (budgetPct >= 80 ? 'warn' : 'emerald'));
 
-    const miniKpis = h('div', { class: 'ag-mini-kpis' },
-      h('div', { class: 'ag-mini-kpi' },
-        h('span', { class: 'ag-mini-kpi-label' }, t('Total projects')),
-        h('span', { class: 'ag-mini-kpi-value' }, fmt.int(totalCount)),
-        h('span', { class: 'ag-mini-kpi-sub' }, d.hubProject ? t('Hub: {id}', { id: d.hubProject }) : t('Managed workspace projects'))),
-      h('div', { class: 'ag-mini-kpi' },
-        h('span', { class: 'ag-mini-kpi-label' }, t('Caps configured')),
-        h('span', { class: 'ag-mini-kpi-value' }, fmt.int(cappedCount)),
-        h('span', { class: 'ag-mini-kpi-sub' }, t('{n} without hard cap', { n: fmt.int(Math.max(0, totalCount - cappedCount)) }))),
-      h('div', { class: 'ag-mini-kpi' },
-        h('span', { class: 'ag-mini-kpi-label' }, t('Paused / blocked')),
-        h('span', { class: ['ag-mini-kpi-value', pausedCount > 0 ? 'danger' : ''] }, fmt.int(pausedCount)),
-        h('span', { class: 'ag-mini-kpi-sub' }, pausedCount > 0 ? t('IAM Deny v2 active') : t('All projects operating normally'))),
-      h('div', { class: 'ag-mini-kpi' },
-        h('span', { class: 'ag-mini-kpi-label' }, t('Monthly spend vs budget')),
-        h('span', { class: 'ag-mini-kpi-value' }, totalBudget > 0 ? `${fmt.currency(totalSpent, ccy)} / ${fmt.currency(totalBudget, ccy)}` : fmt.currency(totalSpent, ccy)),
-        h('span', { class: 'ag-mini-kpi-sub' }, budgetPct !== null ? t('{pct}% of monthly hard cap budget used', { pct: fmt.int(budgetPct) }) : t('No monthly hard cap budget set'))));
+    const kpis = h('div', { class: 'ag-kpi-grid' },
+      agKpi({
+        index: 0, iconName: 'layers', tone: 'info',
+        label: t('Total projects'), value: fmt.int(totalCount),
+        sub: d.hubProject ? t('Hub: {id}', { id: d.hubProject }) : t('Managed workspace projects'),
+      }),
+      agKpi({
+        index: 1, iconName: 'shield', tone: 'cyan',
+        label: t('Caps configured'), value: fmt.int(cappedCount),
+        sub: t('{n} without hard cap', { n: fmt.int(Math.max(0, totalCount - cappedCount)) }),
+      }),
+      agKpi({
+        index: 2, iconName: 'lock', tone: pausedCount > 0 ? 'danger' : 'emerald',
+        label: t('Paused / blocked'), value: fmt.int(pausedCount),
+        sub: pausedCount > 0 ? t('IAM Deny v2 active') : t('All projects operating normally'),
+      }),
+      agKpi({
+        index: 3, iconName: 'dollar', tone: budgetTone === 'neutral' ? 'violet' : budgetTone,
+        label: t('Monthly spend vs budget'), value: fmt.currency(totalBudget > 0 ? cappedSpent : totalSpent, ccy),
+        sub: totalBudget > 0
+          ? t('of {cap} hard cap \u00b7 all projects {total}', { cap: fmt.currency(totalBudget, ccy), total: fmt.currency(totalSpent, ccy) })
+          : t('No monthly hard cap budget set'),
+        extra: budgetPct !== null ? agRing(budgetPct, budgetTone, agPctText(budgetPct), 'sm') : null,
+      }));
 
     let gridEl;
     if (!items.length) {
-      gridEl = card({
-        body: emptyState({
-          icon: 'shield',
-          compact: true,
-          title: t('No managed projects returned by Caps API'),
-          body: t('Connect projects to the Caps API or set a monthly project hard cap directly using the button above.'),
-          action: admin ? button({
-            label: t('Set project cap'), icon: 'plus', size: 'sm', variant: 'primary',
-            onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects()),
-          }) : null,
-        }),
-      });
+      gridEl = h('div', { class: 'ag-empty-hero' },
+        h('span', { class: 'ag-empty-icon', 'aria-hidden': 'true' }, icon('shield', { size: 26 })),
+        h('span', { class: 'ag-empty-title' }, t('No managed projects returned by Caps API')),
+        h('span', { class: 'ag-empty-sub' }, t('Connect projects to the Caps API or set a monthly project hard cap directly using the button above.')),
+        admin ? button({
+          label: t('Set project cap'), icon: 'plus', size: 'sm', variant: 'primary',
+          onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects()),
+        }) : null);
     } else {
-      gridEl = h('div', { class: 'ag-pcap-grid' }, items.map((p) => {
+      const order = { paused: 0, provisioning: 1, warning: 2, active: 3, uncapped: 4 };
+      const sorted = [...items].sort((a, b) => (((a.state in order) ? order[a.state] : 5) - ((b.state in order) ? order[b.state] : 5)) || (b.utilizationPct - a.utilizationPct));
+      gridEl = h('div', { class: 'ag-pcard-grid' }, sorted.map((p, i) => {
         const pCcy = p.currency || ccy;
-        const clampedPct = Math.max(0, Math.min(100, p.utilizationPct));
+        const isPaused = p.paused || p.state === 'paused';
         const isProv = p.state === 'provisioning';
-        const fillTone = isProv
-          ? 'provisioning'
-          : (p.paused || p.state === 'paused' || p.utilizationPct >= 100
-            ? 'danger'
-            : (p.utilizationPct >= 80 ? 'warn' : (p.hasCap ? '' : 'neutral')));
-        const fill = h('div', { class: ['ag-cap-fill', fillTone] });
-        fill.style.setProperty('width', `${isProv ? 100 : (p.hasCap ? clampedPct : 0)}%`);
+        const pct = p.hasCap && isNum(p.amount) ? p.utilizationPct : 0;
+        const tone = isProv ? 'info' : (isPaused || pct >= 100 ? 'danger' : (pct >= 80 ? 'warn' : (p.hasCap ? 'emerald' : 'neutral')));
+        const remaining = p.hasCap && isNum(p.amount) ? Math.max(0, p.amount - p.spent) : null;
 
-        const pctTone = p.paused || p.utilizationPct >= 100 ? 'danger' : (p.utilizationPct >= 80 ? 'warn' : '');
-        const amtText = p.hasCap && isNum(p.amount)
-          ? `${fmt.currency(p.spent, pCcy)} / ${fmt.currency(p.amount, pCcy)}`
-          : fmt.currency(p.spent, pCcy);
-        const pctText = p.hasCap && isNum(p.amount)
-          ? `${Math.round(p.utilizationPct)}%`
-          : t('Uncapped');
-
-        const servicesEl = p.services.length
-          ? h('div', { class: 'ag-pcap-services' }, p.services.map((svc) => h('span', { class: 'ag-svc-pill', title: svc }, shortServiceName(svc))))
-          : h('div', { class: 'ag-pcap-services' }, h('span', { class: 'cell-sub' }, t('All AI services protected')));
+        const fill = h('span', { class: ['ag-bar-fill', `tone-${tone}`, isProv ? 'is-prov' : ''] });
+        fill.style.setProperty('--w', `${isProv ? 100 : Math.max(0, Math.min(100, pct))}%`);
 
         const actions = [];
         if (admin) {
-          actions.push(button({
-            label: p.hasCap ? t('Edit cap') : t('Set cap'),
-            icon: 'edit',
-            size: 'xs',
-            variant: p.hasCap ? 'secondary' : 'primary',
-            onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects()),
-          }));
-          if (p.paused || p.state === 'paused') {
+          if (isPaused) {
             actions.push(button({
-              label: t('Lift block'),
-              icon: 'unlock',
-              size: 'xs',
-              variant: 'primary',
+              label: t('Lift block'), icon: 'unlock', size: 'xs', variant: 'primary',
               onClick: () => confirmLiftProjectCap(p, () => fetchProjects()),
             }));
           }
+          actions.push(button({
+            label: p.hasCap ? t('Edit cap') : t('Set cap'), icon: p.hasCap ? 'edit' : 'plus', size: 'xs',
+            variant: p.hasCap || isPaused ? 'secondary' : 'primary',
+            onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects()),
+          }));
           if (p.hasCap) {
             actions.push(button({
-              label: t('Delete cap'),
-              icon: 'trash',
-              size: 'xs',
-              variant: 'ghost',
+              label: t('Delete cap'), icon: 'trash', size: 'xs', variant: 'ghost',
               onClick: () => confirmDeleteProjectCap(p, () => fetchProjects()),
             }));
           }
         }
 
-        return h('article', { class: ['ag-pcap-card', `state-${p.state}`] },
-          h('div', { class: 'ag-pcap-head' },
-            h('div', { class: 'ag-pcap-title-wrap' },
-              h('span', { class: 'ag-pcap-id' }, p.projectId),
-              badge(p.role === 'hub' ? 'Hub' : 'Spoke', p.role === 'hub' ? 'accent' : 'neutral', { size: 'sm' })),
+        const card$ = h('article', { class: ['ag-pcard', `state-${p.state}`, `tone-${tone}`] },
+          h('span', { class: 'ag-pcard-beam', 'aria-hidden': 'true' }),
+          h('div', { class: 'ag-pcard-head' },
+            h('span', { class: 'ag-pcard-avatar', 'aria-hidden': 'true' }, icon(p.role === 'hub' ? 'server' : 'box', { size: 16 })),
+            h('div', { class: 'ag-pcard-title' },
+              h('span', { class: 'ag-pcard-id', title: p.projectId }, p.projectId),
+              h('span', { class: ['ag-role-chip', p.role] }, p.role === 'hub' ? 'HUB' : 'SPOKE')),
             projectCapStatusPill(p)),
-          h('div', { class: 'ag-cap-bar-wrap' },
-            h('div', { class: 'ag-pcap-amounts' },
-              h('span', { class: 'ag-pcap-spent' }, amtText),
-              h('span', { class: ['ag-pcap-pct', pctTone] }, pctText)),
-            h('div', {
-              class: 'ag-cap-bar',
-              role: 'progressbar',
-              'aria-valuemin': 0,
-              'aria-valuemax': 100,
-              'aria-valuenow': Math.round(clampedPct),
-              'aria-label': `${p.projectId} ${pctText}`,
-            }, fill, p.hasCap ? h('span', { class: 'ag-cap-tick-80', title: t('80% warning threshold') }) : null)),
-          servicesEl,
-          h('div', { class: 'ag-pcap-foot' },
-            h('span', { class: 'cell-sub' }, p.updatedAt ? t('Updated {when}', { when: fmt.relative(p.updatedAt) }) : t('Monthly hard cap')),
-            actions.length ? h('div', { class: 'ag-pcap-actions' }, ...actions) : null));
+          h('div', { class: 'ag-pcard-body' },
+            agRing(p.hasCap ? pct : 0, tone, p.hasCap && isNum(p.amount) ? agPctText(pct) : '\u2014', 'md'),
+            h('div', { class: 'ag-pcard-stats' },
+              h('div', { class: 'ag-pcard-stat' },
+                h('span', { class: 'ag-pcard-stat-label' }, t('Spent this month')),
+                h('span', { class: 'ag-pcard-stat-val' }, fmt.currency(p.spent, pCcy))),
+              h('div', { class: 'ag-pcard-stat' },
+                h('span', { class: 'ag-pcard-stat-label' }, p.hasCap ? t('Monthly hard cap') : t('Hard cap')),
+                h('span', { class: ['ag-pcard-stat-val', p.hasCap ? '' : 'muted'] }, p.hasCap && isNum(p.amount) ? fmt.currency(p.amount, pCcy) : t('Uncapped'))),
+              remaining !== null ? h('div', { class: 'ag-pcard-stat' },
+                h('span', { class: 'ag-pcard-stat-label' }, t('Remaining')),
+                h('span', { class: ['ag-pcard-stat-val', tone === 'danger' ? 'danger' : ''] }, fmt.currency(remaining, pCcy))) : null)),
+          h('div', {
+            class: 'ag-bar',
+            role: 'progressbar',
+            'aria-valuemin': 0,
+            'aria-valuemax': 100,
+            'aria-valuenow': Math.round(Math.max(0, Math.min(100, pct))),
+            'aria-label': p.projectId,
+          }, fill, p.hasCap ? h('span', { class: 'ag-bar-tick', title: t('80% warning threshold') }) : null),
+          h('div', { class: 'ag-pcard-services' },
+            ...(p.services.length
+              ? p.services.map((svc) => h('span', { class: 'ag-chip', title: svc }, shortServiceName(svc)))
+              : [h('span', { class: 'ag-chip soft' }, icon('shield', { size: 10 }), t('All AI services protected'))])),
+          h('div', { class: 'ag-pcard-foot' },
+            h('span', { class: 'ag-pcard-updated' }, icon('clock', { size: 11 }),
+              p.updatedAt ? t('Updated {when}', { when: fmt.relative(p.updatedAt) }) : t('Monthly hard cap')),
+            actions.length ? h('div', { class: 'ag-pcard-actions' }, ...actions) : null));
+        card$.style.setProperty('--i', String(i));
+        return card$;
       }));
     }
 
-    mount(contentHost, notice, miniKpis, gridEl);
+    mount(contentHost, notice, kpis, gridEl);
   };
 
   const fetchProjects = () => {
@@ -5555,45 +5664,54 @@ function modelControlTabSection(ctx) {
     label: t('Refresh'),
     icon: 'refresh',
     size: 'sm',
+    variant: 'ghost',
     onClick: () => fetchModelControl(),
   });
 
-  const guide = h('div', { class: 'ag-guide-banner' },
-    h('div', { class: 'ag-guide-main' },
-      h('span', { class: 'ag-guide-icon', 'aria-hidden': 'true' }, icon('cpu', { size: 15 })),
-      h('span', null, t('Inspect Org Policy (allowedModels) status and manage global default or per-group model allow/deny rules, logging or blocking violations immediately.'))),
-    h('div', { class: 'ag-guide-actions' }, admin ? evalBtn : null, refreshBtn));
+  root.append(agHowItWorks({
+    iconName: 'cpu',
+    title: t('Model access control'),
+    text: t('Inspect Org Policy (allowedModels) status and manage global default or per-group model allow/deny rules, logging or blocking violations immediately.'),
+    steps: [
+      t('Org Policy sets the organization-wide model boundary'),
+      t('Default rule applies to every user without a group rule'),
+      t('Group rules override the default for their members'),
+      t('Violations are logged or blocked on the next evaluation'),
+    ],
+    actions: [refreshBtn, admin ? evalBtn : null],
+  }), contentHost);
 
-  root.append(guide, contentHost);
-
-  const renderModelRuleCard = ({ isDefault, groupId, title, sub, source, rule, discoveredModels }) => {
+  const renderModelRuleCard = ({ isDefault, groupId, title, sub, source, rule, discoveredModels, index }) => {
     const norm = normalizeModelRule(rule);
     const list = norm ? (norm.mode === 'allowlist' ? norm.allowedModels : norm.deniedModels) : [];
-    const pillCls = norm && norm.mode === 'allowlist' ? 'allow' : 'deny';
+    const modeCls = !norm ? 'mode-none' : (norm.mode === 'allowlist' ? 'mode-allow' : 'mode-deny');
     const isInherited = source && /google_group|iam|cloud_identity|gcp|inherited/i.test(String(source));
 
     const pills = list.length
-      ? h('div', { class: 'ag-mrule-models' },
-        ...list.slice(0, 6).map((mid) => h('span', { class: ['ag-model-pill', pillCls] }, mid)),
-        list.length > 6 ? h('span', { class: 'ag-model-pill', title: list.slice(6).join(', ') }, `+${list.length - 6}`) : null)
-      : h('span', { class: 'cell-sub' }, t('All models allowed (no rule configured).'));
+      ? h('div', { class: 'ag-mpills' },
+        ...list.slice(0, 8).map((mid) => h('span', { class: ['ag-mpill', norm.mode === 'allowlist' ? 'allow' : 'deny'] },
+          h('span', { class: 'ag-mpill-dot', 'aria-hidden': 'true' }), mid)),
+        list.length > 8 ? h('span', { class: 'ag-mpill more', title: list.slice(8).join(', ') }, `+${list.length - 8}`) : null)
+      : h('span', { class: 'ag-mrule-empty' }, icon('check', { size: 12 }), t('All models allowed (no rule configured).'));
 
-    return h('article', { class: ['ag-mrule-card', isDefault ? 'is-default' : ''] },
+    const el = h('article', { class: ['ag-mrule', modeCls, isDefault ? 'is-default' : ''] },
       h('div', { class: 'ag-mrule-head' },
+        h('span', { class: 'ag-mrule-avatar', 'aria-hidden': 'true' }, icon(isDefault ? 'globe' : 'users', { size: 16 })),
         h('div', { class: 'ag-mrule-title' },
           h('div', { class: 'ag-mrule-name' },
-            h('span', null, title),
-            isDefault ? badge(t('Default'), 'accent', { size: 'sm' }) : null,
-            isInherited ? badge(t('Inherited from GCP'), 'info', { size: 'sm' }) : null),
-          sub ? h('span', { class: 'cell-sub' }, sub) : null),
-        h('div', { class: 'row wrap' }, modelRuleModeBadge(norm), modelRuleActionBadge(norm))),
+            h('span', { class: 'ag-mrule-name-text' }, title),
+            isDefault ? h('span', { class: 'ag-tag accent' }, t('Default')) : null,
+            isInherited ? h('span', { class: 'ag-tag info' }, t('Inherited from GCP')) : null),
+          sub ? h('span', { class: 'ag-mrule-sub' }, sub) : null),
+        h('div', { class: 'ag-mrule-badges' }, modelRuleModeBadge(norm), modelRuleActionBadge(norm))),
       pills,
       h('div', { class: 'ag-mrule-foot' },
-        h('span', { class: 'cell-sub' }, isDefault ? t('Applies to users without a group model rule') : t('Overrides global default rule for group members')),
+        h('span', { class: 'ag-mrule-scope' }, isDefault ? t('Applies to users without a group model rule') : t('Overrides global default rule for group members')),
         admin ? button({
           label: t('Configure rule'),
           icon: 'sliders',
           size: 'xs',
+          variant: norm ? 'secondary' : 'primary',
           onClick: () => openModelRuleModal(ctx, {
             isDefault,
             groupId,
@@ -5603,6 +5721,8 @@ function modelControlTabSection(ctx) {
             onDone: () => fetchModelControl(),
           }),
         }) : null));
+    el.style.setProperty('--i', String(index || 0));
+    return el;
   };
 
   const renderData = (res) => {
@@ -5615,27 +5735,39 @@ function modelControlTabSection(ctx) {
     const defaultRule = d.defaultRule || null;
     const groupRules = Array.isArray(d.groupRules) ? d.groupRules : [];
     const violations = Array.isArray(d.violations) ? d.violations : [];
+    const restrictedScopes = orgPolicies.filter((op) => (op.allowedModels || []).length || (op.restrictedModels || []).length).length;
+    const ruledGroups = groupRules.filter((g) => normalizeModelRule(g.rule)).length + (normalizeModelRule(defaultRule) ? 1 : 0);
+    const blockedViolations = violations.filter((v) => v.action === 'block').length;
 
-    // Section A: Org Policy model access
+    const kpis = h('div', { class: 'ag-kpi-grid' },
+      agKpi({ index: 0, iconName: 'cpu', tone: 'accent', label: t('Discovered models'), value: fmt.int(discoveredModels.length), sub: t('From the Gemini Platform model catalog') }),
+      agKpi({ index: 1, iconName: 'globe', tone: 'cyan', label: t('Org Policy scopes'), value: fmt.int(orgPolicies.length), sub: restrictedScopes ? t('{n} with model restrictions', { n: fmt.int(restrictedScopes) }) : t('No model restrictions') }),
+      agKpi({ index: 2, iconName: 'sliders', tone: 'violet', label: t('Active model rules'), value: fmt.int(ruledGroups), sub: t('{n} groups available', { n: fmt.int(groupRules.length) }) }),
+      agKpi({ index: 3, iconName: 'activity', tone: violations.length ? (blockedViolations ? 'danger' : 'warn') : 'emerald', label: t('Recent violations'), value: fmt.int(violations.length), sub: violations.length ? t('{n} blocked', { n: fmt.int(blockedViolations) }) : t('No recent model rule violations') }));
+
     const orgBody = orgPolicies.length
-      ? h('div', { class: 'ag-orgpol-grid' }, orgPolicies.map((op) => {
+      ? h('div', { class: 'ag-scope-grid' }, orgPolicies.map((op, i) => {
         const allowed = Array.isArray(op.allowedModels) ? op.allowedModels : [];
         const restricted = Array.isArray(op.restrictedModels) ? op.restrictedModels : [];
-        const scopeLabel = [op.scopeType, op.scopeId].filter(Boolean).join('/') || DASH;
-        return h('div', { class: 'ag-orgpol-card' },
-          h('div', { class: 'ag-orgpol-head' },
-            h('span', { class: 'cell-mono fw-600' }, scopeLabel),
-            badge(op.mode || (allowed.length ? 'allowedModels' : t('Unrestricted')), allowed.length || restricted.length ? 'info' : 'neutral', { size: 'sm' })),
-          h('div', { class: 'row wrap' },
-            badge(t('{n} allowed', { n: fmt.int(allowed.length) }), allowed.length ? 'success' : 'neutral', { size: 'sm' }),
-            restricted.length ? badge(t('{n} restricted', { n: fmt.int(restricted.length) }), 'warning', { size: 'sm' }) : null),
-          allowed.length ? h('div', { class: 'ag-mrule-models' },
-            ...allowed.slice(0, 4).map((mid) => h('span', { class: ['ag-model-pill', 'allow'] }, mid)),
-            allowed.length > 4 ? h('span', { class: 'ag-model-pill', title: allowed.slice(4).join(', ') }, `+${allowed.length - 4}`) : null) : null,
-          op.updatedAt ? h('span', { class: 'cell-sub' }, t('Updated {when}', { when: fmt.relative(op.updatedAt) })) : null);
+        const restrictedMode = allowed.length || restricted.length;
+        const scopeKind = String(op.scopeType || '').toLowerCase().replace(/s$/, '');
+        const el = h('div', { class: ['ag-scope', restrictedMode ? 'is-restricted' : 'is-open'] },
+          h('div', { class: 'ag-scope-head' },
+            h('span', { class: 'ag-scope-icon', 'aria-hidden': 'true' }, icon(scopeKind === 'organization' ? 'globe' : (scopeKind === 'folder' ? 'folder' : 'box'), { size: 14 })),
+            h('div', { class: 'ag-scope-title' },
+              h('span', { class: 'ag-scope-type' }, scopeKind === 'organization' ? t('Organization') : (scopeKind === 'folder' ? t('Folder') : t('Project'))),
+              h('span', { class: 'ag-scope-id', title: op.scopeId || '' }, op.scopeId || DASH)),
+            h('span', { class: ['ag-tag', restrictedMode ? 'warn' : 'ok'] }, restrictedMode ? t('Restricted') : t('Unrestricted'))),
+          h('div', { class: 'ag-scope-stats' },
+            h('span', null, h('strong', null, fmt.int(allowed.length)), ' ', t('allowed')),
+            h('span', null, h('strong', null, fmt.int(restricted.length)), ' ', t('restricted'))),
+          allowed.length ? h('div', { class: 'ag-mpills' },
+            ...allowed.slice(0, 4).map((mid) => h('span', { class: ['ag-mpill', 'allow'] }, h('span', { class: 'ag-mpill-dot' }), mid)),
+            allowed.length > 4 ? h('span', { class: 'ag-mpill more', title: allowed.slice(4).join(', ') }, `+${allowed.length - 4}`) : null) : null);
+        el.style.setProperty('--i', String(i));
+        return el;
       }))
-      : h('div', { class: 'ag-clean-state' },
-        badge(t('No Org Policy restrictions configured \u2014 all models allowed'), 'success', { dot: true }));
+      : agCalm(t('No Org Policy restrictions configured \u2014 all models allowed'), t('Add constraints/vertexai.allowedModels to set an organization-wide boundary.'));
 
     const sectionA = card({
       title: t('Org Policy model access'),
@@ -5643,41 +5775,26 @@ function modelControlTabSection(ctx) {
       body: orgBody,
     });
 
-    // Section B: Default & group model rules
     const ruleCards = [
       renderModelRuleCard({
-        isDefault: true,
-        groupId: null,
-        title: t('Global default rule'),
-        sub: t('Baseline model access rule for all workspace users'),
-        source: null,
-        rule: defaultRule,
-        discoveredModels,
+        index: 0, isDefault: true, groupId: null,
+        title: t('Global default rule'), sub: t('Baseline model access rule for all workspace users'),
+        source: null, rule: defaultRule, discoveredModels,
       }),
-      ...groupRules.map((g) => renderModelRuleCard({
-        isDefault: false,
-        groupId: g.groupId || g.id,
+      ...groupRules.map((g, i) => renderModelRuleCard({
+        index: i + 1, isDefault: false, groupId: g.groupId || g.id,
         title: g.groupName || g.name || g.groupId || DASH,
         sub: isNum(g.memberCount) ? t('{n} members', { n: fmt.int(g.memberCount) }) : null,
-        source: g.source || null,
-        rule: g.rule || null,
-        discoveredModels,
+        source: g.source || null, rule: g.rule || null, discoveredModels,
       })),
     ];
 
     const sectionB = card({
       title: t('Default & group model rules'),
       subtitle: t('Allowlist or denylist specific models globally or per group (including inherited GCP IAM groups)'),
-      actions: admin ? button({
-        label: t('Evaluate rules now'),
-        icon: 'play',
-        size: 'xs',
-        onClick: () => evalBtn.click(),
-      }) : null,
       body: h('div', { class: 'ag-mrule-grid' }, ...ruleCards),
     });
 
-    // Section C: Recent model rule violations
     const sectionC = card({
       title: t('Recent model rule violations'),
       subtitle: t('Detected calls to disallowed models and enforcement actions taken'),
@@ -5687,11 +5804,11 @@ function modelControlTabSection(ctx) {
           columns: [
             { key: 'time', label: t('Time'), render: (v) => (v.time ? fmt.dateTime(v.time, true) : DASH), value: (v) => v.time || '' },
             { key: 'user', label: t('User'), render: (v) => userCell(v.user) },
-            { key: 'model', label: t('Model'), render: (v) => h('span', { class: 'cell-mono' }, v.model || DASH), value: (v) => v.model || '' },
+            { key: 'model', label: t('Model'), render: (v) => h('span', { class: ['ag-mpill', v.action === 'block' ? 'deny' : 'warn'] }, h('span', { class: 'ag-mpill-dot' }), v.model || DASH), value: (v) => v.model || '' },
             { key: 'project', label: t('Project'), render: (v) => h('span', { class: 'cell-mono' }, v.project || DASH), value: (v) => v.project || '' },
             {
               key: 'action', label: t('Action'),
-              render: (v) => badge(v.action === 'block' ? t('Block') : (v.action === 'notify' ? t('Notify only') : (v.action || DASH)), v.action === 'block' ? 'danger' : 'warning', { size: 'sm' }),
+              render: (v) => badge(v.action === 'block' ? t('Block') : (v.action === 'notify' ? t('Notify only') : (v.action || DASH)), v.action === 'block' ? 'danger' : 'warning', { size: 'sm', dot: true }),
               value: (v) => v.action || '',
             },
             { key: 'ruleSource', label: t('Rule source'), render: (v) => h('span', { class: 'cell-sub' }, v.ruleSource || DASH), value: (v) => v.ruleSource || '' },
@@ -5701,11 +5818,10 @@ function modelControlTabSection(ctx) {
           searchable: violations.length > 8,
           exportName: 'antigravity-model-violations',
         })
-        : h('div', { class: 'ag-clean-state' },
-          badge(t('No recent model rule violations'), 'success', { dot: true })),
+        : agCalm(t('No recent model rule violations'), t('Every metered call matched the configured model rules.')),
     });
 
-    mount(contentHost, notice, sectionA, sectionB, sectionC);
+    mount(contentHost, notice, kpis, sectionA, sectionB, sectionC);
   };
 
   const fetchModelControl = () => {

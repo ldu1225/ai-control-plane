@@ -335,10 +335,13 @@ class FrontendHygieneTest(unittest.TestCase):
 
         # 1. Live enforcement pipeline & G1-G7 safety gates strip
         self.assertIn("liveEnforcementPipelineStrip(", agy)
-        self.assertIn("ag-pipeline-strip", agy)
-        self.assertIn("ag-gates-strip", agy)
-        self.assertIn(".ag-pipeline-strip", css)
-        self.assertIn(".ag-gate-badge", css)
+        self.assertIn("ag-cc", agy)
+        self.assertIn("ag-gate-grid", agy)
+        self.assertIn("ag-flow-node", agy)
+        self.assertIn(".ag-cc", css)
+        self.assertIn(".ag-gate-tile", css)
+        self.assertIn(".ag-flow-packet", css)
+        self.assertIn("prefers-reduced-motion", css)
 
         # 2. Project hard caps tab & all 4 BFF endpoints
         for ep in (
@@ -348,10 +351,11 @@ class FrontendHygieneTest(unittest.TestCase):
         ):
             self.assertIn(ep, agy)
         self.assertIn("projectCapsTabSection(", agy)
-        self.assertIn("ag-pcap-grid", agy)
-        self.assertIn("ag-pcap-card", agy)
-        self.assertIn(".ag-cap-bar", css)
-        self.assertIn(".ag-cap-fill.provisioning", css)
+        self.assertIn("ag-pcard-grid", agy)
+        self.assertIn("ag-pcard", agy)
+        self.assertIn("agHowItWorks(", agy)
+        self.assertIn(".ag-bar-fill.is-prov", css)
+        self.assertIn(".ag-ring", css)
 
         # 3. Model control tab & all 4 BFF endpoints
         for ep in (
