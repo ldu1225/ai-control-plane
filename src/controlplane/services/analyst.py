@@ -147,6 +147,63 @@ def _skip_parens(toks, j):
     raise GuardError("unbalanced parentheses")
 
 
+_FROM_CLAUSE_END = frozenset({
+    "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT",
+    "UNION", "EXCEPT", "INTERSECT", "JOIN", "INNER", "LEFT", "RIGHT",
+    "FULL", "CROSS", "ON", "USING", "SET", "VALUES", "SELECT",
+})
+
+
+def _skip_optional_alias(toks, j):
+    if j < len(toks) and toks[j][0] == "WORD" and toks[j][1].upper() == "AS":
+        j += 1
+    if j < len(toks) and toks[j][0] in ("WORD", "ID") and toks[j][1].upper() not in CLAUSE_END:
+        j += 1
+    return j
+
+
+def _skip_from_modifiers(toks, j):
+    """Advances past BigQuery FROM-item modifiers (WITH OFFSET, TABLESAMPLE, FOR SYSTEM_TIME, PIVOT/UNPIVOT)."""
+    while j < len(toks):
+        tok = toks[j]
+        if tok == ("P", ",") or tok == ("P", ")"):
+            break
+        if tok[0] == "WORD":
+            w = tok[1].upper()
+            if w in _FROM_CLAUSE_END:
+                break
+            if w == "WITH" and j + 1 < len(toks) and toks[j + 1][0] == "WORD" and toks[j + 1][1].upper() == "OFFSET":
+                j = _skip_optional_alias(toks, j + 2)
+                continue
+            if w in ("PIVOT", "UNPIVOT") and j + 1 < len(toks) and toks[j + 1] == ("P", "("):
+                j = _skip_optional_alias(toks, _skip_parens(toks, j + 1))
+                continue
+            if w == "TABLESAMPLE":
+                j += 1
+                while j < len(toks) and toks[j] != ("P", "(") and toks[j] != ("P", ",") and toks[j] != ("P", ")"):
+                    if toks[j][0] == "WORD" and toks[j][1].upper() in _FROM_CLAUSE_END:
+                        break
+                    j += 1
+                if j < len(toks) and toks[j] == ("P", "("):
+                    j = _skip_parens(toks, j)
+                continue
+            if w == "FOR":
+                j += 1
+                while j < len(toks) and toks[j] != ("P", ",") and toks[j] != ("P", ")"):
+                    if toks[j][0] == "WORD" and toks[j][1].upper() in _FROM_CLAUSE_END:
+                        break
+                    if toks[j] == ("P", "("):
+                        j = _skip_parens(toks, j)
+                    else:
+                        j += 1
+                continue
+        if tok == ("P", "("):
+            j = _skip_parens(toks, j)
+            continue
+        j += 1
+    return j
+
+
 def _parse_item(toks, j, idents, refs):
     if j >= len(toks):
         return j
@@ -166,12 +223,8 @@ def _parse_item(toks, j, idents, refs):
         refs.append(".".join(parts))
     else:
         return j
-    # optional alias
-    if j < len(toks) and toks[j][0] == "WORD" and toks[j][1].upper() == "AS":
-        j += 1
-    if j < len(toks) and toks[j][0] in ("WORD", "ID") and toks[j][1].upper() not in CLAUSE_END:
-        j += 1
-    return j
+    j = _skip_optional_alias(toks, j)
+    return _skip_from_modifiers(toks, j)
 
 
 def table_refs(text, idents):
@@ -247,6 +300,8 @@ def guard_sql(sql, allowlist, default_project):
     for ident in idents:
         if ident.count(".") >= 2 or "information_schema" in ident.lower() or ident.lower().startswith("region-"):
             check_ref(ident, allow, default_project)
+    if re.search(r"\bregion-[A-Za-z0-9_-]+\s*\.", body, re.IGNORECASE):
+        raise GuardError("region-qualified INFORMATION_SCHEMA is not allowed")
     for ref in table_refs(text, idents):
         check_ref(ref, allow, default_project)
     cleaned = sql.strip()

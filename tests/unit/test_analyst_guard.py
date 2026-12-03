@@ -118,6 +118,27 @@ class RejectTest(unittest.TestCase):
             "multiple statements",
         )
 
+    def test_from_item_modifiers_cannot_hide_comma_joined_tables_or_tvfs(self):
+        self.assertRejected(
+            "SELECT * FROM UNNEST([1]) WITH OFFSET, other_proj.secret_ds.secret_tbl",
+            "not in an allowed dataset",
+        )
+        self.assertRejected(
+            "SELECT * FROM my-project.ge_analytics.t1 TABLESAMPLE SYSTEM (10 PERCENT), other_ds.secret_tbl",
+            "not in an allowed dataset",
+        )
+        self.assertRejected(
+            "SELECT * FROM UNNEST([1]) WITH OFFSET, region-us.INFORMATION_SCHEMA.JOBS",
+            "region-qualified",
+        )
+        self.assertRejected(
+            "SELECT * FROM UNNEST([1]) WITH OFFSET, EXTERNAL_QUERY('proj.us.conn', 'SELECT 1')",
+            "table functions",
+        )
+        # Valid UNNEST WITH OFFSET + allowed table still passes.
+        out = guard_sql("SELECT * FROM ge_analytics.t1, UNNEST(arr) AS x WITH OFFSET pos", ALLOW, "demo-project")
+        self.assertIn("UNNEST", out)
+
 
 if __name__ == "__main__":
     unittest.main()
