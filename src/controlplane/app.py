@@ -181,6 +181,8 @@ _route("GET", "/api/v1/governance/antigravity/caps-onboarding", _CAPS(caps_gover
        module="antigravity", admin_read=True)
 _route("POST", "/api/v1/governance/antigravity/caps-onboarding/apply", _CAPS(caps_governance.caps_onboarding_apply),
        module="antigravity", admin=True, mask=False)
+_route("POST", "/api/v1/governance/antigravity/vertex-logging/enable", _CAPS(caps_governance.enable_vertex_logging),
+       module="antigravity", admin=True, rate="governance", mask=False)
 _route("GET", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.list_groups), module="antigravity",
        cache=True, ttl=60)
 _route("POST", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.save_group), module="antigravity",

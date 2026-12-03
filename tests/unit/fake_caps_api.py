@@ -1344,6 +1344,19 @@ def start_fake_caps(state=None):
                 else:
                     state.project_caps.pop(project, None)
                     self._send(200, {"object": "project_cap_deleted", "project_id": project, "deleted": True})
+            elif method == "POST" and path.startswith("/v1/projects/") and path.endswith("/vertex-logging/enable"):
+                parts = path.split("/")
+                project = parts[3] if len(parts) >= 5 else ""
+                if project not in state.managed_projects:
+                    self._error(404, "not_found", "Project '%s' is not a managed project of this hub." % project)
+                else:
+                    rec = {
+                        "object": "vertex_inference_logging", "project": project,
+                        "enabled": True, "state": "ENABLED", "readable": True,
+                        "action": "enabled", "error": None,
+                    }
+                    state.vertex_logging[project] = rec
+                    self._send(200, rec)
             else:
                 self._error(404, "not_found", "Unknown path.")
 

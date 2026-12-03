@@ -12,7 +12,7 @@ import { api, isAbort } from '../core/api.js';
 import { isAdmin, on, rangeParams, availableMonthsFor, monthRange, today, store } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, badge, statusBadge, button, iconButton, banner, chip, segmented, selectInput, dropdownSelect, tabs, progress, userCell, confirmDialog, openModal,
-  toast, setBusy, field, textInput, switchInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin, infoTip,
+  toast, setBusy, field, textInput, switchInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin, infoTip, codeBlock,
 } from '../core/components.js';
 import { abortReasonText, errorText, serverText } from '../core/messages.js';
 import { proportionBar } from '../core/charts.js';
@@ -2313,7 +2313,83 @@ function spendCapSection(sc) {
     items.length ? h('p', { class: 'muted' }, t('Change the amounts or lift a paused cap in Chargeback > Monthly budgets.')) : null);
 }
 
-function projectCoverageSection(cov) {
+const COVERAGE_REASON_LABELS = {
+  dev_tools_enabled: 'Antigravity Dev Tools enabled',
+  dev_tools_disabled: 'Antigravity Dev Tools not enabled',
+  api_disabled: 'Gemini / Vertex API disabled',
+  discovery_api_disabled: 'Discovery Engine API disabled',
+  inference_logs: 'Inference logs detected',
+  permission_denied: 'Missing IAM permission',
+};
+
+function openVertexLoggingFixModal(ctx, items, onDone) {
+  const apiDisabled = items.filter((r) => r.status === 'api_disabled');
+  const denied = items.filter((r) => r.status !== 'api_disabled');
+  const combinedCmd = items.map((r) => r.command).filter(Boolean).join('\n');
+  const m = openModal({
+    title: t('Vertex AI inference logging setup'),
+    subtitle: denied.length
+      ? t('GCP security blocks the control plane service account from changing Vertex logging on projects where it lacks roles/aiplatform.admin.')
+      : t('Vertex AI API (aiplatform.googleapis.com) is currently disabled on the selected project(s).'),
+    wide: true,
+    body: (el) => append(el, [
+      denied.length ? banner({
+        tone: 'warning',
+        title: t('Manual 1-time grant required ({projects})', { projects: denied.map((r) => r.project).join(', ') }),
+        text: t('Run the quiet command below once in Cloud Shell as a Project Owner to grant roles/aiplatform.admin and enable Vertex inference logging.'),
+      }) : null,
+      apiDisabled.length ? banner({
+        tone: 'info',
+        title: t('Vertex AI API not enabled ({projects})', { projects: apiDisabled.map((r) => r.project).join(', ') }),
+        text: t('If Gemini Platform is unused in this project you can safely leave it disabled. To track Gemini Platform tokens here, run the command below.'),
+      }) : null,
+      combinedCmd ? codeBlock(combinedCmd, { copy: true, wrap: false }) : null,
+    ]),
+    footer: (el) => append(el, [
+      button({
+        label: t('Re-check coverage'),
+        icon: 'refresh',
+        onClick: () => {
+          m.close();
+          if (onDone) onDone();
+        },
+      }),
+      button({ label: t('Close'), variant: 'primary', onClick: () => m.close() }),
+    ]),
+  });
+}
+
+async function runEnableVertexLogging(ctx, btn, projects, onDone) {
+  if (!requireAdmin(t('Enable Vertex logging'))) return;
+  setBusy(btn, true, t('Enabling'));
+  try {
+    const res = await api.post('/api/v1/governance/antigravity/vertex-logging/enable', { projects });
+    const d = (res && res.data) || {};
+    const results = Array.isArray(d.results) ? d.results : [];
+    const okCount = (d.enabledCount || 0) + (d.alreadyEnabledCount || 0);
+    const failed = results.filter((r) => r.status !== 'enabled' && r.status !== 'already_enabled');
+    if (okCount > 0) {
+      toast({
+        title: t('Vertex logging enabled'),
+        text: failed.length
+          ? t('{ok} project(s) enabled; {fail} require manual setup.', { ok: fmt.int(okCount), fail: fmt.int(failed.length) })
+          : t('{n} project(s) enabled. Token logs appear within a few minutes.', { n: fmt.int(okCount) }),
+        tone: failed.length ? 'warning' : 'success',
+        timeout: 7000,
+      });
+      if (onDone) onDone();
+    }
+    if (failed.length) {
+      openVertexLoggingFixModal(ctx, failed, onDone);
+    }
+  } catch (err) {
+    toast({ title: t('Could not enable Vertex logging'), text: errorText(err), tone: 'danger', timeout: 8000 });
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+function projectCoverageSection(ctx, cov, onChanged) {
   if (!cov || typeof cov !== 'object') return null;
   if (cov.adminOnly) {
     const tot = fmt.int(cov.totalProjects || 0);
@@ -2323,18 +2399,42 @@ function projectCoverageSection(cov) {
         scope: capScopeLabel(cov.capScope), covered: covN, total: tot,
       })));
   }
+  const admin = isAdmin();
   const covered = Array.isArray(cov.covered) ? cov.covered : [];
   const uncovered = Array.isArray(cov.uncovered) ? cov.uncovered : [];
   const unknown = Array.isArray(cov.unknown) ? cov.unknown : [];
   const hasVertexLogging = covered.some((c) => c && c.vertexLogging && typeof c.vertexLogging === 'object');
-  const vertexLoggingCell = (vl) => {
+  const formatReason = (raw) => {
+    const k = String(raw || '').trim();
+    if (!k) return '';
+    return COVERAGE_REASON_LABELS[k] ? t(COVERAGE_REASON_LABELS[k]) : k;
+  };
+  const vertexLoggingCell = (r) => {
+    const vl = r.vertexLogging;
     if (!vl || typeof vl !== 'object') return h('span', { class: 'text-muted' }, DASH);
     const tip = vl.note || vl.error || null;
     if (vl.enabled === true) return badge(t('Enabled'), 'success', { size: 'sm', dot: true, title: tip });
-    if (vl.enabled === false) return badge(t('Disabled'), 'warning', { size: 'sm', dot: true, title: tip });
-    if (vl.readable === false) return badge(t('Unreadable'), 'neutral', { size: 'sm', title: tip });
-    if (vl.state) return badge(String(vl.state), 'neutral', { size: 'sm', title: tip });
-    return h('span', { class: 'text-muted' }, DASH);
+    const apiOff = Boolean(vl.apiDisabled || vl.error === 'api_disabled' || r.rawReason === 'api_disabled');
+    if (apiOff) {
+      return badge(t('API disabled'), 'neutral', {
+        size: 'sm',
+        title: t('aiplatform.googleapis.com is disabled on this project (Gemini Platform unused).'),
+      });
+    }
+    const statusPill = vl.enabled === false
+      ? badge(t('Disabled'), 'warning', { size: 'sm', dot: true, title: tip })
+      : badge(t('Permission needed'), 'warning', {
+        size: 'sm',
+        title: t('Caps API needs roles/aiplatform.admin on this project to read or enable Vertex inference logging.'),
+      });
+    if (!admin) return statusPill;
+    const enableBtn = button({
+      label: vl.enabled === false ? t('Enable') : t('Enable / Guide'),
+      size: 'xs',
+      variant: vl.enabled === false ? 'primary' : 'secondary',
+      onClick: () => runEnableVertexLogging(ctx, enableBtn, [r.project], onChanged),
+    });
+    return h('div', { class: 'row wrap' }, statusPill, enableBtn);
   };
   const rows = [
     ...covered.map((c) => ({
@@ -2344,7 +2444,8 @@ function projectCoverageSection(cov) {
       antigravity: c.antigravityAvailable === true ? t('Enabled ({locs})', { locs: (c.antigravityLocations || []).join(', ') || 'global' })
         : (c.antigravityAvailable === false ? t('Not enabled') : DASH),
       vertexLogging: c.vertexLogging || null,
-      detail: c.reason || '',
+      rawReason: c.reason || '',
+      detail: formatReason(c.reason),
     })),
     ...uncovered.map((pid) => ({
       project: pid,
@@ -2352,6 +2453,7 @@ function projectCoverageSection(cov) {
       status: 'uncovered',
       antigravity: DASH,
       vertexLogging: null,
+      rawReason: '',
       detail: cov.capsScanAllProjects === true
         ? t('Caps API service account lacks IAM access — usage in this project is excluded from caps.')
         : t('Not tracked by Caps API — usage in this project is excluded from caps.'),
@@ -2362,6 +2464,7 @@ function projectCoverageSection(cov) {
       status: 'unknown',
       antigravity: DASH,
       vertexLogging: null,
+      rawReason: '',
       detail: t('Capabilities could not be verified.'),
     })),
   ];
@@ -2372,7 +2475,18 @@ function projectCoverageSection(cov) {
       key: 'status', label: t('Caps API'),
       render: (r) => {
         if (r.status === 'covered') return badge(r.role === 'hub' ? t('Covered (hub)') : t('Covered'), 'success', { size: 'sm', dot: true });
-        if (r.status === 'uncovered') return badge(t('Not covered'), 'warning', { size: 'sm', dot: true });
+        if (r.status === 'uncovered') {
+          const pill = badge(t('Not covered'), 'warning', { size: 'sm', dot: true });
+          if (!admin) return pill;
+          return h('div', { class: 'row wrap' },
+            pill,
+            button({
+              label: t('Connect / Exclude'),
+              size: 'xs',
+              variant: 'secondary',
+              onClick: () => openCapsOnboardingModal(ctx, { projects: [r.project], onChanged }),
+            }));
+        }
         return badge(t('Unknown'), 'neutral', { size: 'sm' });
       },
       value: (r) => r.status,
@@ -2383,11 +2497,37 @@ function projectCoverageSection(cov) {
     cols.push({
       key: 'vertexLogging',
       label: t('Vertex logging'),
-      render: (r) => vertexLoggingCell(r.vertexLogging),
+      render: (r) => vertexLoggingCell(r),
       value: (r) => (r.vertexLogging && typeof r.vertexLogging.enabled === 'boolean' ? (r.vertexLogging.enabled ? 'enabled' : 'disabled') : ''),
     });
   }
   cols.push({ key: 'detail', label: t('Detail'), sortable: false, wrap: true, render: (r) => h('span', { class: 'cell-sub' }, r.detail || DASH) });
+
+  const actionableVl = rows
+    .filter((r) => r.status === 'covered' && r.vertexLogging && r.vertexLogging.enabled !== true
+      && !r.vertexLogging.apiDisabled && r.vertexLogging.error !== 'api_disabled' && r.rawReason !== 'api_disabled')
+    .map((r) => r.project);
+  const toolbarBtns = [];
+  if (admin && actionableVl.length) {
+    const bulkVlBtn = button({
+      label: t('Enable Vertex logging ({n})', { n: fmt.int(actionableVl.length) }),
+      icon: 'zap',
+      size: 'xs',
+      variant: 'secondary',
+      onClick: () => runEnableVertexLogging(ctx, bulkVlBtn, actionableVl, onChanged),
+    });
+    toolbarBtns.push(bulkVlBtn);
+  }
+  if (admin && uncovered.length) {
+    toolbarBtns.push(button({
+      label: t('Connect / Exclude'),
+      icon: 'sliders',
+      size: 'xs',
+      variant: 'primary',
+      onClick: () => openCapsOnboardingModal(ctx, { projects: uncovered, onChanged }),
+    }));
+  }
+
   return h('div', { class: 'stack-sm' },
     uncovered.length ? banner({
       tone: 'warning',
@@ -2402,6 +2542,7 @@ function projectCoverageSection(cov) {
     }) : null,
     dataTable({
       title: t('Multi-project cap coverage ({scope})', { scope: capScopeLabel(cov.capScope) }),
+      toolbar: toolbarBtns.length ? h('div', { class: 'row wrap' }, ...toolbarBtns) : null,
       searchable: rows.length > 8,
       pageSize: 8,
       columns: cols,
@@ -2409,7 +2550,7 @@ function projectCoverageSection(cov) {
     }));
 }
 
-function renderEnforcementStatus(host, e, warnings, fallbackRealtime = null) {
+function renderEnforcementStatus(ctx, host, e, warnings, fallbackRealtime = null, onChanged = null) {
   const backend = e.backend || null;
   const perms = Array.isArray(e.permissions) ? e.permissions.filter(Boolean) : [];
   let where = DASH;
@@ -2431,7 +2572,7 @@ function renderEnforcementStatus(host, e, warnings, fallbackRealtime = null) {
         h('div', { class: 'chips' }, perms.map((p) => h('span', { class: 'chip cell-mono' }, p))),
         e.geApp ? badge(t('Gemini Enterprise app also denied'), 'warning', { size: 'sm' }) : null,
         e.agentPlatform ? badge(t('Gemini Platform model calls also denied'), 'warning', { size: 'sm' }) : null) : null,
-      projectCoverageSection(e.projectCoverage),
+      projectCoverageSection(ctx, e.projectCoverage, onChanged),
       denySection(e),
       spendCapSection(e.spendCaps)),
   ]);
@@ -2453,7 +2594,10 @@ function enforcementStatusCard(ctx, s, hooks) {
       hooks.enforcement = e;
       if (hooks.onEnforcement) hooks.onEnforcement(e);
     }
-    renderEnforcementStatus(host, e, (res.meta && res.meta.warnings) || [], (s && s.enforcement && s.enforcement.realtime) || null);
+    renderEnforcementStatus(ctx, host, e, (res.meta && res.meta.warnings) || [], (s && s.enforcement && s.enforcement.realtime) || null, () => {
+      refresh();
+      ctx.rerender();
+    });
   }, { skeletonKind: 'lines', signal: ctx.signal });
   refreshBtn.addEventListener('click', () => refresh());
   if (hooks) hooks.refresh = refresh;

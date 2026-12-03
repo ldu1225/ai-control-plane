@@ -4,10 +4,10 @@
 import { h, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
-import { store, on, isAdmin, setRange } from '../core/state.js';
+import { store, on, isAdmin, setRange, today, isValidCustomRange } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, chip, badge, banner, userCell, selectInput, segmented,
-  progress, emptyState, dateRangeControl,
+  pageHeader, kpi, card, dataTable, chip, badge, banner, button, userCell, selectInput, segmented,
+  progress, emptyState, dateRangeControl, toast,
 } from '../core/components.js';
 import { proportionBar } from '../core/charts.js';
 import {
@@ -254,7 +254,7 @@ function renderPage(ctx, body, d) {
   const distinctSurfaces = Array.from(new Set(userModels.map((r) => r.surface).filter(Boolean))).sort();
 
   const renderView = () => {
-    chipsBar.hidden = filters.view !== 'users';
+    chips.hidden = filters.view !== 'users';
     if (filters.view === 'models') {
       const mRows = userModels.filter((r) => {
         if (filters.modelUser !== 'all' && r.email !== filters.modelUser) return false;
@@ -375,10 +375,58 @@ function renderPage(ctx, body, d) {
   const viewToggle = segmented(
     [{ value: 'users', label: t('By user') }, { value: 'models', label: t('By user & model') }],
     'users', (v) => { filters.view = v; renderView(); }, { label: t('View by') });
+  const cardRangePicker = dateRangeControl({
+    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
+    scope: 'users',
+    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
+  });
+  const maxIso = today();
+  const inlineStart = h('input', {
+    class: 'ag-date-in',
+    type: 'date',
+    value: store.range.start || maxIso,
+    max: store.range.end && store.range.end <= maxIso ? store.range.end : maxIso,
+    'aria-label': t('Start date'),
+  });
+  const inlineEnd = h('input', {
+    class: 'ag-date-in',
+    type: 'date',
+    value: store.range.end || maxIso,
+    min: store.range.start || null,
+    max: maxIso,
+    'aria-label': t('End date'),
+  });
+  const applyInlineDates = () => {
+    const s = inlineStart.value;
+    const e = inlineEnd.value;
+    if (!isValidCustomRange(s, e)) {
+      toast({ title: t('Choose a valid start and end date.'), tone: 'warning' });
+      return;
+    }
+    setRange('custom', s, e);
+  };
+  [inlineStart, inlineEnd].forEach((inp) => {
+    inp.addEventListener('change', () => {
+      if (inlineStart.value) inlineEnd.min = inlineStart.value;
+      if (inlineEnd.value && inlineEnd.value <= maxIso) inlineStart.max = inlineEnd.value;
+    });
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); applyInlineDates(); }
+    });
+  });
+  const inlineDateBar = h('div', { class: 'ag-date-bar' },
+    inlineStart,
+    h('span', { class: 'ag-date-sep', 'aria-hidden': 'true' }, '~'),
+    inlineEnd,
+    button({ label: t('Apply'), size: 'xs', variant: 'primary', onClick: applyInlineDates }));
+  chipsBar.append(h('div', { class: 'right' }, inlineDateBar));
   renderChips();
   renderView();
   body.append(card({
-    title: t('Users'), subtitle: rangeText(), actions: viewToggle, flush: true,
+    title: t('Users'),
+    subtitle: rangeText(),
+    actions: h('div', { class: 'row wrap' }, cardRangePicker, viewToggle),
+    flush: true,
     body: h('div', null, chipsBar, tableHost),
     source: t('Audit logs, Gemini Enterprise logs, Antigravity inference logs, project IAM policy'),
   }));

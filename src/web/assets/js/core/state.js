@@ -57,8 +57,9 @@ export function savePrefs() {
   } catch (e) { /* storage unavailable: preferences stay in memory */ }
 }
 
-export const PRESETS = ['7d', '14d', '30d', '90d', 'mtd', 'prev_month'];
+export const PRESETS = ['today', '7d', '14d', '30d', '90d', 'mtd', 'prev_month'];
 export const PRESET_LABELS = {
+  today: 'Today',
   '7d': 'Last 7 days',
   '14d': 'Last 14 days',
   '30d': 'Last 30 days',
@@ -82,6 +83,7 @@ export function today() {
 
 export function computeRange(preset, anchor = today()) {
   switch (preset) {
+    case 'today': return { start: anchor, end: anchor };
     case '7d': return { start: addDays(anchor, -6), end: anchor };
     case '14d': return { start: addDays(anchor, -13), end: anchor };
     case '30d': return { start: addDays(anchor, -29), end: anchor };

@@ -227,9 +227,15 @@ function renderPage(ctx, body, d) {
 
   const maxCost = Math.max(...enabled.map((m) => m.cost || 0), 0) || 1;
   const pageRange = { start: store.range.start, end: store.range.end, key: store.range.preset };
+  const modelCardRangePicker = dateRangeControl({
+    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
+    scope: 'models',
+    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
+  });
   body.append(card({
     title: t('Model catalog usage'),
     subtitle: `${rangeText()} \u00b7 ${t('Select any model to inspect daily & cumulative usage trends.')}`,
+    actions: modelCardRangePicker,
     flush: true,
     body: dataTable({
       columns: [

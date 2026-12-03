@@ -191,6 +191,7 @@ class CapsWriteContractTest(unittest.TestCase):
             caps_budgets.lift_spend_cap(bctx)
             bctx.body = {"nodes": []}
             caps_budgets.save_budgets(bctx)
+            caps_governance.enable_vertex_logging(ctx(body={"projectId": "demo-project"}))
             chargeback.build(ctx(), "2026-11")
             caps_chargeback.governance_billing_report(ctx(params={"month": "2026-11", "project": "demo-project"}))
             mspec = importlib.util.spec_from_file_location(

@@ -289,6 +289,52 @@ class CapsOnboardingAndExcludeTest(unittest.TestCase):
         # Unmanaged project must never trigger doomed /capabilities or /vertex-logging 403/404 fanout calls.
         self.assertFalse(any("acme-temp-e2e" in p for p in seen_paths), seen_paths)
 
+    def test_onboarding_commands_are_quiet_and_include_vertex_logging_role(self):
+        self.assertIn("roles/aiplatform.admin", caps_governance.CAPS_API_MANAGED_ROLES)
+        _, ctx = self._app_and_ctx()
+        plan = caps_governance.caps_onboarding_plan(ctx)
+        proj_cmd = plan["commands"]["gcloudProjects"]
+        org_cmd = plan["commands"]["gcloudOrg"]
+        self.assertIn("--format=none >/dev/null", proj_cmd)
+        self.assertIn("--format=none >/dev/null", org_cmd)
+        self.assertIn("roles/aiplatform.admin", proj_cmd)
+        self.assertIn("setPublisherModelConfig", proj_cmd)
+
+    def test_enable_vertex_logging_caps_api_and_fallback_paths(self):
+        gcp = GcpFake()
+        _, ctx = self._app_and_ctx(gcp=gcp, body={"projects": ["acme-hub", "acme-spoke"]})
+
+        def fake_write(method, path, body=None, headers=None):
+            if "acme-hub" in path:
+                return {"project": "acme-hub", "action": "enabled", "enabled": True, "state": "ENABLED"}, "r1"
+            if "acme-spoke" in path:
+                return {"project": "acme-spoke", "action": "failed", "api_disabled": True, "error": "api_disabled"}, "r2"
+            raise AssertionError("unexpected path %s" % path)
+
+        with mock.patch.object(self.client, "write_ex", side_effect=fake_write):
+            res = caps_governance.enable_vertex_logging(ctx)
+        self.assertEqual(res["enabledCount"], 1)
+        self.assertEqual(res["apiDisabledCount"], 1)
+        by_p = {r["project"]: r for r in res["results"]}
+        self.assertEqual(by_p["acme-hub"]["status"], "enabled")
+        self.assertEqual(by_p["acme-spoke"]["status"], "api_disabled")
+        self.assertIn("gcloud services enable aiplatform.googleapis.com", by_p["acme-spoke"]["command"])
+
+        # Fallback to direct Control Plane SA when Caps API denies permission -> returns permission_denied + quiet cmd
+        class _DeniedGcp(_FakeGcp):
+            def request(self, method, url, **kw):
+                if "setPublisherModelConfig" in url:
+                    raise GcpError("permission_denied", status=403, message="denied")
+                return super().request(method, url, **kw)
+
+        DeniedGcp = type("Gcp", (_DeniedGcp,), {})
+        _, ctx2 = self._app_and_ctx(gcp=DeniedGcp(), body={"projectId": "acme-spoke"})
+        with mock.patch.object(self.client, "write_ex", return_value=({"action": "failed", "error": "denied"}, "r3")):
+            res2 = caps_governance.enable_vertex_logging(ctx2)
+        self.assertEqual(res2["permissionDeniedCount"], 1)
+        self.assertIn("roles/aiplatform.admin", res2["results"][0]["command"])
+        self.assertIn("--format=none >/dev/null", res2["results"][0]["command"])
+
 
 if __name__ == "__main__":
     unittest.main()

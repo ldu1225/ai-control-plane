@@ -65,12 +65,15 @@ AUDIT_PATH = "/v1/audit-logs"
 USAGE_USERS_PATH = caps_usage.USERS_PATH
 CAPABILITIES_PATH = "/v1/projects/{project_id}/capabilities"
 VERTEX_LOGGING_PATH = "/v1/projects/{project_id}/vertex-logging"
+VERTEX_LOGGING_ENABLE_PATH = "/v1/projects/{project_id}/vertex-logging/enable"
+VERTEX_LOGGING_V1BETA1 = "https://aiplatform.googleapis.com/v1beta1"
 
 # Every Caps API operation this module uses (checked against the Caps OpenAPI document by test_caps_contract.py).
 ENDPOINTS = (("GET", POLICY_PATH), ("PUT", POLICY_PATH), ("GET", USERS_PATH), ("GET", USER_RULE_PATH),
              ("PUT", USER_RULE_PATH), ("DELETE", USER_RULE_PATH), ("POST", BLOCK_PATH), ("POST", UNBLOCK_PATH),
              ("POST", ENFORCE_PATH), ("GET", AUDIT_PATH), ("GET", USAGE_USERS_PATH), ("GET", caps_usage.PRICING_PATH),
-             ("GET", "/v1/health"), ("GET", CAPABILITIES_PATH), ("GET", VERTEX_LOGGING_PATH))
+             ("GET", "/v1/health"), ("GET", CAPABILITIES_PATH), ("GET", VERTEX_LOGGING_PATH),
+             ("POST", VERTEX_LOGGING_ENABLE_PATH))
 
 USERS_PAGE = 500            # Caps maximum page size of /v1/caps/users
 USERS_MAX_PAGES = 20        # 10,000 people
@@ -919,6 +922,7 @@ def vertex_logging_status(ctx, project_id, client=None):
         "enabled": d.get("enabled") if isinstance(d.get("enabled"), bool) else None,
         "state": d.get("state") if isinstance(d.get("state"), str) else None,
         "readable": bool(d.get("readable")),
+        "apiDisabled": bool(d.get("api_disabled") or d.get("error") == "api_disabled"),
         "error": d.get("error") if isinstance(d.get("error"), str) else None,
         "note": str(d.get("note") or ""),
     }
@@ -1019,6 +1023,7 @@ CAPS_API_MANAGED_ROLES = (
     "roles/monitoring.viewer",
     "roles/cloudquotas.admin",
     "roles/discoveryengine.editor",
+    "roles/aiplatform.admin",
     "roles/serviceusage.serviceUsageConsumer",
     "roles/bigquery.dataViewer",
 )
@@ -1143,14 +1148,17 @@ def _build_onboarding_commands(hub, uncovered, managed_projects, scan_all):
     enf_roles_str = " ".join(CAPS_ENFORCER_MANAGED_ROLES)
 
     proj_lines = [
-        "# 1. Grant Caps API & Enforcer IAM roles on the uncovered project(s)",
+        "# 1. Grant Caps API & Enforcer IAM roles (quiet, no policy YAML spam) + enable Vertex inference logging",
         "for P in %s; do" % proj_list_str,
+        "  echo \"==> [$P] Granting Caps API & Enforcer IAM roles...\"",
         "  for R in %s; do" % api_roles_str,
-        "    gcloud projects add-iam-policy-binding \"$P\" --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % api_sa,
+        "    gcloud projects add-iam-policy-binding \"$P\" --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet --format=none >/dev/null" % api_sa,
         "  done",
         "  for R in %s; do" % enf_roles_str,
-        "    gcloud projects add-iam-policy-binding \"$P\" --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % enf_sa,
+        "    gcloud projects add-iam-policy-binding \"$P\" --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet --format=none >/dev/null" % enf_sa,
         "  done",
+        "  curl -sS -o /dev/null -X POST -H \"Authorization: Bearer $(gcloud auth print-access-token)\" -H \"x-goog-user-project: $P\" -H \"Content-Type: application/json\" \"https://aiplatform.googleapis.com/v1beta1/projects/$P:setPublisherModelConfig\" -d '{\"publisherModelConfig\":{\"inferenceEventLoggingConfig\":{\"state\":\"ENABLED\"}}}' || true",
+        "  echo \"    ✓ $P done\"",
         "done",
     ]
     if scan_all is not True:
@@ -1164,13 +1172,15 @@ def _build_onboarding_commands(hub, uncovered, managed_projects, scan_all):
     org_cmd = None
     if org_id and config.SCOPE_ID_RE.match(org_id):
         org_lines = [
-            "# Grant read/discovery IAM roles ONCE at organization level so all current & future projects are auto-covered",
+            "# Grant IAM roles ONCE at organization level (quiet) so all current & future projects are auto-covered",
+            "echo \"==> [org:%s] Granting Caps API & Enforcer IAM roles...\"" % org_id,
             "for R in %s; do" % api_roles_str,
-            "  gcloud organizations add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % (org_id, api_sa),
+            "  gcloud organizations add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet --format=none >/dev/null" % (org_id, api_sa),
             "done",
             "for R in %s; do" % enf_roles_str,
-            "  gcloud organizations add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet" % (org_id, enf_sa),
+            "  gcloud organizations add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"$R\" --condition=None --quiet --format=none >/dev/null" % (org_id, enf_sa),
             "done",
+            "echo \"    ✓ Organization %s IAM complete\"" % org_id,
         ]
         if scan_all is not True:
             org_lines += [
@@ -1334,6 +1344,138 @@ def caps_onboarding_apply(ctx):
         "permissionDeniedCount": sum(1 for r in results if r["status"] == "permission_denied"),
         "capsScanAllProjects": health_info.get("scanAllProjects"),
         "results": results,
+    }
+
+
+def _vertex_logging_manual_command(project_id, api_sa, api_disabled=False):
+    """Quiet, single-shot CLI command to grant Vertex logging access and enable inference logging on one project."""
+    parts = []
+    if api_disabled:
+        parts.append("gcloud services enable aiplatform.googleapis.com --project=%s --quiet" % project_id)
+    elif api_sa and _SA_EMAIL_RE.match(api_sa):
+        parts.append(
+            "gcloud projects add-iam-policy-binding %s --member=\"serviceAccount:%s\" "
+            "--role=\"roles/aiplatform.admin\" --condition=None --quiet --format=none >/dev/null"
+            % (project_id, api_sa)
+        )
+    parts.append(
+        "curl -sS -X POST -H \"Authorization: Bearer $(gcloud auth print-access-token)\" "
+        "-H \"x-goog-user-project: %s\" -H \"Content-Type: application/json\" "
+        "\"%s/projects/%s:setPublisherModelConfig\" "
+        "-d '{\"publisherModelConfig\":{\"inferenceEventLoggingConfig\":{\"state\":\"ENABLED\"}}}'"
+        % (project_id, VERTEX_LOGGING_V1BETA1, project_id)
+    )
+    return "\n".join(parts)
+
+
+def _is_gcp_api_disabled(err):
+    msg = str(getattr(err, "message", "") or "").lower()
+    return ("service_disabled" in msg or "has not been used" in msg or "it is disabled" in msg
+            or "api has not been used" in msg)
+
+
+def enable_vertex_logging(ctx):
+    """POST /api/v1/governance/antigravity/vertex-logging/enable — enables Gemini Platform inference request metadata
+    logging on one or more managed workspace projects directly from the UI (tries Caps API first, then falls back to
+    the Control Plane SA; returns a structured remediation command only when GCP blocks both SAs)."""
+    client = _require_client(ctx)
+    body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
+    raw_list = body.get("projects")
+    single = body.get("projectId") or body.get("project")
+    if raw_list is None and single:
+        raw_list = [single]
+    if not isinstance(raw_list, list) or not raw_list:
+        raise ApiError("bad_request", "Provide 'projectId' or a non-empty 'projects' list.")
+    if len(raw_list) > 50:
+        raise ApiError("bad_request", "At most 50 projects can be updated at once.")
+
+    targets = []
+    for item in raw_list:
+        pid = str(item or "").strip().lower()
+        if not config.valid_project(pid):
+            raise ApiError("bad_request", "Invalid project ID: %s" % pid)
+        if pid not in targets:
+            targets.append(pid)
+
+    health_info = caps_api_status(ctx, probe=True)
+    hub = _caps_hub_metadata(ctx, health_info=health_info)
+    api_sa = hub.get("runtimeServiceAccount") or ""
+
+    def _enable_one(pid):
+        path = VERTEX_LOGGING_ENABLE_PATH.replace("{project_id}", CapsClient.quote(pid))
+        caps_err_kind = None
+        try:
+            data, _ = client.write_ex("POST", path, {"dryRun": False})
+            d = data if isinstance(data, dict) else {}
+            act = str(d.get("action") or "").lower()
+            err_code = str(d.get("error") or "").lower()
+            if act == "enabled":
+                return {"project": pid, "status": "enabled", "enabled": True, "state": "ENABLED", "via": "caps_api"}
+            if act == "none" and d.get("enabled") is True:
+                return {"project": pid, "status": "already_enabled", "enabled": True, "state": "ENABLED", "via": "caps_api"}
+            if d.get("api_disabled") or err_code == "api_disabled":
+                return {
+                    "project": pid, "status": "api_disabled", "enabled": False,
+                    "command": _vertex_logging_manual_command(pid, api_sa, api_disabled=True),
+                }
+            caps_err_kind = err_code or "failed"
+        except CapsApiError as err:
+            caps_err_kind = err.code or ("http_%d" % err.status)
+
+        # Fallback: attempt direct setPublisherModelConfig with Control Plane SA (useful when Caps SA only holds
+        # the read-only custom role or an older Caps API requires admin scope).
+        from . import scope
+        if scope._live(ctx):
+            url = "%s/projects/%s:setPublisherModelConfig" % (VERTEX_LOGGING_V1BETA1, CapsClient.quote(pid))
+            payload = {"publisherModelConfig": {"inferenceEventLoggingConfig": {"state": "ENABLED"}}}
+            try:
+                ctx.gcp.request("POST", url, quota_project=pid, json_body=payload, timeout=30)
+                return {"project": pid, "status": "enabled", "enabled": True, "state": "ENABLED", "via": "control_plane"}
+            except GcpError as err:
+                if err.status == 409 or err.kind == "conflict":
+                    return {"project": pid, "status": "already_enabled", "enabled": True, "state": "ENABLED", "via": "control_plane"}
+                if _is_gcp_api_disabled(err):
+                    return {
+                        "project": pid, "status": "api_disabled", "enabled": False,
+                        "command": _vertex_logging_manual_command(pid, api_sa, api_disabled=True),
+                    }
+                if err.status in (401, 403) or err.kind in ("denied", "permission_denied", "unauthenticated"):
+                    return {
+                        "project": pid, "status": "permission_denied", "enabled": None,
+                        "error": "permission_denied",
+                        "command": _vertex_logging_manual_command(pid, api_sa, api_disabled=False),
+                    }
+                return {
+                    "project": pid, "status": "error", "enabled": None,
+                    "error": err.kind or caps_err_kind or "error",
+                    "command": _vertex_logging_manual_command(pid, api_sa, api_disabled=False),
+                }
+
+        status = "permission_denied" if caps_err_kind in ("denied", "forbidden", "permission_denied", "insufficient_scope") else "error"
+        return {
+            "project": pid, "status": status, "enabled": None,
+            "error": caps_err_kind or "error",
+            "command": _vertex_logging_manual_command(pid, api_sa, api_disabled=False),
+        }
+
+    results = [_enable_one(pid) for pid in targets]
+    changed = any(r["status"] in ("enabled", "already_enabled") for r in results)
+    if changed:
+        after_write(ctx)
+        try:
+            governance.write_audit(ctx, "antigravity.vertex_logging.enable", {
+                "results": [{"project": r["project"], "status": r["status"]} for r in results],
+            })
+        except Exception:  # pylint: disable=broad-except
+            LOG.debug("enable_vertex_logging audit skipped")
+
+    return {
+        "results": results,
+        "enabledCount": sum(1 for r in results if r["status"] == "enabled"),
+        "alreadyEnabledCount": sum(1 for r in results if r["status"] == "already_enabled"),
+        "apiDisabledCount": sum(1 for r in results if r["status"] == "api_disabled"),
+        "permissionDeniedCount": sum(1 for r in results if r["status"] == "permission_denied"),
+        "errorCount": sum(1 for r in results if r["status"] == "error"),
     }
 
 

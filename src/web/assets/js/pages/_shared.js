@@ -2172,10 +2172,10 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const renderCmd = () => {
       const code = cmds[activeTab] || '';
       const hint = activeTab === 'gcloudOrg'
-        ? t('Run once as Organization Admin so every current and future project in the organization is covered automatically.')
+        ? t('Run once as Organization Admin so every current and future project in the organization is covered automatically (quiet output, no policy YAML spam).')
         : (activeTab === 'prepareScript'
           ? t('Run from the gcp-ai-usage-caps-api repo to also configure BigQuery Log Router sinks and Vertex AI inference logging.')
-          : t('Copy and paste into Cloud Shell as a Project Owner / IAM Admin, then click Re-check coverage below.'));
+          : t('GCP security blocks the dashboard service account from self-granting IAM on other projects. Run this quiet command once in Cloud Shell as a Project Owner (also enables Vertex logging), then click Re-check coverage.'));
       mount(cmdSlot,
         h('p', { class: 'cell-sub' }, hint),
         codeBlock(code, { copy: true, wrap: false }));
