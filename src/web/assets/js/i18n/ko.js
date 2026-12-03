@@ -4804,6 +4804,22 @@ const KO = {
   "Membership is inherited and synced automatically from Google Cloud Console (IAM & Admin → Groups). Manage members in GCP Console.": "그룹 멤버는 Google Cloud 콘솔(IAM 및 관리자 → 그룹)에서 자동으로 상속 및 동기화됩니다. 멤버 추가·제거는 GCP 콘솔에서 관리하세요.",
   "Group cap policy: {name}": "그룹 한도 정책: {name}",
   "Set priority and raise or lower caps vs. default for this inherited GCP IAM group.": "상속된 GCP IAM 그룹의 우선순위를 지정하고 기본 정책 대비 한도를 상향하거나 하향합니다.",
+  "Caps & access control": "AI 한도 및 차단 제어",
+  "Live enforcement status, blocked users and cap utilization": "실시간 집행 상태, 차단·정지 사용자 및 한도 사용률",
+  "Manage caps": "한도 관리",
+  "Current period model usage": "현재 정산 기간 모델별 사용량",
+  "Live token volume and estimated cost by model": "모델별 실시간 토큰 사용량 및 추정 비용",
+  "Suspended / blocked": "현재 차단·정지",
+  "Over cap / review": "한도 초과 / 검토 대기",
+  "Policy & mode": "기본 한도 및 집행 모드",
+  "Groups / next reset": "그룹 / 다음 초기화",
+  "{n} groups": "그룹 {n}개",
+  "Suspended by cap": "한도로 정지됨",
+  "No active cap usage yet": "현재 정산 기간 사용 내역 없음",
+  "Users and blocked accounts in the current settlement period will appear here.": "현재 정산 기간의 활성 사용자와 차단·정지 계정이 여기에 표시됩니다.",
+  "No model usage in current period": "현재 정산 기간 모델 사용량 없음",
+  "Model token and cost breakdown appears here once inference logs arrive.": "추론 로그가 수집되면 모델별 토큰과 추정 비용 내역이 여기에 표시됩니다.",
+  "{n} models active": "활성 모델 {n}개",
 };
 
 export default KO;

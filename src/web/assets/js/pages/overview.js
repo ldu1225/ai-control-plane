@@ -6,7 +6,7 @@ import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
 import { api } from '../core/api.js';
 import { isModuleEnabled } from '../core/state.js';
-import { pageHeader, kpi, card, button, dataTable, statusBadge, userCell, emptyState, load } from '../core/components.js';
+import { pageHeader, kpi, card, badge, button, dataTable, statusBadge, userCell, emptyState, load } from '../core/components.js';
 import { serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, TONES, colorAt } from '../core/charts.js';
 import { pageFlow, fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer, actionCell } from './_shared.js';
@@ -106,6 +106,11 @@ function renderOverview(ctx, body, d) {
   const board = widgetBoard({ page: 'overview', signal: ctx.signal, navigate: ctx.navigate, prominent: true });
   if (board) body.append(board);
 
+  // Executive live Governance & Model Usage row (Caps, Blocked/Suspended Users, Current Period Model Breakdown)
+  if (isModuleEnabled('antigravity')) {
+    body.append(governanceControlRow(ctx, nav));
+  }
+
   const row1 = h('div', { class: 'grid' });
   const spendCard = chartCard({
     title: t('Spend trend'), subtitle: rangeText(),
@@ -201,4 +206,191 @@ function renderOverview(ctx, body, d) {
       h('div', { class: 'ci-text' }, h('div', null, t(c.label || c.id)), c.detail ? h('div', { class: 'ci-sub' }, serverText(c.detail)) : null))))]);
   }, { skeletonKind: 'lines', signal: ctx.signal });
   return null;
+}
+
+function utilMeter(pct) {
+  if (!isNum(pct)) return h('span', { class: 'text-muted' }, DASH);
+  const clamped = Math.max(0, Math.min(100, pct));
+  const tone = pct >= 100 ? 'danger' : (pct >= 80 ? 'warning' : 'ok');
+  const fill = h('span', { class: ['ov-meter-fill', tone] });
+  fill.style.width = `${clamped}%`;
+  return h('div', { class: 'ov-meter' },
+    h('span', { class: 'ov-meter-track' }, fill),
+    h('span', { class: ['ov-meter-pct', tone, 'tabular'] }, `${Math.round(pct)}%`));
+}
+
+function aggregateCurrentModels(users) {
+  const map = new Map();
+  (Array.isArray(users) ? users : []).forEach((u) => {
+    const list = Array.isArray(u && u.byModel) ? u.byModel : (Array.isArray(u && u.models) ? u.models : []);
+    list.forEach((m) => {
+      const name = String((m && m.model) || '').trim();
+      if (!name) return;
+      const cur = map.get(name) || { model: name, tokens: 0, requests: 0, cost: 0 };
+      cur.tokens += Number(m.tokens || 0);
+      cur.requests += Number(m.requests || 0);
+      cur.cost += isNum(m.cost) ? Number(m.cost) : 0;
+      map.set(name, cur);
+    });
+  });
+  return Array.from(map.values()).sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens));
+}
+
+function governanceControlRow(ctx, nav) {
+  const row = h('div', { class: 'grid' });
+  const govHost = h('div');
+  const modHost = h('div');
+
+  const govCard = card({
+    title: t('Caps & access control'),
+    subtitle: t('Live enforcement status, blocked users and cap utilization'),
+    actions: button({ label: t('Manage caps'), size: 'xs', variant: 'ghost', iconRight: 'arrow-right', onClick: nav('#/antigravity') }),
+    body: govHost,
+  });
+  govCard.classList.add('span-7');
+
+  const modCard = card({
+    title: t('Current period model usage'),
+    subtitle: t('Live token volume and estimated cost by model'),
+    actions: button({ label: t('Models'), size: 'xs', variant: 'ghost', iconRight: 'arrow-right', onClick: nav('#/models') }),
+    body: modHost,
+  });
+  modCard.classList.add('span-5');
+
+  append(row, [govCard, modCard]);
+
+  load(govHost, () => api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal }), (res) => {
+    const s = (res && res.data) || {};
+    const policy = s.policy || {};
+    const totals = s.totals || {};
+    const enf = s.enforcement || {};
+    const ccy = policy.currency || 'USD';
+    const users = Array.isArray(s.users) ? s.users : [];
+    const groupsTotal = (s.groupsSummary && isNum(s.groupsSummary.total)) ? s.groupsSummary.total : 0;
+
+    const isBlockedState = (st) => st === 'CAPPED' || st === 'BLOCKED' || st === 'ENFORCEABLE_CAPPED' || st === 'ENFORCEABLE_BLOCKED';
+    const blockedCount = isNum(totals.suspended)
+      ? totals.suspended + users.filter((u) => u.state === 'BLOCKED' || u.state === 'ENFORCEABLE_BLOCKED').length
+      : users.filter((u) => isBlockedState(u.state)).length;
+    const reviewCount = isNum(totals.review) ? totals.review : ((s.reviewQueue || []).length);
+    const overCapCount = isNum(totals.overCap) ? totals.overCap : users.filter((u) => u.overCap).length;
+    const capText = isNum(policy.costCap) && policy.costCap > 0 ? fmt.currency(policy.costCap, ccy) : t('No cost cap');
+    const modeLabel = (enf.mode || policy.enforcementMode) === 'auto' ? t('Automatic suspension') : t('Manual review');
+    const nextReset = policy.nextReset || (s.period && s.period.resetAt) || null;
+
+    const postureStrip = h('div', { class: 'ov-gov-stats' },
+      h('div', { class: ['ov-gov-stat', blockedCount > 0 ? 'danger' : ''] },
+        h('span', { class: 'ov-gov-label' }, t('Suspended / blocked')),
+        h('span', { class: 'ov-gov-val tabular' }, fmt.int(blockedCount))),
+      h('div', { class: ['ov-gov-stat', (overCapCount > 0 || reviewCount > 0) ? 'warning' : ''] },
+        h('span', { class: 'ov-gov-label' }, t('Over cap / review')),
+        h('span', { class: 'ov-gov-val tabular' }, fmt.int(Math.max(overCapCount, reviewCount)))),
+      h('div', { class: 'ov-gov-stat' },
+        h('span', { class: 'ov-gov-label' }, t('Policy & mode')),
+        h('span', { class: 'ov-gov-val' }, capText),
+        h('span', { class: 'ov-gov-sub' }, modeLabel)),
+      h('div', { class: 'ov-gov-stat' },
+        h('span', { class: 'ov-gov-label' }, t('Groups / next reset')),
+        h('span', { class: 'ov-gov-val tabular' }, t('{n} groups', { n: fmt.int(groupsTotal) })),
+        nextReset ? h('span', { class: 'ov-gov-sub' }, fmt.dateTime(nextReset)) : null));
+
+    const ranked = [...users].sort((a, b) => {
+      const ba = isBlockedState(a.state) ? 2 : (a.overCap ? 1 : 0);
+      const bb = isBlockedState(b.state) ? 2 : (b.overCap ? 1 : 0);
+      if (bb !== ba) return bb - ba;
+      return (Number(b.estimatedCost || 0) - Number(a.estimatedCost || 0)) || (Number(b.tokens || 0) - Number(a.tokens || 0));
+    }).slice(0, 5);
+
+    const userTable = ranked.length ? dataTable({
+      columns: [
+        {
+          key: 'email', label: t('User'),
+          render: (u) => {
+            const sub = (u.groups && u.groups.length) ? u.groups.map((g) => g.name || g.id).slice(0, 2).join(', ') : null;
+            return userCell(u.email, sub, { compact: true });
+          },
+        },
+        {
+          key: 'estimatedCost', label: t('Usage'), align: 'num',
+          render: (u) => h('div', { class: 'cell-stack', style: 'align-items:flex-end' },
+            h('span', { class: 'fw-600 tabular' }, isNum(u.estimatedCost) ? fmt.currency(u.estimatedCost, ccy) : DASH),
+            h('span', { class: 'cell-sub tabular' }, `${fmt.compact(u.tokens || 0)} · ${fmt.int(u.requests || 0)}`)),
+        },
+        {
+          key: 'utilizationPct', label: t('Cap usage'), align: 'num',
+          render: (u) => {
+            const pct = isNum(u.utilizationPct) ? u.utilizationPct
+              : (isNum(u.capUtilization) ? u.capUtilization * 100
+                : (isNum(policy.costCap) && policy.costCap > 0 && isNum(u.estimatedCost) ? (u.estimatedCost / policy.costCap) * 100 : null));
+            return utilMeter(pct);
+          },
+        },
+        {
+          key: 'state', label: t('Status'),
+          render: (u) => {
+            const blocked = isBlockedState(u.state);
+            const tone = blocked ? 'danger' : (u.overCap ? 'warning' : 'success');
+            const lbl = u.state === 'CAPPED' || u.state === 'ENFORCEABLE_CAPPED'
+              ? t('Suspended by cap')
+              : (u.state === 'BLOCKED' || u.state === 'ENFORCEABLE_BLOCKED' ? t('Blocked') : (u.overCap ? t('Over cap') : t('Allowed')));
+            const until = u.suspension && u.suspension.until;
+            return h('div', { class: 'cell-stack' },
+              badge(lbl, tone, { dot: true, size: 'sm' }),
+              blocked && until ? h('span', { class: 'cell-sub' }, t('Restored at {time}', { time: fmt.dateTime(until) })) : null);
+          },
+        },
+      ],
+      rows: ranked,
+      searchable: false,
+      pageSize: 5,
+      onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, scope: 'antigravity', onChanged: () => ctx.rerender() }),
+    }) : emptyState({
+      icon: 'shield',
+      compact: true,
+      title: t('No active cap usage yet'),
+      body: t('Users and blocked accounts in the current settlement period will appear here.'),
+    });
+
+    append(govHost, [postureStrip, h('div', { class: 'ov-gov-table' }, userTable)]);
+
+    // Populate Right Card: Current Period Model Usage Breakdown
+    const models = aggregateCurrentModels(users);
+    const totalCost = models.reduce((acc, m) => acc + m.cost, 0);
+    const totalToks = models.reduce((acc, m) => acc + m.tokens, 0);
+    if (!models.length) {
+      append(modHost, [emptyState({
+        icon: 'cpu',
+        compact: true,
+        title: t('No model usage in current period'),
+        body: t('Model token and cost breakdown appears here once inference logs arrive.'),
+      })]);
+    } else {
+      const top = models.slice(0, 6);
+      const list = h('div', { class: 'ov-model-list' }, top.map((m, idx) => {
+        const share = totalCost > 0 ? (m.cost / totalCost) * 100 : (totalToks > 0 ? (m.tokens / totalToks) * 100 : 0);
+        const bar = h('span', { class: 'ov-model-bar-fill' });
+        bar.style.width = `${Math.max(2, Math.min(100, share))}%`;
+        bar.style.background = colorAt(idx);
+        return h('div', { class: 'ov-model-item' },
+          h('div', { class: 'ov-model-top' },
+            h('span', { class: 'cell-mono fw-600 truncate', title: m.model }, m.model),
+            h('span', { class: 'ov-model-nums tabular' },
+              h('strong', null, fmt.currency(m.cost, ccy)),
+              h('span', { class: 'cell-sub' }, ` · ${fmt.compact(m.tokens)} (${Math.round(share)}%)`))),
+          h('div', { class: 'ov-model-bar' }, bar));
+      }));
+      const foot = h('div', { class: 'ov-model-foot' },
+        h('span', { class: 'cell-sub' }, t('{n} models active', { n: fmt.int(models.length) })),
+        h('span', { class: 'fw-600 tabular' }, `${fmt.compact(totalToks)} · ${fmt.currency(totalCost, ccy)}`));
+      append(modHost, [list, foot]);
+    }
+  }, {
+    skeletonKind: 'table',
+    signal: ctx.signal,
+    onError: () => {
+      append(modHost, [emptyState({ icon: 'alert-triangle', tone: 'warning', compact: true, title: t('Data source unavailable') })]);
+    },
+  });
+
+  return row;
 }
