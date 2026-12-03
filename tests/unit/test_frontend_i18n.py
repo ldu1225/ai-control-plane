@@ -374,6 +374,52 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertIn("ag-axis-grid", agy)
         self.assertIn(".ag-axis-tile", css)
 
+    def test_antigravity_ux_polish_and_drilldown_contracts(self):
+        agy = (JS_ROOT / "pages" / "antigravity.js").read_text(encoding="utf-8")
+        css = (WEB_ROOT / "assets" / "css" / "app.css").read_text(encoding="utf-8")
+
+        # 1. Collapsible Live Enforcement Pipeline (default collapsed, safety auto-expand, localStorage)
+        self.assertIn("cp.ag.pipeOpen", agy)
+        self.assertIn("is-collapsed", agy)
+        self.assertIn("Expand details", agy)
+        self.assertIn(".ag-cc.is-collapsed", css)
+        self.assertIn(".ag-cc-collapse", css)
+
+        # 2. Redesigned Policy Strip (.ag-ctrl-bar)
+        self.assertIn("ag-ctrl-bar", agy)
+        self.assertIn("ag-ctrl-tile", agy)
+        self.assertIn("ag-mode-switch", agy)
+        self.assertIn(".ag-ctrl-bar", css)
+
+        # 3. Dismissible uncovered-projects banner + permanent ops card
+        self.assertIn("cp.ag.dismissedCov", agy)
+        self.assertIn("projectCoverageOpsCard(", agy)
+        self.assertIn(".ag-cov-card", css)
+
+        # 4. Blue 'Bill-all pricing active' top banner removed completely
+        self.assertNotIn("Bill-all pricing active", agy)
+
+        # 5. Custom date range pickers in Users & model costs and Project caps
+        self.assertIn("createDateRangeControls(", agy)
+        self.assertIn("params.start = sDate", agy)
+        self.assertIn("params.end = eDate", agy)
+        self.assertIn(".ag-date-bar", css)
+
+        # 6. Hierarchical drill-downs (Project -> Models/Groups/Users, Group -> Models/Users)
+        self.assertIn("openProjectDrilldownModal(", agy)
+        self.assertIn("resolveProjectDrilldown(", agy)
+        self.assertIn("resolveGroupDrilldown(", agy)
+        self.assertIn("drillModelBarsList(", agy)
+        self.assertIn("topModels", agy)
+        self.assertIn("memberUsage", agy)
+        self.assertIn(".ag-drill-bars", css)
+        self.assertIn(".ag-drill-group", css)
+
+        # 7. Scannable policy sections with unlimited default hint
+        self.assertIn("ag-pol-sec", agy)
+        self.assertIn("Default: No limit (applied only when set)", agy)
+        self.assertIn(".ag-pol-sec", css)
+
 
 if __name__ == "__main__":
     unittest.main()

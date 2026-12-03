@@ -7,11 +7,11 @@
 import { h, mount, append } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
-import { fmt, isNum, DASH, getTimezone, isoDateInZone } from '../core/format.js';
+import { fmt, isNum, DASH, getTimezone, isoDateInZone, addDays, diffDays } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { isAdmin, on, rangeParams, availableMonthsFor, monthRange, today, store } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, badge, statusBadge, button, banner, chip, segmented, selectInput, dropdownSelect, tabs, progress, userCell, confirmDialog, openModal,
+  pageHeader, kpi, card, dataTable, badge, statusBadge, button, iconButton, banner, chip, segmented, selectInput, dropdownSelect, tabs, progress, userCell, confirmDialog, openModal,
   toast, setBusy, field, textInput, switchInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin, infoTip,
 } from '../core/components.js';
 import { abortReasonText, errorText, serverText } from '../core/messages.js';
@@ -471,11 +471,111 @@ function gateList(gates, backend) {
   }));
 }
 
+const PIPE_OPEN_KEY = 'cp.ag.pipeOpen';
+const DISMISSED_COV_KEY = 'cp.ag.dismissedCov';
+
+function readStorage(key) {
+  try {
+    return window.localStorage ? window.localStorage.getItem(key) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeStorage(key, val) {
+  try {
+    if (!window.localStorage) return;
+    if (val === null || val === undefined) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, String(val));
+  } catch (e) { /* storage unavailable */ }
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Crisp inline start ~ end date picker bar with validation for custom range queries. */
+function createDateRangeControls({ start, end, onApply }) {
+  const maxDate = today();
+  const startIn = h('input', {
+    type: 'date',
+    class: 'ag-date-input',
+    value: start || addDays(maxDate, -29),
+    max: maxDate,
+    'aria-label': t('Start date'),
+  });
+  const endIn = h('input', {
+    type: 'date',
+    class: 'ag-date-input',
+    value: end || maxDate,
+    max: maxDate,
+    'aria-label': t('End date'),
+  });
+  const submit = () => {
+    const sVal = String(startIn.value || '').trim();
+    const eVal = String(endIn.value || '').trim();
+    if (!ISO_DATE_RE.test(sVal) || !ISO_DATE_RE.test(eVal)) {
+      toast({ title: t('Invalid date range'), text: t('Select both start and end dates.'), tone: 'warning' });
+      return;
+    }
+    if (sVal > eVal) {
+      toast({ title: t('Invalid date range'), text: t('Start date must be on or before end date.'), tone: 'warning' });
+      return;
+    }
+    if (eVal > maxDate) {
+      toast({ title: t('Invalid date range'), text: t('End date cannot be in the future.'), tone: 'warning' });
+      return;
+    }
+    if (diffDays(sVal, eVal) > 366) {
+      toast({ title: t('Invalid date range'), text: t('Custom range can cover at most 366 days.'), tone: 'warning' });
+      return;
+    }
+    if (onApply) onApply(sVal, eVal);
+  };
+  [startIn, endIn].forEach((inp) => inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submit(); }
+  }));
+  const applyBtn = button({
+    label: t('Query'),
+    icon: 'search',
+    size: 'xs',
+    variant: 'primary',
+    onClick: submit,
+  });
+  const el = h('div', { class: 'ag-date-bar', role: 'group', 'aria-label': t('Custom date range') },
+    startIn,
+    h('span', { class: 'ag-date-sep', 'aria-hidden': 'true' }, '~'),
+    endIn,
+    applyBtn);
+  el.setValues = (sVal, eVal) => {
+    if (sVal) startIn.value = sVal;
+    if (eVal) endIn.value = eVal;
+  };
+  el.getValues = () => ({ start: String(startIn.value || '').trim(), end: String(endIn.value || '').trim() });
+  el.focusStart = () => startIn.focus();
+  return el;
+}
+
+function userProjectIds(u) {
+  const out = new Set();
+  if (Array.isArray(u && u.projects)) {
+    u.projects.forEach((p) => {
+      const id = typeof p === 'string' ? p : (p && (p.project || p.projectId || p.id));
+      if (id) out.add(String(id).trim().toLowerCase());
+    });
+  }
+  if (Array.isArray(u && u.assignedProjects)) {
+    u.assignedProjects.forEach((p) => {
+      if (p) out.add(String(p).trim().toLowerCase());
+    });
+  }
+  return [...out];
+}
+
 function capScopeLabel(scope) {
   return scope === 'per_project' ? t('Per project separately') : t('Total across all managed projects');
 }
 
 function compactControlBar(ctx, s) {
+  const admin = isAdmin();
   const policy = s.policy || {};
   const enforcement = s.enforcement || {};
   const cov = s.projectCoverage || null;
@@ -496,12 +596,34 @@ function compactControlBar(ctx, s) {
     if (!requireAdmin(t('Enforcement mode'))) { ctx.rerender(); return; }
     setMode(ctx, v, rt.configured);
   }, { label: t('Enforcement mode') });
-  const fact = (label, value, title = null) => h('div', { class: 'agy-control-fact', title },
-    h('span', { class: 'agy-control-fact-label' }, label),
-    h('span', { class: 'agy-control-fact-value' }, value));
+
+  const openQuickEdit = () => {
+    if (!requireAdmin(t('Edit policy'))) return;
+    editPolicy(ctx, policy);
+  };
+
+  const fact = ({ iconName, tone = 'accent', label, value, title = null, editable = false }) => {
+    const tag = editable && admin ? 'button' : 'div';
+    const attrs = {
+      class: ['agy-control-fact', 'ag-ctrl-tile', `tone-${tone}`, editable && admin ? 'is-editable' : ''],
+      title: editable && admin ? `${title ? `${title} · ` : ''}${t('Click to edit policy')}` : title,
+    };
+    if (tag === 'button') {
+      attrs.type = 'button';
+      attrs.onclick = openQuickEdit;
+    }
+    return h(tag, attrs,
+      h('span', { class: 'ag-ctrl-ico', 'aria-hidden': 'true' }, icon(iconName, { size: 14 })),
+      h('span', { class: 'ag-ctrl-copy' },
+        h('span', { class: ['agy-control-fact-label', 'ag-ctrl-label'] }, label),
+        h('span', { class: ['agy-control-fact-value', 'ag-ctrl-value'] }, value)),
+      editable && admin ? h('span', { class: 'ag-ctrl-edit-cue', 'aria-hidden': 'true' }, icon('edit', { size: 11 })) : null);
+  };
+
+  const noFixedCap = !credit && !policy.tokenCap && !policy.requestCap && !policy.costCap;
   const capSummary = credit
     ? t('{w}/wk free \u00b7 {b}/mo paid', { w: usd(policy.creditPerWeek), b: budgetText(policy.paidBudgetMonth) })
-    : capsText(policy);
+    : (noFixedCap ? t('No limit (default)') : capsText(policy));
   const periodValue = capPeriodText(policy) || DASH;
   const periodTitle = policy.nextReset ? `${resetText(policy)} \u00b7 ${fmt.relative(policy.nextReset)}` : resetText(policy);
   const scopeRaw = policy.capScope || (cov && cov.capScope) || 'total';
@@ -521,19 +643,22 @@ function compactControlBar(ctx, s) {
     : backendLabel(backendOf(s));
   const methodTitle = rt.configured ? `${backendSub(backendOf(s)) || ''} ${realtimeSub(rt)}`.trim() : backendSub(backendOf(s));
   const lastRunText = last ? `${fmt.relative(last.at)} \u00b7 ${t(statusLabel(last.result))}` : t('Not run yet');
+  const lastTone = !last ? 'neutral' : (last.result === 'failed' || last.result === 'aborted' ? 'danger' : (last.result === 'partial' ? 'warn' : 'emerald'));
   const quotaModeValue = policy.excludeIncludedQuota ? t('Exempt ($0)') : t('Bill all usage');
   const quotaModeTitle = policy.excludeIncludedQuota
     ? t('Overage-only mode: Regular Quota tokens are waived ($0); only Overage counts toward cost caps.')
     : t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.');
-  return h('div', { class: 'agy-control-bar' },
-    h('div', { class: 'agy-control-facts' },
-      fact(t('Cap policy'), capSummary, credit ? resetText(policy) : `${periodLabel(policy)} \u00b7 ${resetText(policy)}`),
-      fact(t('Cap period'), periodValue, periodTitle),
-      !credit ? fact(t('Regular quota'), quotaModeValue, quotaModeTitle) : null,
-      fact(t('Project scope'), scopeValue, scopeTitle),
-      fact(t('Enforcement method'), methodValue, methodTitle),
-      fact(t('Last run'), lastRunText, last ? runSummary(last) : null)),
-    control);
+
+  return h('section', { class: ['agy-control-bar', 'ag-ctrl-bar', mode === 'auto' ? 'is-auto' : 'is-manual'], 'aria-label': t('Cap policy') },
+    h('span', { class: 'ag-ctrl-accent', 'aria-hidden': 'true' }),
+    h('div', { class: ['agy-control-facts', 'ag-ctrl-grid'] },
+      fact({ iconName: 'gauge', tone: 'accent', label: t('Cap policy'), value: capSummary, title: credit ? resetText(policy) : `${periodLabel(policy)} \u00b7 ${resetText(policy)}`, editable: true }),
+      fact({ iconName: 'calendar', tone: 'cyan', label: t('Cap period'), value: periodValue, title: periodTitle, editable: true }),
+      !credit ? fact({ iconName: 'layers', tone: 'violet', label: t('Regular quota'), value: quotaModeValue, title: quotaModeTitle, editable: true }) : null,
+      fact({ iconName: 'globe', tone: 'info', label: t('Project scope'), value: scopeValue, title: scopeTitle, editable: true }),
+      fact({ iconName: 'shield', tone: 'emerald', label: t('Enforcement method'), value: methodValue, title: methodTitle }),
+      fact({ iconName: 'clock', tone: lastTone, label: t('Last run'), value: lastRunText, title: last ? runSummary(last) : null })),
+    h('div', { class: ['ag-mode-switch', mode === 'auto' ? 'is-auto' : 'is-manual'] }, control));
 }
 
 function userStatusCell(u, ctx, s) {
@@ -625,73 +750,47 @@ function renderStatus(ctx, body, s, hooks) {
     body.append(banner({ tone: 'warning', title: t('Suspensions spread over several runs'), text: t('{n} more people are over their limits than the change budget allows in one run ({m} per run). The people furthest over are suspended first and the rest in the next runs, every few minutes. Restores are never limited.', { n: fmt.int(plan.deferredBlocks.length), m: fmt.int(plan.changeBudget) }) }));
   }
   if (cov && Array.isArray(cov.uncovered) && cov.uncovered.length > 0) {
-    const covText = cov.capsScanAllProjects === true
-      ? t('Caps API auto-discovery is enabled, but its service accounts lack IAM read access on: {projects}. Grant IAM permissions (or exclude test projects) to include every active project in multi-project caps.', { projects: cov.uncovered.join(', ') })
-      : t('The Caps API does not currently scan or enforce caps on: {projects}. Grant IAM permissions and enable SCAN_ALL_PROJECTS=true (or add to SCAN_PROJECTS), or exclude test projects.', { projects: cov.uncovered.join(', ') });
-    body.append(banner({
-      tone: 'warning',
-      title: t('{n} workspace project(s) not covered by Caps API multi-project caps', { n: fmt.int(cov.uncovered.length) }),
-      text: covText,
-      actions: admin ? button({
-        label: t('Connect / Exclude'),
-        icon: 'sliders',
-        size: 'sm',
-        variant: 'primary',
-        onClick: () => openCapsOnboardingModal(ctx, {
-          projects: cov.uncovered,
-          onChanged: () => ctx.rerender(),
-        }),
-      }) : null,
-    }));
-  }
-  const totQb = extractQuota(totals);
-  if (!credit && totQb && totQb.hasIncluded) {
-    if (totQb.excludeIncludedQuota) {
-      const savedVal = isNum(totQb.includedWaivedCost) && totQb.includedWaivedCost > 0 ? totQb.includedWaivedCost : totQb.includedListValue;
-      const savedStr = isNum(savedVal) && savedVal > 0 ? t(' (list value ~{v})', { v: money(savedVal, ccy) }) : '';
-      if (totQb.isWaivedOnly && isNum(policy.costCap) && policy.costCap > 0) {
-        body.append(banner({
-          tone: 'info',
-          title: t('Usage so far is within Google included regular quota ($0 billed)'),
-          text: t('All {tok} tokens ({reqs} requests){saved} in this period were served under each user\'s weekly included seat quota (REGULAR_QUOTA = $0). The {cap} cost cap triggers only once billable overage (OVERAGE_QUOTA) begins. Set a Token cap or Request cap in Edit policy if you want to limit included-quota usage too.', {
-            tok: fmt.compact(totQb.includedTokens),
-            reqs: fmt.int(totQb.includedRequests || totals.requests || 0),
-            saved: savedStr,
-            cap: fmt.currency(policy.costCap, ccy),
-          }),
-        }));
-      } else if (totQb.isWaivedMixed) {
-        body.append(banner({
-          tone: 'info',
-          title: t('Included seat quota exempt ($0 billed) \u00b7 Overage billed'),
-          text: t('Regular Quota: {regTok} tokens ($0 waived{saved}) \u00b7 Billable Overage: {ovTok} tokens ({ovCost}). Only billable Overage counts toward cost caps.', {
-            regTok: fmt.compact(totQb.includedTokens),
-            saved: savedStr,
-            ovTok: fmt.compact(totQb.overageTokens),
-            ovCost: money(totQb.overageCost || 0, ccy),
-          }),
-        }));
-      }
-    } else {
-      const regCostText = isNum(totQb.includedBilledCost) ? money(totQb.includedBilledCost, ccy) : DASH;
-      const ovCostText = isNum(totQb.overageCost) ? money(totQb.overageCost, ccy) : money(0, ccy);
-      body.append(banner({
-        tone: 'info',
-        title: t('Bill-all pricing active \u2014 Regular Quota and Overage both billed'),
-        text: totQb.hasOverage
-          ? t('Regular Quota: {regTok} tokens ({regCost}) \u00b7 Overage: {ovTok} tokens ({ovCost}). Both buckets are billed at list price and counted toward cost caps. To exempt included seat quota ($0), toggle it in Edit policy.', {
-            regTok: fmt.compact(totQb.includedTokens),
-            regCost: regCostText,
-            ovTok: fmt.compact(totQb.overageTokens),
-            ovCost: ovCostText,
-          })
-          : t('Regular Quota: {regTok} tokens ({regCost}). Regular Quota is billed at list price and counted toward cost caps. To exempt included seat quota ($0), toggle it in Edit policy.', {
-            regTok: fmt.compact(totQb.includedTokens),
-            regCost: regCostText,
-          }),
-      }));
+    const covSig = [...cov.uncovered].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean).sort().join(',');
+    if (covSig && readStorage(DISMISSED_COV_KEY) !== covSig) {
+      const covText = cov.capsScanAllProjects === true
+        ? t('Caps API lacks IAM read access on: {projects}. Grant IAM roles or exclude test projects.', { projects: cov.uncovered.join(', ') })
+        : t('Caps API is not scanning: {projects}. Connect them or exclude test projects.', { projects: cov.uncovered.join(', ') });
+      let covBanner = null;
+      const dismissBtn = iconButton('x', {
+        title: t('Dismiss until uncovered projects change'),
+        size: 14,
+        onClick: () => {
+          writeStorage(DISMISSED_COV_KEY, covSig);
+          if (covBanner) covBanner.remove();
+          toast({
+            title: t('Notice dismissed'),
+            text: t('Manage project coverage anytime in the Policy & operations tab.'),
+            tone: 'info',
+            timeout: 4200,
+          });
+        },
+      });
+      covBanner = banner({
+        tone: 'warning',
+        title: t('{n} workspace project(s) not covered by Caps API multi-project caps', { n: fmt.int(cov.uncovered.length) }),
+        text: covText,
+        actions: h('div', { class: 'row nowrap' },
+          admin ? button({
+            label: t('Connect / Exclude'),
+            icon: 'sliders',
+            size: 'sm',
+            variant: 'primary',
+            onClick: () => openCapsOnboardingModal(ctx, {
+              projects: cov.uncovered,
+              onChanged: () => ctx.rerender(),
+            }),
+          }) : null,
+          dismissBtn),
+      });
+      body.append(covBanner);
     }
   }
+  const totQb = extractQuota(totals);
   if (usageUnavailable) {
     body.append(banner({ tone: 'warning', title: t('Antigravity usage could not be read'), text: t('The inference log query failed. Grant the service identity roles/logging.viewer (or read access to the BigQuery sink table) and check the data source notices above.') }));
   } else if (missingMetaLocs.length) {
@@ -834,7 +933,21 @@ function renderStatus(ctx, body, s, hooks) {
   const isActiveUser = (u) => u.hasUsage !== false && ((u.requests || 0) > 0 || (u.tokens || 0) > 0);
   const isOverOrBlocked = (u) => Boolean(u.overCap || u.state === SUSPENDED || u.state === 'BLOCKED_BY_ADMIN' || u.state === 'ALL_AI_BLOCKED' || (u.aiBlocked && u.aiBlocked.active));
 
-  const peopleState = { period: 'current', view: 'user', user: 'all', model: 'all', popFilter: 'all', groupFilter: 'all' };
+  const defaultEnd = today();
+  const defaultStart = addDays(defaultEnd, -29);
+  const peopleState = {
+    period: 'current',
+    view: 'user',
+    user: 'all',
+    model: 'all',
+    popFilter: 'all',
+    groupFilter: 'all',
+    projectFilter: 'all',
+    customStart: defaultStart,
+    customEnd: defaultEnd,
+  };
+
+  const userProjectsList = [...new Set(usersList.flatMap((u) => userProjectIds(u)))].sort();
 
   const currentFilteredUsers = () => usersList.filter((u) => {
     if (peopleState.popFilter === 'active' && !isActiveUser(u)) return false;
@@ -847,6 +960,10 @@ function renderStatus(ctx, body, s, hooks) {
       } else if (!gids.includes(peopleState.groupFilter)) {
         return false;
       }
+    }
+    if (peopleState.projectFilter !== 'all') {
+      const pids = userProjectIds(u);
+      if (!pids.includes(peopleState.projectFilter)) return false;
     }
     return true;
   });
@@ -1039,8 +1156,19 @@ function renderStatus(ctx, body, s, hooks) {
     groups.push({
       label: t('Quick ranges'),
       items: [
+        { value: 'days:7', label: t('Last 7 days'), shortLabel: t('Last 7 days') },
         { value: 'days:30', label: t('Last 30 days'), shortLabel: t('Last 30 days') },
         { value: 'days:90', label: t('Last 90 days'), shortLabel: t('Last 90 days') },
+        {
+          value: 'custom',
+          label: t('Custom date range'),
+          shortLabel: peopleState.period.startsWith('custom:')
+            ? `${peopleState.customStart} ~ ${peopleState.customEnd}`
+            : t('Custom date range'),
+          desc: t('Pick start and end dates'),
+          tag: t('Custom'),
+          tagTone: 'info',
+        },
       ],
     });
     return { groups, months: ms };
@@ -1059,12 +1187,46 @@ function renderStatus(ctx, body, s, hooks) {
     : t('Cap period {range} \u00b7 usage as of {time}', { range: capPeriodText(policy) || DASH, time: fmt.dateTime(policy.windowEnd, false, policy.resetTimezone) }));
 
   let periodSel = null;
+  const peopleDateBar = createDateRangeControls({
+    start: peopleState.customStart,
+    end: peopleState.customEnd,
+    onApply: (sVal, eVal) => {
+      peopleState.customStart = sVal;
+      peopleState.customEnd = eVal;
+      const key = `custom:${sVal}..${eVal}`;
+      peopleState.period = key;
+      peopleState.user = 'all';
+      peopleState.model = 'all';
+      agyPeriods = buildAgyPeriodGroups();
+      if (periodSel) periodSel.setOptions({ groups: agyPeriods.groups }, 'custom');
+      renderPeopleCard();
+    },
+  });
+  peopleDateBar.hidden = true;
+
   const selectPeriod = (next) => {
+    if (next === 'custom') {
+      const { start, end } = peopleDateBar.getValues();
+      peopleState.customStart = start || peopleState.customStart;
+      peopleState.customEnd = end || peopleState.customEnd;
+      const key = `custom:${peopleState.customStart}..${peopleState.customEnd}`;
+      peopleState.period = key;
+      peopleState.user = 'all';
+      peopleState.model = 'all';
+      peopleDateBar.hidden = false;
+      agyPeriods = buildAgyPeriodGroups();
+      if (periodSel) periodSel.setOptions({ groups: agyPeriods.groups }, 'custom');
+      renderPeopleCard();
+      setTimeout(() => peopleDateBar.focusStart(), 30);
+      return;
+    }
+    peopleDateBar.hidden = !String(next || '').startsWith('custom:');
     if (peopleState.period === next) return;
     peopleState.period = next;
     peopleState.user = 'all';
     peopleState.model = 'all';
-    if (periodSel && periodSel.getValue && periodSel.getValue() !== next) periodSel.setValue(next);
+    const selVal = String(next || '').startsWith('custom:') ? 'custom' : next;
+    if (periodSel && periodSel.getValue && periodSel.getValue() !== selVal) periodSel.setValue(selVal);
     renderPeopleCard();
   };
 
@@ -1196,6 +1358,13 @@ function renderStatus(ctx, body, s, hooks) {
     const params = {};
     if (periodKey.startsWith('days:')) params.days = periodKey.slice(5);
     else if (periodKey.startsWith('month:')) params.month = periodKey.slice(6);
+    else if (periodKey.startsWith('custom:')) {
+      const [sDate, eDate] = periodKey.slice(7).split('..');
+      if (sDate && eDate) {
+        params.start = sDate;
+        params.end = eDate;
+      }
+    }
     if (store.project && store.project !== 'all') params.project = store.project;
     try {
       const res = await api.get('/api/v1/governance/antigravity/usage', params, { signal: historyAbort.signal });
@@ -1278,7 +1447,17 @@ function renderStatus(ctx, body, s, hooks) {
     const groupSel = (groupsSum.items || []).length
       ? selectInput(groupOpts, peopleState.groupFilter, (v) => { peopleState.groupFilter = v; renderPeopleCard(); }, { 'aria-label': t('Filter by group') })
       : null;
-    const toolbar = h('div', { class: 'row wrap agy-user-filters' }, popChips, groupSel);
+    const projOpts = [
+      { value: 'all', label: t('All projects') },
+      ...userProjectsList.map((pid) => ({ value: pid, label: pid })),
+    ];
+    if (peopleState.projectFilter !== 'all' && !projOpts.some((o) => o.value === peopleState.projectFilter)) {
+      peopleState.projectFilter = 'all';
+    }
+    const projSel = userProjectsList.length > 1
+      ? selectInput(projOpts, peopleState.projectFilter, (v) => { peopleState.projectFilter = v; renderPeopleCard(); }, { 'aria-label': t('Filter by project') })
+      : null;
+    const toolbar = h('div', { class: 'row wrap agy-user-filters' }, popChips, groupSel, projSel);
     const filteredRows = s.users === null ? null : currentFilteredUsers();
     const recentBanner = noCurrentActivity && usersList.length > 0
       ? h('div', { class: 'card-body flush-top' }, banner({
@@ -1302,7 +1481,7 @@ function renderStatus(ctx, body, s, hooks) {
         rows: filteredRows, pageSize: 15, exportName: 'antigravity-usage',
         initialSort: credit ? { key: 'paidMonth', dir: 'desc' } : { key: 'tokens', dir: 'desc' },
         toolbar,
-        emptyText: peopleState.popFilter === 'all' && peopleState.groupFilter === 'all'
+        emptyText: peopleState.popFilter === 'all' && peopleState.groupFilter === 'all' && peopleState.projectFilter === 'all'
           ? t('No Antigravity usage or eligible users found in this workspace.')
           : t('No users match the selected filter.'),
         unavailableText: t('Usage and IAM data could not be read, so the user population is unknown.'),
@@ -1322,7 +1501,8 @@ function renderStatus(ctx, body, s, hooks) {
   const unsubPeopleMonths = on('availableMonths', () => {
     agyPeriods = buildAgyPeriodGroups();
     prevMonth = agyPeriods.months[1] || null;
-    periodSel.setOptions({ groups: agyPeriods.groups }, peopleState.period);
+    const selVal = String(peopleState.period || '').startsWith('custom:') ? 'custom' : peopleState.period;
+    periodSel.setOptions({ groups: agyPeriods.groups }, selVal);
   });
   if (ctx.signal) ctx.signal.addEventListener('abort', () => unsubPeopleMonths(), { once: true });
   const peopleToggle = segmented(
@@ -1332,7 +1512,7 @@ function renderStatus(ctx, body, s, hooks) {
   panels.usage.append(card({
     title: t('Users & model costs'),
     subtitle: peopleSub,
-    actions: h('div', { class: 'row wrap' }, periodSel, peopleToggle),
+    actions: h('div', { class: 'row wrap ag-card-controls' }, periodSel, peopleDateBar, peopleToggle),
     flush: true, source: prereq.inferenceLog || undefined,
     body: peopleHost,
   }));
@@ -1396,12 +1576,15 @@ function renderStatus(ctx, body, s, hooks) {
     if (opsMounted) return;
     opsMounted = true;
     panels.operations.append(opsFourAxisGuideCard(goTab));
+    panels.operations.append(projectCoverageOpsCard(ctx, s));
     const row1 = h('div', { class: 'grid' });
     const pricing = policy.pricing || {};
+    const unlimitedBadge = () => badge(t('No limit (default)'), 'neutral', { size: 'sm' });
     const policyCard = card({
-      title: t('Cap policy'), subtitle: credit ? t('Default limits per person, in USD') : t('Default caps per user and settlement period'),
+      title: t('Cap policy'),
+      subtitle: credit ? t('Default limits per person, in USD') : t('Default: No limit (applied only when set)'),
       actions: button({
-        label: t('Edit policy'), icon: 'edit', size: 'sm',
+        label: t('Edit policy'), icon: 'edit', size: 'sm', variant: 'primary',
         onClick: () => {
           if (!requireAdmin(t('Edit policy'))) return;
           editPolicy(ctx, policy);
@@ -1420,10 +1603,9 @@ function renderStatus(ctx, body, s, hooks) {
         [t('Change budget'), t('At most {n} suspensions per run', { n: fmt.int(policy.changeBudget) })],
         [t('Usage source'), { caps_api: 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
       ]) : kv([
-        [t('Caps'), t('Fixed caps per period')],
-        [t('Token cap'), policy.tokenCap ? fmt.int(policy.tokenCap) : t('Disabled')],
-        [t('Request cap'), policy.requestCap ? fmt.int(policy.requestCap) : t('Disabled')],
-        [t('Cost cap per person'), policy.costCap ? h('span', null, fmt.currency(policy.costCap, ccy), pricing.configured ? null : h('span', { class: 'text-warning' }, ` \u00b7 ${t('no token prices')}`)) : t('Disabled')],
+        [t('Cost cap per person'), policy.costCap ? h('span', { class: 'fw-600' }, fmt.currency(policy.costCap, ccy), pricing.configured ? null : h('span', { class: 'text-warning' }, ` \u00b7 ${t('no token prices')}`)) : unlimitedBadge()],
+        [t('Token cap'), policy.tokenCap ? h('span', { class: 'fw-600' }, fmt.int(policy.tokenCap)) : unlimitedBadge()],
+        [t('Request cap'), policy.requestCap ? h('span', { class: 'fw-600' }, fmt.int(policy.requestCap)) : unlimitedBadge()],
         [t('Regular quota billing'), h('div', { class: 'row wrap' },
           policy.excludeIncludedQuota
             ? badge(t('Exempt ($0; Overage only)'), 'success', { size: 'sm' })
@@ -1432,9 +1614,9 @@ function renderStatus(ctx, body, s, hooks) {
             ? h('span', { class: 'cell-sub', title: t('Runtime Regular Quota switching requires Caps API v1.5.0+.') }, t('Caps API v1.5+ required to switch'))
             : null)],
         [t('Multi-project scope'), capScopeLabel(policy.capScope)],
-        [t('Token prices'), pricingSummary(pricing, ccy)],
         [t('Settlement period'), periodLabel(policy)],
         [t('Period reset'), resetText(policy)],
+        [t('Token prices'), pricingSummary(pricing, ccy)],
         [t('Change budget'), t('At most {n} suspensions per run', { n: fmt.int(policy.changeBudget) })],
         [t('Usage source'), { caps_api: 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
       ]),
@@ -2876,15 +3058,17 @@ function tzChoices(workspaceTz, current) {
 function priceInfoBlock(pricing, ccy) {
   let desc;
   if (pricing.source === 'caps_api') {
-    desc = t('Uses Caps API official Google Cloud SKU catalog prices and any configured contract overrides. Prices are synced in the Caps API and converted to the policy currency when needed.');
+    desc = t('Synced automatically from Caps API official SKU catalog & overrides.');
   } else if (pricing.source === 'manual') {
-    desc = t('Entered token prices from Settings > Governance policy are used.');
+    desc = t('Uses entered token prices from Settings > Governance policy.');
   } else {
-    desc = t('Prices are found automatically: what your billing account actually paid per token in the last 30 days, and the public Google Cloud price list for models without billed usage. Amounts are converted with the Google exchange rate.');
+    desc = t('Auto-matched from billing account rates and public Google Cloud list prices.');
   }
-  return h('div', { class: 'stack-sm' },
-    h('div', { class: pricing.configured ? 'fw-600' : 'fw-600 text-warning' }, pricingSummary(pricing, ccy)),
-    h('p', { class: 'muted' }, desc));
+  return h('div', { class: 'ag-price-strip' },
+    h('span', { class: 'ag-price-strip-ico', 'aria-hidden': 'true' }, icon('dollar', { size: 13 })),
+    h('div', { class: 'cell-stack' },
+      h('span', { class: pricing.configured ? 'fw-600' : 'fw-600 text-warning' }, pricingSummary(pricing, ccy)),
+      h('span', { class: 'cell-sub' }, desc)));
 }
 
 function quotaToggleField({ checked, supported, onChange }) {
@@ -2892,12 +3076,12 @@ function quotaToggleField({ checked, supported, onChange }) {
   const note = h('div', { class: 'quota-toggle-note' });
   const syncNote = () => {
     if (!supported) {
-      note.textContent = t('Runtime Regular Quota switching requires Caps API v1.5.0+. Other policy settings save normally with zero errors.');
+      note.textContent = t('Requires Caps API v1.5.0+ to toggle at runtime.');
       return;
     }
     note.textContent = current
-      ? t('On (Overage only): Regular Quota tokens are waived at $0; only Overage usage beyond included seat quota is billed and counted toward cost caps.')
-      : t('Off (default \u2014 Bill all usage): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.');
+      ? t('On: Regular Quota = $0 · only Overage counts toward cost caps.')
+      : t('Off (default): Regular Quota & Overage both count toward cost caps.');
   };
   syncNote();
   const labelText = t('Exempt included seat quota (Regular Quota = $0; bill Overage only)');
@@ -3376,25 +3560,55 @@ async function editPolicy(ctx, policy) {
   const save = button({ label: t('Save policy'), variant: 'primary' });
   renderCost();
   fetchPreview();
+
+  const polSection = ({ iconName, title, tag = null, children }) => h('section', { class: 'ag-pol-sec' },
+    h('div', { class: 'ag-pol-sec-head' },
+      h('span', { class: 'ag-pol-sec-ico', 'aria-hidden': 'true' }, icon(iconName, { size: 14 })),
+      h('span', { class: 'ag-pol-sec-title' }, title),
+      tag),
+    h('div', { class: 'ag-pol-sec-body' }, ...children));
+
   const m = openModal({
     title: t('Edit cap policy'),
-    subtitle: t('Caps apply to each person within the configured cap period. Give specific people a different amount from the Cost cap column of the usage table or with exception rules.'),
+    subtitle: t('Default: No limit (applied only when set)'),
     wide: true,
     body: (el) => append(el, [
-      quotaToggle,
-      h('div', { class: 'field-row' },
-        field({ label: t('Cost cap per person'), help: t('Users above this estimated cost are suspended (automatic mode) or queued for review.'), control: costHost }),
-        field({ label: t('Currency'), help: t('Cost caps and estimates are shown in this currency'), control: currencySel })),
-      h('div', { class: 'field-row' },
-        field({ label: t('Token cap per user'), help: t('Total tokens within the period. 0 disables it.'), control: tokenIn }),
-        field({ label: t('Request cap per user'), help: t('Inference requests within the period. 0 disables it.'), control: reqIn })),
-      field({
-        label: t('Multi-project scope'),
-        help: t('Total sums each person\'s usage across every Caps API managed project against one unified cap.'),
-        control: capScopeSel,
+      polSection({
+        iconName: 'gauge',
+        title: t('Default per-user limits'),
+        tag: badge(t('Default: No limit (applied only when set)'), 'info', { size: 'sm' }),
+        children: [
+          h('div', { class: 'field-row' },
+            field({ label: t('Cost cap per person'), help: t('0 = No limit (unlimited)'), control: costHost }),
+            field({ label: t('Currency'), control: currencySel })),
+          h('div', { class: 'field-row' },
+            field({ label: t('Token cap per user'), help: t('0 = No limit (unlimited)'), control: tokenIn }),
+            field({ label: t('Request cap per user'), help: t('0 = No limit (unlimited)'), control: reqIn })),
+        ],
       }),
-      h('div', { class: 'stack-sm' }, periodFieldset, scheduleControls, previewBox, advancedDetails),
-      field({ label: t('Token prices'), control: priceInfo }),
+      polSection({
+        iconName: 'layers',
+        title: t('Billing & project scope'),
+        children: [
+          quotaToggle,
+          field({
+            label: t('Multi-project scope'),
+            help: t('Total sums usage across all managed projects into one cap.'),
+            control: capScopeSel,
+          }),
+        ],
+      }),
+      polSection({
+        iconName: 'calendar',
+        title: t('Settlement cycle & reset'),
+        children: [
+          periodFieldset,
+          scheduleControls,
+          previewBox,
+          advancedDetails,
+          priceInfo,
+        ],
+      }),
       err]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
     onClose: () => {
@@ -3773,74 +3987,236 @@ function groupRuleCell(g, ccy) {
     delta);
 }
 
-/** Modal displaying per-member effective source, delta vs default, utilization & cost for a group. */
-function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
-  let rows = Array.isArray(g.memberDetails) ? g.memberDetails : [];
-  if (!rows.length && Array.isArray(g.effectiveMembers) && g.effectiveMembers.length) {
-    const byEmail = new Map();
-    (Array.isArray(statusUsers) ? statusUsers : []).forEach((u) => {
-      const em = String((u && u.email) || '').trim().toLowerCase();
-      if (em) byEmail.set(em, u);
-    });
-    rows = g.effectiveMembers.map((raw) => {
-      const em = String(raw || '').trim().toLowerCase();
-      const u = byEmail.get(em);
-      const util = u && isNum(u.utilizationPct) ? u.utilizationPct
-        : (u && isNum(u.capUtilization) ? u.capUtilization * 100
-          : (u && isNum(u.capUsage) ? u.capUsage * 100 : null));
-      return {
-        uid: u ? u.uid : null,
-        email: em,
-        effectiveSource: (u && u.effectiveSource) || 'policy',
-        ruleSource: (u && u.ruleSource) || 'policy',
-        matchedGroupId: u ? u.matchedGroupId : null,
-        matchedGroupName: u ? u.matchedGroupName : null,
-        matchedGroupPriority: u ? u.matchedGroupPriority : null,
-        comparedToDefault: u ? u.comparedToDefault : null,
-        utilizationPct: util,
-        estimatedCost: u && isNum(u.estimatedCost) ? u.estimatedCost : 0,
-        status: (u && u.state) || 'ELIGIBLE',
-      };
+const DRILL_TONES = ['accent', 'cyan', 'violet', 'emerald', 'info', 'warn'];
+
+function normalizeModelList(rawList) {
+  const map = new Map();
+  (Array.isArray(rawList) ? rawList : []).forEach((m) => {
+    if (!m || typeof m !== 'object') return;
+    const id = String(m.model || m.id || m.name || '').trim();
+    if (!id) return;
+    const prev = map.get(id) || { model: id, tokens: 0, requests: 0, cost: 0, hasCost: false };
+    prev.tokens += Number(m.tokens || m.totalTokens || 0);
+    prev.requests += Number(m.requests || 0);
+    const c = isNum(m.cost) ? m.cost : (isNum(m.spent) ? m.spent : (isNum(m.estimatedCost) ? m.estimatedCost : null));
+    if (c !== null) { prev.cost += c; prev.hasCost = true; }
+    map.set(id, prev);
+  });
+  return [...map.values()]
+    .map((x) => ({ model: x.model, tokens: x.tokens, requests: x.requests, cost: x.hasCost ? x.cost : null }))
+    .sort((a, b) => ((isNum(b.cost) ? b.cost : -1) - (isNum(a.cost) ? a.cost : -1)) || (b.tokens - a.tokens));
+}
+
+function drillModelBarsList(models, ccy, { emptyTitle = null, emptyBody = null } = {}) {
+  const list = normalizeModelList(models);
+  if (!list.length) {
+    return emptyState({
+      icon: 'cpu',
+      compact: true,
+      title: emptyTitle || t('No model usage recorded in this period'),
+      body: emptyBody || null,
     });
   }
+  const totCost = list.reduce((acc, m) => acc + (isNum(m.cost) ? m.cost : 0), 0);
+  const totTok = list.reduce((acc, m) => acc + (m.tokens || 0), 0);
+  const useCost = totCost > 0;
+  const maxVal = Math.max(...list.map((m) => (useCost ? (m.cost || 0) : (m.tokens || 0))), 1e-9);
+  return h('div', { class: 'ag-drill-bars' }, list.map((m, idx) => {
+    const val = useCost ? (m.cost || 0) : (m.tokens || 0);
+    const share = useCost ? (totCost > 0 ? val / totCost : 0) : (totTok > 0 ? val / totTok : 0);
+    const barPct = Math.max(2, Math.min(100, (val / maxVal) * 100));
+    const tone = DRILL_TONES[idx % DRILL_TONES.length];
+    const fill = h('span', { class: ['ag-drill-bar-fill', `tone-${tone}`] });
+    fill.style.setProperty('--w', `${barPct}%`);
+    const metaParts = [];
+    if (m.tokens > 0) metaParts.push(t('{n} tokens', { n: fmt.compact(m.tokens) }));
+    if (m.requests > 0) metaParts.push(t('{n} requests', { n: fmt.int(m.requests) }));
+    const row = h('div', { class: 'ag-drill-bar-row' },
+      h('div', { class: 'ag-drill-bar-head' },
+        h('div', { class: 'ag-drill-bar-left' },
+          h('span', { class: ['ag-drill-dot', `tone-${tone}`], 'aria-hidden': 'true' }),
+          h('span', { class: 'ag-drill-model', title: m.model }, m.model),
+          metaParts.length ? h('span', { class: 'ag-drill-meta' }, metaParts.join(' \u00b7 ')) : null),
+        h('div', { class: 'ag-drill-bar-right' },
+          h('span', { class: 'ag-drill-share' }, fmt.pct(share, 1)),
+          h('span', { class: 'ag-drill-cost' }, isNum(m.cost) ? money(m.cost, ccy) : fmt.compact(m.tokens)))),
+      h('div', { class: 'ag-drill-bar-track' }, fill));
+    row.style.setProperty('--i', String(idx));
+    return row;
+  }));
+}
+
+function compactModelPills(models, ccy, maxShow = 3) {
+  const list = normalizeModelList(models);
+  if (!list.length) return h('span', { class: 'text-muted' }, DASH);
+  return h('div', { class: 'ag-mini-models' },
+    ...list.slice(0, maxShow).map((m) => h('span', { class: 'ag-mini-model', title: `${m.model}${isNum(m.cost) ? ` · ${money(m.cost, ccy)}` : ''}${m.tokens ? ` · ${fmt.compact(m.tokens)}` : ''}` },
+      h('span', { class: 'ag-mini-model-name' }, m.model),
+      h('span', { class: 'ag-mini-model-val' }, isNum(m.cost) ? money(m.cost, ccy) : fmt.compact(m.tokens)))),
+    list.length > maxShow ? h('span', { class: 'ag-mini-model more', title: list.slice(maxShow).map((m) => m.model).join(', ') }, `+${list.length - maxShow}`) : null);
+}
+
+/** Resolves group models and per-member usage with BFF fields + client-side status.users fallback. */
+function resolveGroupDrilldown(g, statusUsers = []) {
+  const byEmail = new Map();
+  (Array.isArray(statusUsers) ? statusUsers : []).forEach((u) => {
+    const em = String((u && u.email) || '').trim().toLowerCase();
+    if (em) byEmail.set(em, u);
+  });
+
+  const detailByEmail = new Map();
+  (Array.isArray(g.memberDetails) ? g.memberDetails : []).forEach((d) => {
+    const em = String((d && d.email) || '').trim().toLowerCase();
+    if (em) detailByEmail.set(em, d);
+  });
+
+  const usageByEmail = new Map();
+  (Array.isArray(g.memberUsage) ? g.memberUsage : []).forEach((m) => {
+    const em = String((m && m.email) || '').trim().toLowerCase();
+    if (em) usageByEmail.set(em, m);
+  });
+
+  const allEmails = new Set([
+    ...usageByEmail.keys(),
+    ...detailByEmail.keys(),
+    ...(Array.isArray(g.effectiveMembers) ? g.effectiveMembers : []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean),
+  ]);
+
+  const rows = [...allEmails].map((em) => {
+    const u = byEmail.get(em);
+    const d = detailByEmail.get(em);
+    const mu = usageByEmail.get(em);
+    const util = (mu && isNum(mu.utilizationPct)) ? mu.utilizationPct
+      : ((d && isNum(d.utilizationPct)) ? d.utilizationPct
+        : (u && isNum(u.utilizationPct) ? u.utilizationPct
+          : (u && isNum(u.capUtilization) ? u.capUtilization * 100
+            : (u && isNum(u.capUsage) ? u.capUsage * 100 : null))));
+    const rawModels = (mu && Array.isArray(mu.models) && mu.models.length) ? mu.models
+      : ((d && Array.isArray(d.models) && d.models.length) ? d.models
+        : ((u && Array.isArray(u.byModel)) ? u.byModel : []));
+    const models = normalizeModelList(rawModels);
+    const tokens = (mu && isNum(mu.tokens)) ? mu.tokens
+      : ((d && isNum(d.tokens)) ? d.tokens : (u && isNum(u.tokens) ? u.tokens : 0));
+    const requests = (mu && isNum(mu.requests)) ? mu.requests
+      : ((d && isNum(d.requests)) ? d.requests : (u && isNum(u.requests) ? u.requests : 0));
+    const cost = (mu && isNum(mu.cost)) ? mu.cost
+      : ((mu && isNum(mu.estimatedCost)) ? mu.estimatedCost
+        : ((d && isNum(d.estimatedCost)) ? d.estimatedCost
+          : (u && isNum(u.estimatedCost) ? u.estimatedCost : 0)));
+    return {
+      uid: (mu && mu.uid) || (d && d.uid) || (u && u.uid) || null,
+      email: em,
+      effectiveSource: (d && d.effectiveSource) || (u && u.effectiveSource) || 'policy',
+      ruleSource: (d && d.ruleSource) || (u && u.ruleSource) || 'policy',
+      matchedGroupId: (d && d.matchedGroupId) || (u && u.matchedGroupId) || null,
+      matchedGroupName: (d && d.matchedGroupName) || (u && u.matchedGroupName) || null,
+      matchedGroupPriority: (d && d.matchedGroupPriority) || (u && u.matchedGroupPriority) || null,
+      comparedToDefault: (d && d.comparedToDefault) || (u && u.comparedToDefault) || null,
+      utilizationPct: util,
+      tokens,
+      requests,
+      estimatedCost: cost,
+      models,
+      status: (mu && mu.status) || (d && d.status) || (u && u.state) || 'ELIGIBLE',
+    };
+  });
+
+  let models = normalizeModelList(g.models);
+  if (!models.length) {
+    models = normalizeModelList(rows.flatMap((r) => r.models || []));
+  }
+  const totalCost = rows.reduce((acc, r) => acc + (isNum(r.estimatedCost) ? r.estimatedCost : 0), 0);
+  const totalTokens = rows.reduce((acc, r) => acc + (r.tokens || 0), 0);
+  const totalRequests = rows.reduce((acc, r) => acc + (r.requests || 0), 0);
+  return { rows, models, totalCost, totalTokens, totalRequests };
+}
+
+/** Upgraded Group Drill-Down Modal: summary + model breakdown bars + member-by-member usage & models. */
+function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
+  const { rows, models, totalCost, totalTokens, totalRequests } = resolveGroupDrilldown(g, statusUsers);
   const sub = isNum(g.priority)
     ? t('Priority #{p} \u00b7 {n} members', { p: fmt.int(g.priority), n: fmt.int(rows.length) })
     : `${t('Inherited from GCP Console')} \u00b7 ${t('{n} members', { n: fmt.int(rows.length) })}`;
+
+  const summaryStrip = h('div', { class: 'ag-drill-summary' },
+    h('div', { class: 'ag-drill-stat' },
+      h('span', { class: 'ag-drill-stat-label' }, t('Members')),
+      h('span', { class: 'ag-drill-stat-val' }, fmt.int(rows.length))),
+    h('div', { class: 'ag-drill-stat' },
+      h('span', { class: 'ag-drill-stat-label' }, t('Estimated cost')),
+      h('span', { class: 'ag-drill-stat-val' }, money(totalCost, ccy))),
+    h('div', { class: 'ag-drill-stat' },
+      h('span', { class: 'ag-drill-stat-label' }, t('Tokens')),
+      h('span', { class: 'ag-drill-stat-val' }, fmt.compact(totalTokens)),
+      totalRequests > 0 ? h('span', { class: 'ag-drill-stat-sub' }, t('{n} requests', { n: fmt.int(totalRequests) })) : null),
+    h('div', { class: 'ag-drill-stat' },
+      h('span', { class: 'ag-drill-stat-label' }, t('Active models')),
+      h('span', { class: 'ag-drill-stat-val' }, fmt.int(models.length))));
+
+  const modelsSection = h('section', { class: 'ag-drill-sec' },
+    h('div', { class: 'ag-drill-sec-head' },
+      h('span', { class: 'ag-drill-sec-title' }, icon('cpu', { size: 14 }), t('Usage by model')),
+      models.length ? h('span', { class: 'cell-sub' }, t('{n} models', { n: fmt.int(models.length) })) : null),
+    drillModelBarsList(models, ccy, {
+      emptyTitle: t('No model usage recorded for this group yet'),
+    }));
+
+  const membersTable = rows.length ? dataTable({
+    columns: [
+      { key: 'email', label: t('User'), render: (r) => userCell(r.email, null, { compact: true }), value: (r) => r.email || '' },
+      {
+        key: 'models', label: t('Models & cost'), sortable: false,
+        render: (r) => (r.models && r.models.length ? modelCostCell(r.models, ccy) : h('span', { class: 'text-muted' }, DASH)),
+        csv: (r) => (r.models || []).map((x) => `${x.model}:${isNum(x.cost) ? x.cost : x.tokens}`).join('|'),
+      },
+      {
+        key: 'tokens', label: t('Tokens'), align: 'num',
+        render: (r) => (r.tokens > 0
+          ? h('div', { class: 'cell-stack' },
+            h('span', { class: 'fw-600 tabular' }, fmt.compact(r.tokens)),
+            r.requests > 0 ? h('span', { class: 'cell-sub' }, t('{n} requests', { n: fmt.int(r.requests) })) : null)
+          : h('span', { class: 'text-muted' }, DASH)),
+        value: (r) => r.tokens || 0,
+      },
+      {
+        key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
+        render: (r) => (isNum(r.estimatedCost) ? h('span', { class: 'fw-600 tabular' }, money(r.estimatedCost, ccy)) : h('span', { class: 'text-muted' }, DASH)),
+        value: (r) => (isNum(r.estimatedCost) ? r.estimatedCost : -1),
+      },
+      {
+        key: 'utilizationPct', label: t('Cap usage'), align: 'num',
+        render: (r) => (isNum(r.utilizationPct) ? capUsageCell(r.utilizationPct / 100) : h('span', { class: 'text-muted' }, DASH)),
+        value: (r) => (isNum(r.utilizationPct) ? r.utilizationPct : -1),
+      },
+      {
+        key: 'effectiveSource', label: t('Effective policy'), sortable: false,
+        render: (r) => policySourceBadges(r, { showDefault: true }) || h('span', { class: 'cell-sub' }, ruleSourceLabel(r.ruleSource)),
+      },
+      { key: 'status', label: t('Status'), render: (r) => (r.status ? statusBadge(r.status, { size: 'sm' }) : h('span', { class: 'text-muted' }, DASH)), value: (r) => r.status || '' },
+    ],
+    rows,
+    searchable: rows.length > 6,
+    pageSize: 10,
+    exportName: `antigravity-group-${g.id || 'members'}`,
+    initialSort: { key: 'estimatedCost', dir: 'desc' },
+    onRowClick: (r) => {
+      if (!r.uid && !r.email) return;
+      m.close();
+      openUserDrawer(r.uid || r.email, { email: r.email, onChanged: () => ctx.rerender() });
+    },
+  }) : emptyState({ icon: 'users', compact: true, title: t('No member details available') });
+
+  const membersSection = h('section', { class: 'ag-drill-sec' },
+    h('div', { class: 'ag-drill-sec-head' },
+      h('span', { class: 'ag-drill-sec-title' }, icon('users', { size: 14 }), t('Member usage & models')),
+      h('span', { class: 'cell-sub' }, t('{n} members', { n: fmt.int(rows.length) }))),
+    membersTable);
+
   const m = openModal({
-    title: t('Group members: {name}', { name: g.name || g.id }),
+    title: t('Group details: {name}', { name: g.name || g.id }),
     subtitle: sub,
     wide: true,
-    body: (el) => append(el, [
-      rows.length ? dataTable({
-        columns: [
-          { key: 'email', label: t('User'), render: (r) => userCell(r.email, null, { compact: true }), value: (r) => r.email || '' },
-          {
-            key: 'effectiveSource', label: t('Effective policy'), sortable: false,
-            render: (r) => policySourceBadges(r, { showDefault: true }) || h('span', { class: 'cell-sub' }, ruleSourceLabel(r.ruleSource)),
-          },
-          {
-            key: 'utilizationPct', label: t('Cap usage'), align: 'num',
-            render: (r) => (isNum(r.utilizationPct) ? capUsageCell(r.utilizationPct / 100) : h('span', { class: 'text-muted' }, DASH)),
-            value: (r) => (isNum(r.utilizationPct) ? r.utilizationPct : -1),
-          },
-          {
-            key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
-            render: (r) => (isNum(r.estimatedCost) ? h('span', { class: 'fw-600 tabular' }, money(r.estimatedCost, ccy)) : h('span', { class: 'text-muted' }, DASH)),
-            value: (r) => (isNum(r.estimatedCost) ? r.estimatedCost : -1),
-          },
-          { key: 'status', label: t('Status'), render: (r) => (r.status ? statusBadge(r.status, { size: 'sm' }) : h('span', { class: 'text-muted' }, DASH)), value: (r) => r.status || '' },
-        ],
-        rows,
-        searchable: rows.length > 8,
-        pageSize: 12,
-        initialSort: { key: 'estimatedCost', dir: 'desc' },
-        onRowClick: (r) => {
-          if (!r.uid && !r.email) return;
-          m.close();
-          openUserDrawer(r.uid || r.email, { email: r.email, onChanged: () => ctx.rerender() });
-        },
-      }) : emptyState({ icon: 'users', compact: true, title: t('No member details available') }),
-    ]),
+    body: (el) => append(el, [summaryStrip, modelsSection, membersSection]),
     footer: (el) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => m.close() })]),
   });
 }
@@ -4134,17 +4510,15 @@ function groupsSection(ctx, s) {
                 if ((g.excluded || []).length) parts.push(t('{n} excluded', { n: fmt.int(g.excluded.length) }));
               }
               const tip = (g.effectiveMembers || []).slice(0, 12).join(', ') + ((g.effectiveMembers || []).length > 12 ? ` (+${g.effectiveMembers.length - 12})` : '');
-              const hasDetails = (Array.isArray(g.memberDetails) && g.memberDetails.length > 0)
-                || (Array.isArray(g.effectiveMembers) && g.effectiveMembers.length > 0);
               return h('div', { class: 'cell-stack', 'data-tip': tip || null, style: 'align-items:flex-end' },
                 h('div', { class: 'row' },
                   h('span', { class: 'fw-600 tabular' }, fmt.int(g.memberCount || 0)),
-                  hasDetails ? button({
-                    label: t('Inspect'),
+                  button({
+                    label: t('View details'),
                     size: 'sm',
                     variant: 'ghost',
                     onClick: (ev) => { ev.stopPropagation(); openGroupMembersModal(ctx, g, ccy, s && s.users); },
-                  }) : null),
+                  })),
                 parts.length ? h('span', { class: 'cell-sub' }, parts.join(' \u00b7 ')) : null);
             },
             value: (g) => g.memberCount || 0,
@@ -4263,6 +4637,7 @@ function groupsSection(ctx, s) {
         searchable: groups.length > 6,
         exportName: 'antigravity-groups',
         initialSort: { key: 'priority', dir: 'asc' },
+        onRowClick: (g) => openGroupMembersModal(ctx, g, ccy, s && s.users),
       });
     }
 
@@ -5105,10 +5480,36 @@ function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
   h('span', { class: 'ag-pulse-dot', 'aria-hidden': 'true' }),
   live ? t('Enforcement engine active') : t('Manual review mode'));
 
+  const forceOpen = Boolean(plan.aborted || gateFails > 0);
+  let isOpen = forceOpen || readStorage(PIPE_OPEN_KEY) === '1';
+
+  const lastRunText = last ? t('Last run {when}', { when: fmt.relative(last.at) }) : t('Not run yet');
+  const gateChipTone = (plan.aborted || gateFails > 0) ? 'danger' : (gateWarns > 0 ? 'warn' : 'ok');
+  const gateChipLabel = gates.length
+    ? (gateFails > 0
+      ? t('{f}/{n} gates failed', { f: fmt.int(gateFails), n: fmt.int(gates.length) })
+      : t('{p}/{n} gates passed', { p: fmt.int(gatePass), n: fmt.int(gates.length) }))
+    : t('Safety gates pending');
+  const suspendedTone = suspended > 0 ? 'danger' : 'neutral';
+  const suspendedLabel = t('{n} suspended', { n: fmt.int(suspended) });
+
+  const compactChips = h('div', { class: 'ag-cc-chips', role: 'status' },
+    h('button', {
+      type: 'button',
+      class: ['ag-cc-chip', `tone-${gateChipTone}`],
+      title: t('Open safety gates in Policy & operations'),
+      onclick: () => goTab('operations'),
+    }, icon(gateChipTone === 'ok' ? 'check' : (gateChipTone === 'warn' ? 'alert-triangle' : 'x'), { size: 11 }), gateChipLabel),
+    h('span', { class: ['ag-cc-chip', `tone-${suspendedTone}`] }, icon('lock', { size: 11 }), suspendedLabel),
+    h('span', {
+      class: 'ag-cc-chip tone-muted',
+      title: last ? runSummary(last) : t('No enforcement run recorded yet'),
+    }, icon('clock', { size: 11 }), lastRunText));
+
   const lastRunMeta = h('span', {
     class: 'ag-cc-meta',
     title: last ? runSummary(last) : t('No enforcement run recorded yet'),
-  }, icon('clock', { size: 12 }), last ? t('Last run {when}', { when: fmt.relative(last.at) }) : t('Not run yet'));
+  }, icon('clock', { size: 12 }), lastRunText);
 
   const quickRunBtn = button({
     label: t('Enforce now'),
@@ -5130,21 +5531,57 @@ function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
     onClick: () => goTab('operations'),
   });
 
-  return h('section', { class: ['ag-cc', live ? 'is-live' : 'is-manual'], 'aria-label': t('Live enforcement pipeline') },
-    h('span', { class: 'ag-cc-aurora', 'aria-hidden': 'true' }, h('span', { class: 'ag-orb a' }), h('span', { class: 'ag-orb b' })),
-    h('div', { class: 'ag-cc-head' },
-      h('div', { class: 'ag-cc-title' },
-        livePill,
-        h('div', { class: 'ag-cc-title-text' },
-          h('span', { class: 'ag-cc-eyebrow' }, t('Live enforcement pipeline')),
-          h('span', { class: 'ag-cc-headline' }, live
-            ? t('Caps are enforced automatically through IAM Deny v2')
-            : t('Over-cap users wait for administrator review')))),
-      h('div', { class: 'ag-cc-actions' }, lastRunMeta, guideBtn, quickRunBtn)),
+  const bodyId = `ag-cc-body-${Date.now()}`;
+  const toggleBtn = h('button', {
+    type: 'button',
+    class: ['btn', 'btn-sm', 'btn-ghost', 'ag-cc-toggle'],
+    'aria-expanded': isOpen ? 'true' : 'false',
+    'aria-controls': bodyId,
+  });
+
+  const titleText = h('div', { class: 'ag-cc-title-text' },
+    h('span', { class: 'ag-cc-eyebrow' }, t('Live enforcement pipeline')),
+    h('span', { class: 'ag-cc-headline' }, live
+      ? t('Caps are enforced automatically through IAM Deny v2')
+      : t('Over-cap users wait for administrator review')));
+
+  const collapseInner = h('div', { class: 'ag-cc-collapse-inner' },
     flow,
     h('div', { class: 'ag-cc-gates' },
       h('span', { class: 'ag-cc-gates-label' }, icon('shield', { size: 12 }), t('Safety gates')),
       gateGrid));
+  const collapseWrap = h('div', { id: bodyId, class: 'ag-cc-collapse' }, collapseInner);
+
+  const section = h('section', {
+    class: ['ag-cc', live ? 'is-live' : 'is-manual', isOpen ? '' : 'is-collapsed'],
+    'aria-label': t('Live enforcement pipeline'),
+  },
+  h('span', { class: 'ag-cc-aurora', 'aria-hidden': 'true' }, h('span', { class: 'ag-orb a' }), h('span', { class: 'ag-orb b' })),
+  h('div', { class: 'ag-cc-head' },
+    h('div', { class: 'ag-cc-title' }, livePill, titleText, compactChips),
+    h('div', { class: 'ag-cc-actions' }, lastRunMeta, guideBtn, toggleBtn, quickRunBtn)),
+  collapseWrap);
+
+  const syncOpen = () => {
+    section.classList.toggle('is-collapsed', !isOpen);
+    toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    collapseWrap.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
+    collapseWrap.inert = !isOpen;
+    compactChips.hidden = isOpen;
+    titleText.hidden = !isOpen;
+    lastRunMeta.hidden = !isOpen;
+    guideBtn.hidden = !isOpen;
+    mount(toggleBtn,
+      h('span', null, isOpen ? t('Collapse') : t('Expand details')),
+      icon(isOpen ? 'chevron-up' : 'chevron-down', { size: 14 }));
+  };
+  toggleBtn.addEventListener('click', () => {
+    isOpen = !isOpen;
+    writeStorage(PIPE_OPEN_KEY, isOpen ? '1' : '0');
+    syncOpen();
+  });
+  syncOpen();
+  return section;
 }
 
 /* ------------------------------------------------------------------ shared visual primitives */
@@ -5229,6 +5666,60 @@ function opsFourAxisGuideCard(goTab) {
   });
 }
 
+/** Permanent multi-project Caps API connection / exclusion card in the Policy & operations tab. */
+function projectCoverageOpsCard(ctx, s) {
+  const admin = isAdmin();
+  const cov = (s && s.projectCoverage) || {};
+  const policy = (s && s.policy) || {};
+  const uncovered = Array.isArray(cov.uncovered) ? cov.uncovered.filter(Boolean) : [];
+  const coveredList = Array.isArray(cov.covered) ? cov.covered : [];
+  const coveredCount = isNum(cov.coveredCount) ? cov.coveredCount : coveredList.length;
+  const totalCount = isNum(cov.totalProjects) ? cov.totalProjects : (coveredCount + uncovered.length);
+  const scopeRaw = policy.capScope || cov.capScope || 'total';
+
+  const manageBtn = admin ? button({
+    label: t('Connect / Exclude'),
+    icon: 'sliders',
+    size: 'sm',
+    variant: uncovered.length > 0 ? 'primary' : 'secondary',
+    onClick: () => openCapsOnboardingModal(ctx, {
+      projects: uncovered,
+      onChanged: () => ctx.rerender(),
+    }),
+  }) : null;
+
+  const statsStrip = h('div', { class: 'ag-cov-stats' },
+    h('div', { class: 'ag-cov-stat' },
+      h('span', { class: 'ag-cov-stat-label' }, t('Covered')),
+      h('span', { class: 'ag-cov-stat-val text-success' }, fmt.int(coveredCount))),
+    h('div', { class: 'ag-cov-stat' },
+      h('span', { class: 'ag-cov-stat-label' }, t('Not covered')),
+      h('span', { class: ['ag-cov-stat-val', uncovered.length > 0 ? 'text-warning' : ''] }, fmt.int(uncovered.length))),
+    h('div', { class: 'ag-cov-stat' },
+      h('span', { class: 'ag-cov-stat-label' }, t('Project scope')),
+      h('span', { class: 'ag-cov-stat-val' }, scopeRaw === 'per_project' ? t('Per project') : t('Total (all projects)'))));
+
+  const statusContent = uncovered.length > 0
+    ? h('div', { class: 'ag-cov-uncovered' },
+      h('div', { class: 'row wrap' },
+        badge(t('{n} uncovered', { n: fmt.int(uncovered.length) }), 'warning', { dot: true, size: 'sm' }),
+        ...uncovered.map((pid) => h('span', { class: 'ag-chip' }, pid))),
+      h('span', { class: 'cell-sub' }, t('Connect uncovered projects to Caps API IAM or exclude temporary test projects from workspace scans.')))
+    : agCalm(
+      totalCount > 0
+        ? t('All {n} active workspace projects are covered by Caps API.', { n: fmt.int(totalCount) })
+        : t('All active workspace projects are covered by Caps API'),
+      t('Connect uncovered projects to Caps API IAM or exclude temporary test projects from workspace scans.'));
+
+  return card({
+    title: t('Caps API multi-project management (Connect / Exclude)'),
+    subtitle: t('Connect uncovered projects to Caps API IAM or exclude temporary test projects from workspace scans.'),
+    actions: manageBtn,
+    cls: 'ag-cov-card',
+    body: h('div', { class: 'stack' }, statsStrip, statusContent),
+  });
+}
+
 /* ------------------------------------------------------------------ tab: project hard caps */
 
 const DEFAULT_PROJECT_CAP_SERVICES = [
@@ -5255,20 +5746,309 @@ function normalizeProjectCapItem(raw, defaultCcy) {
     else state = 'active';
   }
   const services = Array.isArray(p.services) ? p.services.filter(Boolean) : [];
+  const topModels = normalizeModelList(p.topModels || p.models || []);
+  const users = Array.isArray(p.users) ? p.users.filter((x) => x && typeof x === 'object') : [];
+  const groups = Array.isArray(p.groups) ? p.groups.filter((x) => x && typeof x === 'object') : [];
   return {
     projectId,
     role: p.role === 'hub' ? 'hub' : 'spoke',
     hasCap,
     amount,
     spent,
+    tokens: isNum(p.tokens) ? p.tokens : null,
+    requests: isNum(p.requests) ? p.requests : null,
     utilizationPct: pct,
     state,
     paused,
     currency: p.currency || defaultCcy || 'USD',
     services,
+    topModels,
+    users,
+    groups,
     updatedAt: p.updatedAt || null,
-    raw: p.raw || null,
   };
+}
+
+/** Resolves project drill-down (models, groups, users) preferring BFF data with client-side fallback from status.users. */
+function resolveProjectDrilldown(p, s, singleProject = false) {
+  const pid = String((p && p.projectId) || '').trim().toLowerCase();
+  const statusUsers = Array.isArray(s && s.users) ? s.users : [];
+  const groupsItems = Array.isArray(s && s.groupsSummary && s.groupsSummary.items) ? s.groupsSummary.items : [];
+  const userByEmail = new Map();
+  statusUsers.forEach((u) => {
+    const em = String((u && u.email) || '').trim().toLowerCase();
+    if (em) userByEmail.set(em, u);
+  });
+  const groupNameById = new Map();
+  groupsItems.forEach((g) => {
+    if (g && g.id) groupNameById.set(String(g.id), g.name || g.id);
+  });
+
+  const matchedFallbackUsers = statusUsers.filter((u) => {
+    if (!u || !u.email) return false;
+    const pids = userProjectIds(u);
+    if (pids.length) return pids.includes(pid);
+    return singleProject && ((u.tokens || 0) > 0 || (u.requests || 0) > 0 || (isNum(u.estimatedCost) && u.estimatedCost > 0));
+  });
+
+  let users = [];
+  if (Array.isArray(p.users) && p.users.length) {
+    users = p.users.map((u) => {
+      const em = String(u.email || '').trim().toLowerCase();
+      const su = userByEmail.get(em);
+      const rawGroups = Array.isArray(u.groups) && u.groups.length ? u.groups : ((su && Array.isArray(su.groups)) ? su.groups : []);
+      const groupNames = rawGroups.map((g) => {
+        if (typeof g === 'string') return groupNameById.get(g) || g;
+        return (g && (g.name || g.groupName || g.id || g.groupId)) || '';
+      }).filter(Boolean);
+      const models = normalizeModelList(u.models || u.byModel || (su && su.byModel) || []);
+      const cost = isNum(u.cost) ? u.cost : (isNum(u.spent) ? u.spent : (isNum(u.estimatedCost) ? u.estimatedCost : 0));
+      return {
+        uid: u.uid || (su && su.uid) || null,
+        email: em || u.email || '',
+        tokens: Number(u.tokens || 0),
+        requests: Number(u.requests || 0),
+        cost,
+        groups: groupNames,
+        models,
+      };
+    }).filter((u) => u.email);
+  } else if (matchedFallbackUsers.length) {
+    users = matchedFallbackUsers.map((su) => {
+      const groupNames = (Array.isArray(su.groups) ? su.groups : []).map((g) => (typeof g === 'string' ? (groupNameById.get(g) || g) : (g && (g.name || g.id)))).filter(Boolean);
+      return {
+        uid: su.uid || null,
+        email: String(su.email || '').trim().toLowerCase(),
+        tokens: Number(su.tokens || 0),
+        requests: Number(su.requests || 0),
+        cost: isNum(su.estimatedCost) ? su.estimatedCost : 0,
+        groups: groupNames,
+        models: normalizeModelList(su.byModel || []),
+      };
+    });
+  }
+  users.sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens));
+
+  let topModels = normalizeModelList(p.topModels);
+  if (!topModels.length && users.length) {
+    topModels = normalizeModelList(users.flatMap((u) => u.models || []));
+  }
+
+  let groups = [];
+  if (Array.isArray(p.groups) && p.groups.length) {
+    groups = p.groups.map((g) => {
+      const gUsers = (Array.isArray(g.users) ? g.users : []).map((gu) => {
+        const em = String((gu && gu.email) || '').trim().toLowerCase();
+        const su = userByEmail.get(em);
+        const spentVal = isNum(gu.spent) ? gu.spent : (isNum(gu.cost) ? gu.cost : (isNum(gu.estimatedCost) ? gu.estimatedCost : 0));
+        return {
+          uid: (gu && gu.uid) || (su && su.uid) || null,
+          email: em,
+          spent: spentVal,
+          tokens: Number((gu && gu.tokens) || 0),
+          requests: Number((gu && gu.requests) || 0),
+          models: normalizeModelList((gu && (gu.models || gu.byModel)) || []),
+        };
+      }).filter((gu) => gu.email).sort((a, b) => (b.spent - a.spent) || (b.tokens - a.tokens));
+      const gSpent = isNum(g.spent) ? g.spent : (isNum(g.cost) ? g.cost : gUsers.reduce((acc, u) => acc + (u.spent || 0), 0));
+      const gTokens = isNum(g.tokens) ? g.tokens : gUsers.reduce((acc, u) => acc + (u.tokens || 0), 0);
+      return {
+        groupId: String(g.groupId || g.id || g.groupName || g.name || ''),
+        groupName: String(g.groupName || g.name || groupNameById.get(g.groupId || g.id) || g.groupId || g.id || ''),
+        memberCount: isNum(g.memberCount) ? g.memberCount : gUsers.length,
+        spent: gSpent,
+        tokens: gTokens,
+        users: gUsers,
+      };
+    }).filter((g) => g.groupName);
+  } else if (users.length) {
+    const byGrp = new Map();
+    users.forEach((u) => {
+      const gList = u.groups && u.groups.length ? u.groups : [];
+      gList.forEach((gName) => {
+        const key = String(gName);
+        if (!byGrp.has(key)) byGrp.set(key, { groupId: key, groupName: key, memberCount: 0, spent: 0, tokens: 0, users: [] });
+        const acc = byGrp.get(key);
+        acc.memberCount += 1;
+        acc.spent += u.cost || 0;
+        acc.tokens += u.tokens || 0;
+        acc.users.push({ uid: u.uid, email: u.email, spent: u.cost || 0, tokens: u.tokens || 0, requests: u.requests || 0, models: u.models || [] });
+      });
+    });
+    groups = [...byGrp.values()];
+  }
+  groups.sort((a, b) => (b.spent - a.spent) || (b.tokens - a.tokens));
+
+  return { topModels, groups, users };
+}
+
+/** Hierarchical Project Drill-Down Modal: By model, By group (expandable to members), By user. */
+function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singleProject = false) {
+  const { topModels, groups, users } = resolveProjectDrilldown(p, s, singleProject);
+  const pct = p.hasCap && isNum(p.amount) ? p.utilizationPct : 0;
+  const isPaused = p.paused || p.state === 'paused';
+  const isProv = p.state === 'provisioning';
+  const tone = isProv ? 'info' : (isPaused || pct >= 100 ? 'danger' : (pct >= 80 ? 'warn' : (p.hasCap ? 'emerald' : 'neutral')));
+  const drawerRange = activeRange && activeRange.start && activeRange.end
+    ? { start: activeRange.start, end: activeRange.end, key: `custom:${activeRange.start}..${activeRange.end}`, scope: 'antigravity' }
+    : capDrawerRange(s && s.policy);
+
+  const totalTokens = isNum(p.tokens) ? p.tokens : topModels.reduce((acc, m) => acc + (m.tokens || 0), 0);
+  const totalUserCost = users.reduce((acc, u) => acc + (u.cost || 0), 0);
+  const shownSpent = isNum(p.spent) && p.spent > 0 ? p.spent : totalUserCost;
+
+  const rangePill = activeRange && activeRange.start && activeRange.end
+    ? badge(`${activeRange.start} ~ ${activeRange.end}`, 'info', { size: 'sm' })
+    : badge(t('Current month'), 'neutral', { size: 'sm' });
+
+  const summaryHero = h('div', { class: 'ag-drill-hero' },
+    agRing(p.hasCap ? pct : 0, tone, p.hasCap && isNum(p.amount) ? agPctText(pct) : '\u2014', 'sm'),
+    h('div', { class: 'ag-drill-summary' },
+      h('div', { class: 'ag-drill-stat' },
+        h('span', { class: 'ag-drill-stat-label' }, activeRange ? t('Spend in range') : t('Spent this month')),
+        h('span', { class: 'ag-drill-stat-val' }, fmt.currency(shownSpent, ccy))),
+      h('div', { class: 'ag-drill-stat' },
+        h('span', { class: 'ag-drill-stat-label' }, t('Monthly hard cap')),
+        h('span', { class: ['ag-drill-stat-val', p.hasCap ? '' : 'muted'] }, p.hasCap && isNum(p.amount) ? fmt.currency(p.amount, ccy) : t('Uncapped'))),
+      h('div', { class: 'ag-drill-stat' },
+        h('span', { class: 'ag-drill-stat-label' }, t('Tokens')),
+        h('span', { class: 'ag-drill-stat-val' }, totalTokens > 0 ? fmt.compact(totalTokens) : DASH)),
+      h('div', { class: 'ag-drill-stat' },
+        h('span', { class: 'ag-drill-stat-label' }, t('Breakdown')),
+        h('span', { class: 'ag-drill-stat-val' }, t('{m}M · {g}G · {u}U', { m: fmt.int(topModels.length), g: fmt.int(groups.length), u: fmt.int(users.length) })))),
+    h('div', { class: 'ag-drill-hero-badges' }, projectCapStatusPill(p), rangePill));
+
+  const subHost = h('div', { class: 'ag-drill-body' });
+  let subTab = 'models';
+
+  let m = null;
+  const openUser = (uid, email) => {
+    if (!uid && !email) return;
+    if (m) m.close();
+    openUserDrawer(uid || email, { email, range: drawerRange, scope: 'antigravity', onChanged: () => ctx.rerender() });
+  };
+
+  const renderModelsTab = () => {
+    const bars = drillModelBarsList(topModels, ccy, {
+      emptyTitle: t('No model usage recorded in this project'),
+      emptyBody: t('Model costs appear once users run Antigravity or AI API calls in this project.'),
+    });
+    mount(subHost, bars);
+  };
+
+  const renderGroupsTab = () => {
+    if (!groups.length) {
+      mount(subHost, emptyState({
+        icon: 'users',
+        compact: true,
+        title: t('No group usage recorded in this project'),
+        body: t('Groups appear here when members of an IAM or custom priority group generate usage in this project.'),
+      }));
+      return;
+    }
+    const totGrpCost = groups.reduce((acc, g) => acc + (g.spent || 0), 0);
+    const list = h('div', { class: 'ag-drill-groups' }, groups.map((g, idx) => {
+      const gUsers = Array.isArray(g.users) ? g.users : [];
+      const share = totGrpCost > 0 ? (g.spent || 0) / totGrpCost : null;
+      const detailsEl = h('details', { class: 'ag-drill-group', open: (idx === 0 && groups.length <= 3) ? true : null },
+        h('summary', { class: 'ag-drill-group-head' },
+          h('span', { class: 'ag-drill-group-ico', 'aria-hidden': 'true' }, icon('users', { size: 14 })),
+          h('div', { class: 'ag-drill-group-title' },
+            h('span', { class: 'fw-600' }, g.groupName),
+            h('span', { class: 'cell-sub' }, t('{n} active members', { n: fmt.int(g.memberCount || gUsers.length) }))),
+          h('div', { class: 'ag-drill-group-metrics' },
+            share !== null ? h('span', { class: 'ag-drill-share' }, fmt.pct(share, 1)) : null,
+            g.tokens > 0 ? h('span', { class: 'cell-sub tabular' }, t('{n} tokens', { n: fmt.compact(g.tokens) })) : null,
+            h('span', { class: 'fw-600 tabular' }, money(g.spent || 0, ccy)),
+            h('span', { class: 'ag-drill-chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: 14 })))),
+        h('div', { class: 'ag-drill-group-body' },
+          gUsers.length ? h('div', { class: 'ag-drill-member-list' }, gUsers.map((gu) => h('button', {
+            type: 'button',
+            class: 'ag-drill-member-row',
+            onclick: () => openUser(gu.uid, gu.email),
+          },
+          h('div', { class: 'ag-drill-member-left' },
+            userCell(gu.email, null, { compact: true }),
+            gu.models && gu.models.length ? compactModelPills(gu.models, ccy, 3) : null),
+          h('div', { class: 'ag-drill-member-right' },
+            gu.tokens > 0 ? h('span', { class: 'cell-sub tabular' }, fmt.compact(gu.tokens)) : null,
+            h('span', { class: 'fw-600 tabular' }, money(gu.spent || 0, ccy))))))
+            : h('p', { class: 'muted' }, t('No active member details available for this group.'))));
+      return detailsEl;
+    }));
+    mount(subHost, list);
+  };
+
+  const renderUsersTab = () => {
+    if (!users.length) {
+      mount(subHost, emptyState({
+        icon: 'user',
+        compact: true,
+        title: t('No user activity recorded in this project'),
+      }));
+      return;
+    }
+    const totCost = users.reduce((acc, u) => acc + (u.cost || 0), 0);
+    mount(subHost, dataTable({
+      columns: [
+        {
+          key: 'email', label: t('User'),
+          render: (u) => userCell(u.email, u.groups && u.groups.length ? u.groups.join(', ') : null, { compact: true }),
+          value: (u) => u.email || '',
+        },
+        {
+          key: 'models', label: t('Models & cost'), sortable: false,
+          render: (u) => (u.models && u.models.length ? modelCostCell(u.models, ccy) : h('span', { class: 'text-muted' }, DASH)),
+          csv: (u) => (u.models || []).map((x) => `${x.model}:${isNum(x.cost) ? x.cost : x.tokens}`).join('|'),
+        },
+        {
+          key: 'tokens', label: t('Tokens'), align: 'num',
+          render: (u) => h('div', { class: 'cell-stack' },
+            h('span', { class: 'fw-600 tabular' }, u.tokens > 0 ? fmt.compact(u.tokens) : DASH),
+            u.requests > 0 ? h('span', { class: 'cell-sub' }, t('{n} requests', { n: fmt.int(u.requests) })) : null),
+          value: (u) => u.tokens || 0,
+        },
+        {
+          key: 'cost', label: t('Estimated cost'), align: 'num',
+          render: (u) => h('span', { class: 'fw-600 tabular' }, money(u.cost || 0, ccy)),
+          value: (u) => u.cost || 0,
+        },
+        {
+          key: 'share', label: t('Cost share'), align: 'num',
+          render: (u) => costShareCell(totCost > 0 ? (u.cost || 0) / totCost : null),
+          value: (u) => (totCost > 0 ? (u.cost || 0) / totCost : 0),
+        },
+      ],
+      rows: users,
+      pageSize: 10,
+      searchable: users.length > 6,
+      exportName: `antigravity-project-${p.projectId}-users`,
+      initialSort: { key: 'cost', dir: 'desc' },
+      onRowClick: (u) => openUser(u.uid, u.email),
+    }));
+  };
+
+  const renderSub = (id) => {
+    subTab = id;
+    if (id === 'models') renderModelsTab();
+    else if (id === 'groups') renderGroupsTab();
+    else renderUsersTab();
+  };
+
+  const drillTabs = tabs([
+    { id: 'models', label: t('By model'), count: topModels.length },
+    { id: 'groups', label: t('By group'), count: groups.length },
+    { id: 'users', label: t('By user'), count: users.length },
+  ], subTab, renderSub);
+  renderSub('models');
+
+  m = openModal({
+    title: t('Project details: {id}', { id: p.projectId }),
+    subtitle: p.role === 'hub' ? t('Hub project · model, group & user spend breakdown') : t('Spoke project · model, group & user spend breakdown'),
+    wide: true,
+    body: (el) => append(el, [summaryHero, drillTabs, subHost]),
+    footer: (el) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => m.close() })]),
+  });
 }
 
 function projectCapStatusPill(p) {
@@ -5301,6 +6081,40 @@ function projectCapsTabSection(ctx, s) {
   const root = h('div', { class: 'stack-lg' });
   const contentHost = h('div', { class: 'stack-lg' });
 
+  const endInit = today();
+  const startInit = addDays(endInit, -29);
+  const projRangeState = { mode: 'current', start: startInit, end: endInit };
+
+  const projDateBar = createDateRangeControls({
+    start: projRangeState.start,
+    end: projRangeState.end,
+    onApply: (sVal, eVal) => {
+      projRangeState.mode = 'custom';
+      projRangeState.start = sVal;
+      projRangeState.end = eVal;
+      fetchProjects();
+    },
+  });
+  projDateBar.hidden = true;
+
+  const projRangeSeg = segmented([
+    { value: 'current', label: t('This month') },
+    { value: '30d', label: t('Last 30 days') },
+    { value: 'custom', label: t('Custom date range') },
+  ], projRangeState.mode, (v) => {
+    projRangeState.mode = v;
+    projDateBar.hidden = v !== 'custom';
+    if (v === 'custom') {
+      const vals = projDateBar.getValues();
+      projRangeState.start = vals.start || projRangeState.start;
+      projRangeState.end = vals.end || projRangeState.end;
+      fetchProjects();
+      setTimeout(() => projDateBar.focusStart(), 30);
+    } else {
+      fetchProjects();
+    }
+  }, { label: t('Period') });
+
   const refreshBtn = button({
     label: t('Refresh'),
     icon: 'refresh',
@@ -5316,10 +6130,14 @@ function projectCapsTabSection(ctx, s) {
     onClick: () => openProjectCapModal(ctx, null, fallbackCcy, () => fetchProjects()),
   }) : null;
 
+  const rangeToolbar = h('div', { class: 'ag-proj-toolbar' },
+    h('div', { class: 'row wrap' }, projRangeSeg, projDateBar),
+    h('span', { class: 'cell-sub' }, t('Click any project card to drill down into models, groups & users.')));
+
   root.append(agHowItWorks({
     iconName: 'shield',
     title: t('Project hard caps'),
-    text: t('When total project AI spend exceeds the monthly hard cap, IAM Deny v2 is automatically applied to that project; set caps or lift pauses here in one click.'),
+    text: t('When total project AI spend exceeds the monthly hard cap, IAM Deny v2 pauses AI APIs automatically; set caps, lift pauses, or drill down by model, group & user.'),
     steps: [
       t('Spend is metered per project from logs \u00d7 official SKU prices'),
       t('Compared against the monthly hard cap every few minutes'),
@@ -5327,7 +6145,18 @@ function projectCapsTabSection(ctx, s) {
       t('Lift instantly here, or it restores at the next month'),
     ],
     actions: [refreshBtn, addCapBtn],
-  }), contentHost);
+  }), rangeToolbar, contentHost);
+
+  const activeRangeObj = () => {
+    if (projRangeState.mode === '30d') {
+      const e = today();
+      return { start: addDays(e, -29), end: e };
+    }
+    if (projRangeState.mode === 'custom' && projRangeState.start && projRangeState.end) {
+      return { start: projRangeState.start, end: projRangeState.end };
+    }
+    return null;
+  };
 
   const renderData = (res) => {
     const d = (res && res.data) || {};
@@ -5335,6 +6164,7 @@ function projectCapsTabSection(ctx, s) {
     const notice = warningsNotice(res && res.meta && res.meta.warnings);
     const items = (Array.isArray(d.projects) ? d.projects : []).map((x) => normalizeProjectCapItem(x, ccy)).filter((x) => x.projectId);
     const sum = d.summary && typeof d.summary === 'object' ? d.summary : {};
+    const activeRng = activeRangeObj();
     const totalCount = isNum(sum.total) ? sum.total : items.length;
     const cappedCount = isNum(sum.capped) ? sum.capped : items.filter((x) => x.hasCap).length;
     const pausedCount = isNum(sum.paused) ? sum.paused : items.filter((x) => x.paused || x.state === 'paused').length;
@@ -5362,15 +6192,24 @@ function projectCapsTabSection(ctx, s) {
       }),
       agKpi({
         index: 3, iconName: 'dollar', tone: budgetTone === 'neutral' ? 'violet' : budgetTone,
-        label: t('Monthly spend vs budget'), value: fmt.currency(totalBudget > 0 ? cappedSpent : totalSpent, ccy),
-        sub: totalBudget > 0
-          ? t('of {cap} hard cap \u00b7 all projects {total}', { cap: fmt.currency(totalBudget, ccy), total: fmt.currency(totalSpent, ccy) })
-          : t('No monthly hard cap budget set'),
-        extra: budgetPct !== null ? agRing(budgetPct, budgetTone, agPctText(budgetPct), 'sm') : null,
+        label: activeRng ? t('Spend in selected range') : t('Monthly spend vs budget'),
+        value: fmt.currency(totalBudget > 0 && !activeRng ? cappedSpent : totalSpent, ccy),
+        sub: activeRng
+          ? `${activeRng.start} ~ ${activeRng.end}`
+          : (totalBudget > 0
+            ? t('of {cap} hard cap \u00b7 all projects {total}', { cap: fmt.currency(totalBudget, ccy), total: fmt.currency(totalSpent, ccy) })
+            : t('No monthly hard cap budget set')),
+        extra: !activeRng && budgetPct !== null ? agRing(budgetPct, budgetTone, agPctText(budgetPct), 'sm') : null,
       }));
 
     let gridEl;
-    if (!items.length) {
+    if (d.adminOnly && !items.length) {
+      gridEl = emptyState({
+        icon: 'lock',
+        compact: true,
+        title: t('Only administrators see the project spend caps.'),
+      });
+    } else if (!items.length) {
       gridEl = h('div', { class: 'ag-empty-hero' },
         h('span', { class: 'ag-empty-icon', 'aria-hidden': 'true' }, icon('shield', { size: 26 })),
         h('span', { class: 'ag-empty-title' }, t('No managed projects returned by Caps API')),
@@ -5380,6 +6219,7 @@ function projectCapsTabSection(ctx, s) {
           onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects()),
         }) : null);
     } else {
+      const singleProject = items.length === 1;
       const order = { paused: 0, provisioning: 1, warning: 2, active: 3, uncapped: 4 };
       const sorted = [...items].sort((a, b) => (((a.state in order) ? order[a.state] : 5) - ((b.state in order) ? order[b.state] : 5)) || (b.utilizationPct - a.utilizationPct));
       gridEl = h('div', { class: 'ag-pcard-grid' }, sorted.map((p, i) => {
@@ -5389,11 +6229,21 @@ function projectCapsTabSection(ctx, s) {
         const pct = p.hasCap && isNum(p.amount) ? p.utilizationPct : 0;
         const tone = isProv ? 'info' : (isPaused || pct >= 100 ? 'danger' : (pct >= 80 ? 'warn' : (p.hasCap ? 'emerald' : 'neutral')));
         const remaining = p.hasCap && isNum(p.amount) ? Math.max(0, p.amount - p.spent) : null;
+        const drill = resolveProjectDrilldown(p, s, singleProject);
+        const openDetails = () => openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject);
 
         const fill = h('span', { class: ['ag-bar-fill', `tone-${tone}`, isProv ? 'is-prov' : ''] });
         fill.style.setProperty('--w', `${isProv ? 100 : Math.max(0, Math.min(100, pct))}%`);
 
-        const actions = [];
+        const actions = [
+          button({
+            label: t('View details'),
+            icon: 'bar-chart',
+            size: 'xs',
+            variant: 'secondary',
+            onClick: openDetails,
+          }),
+        ];
         if (admin) {
           if (isPaused) {
             actions.push(button({
@@ -5403,7 +6253,7 @@ function projectCapsTabSection(ctx, s) {
           }
           actions.push(button({
             label: p.hasCap ? t('Edit cap') : t('Set cap'), icon: p.hasCap ? 'edit' : 'plus', size: 'xs',
-            variant: p.hasCap || isPaused ? 'secondary' : 'primary',
+            variant: p.hasCap || isPaused ? 'ghost' : 'primary',
             onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects()),
           }));
           if (p.hasCap) {
@@ -5414,19 +6264,39 @@ function projectCapsTabSection(ctx, s) {
           }
         }
 
+        const headEl = h('div', {
+          class: ['ag-pcard-head', 'is-clickable'],
+          role: 'button',
+          tabindex: 0,
+          title: t('Click to view models, groups & users in {id}', { id: p.projectId }),
+          onclick: openDetails,
+        },
+        h('span', { class: 'ag-pcard-avatar', 'aria-hidden': 'true' }, icon(p.role === 'hub' ? 'server' : 'box', { size: 16 })),
+        h('div', { class: 'ag-pcard-title' },
+          h('span', { class: 'ag-pcard-id', title: p.projectId }, p.projectId),
+          h('div', { class: 'row wrap' },
+            h('span', { class: ['ag-role-chip', p.role] }, p.role === 'hub' ? 'HUB' : 'SPOKE'),
+            (drill.topModels.length || drill.users.length) ? h('span', { class: 'ag-pcard-counts' },
+              t('{m} models · {u} users', { m: fmt.int(drill.topModels.length), u: fmt.int(drill.users.length) })) : null)),
+        projectCapStatusPill(p));
+        headEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetails(); }
+        });
+
+        const topModelsRow = drill.topModels.length
+          ? h('div', { class: 'ag-pcard-models' },
+            h('span', { class: 'ag-pcard-models-label' }, icon('cpu', { size: 11 }), t('Top models')),
+            compactModelPills(drill.topModels, pCcy, 3))
+          : null;
+
         const card$ = h('article', { class: ['ag-pcard', `state-${p.state}`, `tone-${tone}`] },
           h('span', { class: 'ag-pcard-beam', 'aria-hidden': 'true' }),
-          h('div', { class: 'ag-pcard-head' },
-            h('span', { class: 'ag-pcard-avatar', 'aria-hidden': 'true' }, icon(p.role === 'hub' ? 'server' : 'box', { size: 16 })),
-            h('div', { class: 'ag-pcard-title' },
-              h('span', { class: 'ag-pcard-id', title: p.projectId }, p.projectId),
-              h('span', { class: ['ag-role-chip', p.role] }, p.role === 'hub' ? 'HUB' : 'SPOKE')),
-            projectCapStatusPill(p)),
+          headEl,
           h('div', { class: 'ag-pcard-body' },
             agRing(p.hasCap ? pct : 0, tone, p.hasCap && isNum(p.amount) ? agPctText(pct) : '\u2014', 'md'),
             h('div', { class: 'ag-pcard-stats' },
               h('div', { class: 'ag-pcard-stat' },
-                h('span', { class: 'ag-pcard-stat-label' }, t('Spent this month')),
+                h('span', { class: 'ag-pcard-stat-label' }, activeRng ? t('Spend in range') : t('Spent this month')),
                 h('span', { class: 'ag-pcard-stat-val' }, fmt.currency(p.spent, pCcy))),
               h('div', { class: 'ag-pcard-stat' },
                 h('span', { class: 'ag-pcard-stat-label' }, p.hasCap ? t('Monthly hard cap') : t('Hard cap')),
@@ -5442,6 +6312,7 @@ function projectCapsTabSection(ctx, s) {
             'aria-valuenow': Math.round(Math.max(0, Math.min(100, pct))),
             'aria-label': p.projectId,
           }, fill, p.hasCap ? h('span', { class: 'ag-bar-tick', title: t('80% warning threshold') }) : null),
+          topModelsRow,
           h('div', { class: 'ag-pcard-services' },
             ...(p.services.length
               ? p.services.map((svc) => h('span', { class: 'ag-chip', title: svc }, shortServiceName(svc)))
@@ -5459,7 +6330,9 @@ function projectCapsTabSection(ctx, s) {
   };
 
   const fetchProjects = () => {
-    load(contentHost, () => api.get('/api/v1/governance/antigravity/project-caps', null, { signal: ctx.signal }), renderData, {
+    const rng = activeRangeObj();
+    const params = rng ? { start: rng.start, end: rng.end } : null;
+    load(contentHost, () => api.get('/api/v1/governance/antigravity/project-caps', params, { signal: ctx.signal }), renderData, {
       skeletonKind: 'cards',
       signal: ctx.signal,
     });
