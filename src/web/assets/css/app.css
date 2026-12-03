@@ -2217,5 +2217,10 @@ input:user-invalid {
   padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
 }
 .iam-disc-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.iam-inherited-card {
+  display: grid; gap: 8px; padding: 12px 14px;
+  border: 1px solid var(--info-border); border-radius: var(--radius); background: var(--info-bg);
+}
+
 
 

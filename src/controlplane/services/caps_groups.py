@@ -551,8 +551,83 @@ def _reconcile_local_members(ctx, fw, affected_emails, groups_map, mirror, force
 # Snapshot & read paths
 # ---------------------------------------------------------------------------------------------------------------
 
-def groups_snapshot(ctx, client=None, fresh=False, policy=None):
+def _merge_inherited_groups(ctx, managed_groups, policy=None):
+    """Merges discovered GCP IAM / Cloud Identity groups directly with Caps-managed groups.
+    Returns (unified_groups, discovery_dict, all_iam_emails)."""
+    disc = _discover_iam_groups_core(ctx, existing_groups=managed_groups)
+    disc_by_email = {str(g.get("email") or "").strip().lower(): g for g in (disc.get("groups") or ()) if g.get("email")}
+
+    groups = []
+    used_ids = set()
+    managed_emails = set()
+    for g in managed_groups:
+        row = dict(g)
+        used_ids.add(str(row.get("id") or ""))
+        gg = str(row.get("googleGroup") or "").strip().lower()
+        dmeta = disc_by_email.get(gg) if gg else None
+        if gg:
+            managed_emails.add(gg)
+        row["managed"] = True
+        row["inherited"] = bool(gg)
+        row["discoverySources"] = list((dmeta or {}).get("sources") or (["cloud_identity"] if gg else []))
+        row["iamProjects"] = list((dmeta or {}).get("projects") or [])
+        row["iamRoles"] = list((dmeta or {}).get("roles") or [])
+        groups.append(row)
+
+    # Inherit every discovered GCP IAM / Cloud Identity group directly into the list (follows default policy until set).
+    for email in sorted(disc_by_email):
+        if email in managed_emails:
+            continue
+        d = disc_by_email[email]
+        sources = list(d.get("sources") or [])
+        raw_members = sorted({str(m).strip().lower() for m in (d.get("members") or ()) if isinstance(m, str) and m.strip()})
+        mcount = d.get("memberCount") if isinstance(d.get("memberCount"), int) else len(raw_members)
+        slug = _slug_group_id(email, used_ids)
+        groups.append({
+            "id": slug,
+            "name": d.get("displayName") or email,
+            "description": "",
+            "priority": None,
+            "members": [],
+            "syncedMembers": raw_members,
+            "excluded": [],
+            "effectiveMembers": raw_members,
+            "memberCount": mcount,
+            "googleGroup": email,
+            "syncedAt": None,
+            "syncError": None,
+            "capRule": None,
+            "comparison": compare_rule_to_policy(None, policy),
+            "blocked": False,
+            "block": None,
+            "pool": None,
+            "usage": None,
+            "quotaBreakdown": None,
+            "utilizationPct": None,
+            "overCap": False,
+            "overProjects": [],
+            "memberStatus": None,
+            "memberDetails": [],
+            "updatedAt": None,
+            "updatedBy": None,
+            "source": "cloud_identity" if "cloud_identity" in sources else "iam_binding",
+            "managed": False,
+            "inherited": True,
+            "discoverySources": sources,
+            "iamProjects": list(d.get("projects") or []),
+            "iamRoles": list(d.get("roles") or []),
+        })
+
+    groups.sort(key=lambda g: (0 if g.get("managed") else 1,
+                               g["priority"] if isinstance(g.get("priority"), int) else 10**9,
+                               str(g.get("name") or g.get("id") or "").lower()))
+    return groups, disc, sorted(disc_by_email.keys())
+
+
+def groups_snapshot(ctx, client=None, fresh=False, policy=None, include_inherited=False):
     """Reads all groups + group caps for compute_status and list_groups.
+    When include_inherited=True, also inherits discovered GCP IAM / Cloud Identity groups (managed=False, priority=None)
+    so Users tab badges, filter dropdowns, and Groups tab counters stay 100% consistent with console IAM groups.
     Returns {"mode", "groups", "byId", "memberGroups", "readable"} without failing the caller page."""
     client = client or caps_governance._require_client(ctx)
     mode = "caps_api"
@@ -591,6 +666,10 @@ def groups_snapshot(ctx, client=None, fresh=False, policy=None):
 
     public = [_public_group(g, caps_by_id.get(str(g.get("id") or "")), policy=policy, mode=mode) for g in raw_groups]
     public.sort(key=lambda g: (g["priority"], g["id"]))
+    disc = {}
+    iam_emails = []
+    if include_inherited:
+        public, disc, iam_emails = _merge_inherited_groups(ctx, public, policy=policy)
     by_id = {g["id"]: g for g in public}
     member_groups = {}
     for g in public:
@@ -603,6 +682,9 @@ def groups_snapshot(ctx, client=None, fresh=False, policy=None):
                 "ruleType": (g["capRule"] or {}).get("type"),
                 "pool": g["pool"],
                 "blocked": g["blocked"],
+                "managed": bool(g.get("managed", True)),
+                "inherited": bool(g.get("inherited")),
+                "googleGroup": g.get("googleGroup"),
             })
     return {
         "mode": mode,
@@ -610,11 +692,35 @@ def groups_snapshot(ctx, client=None, fresh=False, policy=None):
         "byId": by_id,
         "memberGroups": member_groups,
         "readable": readable,
+        "discovery": disc,
+        "iamEmails": iam_emails,
     }
 
 
+def _slug_group_id(email, used_ids):
+    """Derives a valid Caps API group ID (^[a-z][a-z0-9-]{1,62}$) from a group email without colliding with used IDs."""
+    local = str(email or "").split("@", 1)[0].strip().lower()
+    base_slug = re.sub(r"[^a-z0-9-]+", "-", local).strip("-")
+    if not base_slug or not base_slug[0].isalpha():
+        base_slug = "grp-" + (base_slug or "iam")
+    if len(base_slug) < 2:
+        base_slug = base_slug + "-grp"
+    base_slug = base_slug[:56].rstrip("-")
+    if base_slug in ("discover",):
+        base_slug = "grp-" + base_slug
+    cand = base_slug
+    idx = 2
+    while cand in used_ids or not GROUP_ID_RE.match(cand):
+        suffix = "-%d" % idx
+        cand = base_slug[:63 - len(suffix)].rstrip("-") + suffix
+        idx += 1
+    used_ids.add(cand)
+    return cand
+
+
 def list_groups(ctx):
-    """GET /api/v1/governance/antigravity/groups."""
+    """GET /api/v1/governance/antigravity/groups — unified list of Caps-managed groups AND automatically inherited
+    GCP IAM / Cloud Identity groups so console-created groups appear directly with their members & default policy."""
     client = caps_governance._require_client(ctx)
     fresh = caps_governance._fresh(client)
     try:
@@ -622,11 +728,14 @@ def list_groups(ctx):
     except CapsApiError as err:
         caps_governance._warn(ctx, caps_governance.POLICY_PATH, err)
         policy = {}
-    snap = groups_snapshot(ctx, client=client, fresh=fresh, policy=policy)
+    snap = groups_snapshot(ctx, client=client, fresh=fresh, policy=policy, include_inherited=True)
     cfg = governance.gov_config(ctx.settings)
     elig = caps_governance.eligible_users(ctx, cfg)
     groups = snap["groups"]
-    covered = {m for g in groups for m in g["effectiveMembers"]}
+    disc = snap.get("discovery") or {}
+
+    covered = {m for g in groups for m in (g.get("effectiveMembers") or ())}
+    all_iam_emails = sorted(set(elig.get("iamGroups") or ()) | set(snap.get("iamEmails") or ()))
     return {
         "mode": snap["mode"],
         "readable": snap["readable"],
@@ -639,9 +748,12 @@ def list_groups(ctx):
             "capScope": policy.get("cap_scope") or "total",
             "enforcementMode": policy.get("enforcement_mode") or "manual",
         },
-        "iamGroups": list(elig.get("iamGroups") or []),
+        "iamGroups": all_iam_emails,
+        "capsServiceAccount": disc.get("capsServiceAccount"),
+        "cloudIdentityChecked": bool(disc.get("cloudIdentityChecked")),
         "summary": {
             "total": len(groups),
+            "inherited": sum(1 for g in groups if g.get("inherited")),
             "withCaps": sum(1 for g in groups if g.get("capRule")),
             "sharedPools": sum(1 for g in groups if g.get("pool") == "shared"),
             "blocked": sum(1 for g in groups if g.get("blocked")),
@@ -800,31 +912,43 @@ def _discover_local_cloud_identity(ctx, customer_id=None):
     return out
 
 
-def discover_iam_groups(ctx):
-    """GET /api/v1/governance/antigravity/iam-groups: combines (1) GCP Cloud Identity / IAM Groups discovered via
-    Caps API GET /v1/groups/discover (works with zero org-admin grants for groups the Caps API SA belongs to, plus
-    directory groups when customer_id is available), (2) Control Plane SA Cloud Identity listing, and (3) workspace
-    projects' IAM policies for `group:<email>` bindings — cross-checked against already-managed Caps groups."""
+def _discover_iam_groups_core(ctx, existing_groups=None):
+    """Shared discovery core combining Caps API Cloud Identity groups, Control Plane SA Cloud Identity listing,
+    and workspace projects' IAM `group:<email>` bindings."""
     ws_projects = list(getattr(ctx, "projects", None) or getattr(ctx, "all_projects", None) or [ctx.project])
     ws_projects = [p for p in dict.fromkeys(ws_projects) if isinstance(p, str) and p][:MAX_IAM_GROUP_SCAN_PROJECTS]
 
     managed_by_gg = {}
-    try:
-        snap = groups_snapshot(ctx)
-        for g in snap.get("groups") or ():
-            gg = str(g.get("googleGroup") or "").strip().lower()
+    if existing_groups is not None:
+        for g in existing_groups:
+            gg = str((g or {}).get("googleGroup") or "").strip().lower()
             if gg:
                 managed_by_gg.setdefault(gg, g.get("id"))
-    except ApiError:
-        raise
-    except Exception as err:  # pylint: disable=broad-except
-        LOG.debug("iam group discovery managed-group lookup skipped: %s", type(err).__name__)
+    else:
+        try:
+            snap = groups_snapshot(ctx)
+            for g in snap.get("groups") or ():
+                gg = str(g.get("googleGroup") or "").strip().lower()
+                if gg:
+                    managed_by_gg.setdefault(gg, g.get("id"))
+        except ApiError:
+            raise
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.debug("iam group discovery managed-group lookup skipped: %s", type(err).__name__)
 
     customer_id = _resolve_directory_customer_id(ctx)
     tasks = {("iam", proj): (lambda p=proj: _read_project_iam(ctx, p)) for proj in ws_projects}
     tasks[("ci_caps", "")] = lambda: _discover_caps_cloud_identity(ctx, customer_id=customer_id)
     tasks[("ci_local", "")] = lambda: _discover_local_cloud_identity(ctx, customer_id=customer_id)
-    res = ctx.run(tasks) if (tasks and hasattr(ctx, "run")) else {k: (True, fn()) for k, fn in tasks.items()}
+    if tasks and hasattr(ctx, "run") and hasattr(getattr(ctx, "gcp", None), "run_parallel"):
+        res = ctx.run(tasks)
+    else:
+        res = {}
+        for k, fn in tasks.items():
+            try:
+                res[k] = (True, fn())
+            except Exception as err:  # pylint: disable=broad-except
+                res[k] = (False, err)
 
     discovered = {}
 
@@ -915,7 +1039,6 @@ def discover_iam_groups(ctx):
         rec = discovered[email]
         gid = managed_by_gg.get(email)
         local_part = email.split("@", 1)[0]
-        # Skip built-in Workspace system aliases (abuse@, postmaster@) when not IAM-bound and not managed.
         if local_part in _SYSTEM_GROUP_LOCALS and not rec["projects"] and gid is None:
             continue
         groups.append({
@@ -938,6 +1061,11 @@ def discover_iam_groups(ctx):
         "capsServiceAccount": caps_sa,
         "customerId": customer_id,
     }
+
+
+def discover_iam_groups(ctx):
+    """GET /api/v1/governance/antigravity/iam-groups: combines Cloud Identity & project IAM group bindings."""
+    return _discover_iam_groups_core(ctx)
 
 
 def _is_caps_groups_supported(ctx, client):

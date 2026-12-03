@@ -1261,7 +1261,10 @@ function renderStatus(ctx, body, s, hooks) {
     })));
     const groupOpts = [
       { value: 'all', label: t('All groups') },
-      ...(groupsSum.items || []).map((g) => ({ value: g.id, label: `${g.name || g.id} (#${g.priority})` })),
+      ...(groupsSum.items || []).map((g) => ({
+        value: g.id,
+        label: isNum(g.priority) ? `${g.name || g.id} (#${g.priority})` : `${g.name || g.id} (${t('Default')})`,
+      })),
       { value: '__none__', label: t('No group') },
     ];
     if (peopleState.groupFilter !== 'all' && !groupOpts.some((o) => o.value === peopleState.groupFilter)) {
@@ -3745,11 +3748,40 @@ function groupRuleCell(g, ccy) {
 }
 
 /** Modal displaying per-member effective source, delta vs default, utilization & cost for a group. */
-function openGroupMembersModal(ctx, g, ccy) {
-  const rows = Array.isArray(g.memberDetails) ? g.memberDetails : [];
+function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
+  let rows = Array.isArray(g.memberDetails) ? g.memberDetails : [];
+  if (!rows.length && Array.isArray(g.effectiveMembers) && g.effectiveMembers.length) {
+    const byEmail = new Map();
+    (Array.isArray(statusUsers) ? statusUsers : []).forEach((u) => {
+      const em = String((u && u.email) || '').trim().toLowerCase();
+      if (em) byEmail.set(em, u);
+    });
+    rows = g.effectiveMembers.map((raw) => {
+      const em = String(raw || '').trim().toLowerCase();
+      const u = byEmail.get(em);
+      const util = u && isNum(u.utilizationPct) ? u.utilizationPct
+        : (u && isNum(u.capUtilization) ? u.capUtilization * 100 : null);
+      return {
+        uid: u ? u.uid : null,
+        email: em,
+        effectiveSource: (u && u.effectiveSource) || 'policy',
+        ruleSource: (u && u.ruleSource) || 'policy',
+        matchedGroupId: u ? u.matchedGroupId : null,
+        matchedGroupName: u ? u.matchedGroupName : null,
+        matchedGroupPriority: u ? u.matchedGroupPriority : null,
+        comparedToDefault: u ? u.comparedToDefault : null,
+        utilizationPct: util,
+        estimatedCost: u && isNum(u.estimatedCost) ? u.estimatedCost : 0,
+        status: (u && u.state) || 'ELIGIBLE',
+      };
+    });
+  }
+  const sub = isNum(g.priority)
+    ? t('Priority #{p} \u00b7 {n} members', { p: fmt.int(g.priority), n: fmt.int(rows.length) })
+    : `${t('Inherited from GCP Console')} \u00b7 ${t('{n} members', { n: fmt.int(rows.length) })}`;
   const m = openModal({
     title: t('Group members: {name}', { name: g.name || g.id }),
-    subtitle: t('Priority #{p} \u00b7 {n} members', { p: fmt.int(g.priority ?? 100), n: fmt.int(rows.length) }),
+    subtitle: sub,
     wide: true,
     body: (el) => append(el, [
       rows.length ? dataTable({
@@ -3906,6 +3938,62 @@ function openImportIamGroupModal(ctx, s, { policy, onImported }) {
   });
 }
 
+function aggregateInheritedUsage(group, statusUsers) {
+  const members = new Set((group && group.effectiveMembers || []).map((m) => String(m || '').toLowerCase()).filter(Boolean));
+  if (!members.size || !Array.isArray(statusUsers) || !statusUsers.length) return null;
+  let requests = 0;
+  let tokens = 0;
+  let cost = 0;
+  let hasCost = false;
+  let incReqs = 0;
+  let incTok = 0;
+  let incList = 0;
+  let incBilled = 0;
+  let incWaived = 0;
+  let ovReqs = 0;
+  let ovTok = 0;
+  let ovCost = 0;
+  let hasQb = false;
+  let excludeInc = false;
+  let matched = 0;
+  statusUsers.forEach((u) => {
+    const em = String((u && u.email) || '').toLowerCase();
+    if (!members.has(em)) return;
+    matched += 1;
+    requests += Number(u.requests || 0);
+    tokens += Number(u.tokens || 0);
+    if (isNum(u.estimatedCost)) { cost += u.estimatedCost; hasCost = true; }
+    const q = extractQuota(u);
+    if (q && q.hasIncluded) {
+      hasQb = true;
+      if (q.excludeIncludedQuota) excludeInc = true;
+      incReqs += Number(q.includedRequests || 0);
+      incTok += Number(q.includedTokens || 0);
+      if (isNum(q.includedListValue)) incList += q.includedListValue;
+      if (isNum(q.includedBilledCost)) incBilled += q.includedBilledCost;
+      if (isNum(q.includedWaivedCost)) incWaived += q.includedWaivedCost;
+      ovReqs += Number(q.overageRequests || 0);
+      ovTok += Number(q.overageTokens || 0);
+      if (isNum(q.overageCost)) ovCost += q.overageCost;
+    }
+  });
+  if (!matched || (requests === 0 && tokens === 0 && !hasCost)) return null;
+  const qb = hasQb ? {
+    mode: excludeInc ? 'overage_only' : 'bill_all',
+    excludeIncludedQuota: excludeInc,
+    includedRequests: incReqs,
+    includedTokens: incTok,
+    includedListValue: incList,
+    includedBilledCost: incBilled,
+    includedWaivedCost: incWaived,
+    overageRequests: ovReqs,
+    overageTokens: ovTok,
+    overageCost: ovCost,
+    totalBilledCost: hasCost ? cost : null,
+  } : null;
+  return { requests, tokens, estimatedCost: hasCost ? cost : null, quotaBreakdown: qb };
+}
+
 function groupsSection(ctx, s) {
   const admin = isAdmin();
   const host = h('div', { class: 'stack-lg' }, skeleton('table'));
@@ -3919,9 +4007,8 @@ function groupsSection(ctx, s) {
     const ccy = pol.currency || ccyOf(s.policy || {});
     const summary = d.summary || {};
     const iamGroups = Array.isArray(d.iamGroups) ? d.iamGroups : (s.iamGroups || []);
-    const linkedGgs = new Set(groups.map((g) => (g.googleGroup || '').toLowerCase()).filter(Boolean));
-    const unlinkedIam = iamGroups.filter((gg) => !linkedGgs.has(String(gg).toLowerCase()));
     const notice = warningsNotice(res.meta && res.meta.warnings);
+    const defaultCapLabel = pol.costCap ? fmt.currency(pol.costCap, ccy) : t('no cost cap');
 
     const modeBadge = d.mode === 'local_fanout'
       ? badge(t('Local control-plane grouping'), 'info', { size: 'sm', title: t('Connected Caps API does not expose /v1/groups; group caps are fanned out to per-user rules automatically.') })
@@ -3938,92 +4025,18 @@ function groupsSection(ctx, s) {
       modeBadge);
 
     const kpiStrip = h('div', { class: 'stat-row' },
-      h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('Groups')), h('span', { class: 'stat-value' }, fmt.int(summary.total || groups.length))),
+      h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('Groups')), h('span', { class: 'stat-value' }, fmt.int(isNum(summary.total) ? summary.total : groups.length))),
       h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('With cap rules')), h('span', { class: 'stat-value' }, fmt.int(summary.withCaps || 0))),
       h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('Shared pools')), h('span', { class: 'stat-value' }, fmt.int(summary.sharedPools || 0))),
       h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('Members covered')), h('span', { class: 'stat-value' }, fmt.int(summary.membersCovered || 0))),
       h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, t('Blocked groups')), h('span', { class: 'stat-value' }, fmt.int(summary.blocked || 0))));
 
-    const iamDiscHost = h('div', { class: 'iam-disc-host' });
-    const renderDiscoveredStrip = (discGroups, capsSa) => {
-      const unlinked = (Array.isArray(discGroups) ? discGroups : []).filter((g) => g && g.email && !linkedGgs.has(String(g.email).toLowerCase()));
-      if (!unlinked.length) {
-        if (!groups.length && capsSa) {
-          mount(iamDiscHost, h('div', { class: 'agy-iam-groups-strip' },
-            h('div', { class: 'agy-iam-groups-head' },
-              icon('users', { size: 15 }),
-              h('span', { class: 'fw-600' }, t('GCP IAM / Cloud Identity Groups')),
-              h('span', { class: 'cell-sub' }, t('Add {sa} as a member of any IAM group (IAM & Admin \u2192 Groups) to auto-discover and sync its members here.', { sa: capsSa })))));
-        } else {
-          mount(iamDiscHost);
-        }
-        return;
-      }
-      const allEmails = discGroups.map((g) => g.email).filter(Boolean);
-      const rows = unlinked.map((g) => {
-        const showDisp = g.displayName && g.displayName !== g.email;
-        const sources = Array.isArray(g.sources) ? g.sources : [];
-        const members = Array.isArray(g.members) ? g.members : [];
-        const memTip = members.length ? members.slice(0, 10).join(', ') : null;
-        return h('div', { class: 'iam-disc-row' },
-          h('div', { class: 'iam-disc-info' },
-            h('div', { class: 'row wrap' },
-              showDisp ? h('span', { class: 'fw-600' }, g.displayName) : null,
-              h('span', { class: showDisp ? 'cell-mono cell-sub' : 'cell-mono fw-600' }, g.email),
-              sources.includes('cloud_identity') ? badge(t('Cloud Identity'), 'info', { size: 'sm' }) : null,
-              isNum(g.memberCount) ? h('span', { class: ['quota-pill', 'waived'], 'data-tip': memTip }, t('{n} members', { n: fmt.int(g.memberCount) })) : null,
-              (g.projects || []).length ? h('span', { class: ['quota-pill', 'regular'], 'data-tip': g.projects.join(', ') }, t('{n} projects', { n: fmt.int(g.projects.length) })) : null)),
-          admin ? button({
-            label: t('Set cap & link'),
-            icon: 'plus',
-            size: 'sm',
-            variant: 'primary',
-            onClick: () => {
-              if (!requireAdmin(t('Create group'))) return;
-              const fallback = g.email.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
-              openGroupModal(ctx, s, {
-                existing: null,
-                prefill: { name: showDisp ? g.displayName : fallback, id: slugifyGroupId(g.email), googleGroup: g.email, priority: 50 },
-                policy: pol,
-                iamGroups: allEmails,
-                onSaved: () => { refresh(); ctx.rerender(); },
-              });
-            },
-          }) : null);
-      });
-      mount(iamDiscHost, h('div', { class: 'agy-iam-groups-strip iam-disc-card' },
-        h('div', { class: 'agy-iam-groups-head' },
-          icon('users', { size: 15 }),
-          h('span', { class: 'fw-600' }, t('Discovered GCP IAM / Cloud Identity Groups ({n})', { n: fmt.int(unlinked.length) })),
-          h('span', { class: 'cell-sub' }, t('Link a discovered group to apply priority caps (raised or lowered vs. default) with automatic member sync.'))),
-        h('div', { class: 'iam-disc-list' }, ...rows)));
-    };
-    if (unlinkedIam.length) {
-      renderDiscoveredStrip(unlinkedIam.map((gg) => ({ email: gg, displayName: gg, sources: ['iam_binding'], projects: [] })), null);
-    }
-    api.get('/api/v1/governance/antigravity/iam-groups', null, { signal: ctx.signal }).then((ires) => {
-      if (ctx.signal && ctx.signal.aborted) return;
-      const idata = (ires && ires.data) || {};
-      renderDiscoveredStrip(idata.groups || [], idata.capsServiceAccount || null);
-    }).catch(() => { /* fallback to status iamGroups already shown */ });
-
-    const importIamBtn = button({
-      label: t('Import IAM Group'),
-      icon: 'users',
-      size: 'sm',
-      onClick: () => {
-        if (!requireAdmin(t('Import IAM Group'))) return;
-        openImportIamGroupModal(ctx, s, {
-          policy: pol,
-          onImported: () => { refresh(); ctx.rerender(); },
-        });
-      },
-    });
     const createBtn = button({
-      label: t('Create group'),
+      label: t('Custom group'),
       icon: 'plus',
       size: 'sm',
-      variant: 'primary',
+      variant: 'ghost',
+      title: t('Create a manual override group outside GCP IAM Groups'),
       onClick: () => {
         if (!requireAdmin(t('Create group'))) return;
         openGroupModal(ctx, s, {
@@ -4038,45 +4051,64 @@ function groupsSection(ctx, s) {
 
     let tableNode;
     if (!groups.length) {
+      const saHint = d.capsServiceAccount
+        ? t('Groups created in Google Cloud Console (IAM & Admin \u2192 Groups) are inherited automatically. Add {sa} as a member of a GCP IAM group (or bind group:<email> in project IAM) so it appears here.', { sa: d.capsServiceAccount })
+        : t('Groups created in Google Cloud Console (IAM & Admin \u2192 Groups) are inherited automatically once visible to the Caps API service account.');
       tableNode = emptyState({
         icon: 'users',
         compact: true,
-        title: t('No groups configured yet'),
-        body: t('Group users manually or link a Google / IAM Group to raise or lower caps relative to the default policy with priority ordering.'),
-        action: admin ? h('div', { class: 'row wrap' }, importIamBtn, createBtn) : null,
+        title: t('No GCP IAM groups inherited yet'),
+        body: saHint,
+        action: admin ? h('div', { class: 'row wrap' }, refreshBtn, createBtn) : null,
       });
     } else {
       tableNode = dataTable({
         columns: [
           {
-            key: 'priority', label: t('Priority'), width: '90px',
-            render: (g) => priorityBadge(g.priority),
-            value: (g) => g.priority,
-            csv: (g) => g.priority,
+            key: 'priority', label: t('Priority'), width: '104px',
+            render: (g) => (isNum(g.priority) ? priorityBadge(g.priority) : badge(t('Default'), 'neutral', { size: 'sm', title: t('Follows global default policy until a custom group cap is set.') })),
+            value: (g) => (isNum(g.priority) ? g.priority : 1e9),
+            csv: (g) => (isNum(g.priority) ? g.priority : 'default'),
           },
           {
             key: 'name', label: t('Group'),
-            render: (g) => h('div', { class: 'cell-stack' },
-              h('div', { class: 'row wrap' },
-                h('span', { class: 'fw-600' }, g.name || g.id),
-                h('span', { class: 'cell-mono cell-sub' }, g.id)),
-              g.description ? h('span', { class: 'cell-sub' }, g.description) : null,
-              g.googleGroup ? h('div', { class: 'row wrap' },
-                badge(g.googleGroup, 'info', { size: 'sm' }),
-                g.syncedAt ? h('span', { class: 'cell-sub' }, t('Synced {when}', { when: fmt.relative(g.syncedAt) })) : null,
-                g.syncError ? badge(t('Sync warning'), 'warning', { size: 'sm', title: g.syncError }) : null) : null),
+            render: (g) => {
+              const isInherited = Boolean(g.inherited || g.googleGroup);
+              const srcs = Array.isArray(g.discoverySources) ? g.discoverySources : [];
+              const sourceChip = srcs.includes('cloud_identity')
+                ? badge(t('Cloud Identity'), 'info', { size: 'sm' })
+                : (srcs.includes('iam_binding') ? badge(t('IAM binding'), 'info', { size: 'sm' }) : null);
+              return h('div', { class: 'cell-stack' },
+                h('div', { class: 'row wrap' },
+                  h('span', { class: 'fw-600' }, g.name || g.id),
+                  !isInherited ? h('span', { class: 'cell-mono cell-sub' }, g.id) : null,
+                  sourceChip),
+                g.description ? h('span', { class: 'cell-sub' }, g.description) : null,
+                g.googleGroup ? h('div', { class: 'row wrap' },
+                  h('span', { class: 'cell-mono cell-sub' }, g.googleGroup),
+                  g.syncedAt ? h('span', { class: 'cell-sub' }, t('Synced {when}', { when: fmt.relative(g.syncedAt) }))
+                    : (g.inherited && !g.managed ? h('span', { class: 'cell-sub' }, t('Inherited from GCP Console')) : null),
+                  g.syncError ? badge(t('Sync warning'), 'warning', { size: 'sm', title: g.syncError }) : null) : null);
+            },
             value: (g) => `${g.name || ''} ${g.id || ''} ${g.googleGroup || ''}`,
             csv: (g) => `${g.name || g.id}${g.googleGroup ? ` (${g.googleGroup})` : ''}`,
           },
           {
             key: 'memberCount', label: t('Members'), align: 'num',
             render: (g) => {
+              const isInherited = Boolean(g.inherited || g.googleGroup);
               const parts = [];
-              if ((g.members || []).length) parts.push(t('{n} manual', { n: fmt.int(g.members.length) }));
-              if ((g.syncedMembers || []).length) parts.push(t('{n} synced', { n: fmt.int(g.syncedMembers.length) }));
-              if ((g.excluded || []).length) parts.push(t('{n} excluded', { n: fmt.int(g.excluded.length) }));
+              if (isInherited) {
+                parts.push(t('Inherited from GCP'));
+                if ((g.excluded || []).length) parts.push(t('{n} excluded', { n: fmt.int(g.excluded.length) }));
+              } else {
+                if ((g.members || []).length) parts.push(t('{n} manual', { n: fmt.int(g.members.length) }));
+                if ((g.syncedMembers || []).length) parts.push(t('{n} synced', { n: fmt.int(g.syncedMembers.length) }));
+                if ((g.excluded || []).length) parts.push(t('{n} excluded', { n: fmt.int(g.excluded.length) }));
+              }
               const tip = (g.effectiveMembers || []).slice(0, 12).join(', ') + ((g.effectiveMembers || []).length > 12 ? ` (+${g.effectiveMembers.length - 12})` : '');
-              const hasDetails = Array.isArray(g.memberDetails) && g.memberDetails.length > 0;
+              const hasDetails = (Array.isArray(g.memberDetails) && g.memberDetails.length > 0)
+                || (Array.isArray(g.effectiveMembers) && g.effectiveMembers.length > 0);
               return h('div', { class: 'cell-stack', 'data-tip': tip || null, style: 'align-items:flex-end' },
                 h('div', { class: 'row' },
                   h('span', { class: 'fw-600 tabular' }, fmt.int(g.memberCount || 0)),
@@ -4084,7 +4116,7 @@ function groupsSection(ctx, s) {
                     label: t('Inspect'),
                     size: 'sm',
                     variant: 'ghost',
-                    onClick: (ev) => { ev.stopPropagation(); openGroupMembersModal(ctx, g, ccy); },
+                    onClick: (ev) => { ev.stopPropagation(); openGroupMembersModal(ctx, g, ccy, s && s.users); },
                   }) : null),
                 parts.length ? h('span', { class: 'cell-sub' }, parts.join(' \u00b7 ')) : null);
             },
@@ -4093,13 +4125,17 @@ function groupsSection(ctx, s) {
           },
           {
             key: 'capRule', label: t('Cap rule & vs. default'), sortable: false,
-            render: (g) => groupRuleCell(g, ccy),
+            render: (g) => (g.capRule || g.blocked
+              ? groupRuleCell(g, ccy)
+              : h('div', { class: 'cell-stack' },
+                h('span', { class: 'text-muted' }, t('Inherits default policy')),
+                pol.costCap ? h('span', { class: 'cell-sub' }, defaultCapLabel) : null)),
             csv: (g) => (g.capRule ? `${g.capRule.type}:${g.capRule.pool || 'per_member'}:${g.capRule.costCap ?? ''}` : 'default'),
           },
           {
             key: 'usage', label: t('Usage & status'), align: 'num',
             render: (g) => {
-              const u = g.usage;
+              const u = g.usage || aggregateInheritedUsage(g, s && s.users);
               const util = isNum(g.utilizationPct) ? g.utilizationPct / 100.0 : null;
               const statusTags = [];
               if (g.blocked) statusTags.push(badge(t('Blocked'), 'danger', { dot: true, size: 'sm' }));
@@ -4115,52 +4151,84 @@ function groupsSection(ctx, s) {
                 u ? h('span', { class: 'cell-sub' }, t('{tok} tokens \u00b7 {reqs} requests', { tok: fmt.compact(u.tokens), reqs: fmt.int(u.requests) })) : null,
                 isNum(util) ? capUsageCell(util) : null);
             },
-            value: (g) => (g.usage && isNum(g.usage.estimatedCost) ? g.usage.estimatedCost : 0),
+            value: (g) => {
+              const u = g.usage || aggregateInheritedUsage(g, s && s.users);
+              return (u && isNum(u.estimatedCost) ? u.estimatedCost : 0);
+            },
           },
           {
             key: 'actions', label: '', actions: true, csv: false,
-            render: (g) => h('div', { class: 'row nowrap' },
-              button({
-                icon: 'edit', size: 'sm', title: t('Edit group & cap rule'),
-                onClick: () => {
-                  if (!requireAdmin(t('Edit group'))) return;
-                  openGroupModal(ctx, s, {
-                    existing: g,
-                    policy: pol,
-                    iamGroups,
-                    onSaved: () => { refresh(); ctx.rerender(); },
-                  });
-                },
-              }),
-              g.googleGroup && d.mode !== 'local_fanout' ? button({
-                icon: 'refresh', size: 'sm', title: t('Sync Google Group members now'),
-                onClick: async () => {
-                  if (!requireAdmin(t('Sync Google Group'))) return;
-                  try {
-                    const sr = await api.post('/api/v1/governance/antigravity/groups/sync', { id: g.id });
-                    const sd = sr.data || {};
-                    toast({
-                      title: sd.synced ? t('Google Group synced') : t('Sync completed with notice'),
-                      text: sd.error ? serverText(sd.error) : t('{name}: {n} synced members.', { name: g.name, n: fmt.int(sd.members || 0) }),
-                      tone: sd.error ? 'warning' : 'success',
+            render: (g) => {
+              const isUnmanagedInherited = Boolean(g.inherited && g.managed === false);
+              if (isUnmanagedInherited) {
+                return h('div', { class: 'row nowrap' },
+                  button({
+                    label: t('Set cap'),
+                    icon: 'sliders',
+                    size: 'sm',
+                    variant: 'primary',
+                    onClick: () => {
+                      if (!requireAdmin(t('Edit group'))) return;
+                      openGroupModal(ctx, s, {
+                        existing: g,
+                        policy: pol,
+                        iamGroups,
+                        onSaved: () => { refresh(); ctx.rerender(); },
+                      });
+                    },
+                  }),
+                  button({
+                    icon: 'lock',
+                    size: 'sm',
+                    variant: 'danger',
+                    title: t('Block all members of group'),
+                    onClick: () => toggleGroupBlock(ctx, g, () => { refresh(); ctx.rerender(); }),
+                  }));
+              }
+              return h('div', { class: 'row nowrap' },
+                button({
+                  icon: 'edit', size: 'sm', title: t('Edit group & cap rule'),
+                  onClick: () => {
+                    if (!requireAdmin(t('Edit group'))) return;
+                    openGroupModal(ctx, s, {
+                      existing: g,
+                      policy: pol,
+                      iamGroups,
+                      onSaved: () => { refresh(); ctx.rerender(); },
                     });
-                    refresh();
-                  } catch (err) {
-                    toast({ title: t('Sync failed'), text: errorText(err), tone: 'danger' });
-                  }
-                },
-              }) : null,
-              button({
-                icon: g.blocked ? 'unlock' : 'lock',
-                size: 'sm',
-                variant: g.blocked ? 'primary' : 'danger',
-                title: g.blocked ? t('Unblock group') : t('Block all members of group'),
-                onClick: () => toggleGroupBlock(ctx, g, () => { refresh(); ctx.rerender(); }),
-              }),
-              button({
-                icon: 'trash', size: 'sm', title: t('Delete group'),
-                onClick: () => deleteGroupAction(ctx, g, () => { refresh(); ctx.rerender(); }),
-              })),
+                  },
+                }),
+                g.googleGroup && d.mode !== 'local_fanout' ? button({
+                  icon: 'refresh', size: 'sm', title: t('Sync Google Group members now'),
+                  onClick: async () => {
+                    if (!requireAdmin(t('Sync Google Group'))) return;
+                    try {
+                      const sr = await api.post('/api/v1/governance/antigravity/groups/sync', { id: g.id });
+                      const sd = sr.data || {};
+                      toast({
+                        title: sd.synced ? t('Google Group synced') : t('Sync completed with notice'),
+                        text: sd.error ? serverText(sd.error) : t('{name}: {n} synced members.', { name: g.name, n: fmt.int(sd.members || 0) }),
+                        tone: sd.error ? 'warning' : 'success',
+                      });
+                      refresh();
+                    } catch (err) {
+                      toast({ title: t('Sync failed'), text: errorText(err), tone: 'danger' });
+                    }
+                  },
+                }) : null,
+                button({
+                  icon: g.blocked ? 'unlock' : 'lock',
+                  size: 'sm',
+                  variant: g.blocked ? 'primary' : 'danger',
+                  title: g.blocked ? t('Unblock group') : t('Block all members of group'),
+                  onClick: () => toggleGroupBlock(ctx, g, () => { refresh(); ctx.rerender(); }),
+                }),
+                button({
+                  icon: 'trash', size: 'sm',
+                  title: g.inherited ? t('Reset to global default policy') : t('Delete group'),
+                  onClick: () => deleteGroupAction(ctx, g, () => { refresh(); ctx.rerender(); }),
+                }));
+            },
           },
         ],
         rows: groups,
@@ -4173,14 +4241,14 @@ function groupsSection(ctx, s) {
 
     const grpCard = card({
       title: t('Priority groups & cap overrides'),
-      subtitle: t('Assign users or Google / IAM Groups to priority tiers that raise or lower caps relative to the default policy ({cap}).', {
-        cap: pol.costCap ? fmt.currency(pol.costCap, ccy) : t('no cost cap'),
+      subtitle: t('GCP IAM / Cloud Identity groups are inherited automatically with their console members. Assign priority tiers to raise or lower caps vs. default ({cap}).', {
+        cap: defaultCapLabel,
       }),
-      actions: h('div', { class: 'row wrap' }, refreshBtn, admin ? importIamBtn : null, admin ? createBtn : null),
+      actions: h('div', { class: 'row wrap' }, refreshBtn, admin ? createBtn : null),
       flush: true,
       body: h('div', null,
         notice ? h('div', { class: 'card-body flush-top' }, notice) : null,
-        h('div', { class: 'card-body stack' }, precedenceStrip, kpiStrip, iamDiscHost),
+        h('div', { class: 'card-body stack' }, precedenceStrip, kpiStrip),
         tableNode),
     });
     mount(host, grpCard);
@@ -4204,7 +4272,20 @@ async function toggleGroupBlock(ctx, group, onDone) {
   });
   if (!ok) return;
   try {
-    const res = await api.post('/api/v1/governance/antigravity/groups/action', { id: group.id, action: unblock ? 'unblock' : 'block' });
+    let res;
+    if (!unblock && group.inherited && group.managed === false) {
+      res = await api.post('/api/v1/governance/antigravity/groups', {
+        update: false,
+        id: group.id,
+        name: group.name || group.id,
+        priority: 50,
+        googleGroup: group.googleGroup,
+        members: [],
+        capRule: { type: 'block', note: 'Blocked via console' },
+      });
+    } else {
+      res = await api.post('/api/v1/governance/antigravity/groups/action', { id: group.id, action: unblock ? 'unblock' : 'block' });
+    }
     const recNote = reconciliationNote(res && res.data && res.data.reconciliation, res && res.data && res.data.run);
     toast({
       title: unblock ? t('Group unblocked') : t('Group blocked'),
@@ -4220,12 +4301,19 @@ async function toggleGroupBlock(ctx, group, onDone) {
 
 async function deleteGroupAction(ctx, group, onDone) {
   if (!requireAdmin(t('Delete group'))) return;
+  const isInherited = Boolean(group.inherited || group.googleGroup);
   const ok = await confirmDialog({
-    title: t('Delete group {name}', { name: group.name }),
-    message: t('Deletes group {name} ({id}) and its group cap rule. Its {n} member(s) will fall back to their next-priority group or the default policy.', {
-      name: group.name, id: group.id, n: fmt.int(group.memberCount || 0),
-    }),
-    confirmLabel: t('Delete'),
+    title: isInherited
+      ? t('Reset {name} to default policy', { name: group.name })
+      : t('Delete group {name}', { name: group.name }),
+    message: isInherited
+      ? t('Removes the custom cap rule and priority override for {name}. The GCP IAM group itself is not deleted; its {n} member(s) will follow the next-priority group or the default policy.', {
+        name: group.name, n: fmt.int(group.memberCount || 0),
+      })
+      : t('Deletes group {name} ({id}) and its group cap rule. Its {n} member(s) will fall back to their next-priority group or the default policy.', {
+        name: group.name, id: group.id, n: fmt.int(group.memberCount || 0),
+      }),
+    confirmLabel: isInherited ? t('Reset to default') : t('Delete'),
     tone: 'danger',
   });
   if (!ok) return;
@@ -4233,7 +4321,7 @@ async function deleteGroupAction(ctx, group, onDone) {
     const res = await api.post('/api/v1/governance/antigravity/groups/delete', { id: group.id });
     const recNote = reconciliationNote(res && res.data && res.data.reconciliation, res && res.data && res.data.run);
     toast({
-      title: t('Group deleted'),
+      title: isInherited ? t('Group reset to default policy') : t('Group deleted'),
       text: recNote ? `${group.name} \u00b7 ${recNote}` : group.name,
       tone: 'success',
       timeout: recNote ? 8000 : 4800,
@@ -4248,15 +4336,16 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
   const pol = policy || (s && s.policy) || {};
   const ccy = pol.currency || ccyOf(pol);
   const allUsers = Array.isArray(s && s.users) ? s.users : [];
-  const isUpdate = Boolean(existing);
+  const isInheritedIam = Boolean((existing && (existing.inherited || existing.googleGroup)) || (prefill && prefill.googleGroup));
+  const isUpdate = Boolean(existing && existing.managed !== false);
   const initRule = existing && existing.capRule ? existing.capRule : null;
 
   const state = {
-    idTouched: isUpdate || Boolean(prefill && prefill.id),
+    idTouched: isUpdate || isInheritedIam || Boolean(prefill && prefill.id),
     ruleMode: initRule ? (initRule.type || 'limit') : (prefill && prefill.ruleMode ? prefill.ruleMode : 'limit'),
     pool: (initRule && initRule.pool) || 'per_member',
     scope: (initRule && initRule.scope) || '',
-    members: new Set([...(existing ? (existing.members || []) : []), ...(prefill && prefill.members ? prefill.members : [])]),
+    members: isInheritedIam ? new Set() : new Set([...(existing ? (existing.members || []) : []), ...(prefill && prefill.members ? prefill.members : [])]),
     excluded: new Set(existing ? (existing.excluded || []) : []),
     search: '',
   };
@@ -4538,35 +4627,72 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
   syncRuleMode();
 
   const err = h('div', { class: 'field-error', role: 'alert' });
-  const saveBtn = button({ label: isUpdate ? t('Save group') : t('Create group'), variant: 'primary' });
+  const saveBtn = button({
+    label: isInheritedIam ? t('Save group cap') : (isUpdate ? t('Save group') : t('Create group')),
+    variant: 'primary',
+  });
+
+  const inheritedMembers = (existing && Array.isArray(existing.effectiveMembers) && existing.effectiveMembers.length)
+    ? existing.effectiveMembers
+    : ((existing && Array.isArray(existing.syncedMembers)) ? existing.syncedMembers : []);
+  const inheritedCard = isInheritedIam ? h('div', { class: 'iam-inherited-card' },
+    h('div', { class: 'row between wrap' },
+      h('div', { class: 'row wrap' },
+        h('span', { class: 'fw-600' }, (existing && existing.name) || (prefill && prefill.name) || ggIn.value),
+        h('span', { class: 'cell-mono cell-sub' }, (existing && existing.googleGroup) || (prefill && prefill.googleGroup) || ''),
+        badge(t('Cloud Identity'), 'info', { size: 'sm' })),
+      badge(t('{n} members', { n: fmt.int((existing && isNum(existing.memberCount)) ? existing.memberCount : inheritedMembers.length) }), 'success', { size: 'sm', dot: true })),
+    h('p', { class: 'cell-sub' }, t('Membership is inherited and synced automatically from Google Cloud Console (IAM & Admin \u2192 Groups). Manage members in GCP Console.')),
+    inheritedMembers.length ? h('div', { class: 'chips' }, [
+      ...inheritedMembers.slice(0, 8).map((em) => h('span', { class: 'budget-meta-pill' }, em)),
+      inheritedMembers.length > 8 ? h('span', { class: 'budget-meta-pill' }, `+${inheritedMembers.length - 8}`) : null,
+    ].filter(Boolean)) : null) : null;
+
+  const modalBodyNodes = isInheritedIam ? [
+    inheritedCard,
+    field({ label: t('Priority (0–100,000)'), help: t('Lower number = higher precedence over other groups.'), control: h('div', { class: 'stack-sm' }, prioIn, prioPresets) }),
+    h('fieldset', { class: 'period-fieldset' },
+      h('legend', { class: 'field-label' }, t('Group cap policy')),
+      h('div', { class: 'stack' },
+        field({ label: t('Policy action'), control: ruleModeSel }),
+        limitFields,
+        blockProjectsField,
+        ruleNoteOnly)),
+    err,
+  ] : [
+    h('div', { class: 'field-row' },
+      field({ label: t('Group name'), control: nameIn }),
+      field({ label: t('Group ID'), help: t('Lowercase letters, numbers, hyphens, dots, underscores.'), control: idIn })),
+    h('div', { class: 'field-row' },
+      field({ label: t('Priority (0–100,000)'), help: t('Lower number = higher precedence over other groups.'), control: h('div', { class: 'stack-sm' }, prioIn, prioPresets) }),
+      field({ label: t('Linked Google / IAM Group (optional)'), help: t('Auto-syncs membership via Cloud Identity when configured in Caps API.'), control: h('div', null, ggIn, ggDatalist) })),
+    field({ label: t('Description'), control: descIn }),
+    h('fieldset', { class: 'period-fieldset' },
+      h('legend', { class: 'field-label' }, t('Members')),
+      h('div', { class: 'stack-sm' },
+        h('div', { class: 'row wrap agy-member-controls' }, memberSearchIn, orgPicker, memberCountEl),
+        memberListEl,
+        h('div', { class: 'row' }, extraEmailsIn, addExtraBtn),
+        excludedDetails)),
+    h('fieldset', { class: 'period-fieldset' },
+      h('legend', { class: 'field-label' }, t('Group cap policy')),
+      h('div', { class: 'stack' },
+        field({ label: t('Policy action'), control: ruleModeSel }),
+        limitFields,
+        blockProjectsField,
+        ruleNoteOnly)),
+    err,
+  ];
 
   const m = openModal({
-    title: isUpdate ? t('Edit group: {name}', { name: existing.name || existing.id }) : t('Create priority group'),
-    subtitle: t('Lower priority number wins when a user belongs to multiple groups. User-level exception rules always take highest precedence.'),
+    title: isInheritedIam
+      ? t('Group cap policy: {name}', { name: (existing && existing.name) || (prefill && prefill.name) || ggIn.value })
+      : (isUpdate ? t('Edit group: {name}', { name: existing.name || existing.id }) : t('Create priority group')),
+    subtitle: isInheritedIam
+      ? t('Set priority and raise or lower caps vs. default for this inherited GCP IAM group.')
+      : t('Lower priority number wins when a user belongs to multiple groups. User-level exception rules always take highest precedence.'),
     wide: true,
-    body: (el) => append(el, [
-      h('div', { class: 'field-row' },
-        field({ label: t('Group name'), control: nameIn }),
-        field({ label: t('Group ID'), help: t('Lowercase letters, numbers, hyphens, dots, underscores.'), control: idIn })),
-      h('div', { class: 'field-row' },
-        field({ label: t('Priority (0–100,000)'), help: t('Lower number = higher precedence over other groups.'), control: h('div', { class: 'stack-sm' }, prioIn, prioPresets) }),
-        field({ label: t('Linked Google / IAM Group (optional)'), help: t('Auto-syncs membership via Cloud Identity when configured in Caps API.'), control: h('div', null, ggIn, ggDatalist) })),
-      field({ label: t('Description'), control: descIn }),
-      h('fieldset', { class: 'period-fieldset' },
-        h('legend', { class: 'field-label' }, t('Members')),
-        h('div', { class: 'stack-sm' },
-          h('div', { class: 'row wrap agy-member-controls' }, memberSearchIn, orgPicker, memberCountEl),
-          memberListEl,
-          h('div', { class: 'row' }, extraEmailsIn, addExtraBtn),
-          excludedDetails)),
-      h('fieldset', { class: 'period-fieldset' },
-        h('legend', { class: 'field-label' }, t('Group cap policy')),
-        h('div', { class: 'stack' },
-          field({ label: t('Policy action'), control: ruleModeSel }),
-          limitFields,
-          blockProjectsField,
-          ruleNoteOnly)),
-      err]),
+    body: (el) => append(el, modalBodyNodes),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), saveBtn]),
   });
 
@@ -4627,10 +4753,10 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       update: isUpdate,
       id: gid,
       name,
-      description: descIn.value.trim(),
+      description: isInheritedIam ? ((existing && existing.description) || '') : descIn.value.trim(),
       priority: prio,
       googleGroup: gg || null,
-      members: [...state.members].sort(),
+      members: isInheritedIam ? [] : [...state.members].sort(),
       excluded: [...state.excluded].sort(),
       capRule,
     };
@@ -4658,7 +4784,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
 
 async function openBulkAssignGroupModal(ctx, s, emails, onDone) {
   if (!requireAdmin(t('Add to group'))) return;
-  const grpList = ((s.groupsSummary && s.groupsSummary.items) || []);
+  const grpList = ((s.groupsSummary && s.groupsSummary.items) || []).filter((g) => !g.inherited && isNum(g.priority));
   let selectedGid = grpList.length ? grpList[0].id : '';
   let action = 'add_to_group';
   const err = h('div', { class: 'field-error', role: 'alert' });

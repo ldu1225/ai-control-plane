@@ -254,6 +254,24 @@ class CapsOnboardingAndExcludeTest(unittest.TestCase):
         disc_legacy = caps_groups.discover_iam_groups(ctx)
         self.assertIn("eng-team@example.com", {g["email"] for g in disc_legacy["groups"]})
 
+    def test_list_groups_inherits_cloud_identity_groups_directly_with_nonzero_summary(self):
+        gcp = GcpFake(orgs={"999000111": {"directoryCustomerId": "C01234abc"}})
+        _, ctx = self._app_and_ctx(gcp=gcp, projects=[])
+        # Zero Caps groups created yet, yet Cloud Identity group Core AI Org is inherited directly into groups[]!
+        listed = caps_groups.list_groups(ctx)
+        self.assertEqual(listed["summary"]["total"], 1)
+        self.assertEqual(listed["summary"]["inherited"], 1)
+        self.assertEqual(listed["summary"]["withCaps"], 0)
+        self.assertEqual(listed["summary"]["membersCovered"], 2)
+        self.assertEqual(len(listed["groups"]), 1)
+        g = listed["groups"][0]
+        self.assertEqual(g["name"], "Core AI Org")
+        self.assertEqual(g["googleGroup"], "core-ai@example.com")
+        self.assertTrue(g["inherited"])
+        self.assertFalse(g["managed"])
+        self.assertIsNone(g["priority"])
+        self.assertEqual(g["effectiveMembers"], ["alice@example.com", "bob@example.com"])
+
 
 if __name__ == "__main__":
     unittest.main()

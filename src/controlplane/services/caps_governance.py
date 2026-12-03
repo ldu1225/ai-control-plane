@@ -1436,7 +1436,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     coverage = None
     if readable:
         aux = client.run_parallel({
-            "groups": lambda: caps_groups.groups_snapshot(ctx, client=client, fresh=fresh, policy=p),
+            "groups": lambda: caps_groups.groups_snapshot(
+                ctx, client=client, fresh=fresh, policy=p, include_inherited=True
+            ),
             "eligible": lambda: eligible_users(ctx, cfg),
             "coverage": lambda: project_coverage(ctx, client=client, policy=p),
         })
@@ -1575,7 +1577,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                     "blocked": bool((ginfo or {}).get("blocked")),
                 })
                 seen_gids.add(gid)
-        u_groups.sort(key=lambda g: (g.get("priority", 100), g["id"]))
+        u_groups.sort(key=lambda g: (g["priority"] if isinstance(g.get("priority"), int) else 10**9, g["id"]))
 
         limit = (row or {}).get("limit") if isinstance((row or {}).get("limit"), dict) else {}
         base_tcap = to_int(p.get("token_cap"))
@@ -1856,14 +1858,19 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         "mode": groups_snap.get("mode") or "caps_api",
         "readable": bool(groups_snap.get("readable")),
         "total": len(grp_list),
+        "inherited": sum(1 for g in grp_list if g.get("inherited")),
         "withCaps": sum(1 for g in grp_list if g.get("capRule")),
         "sharedPools": sum(1 for g in grp_list if g.get("pool") == "shared"),
         "blocked": sum(1 for g in grp_list if g.get("blocked")),
         "items": [{"id": g["id"], "name": g["name"], "priority": g["priority"],
                    "memberCount": g["memberCount"], "hasRule": bool(g.get("capRule")),
                    "ruleType": (g.get("capRule") or {}).get("type"), "pool": g.get("pool"),
-                   "blocked": g["blocked"], "overCap": g.get("overCap")} for g in grp_list],
+                   "blocked": g["blocked"], "overCap": g.get("overCap"),
+                   "managed": bool(g.get("managed", True)),
+                   "inherited": bool(g.get("inherited")),
+                   "googleGroup": g.get("googleGroup")} for g in grp_list],
     }
+    all_iam_groups = sorted(set(elig.get("iamGroups") or ()) | set(groups_snap.get("iamEmails") or ()))
     payload = {
         "policy": policy_out, "usageSource": SOURCE if usage_ok else "unavailable", "gates": gates,
         "population": {"total": len(users) if known_population else None,
@@ -1878,7 +1885,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         "reviewQueue": review_queue if (readable and usage_ok) else None,
         "exceptions": exception_rows, "totals": totals,
         "groupsSummary": groups_summary,
-        "iamGroups": list(elig.get("iamGroups") or []),
+        "iamGroups": all_iam_groups,
         "projectCoverage": coverage,
         "enforcement": {"mode": mode, "backend": backend, "lastRun": last_run, "source": SOURCE,
                         "scheduler": {"configured": True, "lastRun": sched_run, "stale": False, "job": None},
