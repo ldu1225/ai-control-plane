@@ -577,7 +577,7 @@ function routingSection(ctx, routing, env) {
         { key: 'at', label: t('Time'), render: (ev) => fmt.dateTime(ev.at, true) },
         { key: 'kind', label: t('Event'), render: (ev) => badge(t(ev.kind || 'event'), ev.kind === 'over_budget' || ev.kind === 'paused' || ev.kind === 'error' ? 'warning' : 'neutral', { size: 'sm' }) },
         { key: 'title', label: t('Route'), render: (ev) => h('span', { class: 'cell-mono' }, ev.title || ev.sink || ev.route || DASH) },
-        { key: 'detail', label: t('Detail'), render: (ev) => serverText(ev.detail || '') || (isNum(ev.bytes) ? fmt.bytes(ev.bytes) : DASH) },
+        { key: 'detail', label: t('Detail'), render: (ev) => h('span', { title: ev.detail || null }, routingEventCodeText(ev) || routingEventDetail(ev.detail) || (isNum(ev.bytes) ? fmt.bytes(ev.bytes) : DASH)) },
       ],
       rows: events.slice(0, 20),
       searchable: false,
@@ -1709,4 +1709,53 @@ async function openConnectorForm(ctx, existing, table, logFilter) {
 
 function prettyName(logical) {
   return String(logical || '').replace(/_googleapis_com/g, '').split('_').filter(Boolean).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+}
+
+/** Detail of a routing event from its machine-readable detailCode/detailParams (telemetry_routing._event); '' when unknown. */
+function routingEventCodeText(ev) {
+  const code = ev && ev.detailCode;
+  const p = (ev && ev.detailParams && typeof ev.detailParams === 'object') ? ev.detailParams : {};
+  const num = (v) => (isNum(Number(v)) && v !== null && v !== '' ? fmt.int(Number(v)) : String(v === undefined || v === null ? '' : v));
+  const err = (v) => serverText(String(v === undefined || v === null ? '' : v));
+  switch (code) {
+    case 'route_saved': return t('{n} logs · sampling {pct}% · retention {days} days', { n: num(p.logs), pct: String(p.samplePercent ?? DASH), days: String(p.retentionDays ?? DASH) });
+    case 'by_actor': return t('By {actor}', { actor: String(p.actor || DASH) });
+    case 'budget_period_reset': return t('Budget period reset');
+    case 'resume_failed': return t('Resume failed ({reason})', { reason: err(p.error) });
+    case 'pause_failed': return t('Pause failed ({reason})', { reason: err(p.error) });
+    case 'over_budget': {
+      const gb = isNum(Number(p.budgetGb)) ? fmt.num(Number(p.budgetGb), 3) : String(p.budgetGb ?? DASH);
+      return p.budget === 'total' ? t('Over the total budget ({gb} GiB)', { gb }) : t('Over the route budget ({gb} GiB)', { gb });
+    }
+    case 'would_exceed_total_budget': return t('{name} would exceed the total budget', { name: String(p.log || DASH) });
+    case 'logs_added': return t('Added {n} log(s): {logs}', { n: num(p.count), logs: Array.isArray(p.logs) ? p.logs.join(', ') : String(p.logs || '') });
+    case 'group_update_failed': return t('Group update failed ({reason})', { reason: err(p.error) });
+    default: return '';
+  }
+}
+
+/** Localized detail of a log routing event (telemetry_routing._event); unknown text goes through serverText. */
+function routingEventDetail(detail) {
+  const s = String(detail || '').trim();
+  if (!s || getLocale() === 'en') return s;
+  let m = /^(\d+) logs, sampling ([\d.]+)%, retention (\S+) days$/.exec(s);
+  if (m) return t('{n} logs · sampling {pct}% · retention {days} days', { n: fmt.int(Number(m[1])), pct: m[2], days: m[3] });
+  if (s === 'budget period reset') return t('Budget period reset');
+  m = /^by (.+)$/.exec(s);
+  if (m) return t('By {actor}', { actor: m[1] });
+  m = /^over route budget ([\d.]+) GiB$/.exec(s);
+  if (m) return t('Over the route budget ({gb} GiB)', { gb: m[1] });
+  m = /^over total budget ([\d.]+) GiB$/.exec(s);
+  if (m) return t('Over the total budget ({gb} GiB)', { gb: m[1] });
+  m = /^resume failed \((.+)\)$/.exec(s);
+  if (m) return t('Resume failed ({reason})', { reason: m[1] });
+  m = /^pause failed \((.+)\)$/.exec(s);
+  if (m) return t('Pause failed ({reason})', { reason: m[1] });
+  m = /^(.+) would exceed the total budget$/.exec(s);
+  if (m) return t('{name} would exceed the total budget', { name: m[1] });
+  m = /^added (\d+) log\(s\): ([\s\S]*)$/.exec(s);
+  if (m) return t('Added {n} log(s): {logs}', { n: fmt.int(Number(m[1])), logs: m[2] });
+  m = /^group update failed \(([\s\S]+)\)$/.exec(s);
+  if (m) return t('Group update failed ({reason})', { reason: serverText(m[1]) });
+  return serverText(s);
 }

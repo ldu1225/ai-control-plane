@@ -354,11 +354,11 @@ DEFAULTS = {
     # Manager mount). Not editable from the UI.
     "caps_api": {
         "base_url": "",
-        "read_timeout_seconds": 20,
+        "read_timeout_seconds": 15,
         "write_timeout_seconds": 60,
         "max_retries": 2,
         "cache_ttl_seconds": 60,
-        "stale_ttl_seconds": 900,
+        "stale_ttl_seconds": 3600,
         "swr_ttl_seconds": 600,
     },
     "analyst": {

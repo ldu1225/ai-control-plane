@@ -96,10 +96,10 @@ class SettingsTest(unittest.TestCase):
         settings = config.deep_merge(config.DEFAULTS, layer)
         client = caps_client.from_settings(settings, env)
         self.assertTrue(client.configured)
-        self.assertEqual(client.read_timeout, 20)
+        self.assertEqual(client.read_timeout, 15)
         self.assertEqual(client.write_timeout, 60)
         self.assertEqual(client.cache_ttl, 60)
-        self.assertEqual(client.stale_ttl, 900)
+        self.assertEqual(client.stale_ttl, 3600)
         self.assertEqual(client.swr_ttl, 600)
         disabled = caps_client.from_settings(
             config.deep_merge(settings, {"caps_api": {"swr_ttl_seconds": 0}}), env)
@@ -185,12 +185,14 @@ class RetryTest(Base):
                 self.client().get("/v1/health", fresh=True)
             self.assertEqual(self.state.count("GET", "/v1/health"), 1, status)
 
-    def test_timeouts_are_retried_for_reads(self):
+    def test_timeouts_are_not_retried_for_reads(self):
+        # A timed-out read gives up at once (the last good copy, if any, is served by _degrade) instead of holding
+        # the page for (1 + retries) x timeout.
         self.state.delay = 0.4
         with self.assertRaises(CapsApiError) as cm:
-            self.client(read_timeout=0.1, max_retries=1).get("/v1/health")
+            self.client(read_timeout=0.1, max_retries=2).get("/v1/health")
         self.assertEqual(cm.exception.code, "caps_api_timeout")
-        self.assertEqual(self.state.count("GET", "/v1/health"), 2)
+        self.assertEqual(self.state.count("GET", "/v1/health"), 1)
 
     def test_connection_errors_are_retried_for_reads(self):
         self.server.shutdown()
@@ -322,10 +324,10 @@ class DegradedModeTest(Base):
         self.assertEqual(stale.age_seconds, 120)
         self.assertEqual(stale.data, first.data)
 
-    def test_copies_older_than_15_minutes_are_not_served(self):
+    def test_copies_older_than_the_stale_ttl_are_not_served(self):
         c = self.client()
         c.get("/v1/health")
-        self.clock.now += 901
+        self.clock.now += caps_client.STALE_TTL + 1
         self.state.fail(503, times=3)
         with self.assertRaises(CapsApiError):
             c.get("/v1/health")

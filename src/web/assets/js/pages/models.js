@@ -30,15 +30,7 @@ const MEASURE_LABELS = {
 };
 
 export default async function render(ctx) {
-  const periodPicker = dateRangeControl({
-    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
-    scope: 'models',
-    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
-  });
-  const unsubMonths = on('availableMonths', () => periodPicker.sync());
-  const unsubRange = on('range', () => periodPicker.sync());
   const actions = h('div', { class: 'row wrap' },
-    periodPicker,
     button({ label: isAdmin() ? t('Manage catalog') : t('View catalog'), icon: 'sliders', onClick: () => openCatalog(ctx) }));
   const header = pageHeader({
     title: t('Models & Tokens'),
@@ -51,10 +43,6 @@ export default async function render(ctx) {
     fetcher: () => fetchRange(ctx, '/api/v1/models/usage'),
     render: (body, d) => renderPage(ctx, body, d),
   });
-  return () => {
-    unsubMonths();
-    unsubRange();
-  };
 }
 
 function modelQuotaSubtext(q, ccy) {
@@ -227,15 +215,9 @@ function renderPage(ctx, body, d) {
 
   const maxCost = Math.max(...enabled.map((m) => m.cost || 0), 0) || 1;
   const pageRange = { start: store.range.start, end: store.range.end, key: store.range.preset };
-  const modelCardRangePicker = dateRangeControl({
-    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
-    scope: 'models',
-    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
-  });
   body.append(card({
     title: t('Model catalog usage'),
     subtitle: `${rangeText()} \u00b7 ${t('Select any model to inspect daily & cumulative usage trends.')}`,
-    actions: modelCardRangePicker,
     flush: true,
     body: dataTable({
       columns: [

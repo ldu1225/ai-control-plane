@@ -236,3 +236,144 @@ export function initials(text) {
   const chars = parts.length > 1 ? parts[0][0] + parts[1][0] : parts[0].slice(0, 2);
   return chars.toUpperCase();
 }
+
+/* Fields of a grounding chunk / citation that carry human text, in order of preference. */
+const CONTENT_TITLE_KEYS = ['title', 'name', 'displayName'];
+const CONTENT_URI_KEYS = ['uri', 'url', 'link'];
+const CONTENT_TEXT_KEYS = ['text', 'snippet', 'snippets', 'content'];
+
+function pickField(obj, keys) {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+function chunkText(obj) {
+  const title = pickField(obj, CONTENT_TITLE_KEYS);
+  const uri = pickField(obj, CONTENT_URI_KEYS);
+  if (title && uri) return `${title} (${uri})`;
+  if (title || uri) return title || uri;
+  const text = pickField(obj, CONTENT_TEXT_KEYS);
+  return text ? readableContent(text) : '';
+}
+
+/*
+ * Minimal reader of Python / JSON literals (dict, list, tuple, quoted strings, numbers, True/False/None) used to
+ * turn str(dict) reprs back into data. Returns [value, nextIndex] or null when the text is not such a literal.
+ */
+function readLiteral(src, i, depth = 0) {
+  const ws = (j) => { while (j < src.length && /\s/.test(src[j])) j += 1; return j; };
+  i = ws(i);
+  if (i >= src.length || depth > 20) return null;
+  const c = src[i];
+  if (c === "'" || c === '"') {
+    let j = i + 1;
+    let out = '';
+    while (j < src.length && src[j] !== c) {
+      if (src[j] === '\\' && j + 1 < src.length) {
+        const n = src[j + 1];
+        out += n === 'n' ? '\n' : (n === 't' ? '\t' : n);
+        j += 2;
+      } else {
+        out += src[j];
+        j += 1;
+      }
+    }
+    return j < src.length ? [out, j + 1] : null;
+  }
+  if (c === '{' || c === '[' || c === '(') {
+    const close = c === '{' ? '}' : (c === '[' ? ']' : ')');
+    const obj = c === '{' ? {} : [];
+    let j = ws(i + 1);
+    while (j < src.length && src[j] !== close) {
+      const k = readLiteral(src, j, depth + 1);
+      if (!k) return null;
+      j = ws(k[1]);
+      if (c === '{') {
+        if (src[j] !== ':') return null;
+        const v = readLiteral(src, j + 1, depth + 1);
+        if (!v) return null;
+        obj[String(k[0])] = v[0];
+        j = ws(v[1]);
+      } else {
+        obj.push(k[0]);
+      }
+      if (src[j] === ',') j = ws(j + 1);
+      else if (src[j] !== close) return null;
+    }
+    return j < src.length ? [obj, j + 1] : null;
+  }
+  const m = /^(?:True|False|None|null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(src.slice(i, i + 40));
+  if (!m) return null;
+  const word = m[0];
+  const val = word === 'True' || word === 'true' ? true : (word === 'False' || word === 'false' ? false : (word === 'None' || word === 'null' ? null : Number(word)));
+  return [val, i + word.length];
+}
+
+/* Text of parsed chunks that carry known fields; '' for other structures (they stay as written). */
+function knownText(v) {
+  if (Array.isArray(v)) return v.map(knownText).filter(Boolean).join(', ');
+  return v && typeof v === 'object' ? chunkText(v) : '';
+}
+
+const REPR_HINT = /[{,]\s*['"](?:uri|url|link|title|name|displayName|text|snippet|snippets|content)['"]\s*:/;
+
+/**
+ * Human text of screened content: objects and arrays (grounding chunks, citations) render as "title (uri)", and
+ * strings holding a Python or JSON repr of such mappings ("{'uri': 'https://…', 'title': 'Doc'}") are rewritten the
+ * same way, also when several reprs or nested structures appear in one string. Plain text is returned unchanged.
+ */
+export function readableContent(value) {
+  if (value === null || value === undefined) return '';
+  if (Array.isArray(value)) return value.map(readableContent).filter(Boolean).join(', ');
+  if (typeof value === 'object') {
+    const text = chunkText(value);
+    if (text) return text;
+    try { return JSON.stringify(value); } catch (e) { return String(value); }
+  }
+  const s = String(value);
+  if (!REPR_HINT.test(s)) return s;
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '{' || c === '[') {
+      const lit = readLiteral(s, i);
+      if (lit && typeof lit[0] === 'object' && lit[0] !== null) {
+        const text = knownText(lit[0]);
+        if (text) {
+          out += text;
+          i = lit[1];
+          continue;
+        }
+      }
+    }
+    out += c;
+    i += 1;
+  }
+  return out.trim();
+}
+
+/* Product names of Antigravity client identifiers (labels.client_name / Caps API "client" facts). */
+const CLIENT_LABELS = {
+  antigravity_cli: 'Antigravity CLI',
+  antigravity_ide: 'Antigravity IDE',
+  antigravity_app: 'Antigravity',
+  antigravity_web: 'Antigravity Web',
+  antigravity_vscode: 'Antigravity for VS Code',
+  antigravity_jetbrains: 'Antigravity for JetBrains',
+  gemini_cli: 'Gemini CLI',
+  gemini_code_assist: 'Gemini Code Assist',
+};
+
+/** Display name of a client identifier ("antigravity_cli" -> "Antigravity CLI"); unknown ids are prettified. */
+export function clientLabel(id) {
+  const raw = String(id === null || id === undefined ? '' : id).trim();
+  if (!raw) return '';
+  const key = raw.toLowerCase().replace(/[\s-]+/g, '_');
+  if (CLIENT_LABELS[key]) return CLIENT_LABELS[key];
+  if (!/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(key)) return raw;
+  return key.split('_').map((w) => (['cli', 'ide', 'api', 'sdk', 'ui'].includes(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1))).join(' ');
+}

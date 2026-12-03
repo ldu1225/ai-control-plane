@@ -74,6 +74,11 @@ async function request(method, path, { params, body, signal } = {}) {
     throw error;
   }
   if (!json || typeof json !== 'object') throw new ApiError(res.status, 'internal', 'Malformed response');
+  if (method === 'POST' && typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('cp:api-write', { detail: { path: url.pathname, body: body || {}, data: json.data } }));
+    } catch (e) { /* visual effects never break a request */ }
+  }
   return { data: json.data, meta: json.meta || { warnings: [] } };
 }
 

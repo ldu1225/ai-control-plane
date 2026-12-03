@@ -1594,7 +1594,7 @@ add_env IAP_ORG_DOMAIN "$IAP_ORG_DOMAIN"
 COMMON=(--image "$IMAGE" --project "$PROJECT_ID" --region "$REGION" --cpu-boost --quiet)
 [[ -n "$ORGPOL_BINAUTHZ" ]] && COMMON+=(--binary-authorization "$ORGPOL_BINAUTHZ")
 [[ -n "$VPC_NETWORK" ]] && COMMON+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress "$VPC_EGRESS")
-MAIN=("${COMMON[@]}" --service-account "$SA_EMAIL")
+MAIN=("${COMMON[@]}" --service-account "$SA_EMAIL" --session-affinity)  # sticky sessions keep the per-instance Caps cache warm for one admin
 BRIDGE_NET_ARGS=()
 if [[ "$CLEAR_VPC_NETWORK" == "1" && -z "$VPC_NETWORK" ]]; then
   if gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" >/dev/null 2>&1; then

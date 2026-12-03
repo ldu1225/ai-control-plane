@@ -137,6 +137,7 @@ const TEMPLATES = [
   [/^(\d+) deny policy attachment points: every run reads each of them, and the IAM policy API allows (\d+) policy reads and (\d+) writes per minute per project by default\. Choose the folders or organization of the workspace scope as the deny policy attachment, or ask for a higher quota\.$/, '{a} deny policy attachment points: every run reads each of them, and the IAM policy API allows {b} policy reads and {c} writes per minute per project by default. Choose the folders or organization of the workspace scope as the deny policy attachment, or ask for a higher quota.'],
   [/^(\d+) account\(s\) could not be listed in the deny policy because IAM does not find them \(deleted, or not a Google account\)\.$/, '{a} account(s) could not be listed in the deny policy because IAM does not find them (deleted, or not a Google account).'],
   // Caps API (BFF) notices, health details and the project-cap comparison of the monthly budgets
+  [/^The Caps API request failed \(HTTP (\d+)\)\.$/, 'The Caps API request failed (HTTP {a}).'],
   [/^(\d+) license configuration\(s\) found \((.+)\)$/, '{a} license configuration(s) found ({b})'],
   [/^Caps API (\S*) ?reachable$/, 'Caps API {a} reachable'],
   [/^Caps API (\S*) ?reachable; it counts usage days in (\S+) and this workspace in (\S+), so daily totals can cover slightly different hours\. Set the Caps API workspace time zone to (\S+)\.$/, 'Caps API {a} reachable; it counts usage days in {b} and this workspace in {c}, so daily totals can cover slightly different hours. Set the Caps API workspace time zone to {d}.'],
@@ -232,9 +233,16 @@ function fill(key, groups) {
   return t(key, vars);
 }
 
-function translate(text) {
+/* Caps API errors relayed by the BFF (caps_client.py: "Caps API: <message of the Caps API>"). */
+const CAPS_PREFIX = /^Caps API: ([\s\S]+)$/;
+
+function translate(text, depth = 0) {
   if (typeof text !== 'string' || !text) return null;
   if (hasTranslation(text)) return t(text);
+  const caps = depth === 0 ? CAPS_PREFIX.exec(text) : null;
+  if (caps && hasTranslation('Caps API: {message}')) {
+    return t('Caps API: {message}', { message: translate(caps[1], depth + 1) || caps[1] });
+  }
   for (const list of [TEMPLATES, UPSTREAM]) {
     for (const [re, key] of list) {
       const m = re.exec(text);
@@ -282,6 +290,6 @@ export function abortReasonText(reason) {
   if (!reason) return '';
   return String(reason).split(/;\s(?=G\d_[A-Z0-9_]+:)/).map((part) => {
     const m = /^(G\d_[A-Z0-9_]+):\s(.*)$/.exec(part);
-    return m ? `${m[1]}: ${serverText(m[2])}` : serverText(part);
+    return m ? `${m[1].split('_')[0]} \u00b7 ${serverText(m[2])}` : serverText(part);
   }).join('; ');
 }

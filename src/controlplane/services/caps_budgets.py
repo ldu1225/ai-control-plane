@@ -156,13 +156,20 @@ def caps_action(ctx, node):
 # ---------------------------------------------------------------------------------------------------------------
 
 def get_budgets(ctx):
-    """The local budgets answer; project nodes are compared with the Caps project caps (warnings when they differ)."""
-    out = budgets.get_budgets(ctx)
-    try:
-        configured = _configured(caps_projects(ctx))
-    except CapsApiError as err:
-        caps_governance._warn(ctx, PROJECTS_PATH, err)
+    """The local budgets answer; project nodes are compared with the Caps project caps (warnings when they differ).
+    The local answer (chargeback figures of the budget status) and the Caps project caps are read in parallel."""
+    client = caps_governance._require_client(ctx)
+    res = client.run_parallel({"local": lambda: budgets.get_budgets(ctx), "projects": lambda: caps_projects(ctx)})
+    ok_l, out = res["local"]
+    if not ok_l:
+        raise out
+    ok_p, projects = res["projects"]
+    if not ok_p:
+        if not isinstance(projects, CapsApiError):
+            raise projects
+        caps_governance._warn(ctx, PROJECTS_PATH, projects)
         return out
+    configured = _configured(projects)
     nodes = {n["project"]: n for n in out.get("nodes") or [] if caps_action(ctx, n)}
     differ = []
     for project, node in nodes.items():

@@ -6,12 +6,12 @@ The control plane is a backend-for-frontend here: the browser never talks to the
   another host). http is accepted only for a loopback host outside Cloud Run (local tests).
 - The API key comes only from the environment (CAPS_API_KEY, mounted from Secret Manager on Cloud Run). It is never
   logged, never put in an error message and never stored in the settings.
-- Reads: 20 s timeout, at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504 and connection errors, with
-  backoff that honours Retry-After. Writes: 60 s timeout, never retried, and they fail closed (CapsApiError, which
+- Reads: 15 s timeout (never retried after a timeout), at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504
+  and connection errors, with backoff that honours Retry-After. Writes: 60 s timeout, never retried, and they fail closed (CapsApiError, which
   callers turn into HTTP 503). After a successful write the read cache is invalidated.
 - One in-process cache per client (shared by every request of the process): identical GETs within 60 s are served from
   memory, and concurrent identical GETs are coalesced into one upstream call. When the Caps API is unreachable, the
-  last good response up to 15 minutes old is served with stale=True (degraded mode); there is no local fallback
+  last good response up to an hour old is served with stale=True (degraded mode); there is no local fallback
   computation.
 - Feature flag: the client is `configured` only when both CAPS_API_BASE_URL and CAPS_API_KEY are set. Callers keep
   their existing local code path otherwise.
@@ -39,11 +39,11 @@ from .cache import is_revalidating
 
 LOG = logging.getLogger("controlplane.caps_client")
 
-READ_TIMEOUT = 20
+READ_TIMEOUT = 15    # a cold read gives up quickly: the last good answer (STALE_TTL) is shown instead of a minute's wait
 WRITE_TIMEOUT = 60
 MAX_RETRIES = 2
 CACHE_TTL = 60
-STALE_TTL = 15 * 60
+STALE_TTL = 60 * 60   # degraded mode: last good answer served (marked stale) up to an hour
 SWR_TTL = 10 * 60
 MAX_PARALLEL = 6
 MAX_RETRY_AFTER = 10
@@ -132,6 +132,11 @@ def _param_text(value):
     if value is False:
         return "false"
     return str(value)
+
+
+def _asks_fresh(params):
+    """True when a GET carries the Caps fresh=true query parameter."""
+    return isinstance(params, dict) and _param_text(params.get("fresh")).lower() in ("true", "1")
 
 
 def _retry_after(headers):
@@ -293,9 +298,26 @@ class CapsClient:
                 generation = self._generation
             if failed is not None and now - failed[0] < FAILURE_MEMORY:
                 return self._degrade(key, failed[1])
+            fresh_param = _asks_fresh(params)
             try:
-                data = self._call("GET", path, params=params)
+                # A fresh=true read makes the Caps API recompute (live deny policies, usage) and can take longer than
+                # the read timeout. Retrying it recomputes again, so it gets one attempt; on a timeout or availability
+                # error the same read without fresh=true follows at once. The Caps API keeps the answer it computed for
+                # the abandoned call (and drops its own caches on every write), so that read is current and fast,
+                # instead of three timed-out attempts (60 s) and then the pre-write copy.
+                data = self._call("GET", path, params=params, max_attempts=1 if fresh_param else None)
             except CapsApiError as err:
+                if fresh_param and err.unavailable:
+                    relaxed = {k: v for k, v in params.items() if k != "fresh"}
+                    try:
+                        data = self._call("GET", path, params=relaxed, max_attempts=2)
+                    except CapsApiError as err2:
+                        with self._lock:
+                            self._failures[key] = (self._clock(), err2)
+                        return self._degrade(key, err2)
+                    LOG.info("caps fresh read failed path=%s code=%s; served the regular read", path, err.code)
+                    self._store(key, data, generation)
+                    return CapsReply(data, False, 0)
                 with self._lock:
                     self._failures[key] = (self._clock(), err)
                 return self._degrade(key, err)
@@ -398,7 +420,7 @@ class CapsClient:
                 return CapsReply(hit[1], True, age)
         raise err
 
-    def _call(self, method, path, params=None, body=None, headers=None, meta=None):
+    def _call(self, method, path, params=None, body=None, headers=None, meta=None, max_attempts=None):
         query = ""
         if params:
             clean = {str(k): _param_text(v) for k, v in params.items() if v is not None and v != ""}
@@ -415,6 +437,8 @@ class CapsClient:
             req_headers["Content-Type"] = "application/json"
         read = method == "GET"
         attempts = (self.max_retries + 1) if read else 1
+        if read and max_attempts is not None:
+            attempts = max(1, min(attempts, int(max_attempts)))
         timeout = self.read_timeout if read else self.write_timeout
         last = None
         for attempt in range(attempts):
@@ -452,6 +476,11 @@ class CapsClient:
                                     "The Caps API timed out." if timed_out else "The Caps API could not be reached.",
                                     "upstream_error")
                 if not read:
+                    raise last
+                if timed_out:
+                    # A read that ran into the timeout is not retried: the Caps API is busy, and more attempts only
+                    # hold the page before the last good copy is shown anyway (connection errors, 429 and 5xx answers
+                    # come back fast and keep their retries).
                     raise last
             if attempt + 1 < attempts:
                 if delay is None:
@@ -494,9 +523,15 @@ def api_error_for(err):
     API is unreachable, rate limited, failing, not configured or refuses the control plane's own key (401/403); the
     caller's mistakes (400 / 404 / 409) keep their meaning. Messages never include the key."""
     from .httpkit import ApiError  # local import keeps this module free of server dependencies
-    if isinstance(err, CapsApiError) and err.status in (400, 404, 409):
-        code = {400: "bad_request", 404: "not_found", 409: "conflict"}[err.status]
-        return ApiError(code, "Caps API: %s" % err.message)
+    # 412 (stale etag) and 422 (unprocessable, lockout_prevented, outside the workspace scope) are the caller's to
+    # fix as well: answering them with "unavailable, try again later" sent administrators into pointless retries.
+    caller = {400: "bad_request", 404: "not_found", 409: "conflict", 412: "conflict", 422: "bad_request"}
+    if isinstance(err, CapsApiError) and err.status in caller:
+        return ApiError(caller[err.status], "Caps API: %s" % err.message)
+    if isinstance(err, CapsApiError) and err.status in (401, 403):
+        # Same (translated) message for the page; the log names the real cause for the operator.
+        LOG.warning("caps api refused the control plane key status=%d code=%s (check CAPS_API_KEY and its "
+                    "caps:write scope)", err.status, err.code)
     return ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
 
 

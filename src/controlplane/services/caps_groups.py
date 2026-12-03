@@ -1845,7 +1845,8 @@ def bulk_user_action(ctx):
         if all(v is None for v in caps.values()):
             raise ApiError("bad_request", "Set at least one cap (cost, token or request).")
 
-    payload, internal = caps_governance._require_status(ctx)
+    # Regular read (cached copies of this process dropped first); fresh=true would re-read every deny policy live.
+    payload, internal = caps_governance._require_status(ctx, fresh=False)
     until = caps_governance._until_text(caps_governance._period_end(ctx, internal)) if scope == "period" else None
     admins = (ctx.settings.get("security") or {}).get("admins") or []
     fw = caps_governance.Forwarder(ctx)
@@ -1892,7 +1893,10 @@ def bulk_user_action(ctx):
             elif act == "clear_rule":
                 fw.call("DELETE", caps_governance.USER_RULE_PATH, email, ok_statuses=(404,))
                 row = (internal.get("capsRows") or {}).get(email) or {}
-                if row.get("status") == "blocked" and row.get("block_source") in ("manual", "rule"):
+                # Service accounts are not in the person rows, so their manual block was never lifted here (live QA):
+                # their unblock is always sent (404 = nothing to lift).
+                if (row.get("status") == "blocked" and row.get("block_source") in ("manual", "rule")) or \
+                        not identity.is_person_key(email):
                     fw.call("POST", caps_governance.UNBLOCK_PATH, email,
                             {"reason": note or "User rule cleared in bulk."}, ok_statuses=(404,))
                 mirrored_del.append(email)

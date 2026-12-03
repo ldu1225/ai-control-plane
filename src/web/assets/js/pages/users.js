@@ -62,18 +62,10 @@ function userProjectsOf(u) {
 }
 
 export default async function render(ctx) {
-  const rangePicker = dateRangeControl({
-    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
-    scope: 'users',
-    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
-  });
-  const unsubMonths = on('availableMonths', () => rangePicker.sync());
-  const unsubRange = on('range', () => rangePicker.sync());
   // Administrators add accounts from the Accounts card below (its "Add account" button); viewers cannot add any.
   const header = pageHeader({
     title: t('Users & Access'),
     desc: t('One view of every person using Gemini Enterprise, Gemini Notebook, Antigravity and Gemini Platform, with their models, costs and access enforcement state.'),
-    actions: rangePicker,
   });
   await pageFlow(ctx, {
     header,
@@ -82,10 +74,6 @@ export default async function render(ctx) {
     fetcher: () => fetchRange(ctx, '/api/v1/users'),
     render: (body, d) => renderPage(ctx, body, d),
   });
-  return () => {
-    unsubMonths();
-    unsubRange();
-  };
 }
 
 function renderPage(ctx, body, d) {
@@ -359,17 +347,12 @@ function renderPage(ctx, body, d) {
   const viewToggle = segmented(
     [{ value: 'users', label: t('By user') }, { value: 'models', label: t('By user & model') }],
     'users', (v) => { filters.view = v; renderView(); }, { label: t('View by') });
-  const cardRangePicker = dateRangeControl({
-    getState: () => ({ preset: store.range.preset, start: store.range.start, end: store.range.end }),
-    scope: 'users',
-    onSelect: ({ preset, start, end }) => setRange(preset, start, end),
-  });
   renderChips();
   renderView();
   body.append(card({
     title: t('Users'),
     subtitle: rangeText(),
-    actions: h('div', { class: 'row wrap' }, cardRangePicker, viewToggle),
+    actions: viewToggle,
     flush: true,
     body: h('div', null, chipsBar, tableHost),
     source: t('Audit logs, Gemini Enterprise logs, Antigravity inference logs, project IAM policy'),

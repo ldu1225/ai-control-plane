@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import json
 
 from .. import timeutil
 from ..gcp import GcpError
@@ -251,6 +253,57 @@ def summary(ctx):
     return out
 
 
+# Readable event text -------------------------------------------------------------------------------------------
+# Model Armor logs the sanitized content of search results and tool outputs as the Python repr of a dict or list
+# ("{'uri': 'https://...', 'title': '...'}"). The page shows text, so such values are rendered as "title - uri" lines.
+_TEXT_PARSE_LIMIT = 20000
+_TEXT_KEYS = ("title", "text", "content", "snippet", "summary", "name", "displayName", "uri", "url", "link")
+
+
+def _structured(value):
+    raw = value.strip()
+    if not raw or raw[0] not in "{[" or len(raw) > _TEXT_PARSE_LIMIT:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        pass
+    try:
+        return ast.literal_eval(raw)  # literals only: never evaluates code
+    except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
+        return None
+
+
+def _describe(item, depth=0):
+    if depth > 3:
+        return ""
+    if isinstance(item, dict):
+        parts = []
+        for key in _TEXT_KEYS:
+            val = item.get(key)
+            if isinstance(val, (str, int, float)) and str(val).strip() and str(val).strip() not in parts:
+                parts.append(str(val).strip())
+        if not parts:
+            parts = [_describe(v, depth + 1) for v in item.values() if isinstance(v, (str, dict, list))]
+            parts = [p for p in parts if p]
+        return " - ".join(parts[:3])
+    if isinstance(item, (list, tuple)):
+        lines = [_describe(v, depth + 1) for v in item]
+        return "\n".join(line for line in lines if line)
+    return str(item).strip() if isinstance(item, (str, int, float)) else ""
+
+
+def readable_text(value):
+    """Event text for people: a logged dict / list repr becomes "title - uri" lines; other text is unchanged."""
+    if not isinstance(value, str):
+        return value
+    parsed = _structured(value)
+    if not isinstance(parsed, (dict, list, tuple)):
+        return value
+    text = _describe(parsed)
+    return text or value
+
+
 def kpi_ok(res):
     return bool(res.get("kpi") and res["kpi"][0])
 
@@ -292,7 +345,7 @@ def events_query(ctx, src, asrc, rng, verdict="blocked", flt=None, limit=100, em
                       "email": mail, "origin": r.get("origin") or "unknown", "inferred": bool(r.get("inferred")),
                       "app": r.get("app"), "operation": r.get("operation") or "other",
                       "verdict": "blocked" if r.get("blocked") else "allowed", "reason": r.get("reason"),
-                      "filters": [k for k in FILTER_KEYS if r.get("f_%s" % k)], "text": r.get("text"),
+                      "filters": [k for k in FILTER_KEYS if r.get("f_%s" % k)], "text": readable_text(r.get("text")),
                       "restricted": False, "template": r.get("template")})
     total = to_int(rows[0].get("total")) if rows else 0
     return items, total

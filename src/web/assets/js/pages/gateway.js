@@ -6,7 +6,7 @@
  */
 import { h, mount, append } from '../core/dom.js';
 import { icon } from '../core/icons.js';
-import { t } from '../core/i18n.js';
+import { t, getLocale } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { store } from '../core/state.js';
@@ -1084,11 +1084,51 @@ function renderApiCalls(body, d) {
         { key: 'method', label: t('Method'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-mono', title: r.method }, shortMethod(r.method)), h('span', { class: 'cell-sub' }, r.service)) },
         { key: 'outcome', label: t('Outcome'), render: (r) => badge(t((OUTCOMES[r.outcome] || [r.outcome])[0]), OUTCOME_TONE[r.outcome] || 'neutral', { size: 'sm', dot: true }) },
         { key: 'code', label: t('Code'), align: 'num' },
-        { key: 'message', label: t('Message'), render: (r) => h('span', { class: 'truncate', title: r.message || '' }, r.message || DASH) },
+        { key: 'message', label: t('Message'), render: (r) => failureMessageCell(r), value: (r) => failureMessage(r), csv: (r) => r.message || '' },
         { key: 'callerIp', label: t('Caller IP'), render: (r) => h('span', { class: 'cell-mono' }, r.callerIp || DASH) },
       ],
       rows: d.recentFailures, pageSize: 10, exportName: 'gateway-failures',
       emptyText: t('No failed requests in this period.'),
     }),
   }));
+}
+
+/** Localized sentence for a failed call by its status code: google.rpc.Code (0-16) or HTTP status (4xx/5xx). */
+function failureCodeText(code) {
+  switch (Number(code)) {
+    case 1: case 499: return t('The request was cancelled.');
+    case 2: return t('An unknown error occurred.');
+    case 3: case 400: return t('The request has an invalid argument.');
+    case 4: case 504: return t('The request timed out before it could complete.');
+    case 5: case 404: return t('The resource was not found.');
+    case 6: case 409: return t('The resource already exists.');
+    case 7: case 403: return t('Permission denied.');
+    case 8: case 429: return t('Quota or rate limit exceeded.');
+    case 9: return t('The request was rejected because the system is not in the required state.');
+    case 10: return t('The request was aborted due to a conflict.');
+    case 11: return t('The request is out of the valid range.');
+    case 12: case 501: return t('The method is not implemented or supported.');
+    case 13: case 500: return t('An internal error occurred.');
+    case 14: case 503: return t('The service is temporarily unavailable.');
+    case 15: return t('Unrecoverable data loss occurred.');
+    case 16: case 401: return t('Authentication is required.');
+    default: return '';
+  }
+}
+
+/** Message of a failed call in the active locale; the server's original (English) text stays in the tooltip. */
+function failureMessage(r) {
+  const raw = r.message || '';
+  if (raw && getLocale() === 'en') return raw;
+  const known = raw ? serverText(raw) : '';
+  if (known && known !== raw) return known;
+  return failureCodeText(r.code) || raw;
+}
+
+function failureMessageCell(r) {
+  const raw = r.message || '';
+  const text = failureMessage(r);
+  if (!text) return h('span', { class: 'text-muted' }, DASH);
+  const title = raw && raw !== text ? t('Original message: {message}', { message: raw }) : raw;
+  return h('span', { class: 'truncate', title }, text);
 }

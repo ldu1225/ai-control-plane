@@ -292,14 +292,17 @@ class StatusAdapterTest(CapsWriteBase):
         self.assertIsNone(out["reviewQueue"])
         self.assertTrue(any(w["code"] == "caps_api_unavailable" for w in ctx.warnings))
 
-    def test_reads_after_a_write_ask_caps_for_fresh_data(self):
+    def test_reads_after_a_write_skip_the_local_cache_without_fresh_true(self):
+        # The write drops the cached answers (here and in the Caps API), so the next read goes upstream; it no longer
+        # passes fresh=true, which re-read every deny policy live and exhausted the IAM read quota (live QA).
+        caps_governance.status(self.ctx())
         ctx = self.ctx(body={"email": ALICE, "type": "allow", "scope": "permanent"})
         caps_governance.exception_save(ctx)
         self.state.calls.clear()
         caps_governance.status(self.ctx())
         users_calls = [q for m, p, q in self.state.calls if p == "/v1/caps/users"]
         self.assertTrue(users_calls)
-        self.assertEqual(users_calls[0].get("fresh"), "true")
+        self.assertNotEqual(users_calls[0].get("fresh"), "true")
 
     def test_users_drawer_reads_the_caps_state(self):
         self.state.blocks[ALICE] = {"services": ["antigravity"], "until": None, "reason": "", "source": "manual"}
@@ -1184,7 +1187,9 @@ class CapsGovernanceTelemetryAndHistoryTest(CapsWriteBase):
         self.assertEqual(grp["priority"], 10)
         self.assertEqual(grp["capRule"]["costCap"], 250.0)
 
-    def test_caps_projects_uses_fresh_after_write(self):
+    def test_caps_projects_skips_fresh_true_after_write(self):
+        # fresh=true after a write was retired (FRESH_AFTER_WRITE=0): it re-read every deny policy live in the Caps
+        # API and exhausted the IAM read quota; the write itself drops the cached answers here and in the Caps API.
         # Simulate a recent write on the CapsClient.
         self.client.last_write_at = self.client._clock()
         seen = []
@@ -1198,8 +1203,8 @@ class CapsGovernanceTelemetryAndHistoryTest(CapsWriteBase):
         with mock.patch.object(self.client, "get", side_effect=spy_get):
             caps_budgets.spend_caps_status(self.ctx())
         self.assertTrue(seen)
-        self.assertTrue(seen[-1][1])
-        self.assertIs(seen[-1][0].get("fresh"), True)
+        self.assertFalse(seen[-1][1])
+        self.assertIsNone(seen[-1][0].get("fresh"))
 
 
 if __name__ == "__main__":

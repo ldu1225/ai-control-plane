@@ -16,6 +16,7 @@ import {
 import { errorText, serverText } from './core/messages.js';
 import { applyAccent, brandMark as brandMarkFor, accountAvatar } from './core/brand.js';
 import { widgetBoard } from './core/widgets.js';
+import './core/motion.js';
 import { openAccessDrawer } from './pages/settings.js';
 
 export const ROUTES = [
@@ -637,10 +638,83 @@ function switchLocale(locale) {
 
 /* ------------------------------------------------------------------ command palette */
 
+/*
+ * Search terms of the command palette beyond the visible labels (English and Korean, so either works in both
+ * locales). They are matched only, never shown.
+ */
+const PALETTE_KEYWORDS = {
+  overview: ['home', 'dashboard', 'summary', '홈', '대시보드', '요약', '현황'],
+  'gemini-enterprise': ['ge', 'license', 'seat', 'adoption', 'agent', 'upload', '라이선스', '좌석', '도입', '에이전트', '업로드', '파일'],
+  notebooklm: ['notebook', 'notebooklm', '노트북'],
+  gateway: ['gateway', 'traffic', 'iap', 'egress', 'api call', '게이트웨이', '트래픽', '호출', '실패'],
+  registry: ['registry', 'agent', 'a2a', 'mcp', '레지스트리', '에이전트'],
+  deployments: ['deploy', 'runtime', 'agent engine', 'reasoning engine', 'cloud run', '배포', '런타임'],
+  'model-armor': ['armor', 'safety', 'pii', 'dlp', 'jailbreak', 'prompt injection', 'filter', '보안', '필터', '차단', '검사', '탈옥'],
+  models: ['model', 'models', 'token', 'tokens', 'usage', '모델', '토큰', '사용량'],
+  finops: ['cost', 'costs', 'spend', 'billing', 'price', 'pricing', 'credit', 'finops', '비용', '지출', '청구', '단가', '가격', '크레딧', '환율'],
+  chargeback: ['chargeback', 'allocation', 'invoice', 'budget', 'budgets', 'org unit', '정산', '배분', '청구', '예산', '부서'],
+  users: ['user', 'users', 'people', 'access', 'member', '사용자', '사람', '구성원', '액세스', '권한'],
+  antigravity: ['antigravity', 'cap', 'caps', 'limit', 'limits', 'quota', 'block', 'suspend', 'budget', 'group', 'groups', 'hard cap',
+    '안티그래비티', '한도', '상한', '캡', '차단', '중지', '정지', '예산', '그룹', '하드캡', '통제'],
+  extensions: ['telemetry', 'log', 'logs', 'connector', 'bigquery', 'sink', '텔레메트리', '로그', '커넥터', '라우팅'],
+  analyst: ['ai', 'analyst', 'ask', 'question', 'chat', '분석', '질문', '애널리스트'],
+  settings: ['settings', 'config', 'configuration', 'preferences', '설정', '구성'],
+};
+
+/* Views and tabs that have their own address (pages read ?tab= / ?view= / sub-paths), with their own search terms. */
+const PALETTE_SUBPAGES = [
+  { route: 'antigravity', hash: '#/antigravity?tab=usage', label: 'Users & model costs', keywords: ['user cost', 'model cost', 'spend', 'usage', '사용자 비용', '모델 비용', '사용량', '지출'] },
+  { route: 'antigravity', hash: '#/antigravity?tab=groups', label: 'Groups', keywords: ['group', 'groups', 'group cap', 'team', '그룹', '그룹 한도', '팀'] },
+  { route: 'antigravity', hash: '#/antigravity?tab=projects', label: 'Project caps', keywords: ['project cap', 'project caps', 'hard cap', 'project budget', 'cap', 'caps', 'limit', '프로젝트 한도', '프로젝트 하드캡', '하드캡', '프로젝트 예산', '한도', '예산'] },
+  { route: 'antigravity', hash: '#/antigravity?tab=review', label: 'Review & access', keywords: ['block', 'blocked', 'suspend', 'suspended', 'exception', 'review', 'restore', '차단', '중지', '정지', '예외', '검토', '복구'] },
+  { route: 'antigravity', hash: '#/antigravity?tab=report', label: 'Monthly report', keywords: ['report', 'monthly', '리포트', '보고서', '월간'] },
+  { route: 'antigravity', hash: '#/antigravity?tab=operations', label: 'Policy & operations', keywords: ['policy', 'operations', 'gate', 'audit', 'audit log', 'iam', 'deny', '정책', '운영', '게이트', '감사', '감사 로그'] },
+  { route: 'gemini-enterprise', hash: '#/gemini-enterprise/features', label: 'Feature management', keywords: ['feature', 'features', 'model', 'toggle', '기능', '모델'] },
+  { route: 'gemini-enterprise', hash: '#/gemini-enterprise/dev-tools', label: 'AI developer tools', keywords: ['developer', 'dev tools', 'code assist', 'antigravity model', '개발자', '개발 도구', '코드'] },
+  { route: 'chargeback', hash: '#/chargeback', label: 'Monthly charges', keywords: ['charges', 'invoice', 'monthly', '월별 청구', '청구액', '청구'] },
+  { route: 'chargeback', hash: '#/chargeback?view=budgets', label: 'Monthly budgets', keywords: ['budget', 'budgets', 'monthly budget', '예산', '월 예산', '월별 예산'] },
+];
+
+const SETTINGS_KEYWORDS = {
+  general: ['general', 'name', 'brand', 'time zone', 'timezone', 'currency', '일반', '이름', '시간대', '통화'],
+  access: ['access', 'account', 'admin', 'viewer', 'role', 'sso', '액세스', '계정', '관리자', '권한', '역할'],
+  workspace: ['workspace', 'project', 'projects', 'data source', 'dataset', 'folder', 'organization', '워크스페이스', '프로젝트', '데이터 소스', '데이터세트', '조직'],
+  modules: ['module', 'modules', 'enable', 'disable', '모듈'],
+  models: ['model', 'catalog', 'price', '모델', '카탈로그', '단가'],
+  ai: ['ai', 'gemini', 'analyst', 'engine', '엔진'],
+  'data-collection': ['data collection', 'cost', 'billing export', 'sampling', 'retention', '데이터 수집', '비용', '청구 내보내기', '보존'],
+  governance: ['governance', 'policy', 'cap', 'caps', 'limit', 'enforcement', 'iam deny', 'spend cap', '거버넌스', '정책', '한도', '집행', '차단'],
+  about: ['about', 'version', 'build', '정보', '버전'],
+};
+
+/* Text the palette matches a query against: lower-case, plus a copy without spaces so "하드 캡" finds "하드캡". */
+function paletteHaystack(parts) {
+  const text = parts.filter(Boolean).join(' | ').toLowerCase();
+  return { text, compact: text.replace(/\s+/g, '') };
+}
+
+/** Rank of an item for a lower-cased query (higher first); 0 when it does not match. Every word must match. */
+function paletteScore(it, q) {
+  const words = q.split(/\s+/).filter(Boolean);
+  if (!words.length) return 1;
+  const compactQ = q.replace(/\s+/g, '');
+  if (!(words.every((w) => it.hay.text.includes(w)) || it.hay.compact.includes(compactQ))) return 0;
+  const label = it.label.toLowerCase();
+  if (label.startsWith(q)) return 4;
+  if (label.includes(q)) return 3;
+  return (it.keywords || []).some((k) => { const kk = k.toLowerCase(); return kk === q || kk.replace(/\s+/g, '') === compactQ; }) ? 2 : 1;
+}
+
 function paletteItems() {
-  const items = visibleRoutes().map((r) => ({ label: t(r.label), group: r.group ? t(r.group) : t('Navigation'), iconName: r.icon, run: () => { window.location.hash = `#/${r.path}`; } }));
+  const visible = visibleRoutes();
+  const visiblePaths = new Set(visible.map((r) => r.path));
+  const items = visible.map((r) => ({ label: t(r.label), group: r.group ? t(r.group) : t('Navigation'), iconName: r.icon, keywords: PALETTE_KEYWORDS[r.path] || [], run: () => { window.location.hash = `#/${r.path}`; } }));
+  PALETTE_SUBPAGES.filter((sp) => visiblePaths.has(sp.route)).forEach((sp) => {
+    const parent = ROUTES.find((r) => r.path === sp.route);
+    items.push({ label: `${t(parent.label)}: ${t(sp.label)}`, group: parent.group ? t(parent.group) : t('Navigation'), iconName: parent.icon, keywords: sp.keywords, run: () => { window.location.hash = sp.hash; } });
+  });
   const settingsTabs = [['general', 'General'], ['access', 'Access control'], ['workspace', 'Workspace and data sources'], ['modules', 'Modules'], ['models', 'Model catalog'], ['ai', 'AI engine'], ['data-collection', 'Data collection and cost'], ['governance', 'Governance policy'], ['about', 'About']];
-  settingsTabs.forEach(([id, label]) => items.push({ label: `${t('Settings')}: ${t(label)}`, group: t('Settings'), iconName: 'settings', run: () => { window.location.hash = `#/settings/${id}`; } }));
+  settingsTabs.forEach(([id, label]) => items.push({ label: `${t('Settings')}: ${t(label)}`, group: t('Settings'), iconName: 'settings', keywords: SETTINGS_KEYWORDS[id] || [], run: () => { window.location.hash = `#/settings/${id}`; } }));
   if (isAdmin()) {
     items.push({ label: `${t('Add account')} (${t('Approved accounts')})`, group: t('Actions'), iconName: 'plus', run: () => openAccessDrawer() });
   }
@@ -649,6 +723,7 @@ function paletteItems() {
   items.push({ label: t('Use dark theme'), group: t('Actions'), iconName: 'moon', run: () => applyTheme('dark') });
   items.push({ label: t('Follow system theme'), group: t('Actions'), iconName: 'monitor', run: () => applyTheme('system') });
   items.push({ label: getLocale() === 'ko' ? 'Switch to English' : '\ud55c\uad6d\uc5b4\ub85c \uc804\ud658', group: t('Actions'), iconName: 'globe', run: () => switchLocale(getLocale() === 'ko' ? 'en' : 'ko') });
+  items.forEach((it) => { it.hay = paletteHaystack([it.label, it.group, ...(it.keywords || [])]); });
   return items;
 }
 
@@ -676,7 +751,10 @@ function openPalette() {
   };
   input.addEventListener('input', () => {
     const q = input.value.trim().toLowerCase();
-    filtered = q ? all.filter((it) => `${it.label} ${it.group}`.toLowerCase().includes(q)) : all;
+    filtered = q
+      ? all.map((it, i) => ({ it, i, score: paletteScore(it, q) })).filter((x) => x.score > 0)
+        .sort((a, b) => (b.score - a.score) || (a.i - b.i)).map((x) => x.it)
+      : all;
     sel = 0;
     render();
   });

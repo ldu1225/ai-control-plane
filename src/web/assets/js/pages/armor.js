@@ -4,7 +4,7 @@
 import { h, mount } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
-import { fmt, isNum, DASH } from '../core/format.js';
+import { fmt, isNum, DASH, readableContent } from '../core/format.js';
 import { api } from '../core/api.js';
 import { rangeParams } from '../core/state.js';
 import {
@@ -126,7 +126,7 @@ function renderPage(ctx, body, d) {
         { key: 'operation', label: t('Operation'), render: (r) => t(OP_LABELS[r.operation] || r.operation || 'Other') },
         { key: 'verdict', label: t('Verdict'), render: (r) => statusBadge(r.verdict, { size: 'sm' }) },
         { key: 'filters', label: t('Filters'), sortable: false, render: (r) => listCell((r.filters || []).map((f) => filterName(f))), csv: (r) => (r.filters || []).join('|') },
-        { key: 'text', label: t('Content'), render: (r) => (r.restricted ? h('span', { class: 'muted' }, t('Restricted')) : h('span', { class: 'truncate content-preview', title: r.text || '' }, r.text || DASH)) },
+        { key: 'text', label: t('Content'), render: (r) => { if (r.restricted) return h('span', { class: 'muted' }, t('Restricted')); const text = readableContent(r.text); return h('span', { class: 'truncate content-preview', title: text }, text || DASH); }, value: (r) => readableContent(r.text), csv: (r) => (r.restricted ? '' : readableContent(r.text)) },
       ],
       rows, pageSize: 10, exportName: 'model-armor-events',
       emptyText: t('No events match the selected filters.'),
@@ -171,7 +171,7 @@ function openEvent(r) {
         title: t('Content'),
         body: r.restricted
           ? banner({ tone: 'neutral', iconName: 'lock', title: t('Restricted'), text: t('Screened content is visible to administrators only.') })
-          : h('div', { class: 'text-block' }, r.text || t('No content captured for this operation.')),
+          : h('div', { class: 'text-block' }, readableContent(r.text) || t('No content captured for this operation.')),
       })),
   });
 }

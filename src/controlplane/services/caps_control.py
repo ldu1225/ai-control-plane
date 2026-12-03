@@ -22,7 +22,7 @@ import logging
 import math
 import re
 
-from .. import config, timeutil
+from .. import caps_client, config, timeutil
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
 from . import caps_governance, caps_groups, caps_usage, governance
@@ -434,11 +434,17 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
     raw_state = str((billing or {}).get("state") or (iam or {}).get("state") or "").upper()
     enf_status = str((iam or {}).get("enforcement_status") or "").lower()
     policy_exists = bool((iam or {}).get("policy_exists"))
-    paused = raw_state == "ENFORCED" or enf_status == "enforced" or policy_exists
+    # A cap lifted for the current period (Caps state AWAITING_NEXT_PERIOD) is not paused, even while its deny policy
+    # is still being removed (enforcement_status propagating): the lift is the administrator's decision and the page
+    # must show it at once, not "provisioning" or "paused". With the notify-only backend nothing is denied either.
+    lifted = raw_state == "AWAITING_NEXT_PERIOD" or bool((iam or {}).get("lifted_period"))
+    notify_only = str((iam or {}).get("enforcement_backend") or "").lower() == "notify_only"
+    paused = not lifted and (policy_exists or (not notify_only and (raw_state == "ENFORCED" or
+                                                                     enf_status == "enforced")))
 
     if not has_cap:
         state = "uncapped"
-    elif enf_status == "propagating":
+    elif enf_status == "propagating" and not lifted:
         state = "provisioning"
     elif paused:
         state = "paused"
@@ -469,6 +475,11 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
         "utilizationPct": util,
         "state": state,
         "paused": paused,
+        "action": ((configured or {}).get("action") or ("hard_cap" if configured is not None else None))
+        if has_cap else None,
+        "lifted": bool(has_cap and lifted),
+        # Lifted, but the deny policy is still being removed (access resumes within about a minute).
+        "releasing": bool(has_cap and lifted and (policy_exists or enf_status == "propagating")),
         "services": services,
         "updatedAt": updated_at,
         "topModels": list(drill.get("topModels") or []),
@@ -907,13 +918,18 @@ def save_project_cap(ctx):
     action = str(body.get("action") or "hard_cap").strip().lower()
     if action not in VALID_CAP_ACTIONS:
         raise ApiError("bad_request", "Field 'action' must be 'hard_cap' or 'notify'.")
+    # dryRun true: the Caps API evaluates the cap (would it pause the project now?) without saving or enforcing it.
+    # It used to be ignored (always false), so a requested dry run saved and enforced a real cap (live QA).
+    dry_run = body.get("dryRun", False)
+    if not isinstance(dry_run, bool):
+        raise ApiError("bad_request", "Field 'dryRun' must be true or false.")
 
     put_body = {
         "amount": amount,
         "currency": currency,
         "action": action,
         "apply": True,
-        "dryRun": False,
+        "dryRun": dry_run,
     }
     if currency == "USD":
         put_body["monthly_usd"] = amount
@@ -924,20 +940,24 @@ def save_project_cap(ctx):
     try:
         data = _fw_call(fw, "PUT", PROJECT_PATH, project_id=pid, body=put_body)
     except CapsApiError as err:
+        if dry_run:
+            raise caps_client.api_error_for(err)
         raise fw.fail("project_cap_save", pid, err, {"amount": amount, "currency": currency})
 
-    fw.audit("project_cap_save", {
-        "result": "success",
-        "target": pid,
-        "amount": amount,
-        "currency": currency,
-        "action": action,
-    })
-    caps_governance.after_write(ctx)
+    if not dry_run:
+        fw.audit("project_cap_save", {
+            "result": "success",
+            "target": pid,
+            "amount": amount,
+            "currency": currency,
+            "action": action,
+        })
+        caps_governance.after_write(ctx)
 
     configured = data.get("configured") if isinstance(data.get("configured"), dict) else {}
     return {
         "projectId": pid,
+        "dryRun": dry_run,
         "amount": amount,
         "currency": currency,
         "action": configured.get("action") or action,

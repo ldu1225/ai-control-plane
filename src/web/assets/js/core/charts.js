@@ -218,7 +218,9 @@ class XYChart extends BaseChart {
     const xAt = (i) => (isBar ? m.left + band * i + band / 2 : m.left + (n === 1 ? pw / 2 : (pw * i) / (n - 1)));
     const yAt = (v) => m.top + ph - (v / dom.max) * ph;
 
-    const svg = s('svg', { width, height, viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': o.ariaLabel || t('Chart') });
+    const firstPaint = !this.painted;
+    this.painted = true;
+    const svg = s('svg', { width, height, viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': o.ariaLabel || t('Chart'), class: firstPaint ? 'chart-animate' : null });
     const grid = s('g', { class: 'chart-grid' });
     const axis = s('g', { class: 'chart-axis' });
     ticks.forEach((v) => {
@@ -233,6 +235,14 @@ class XYChart extends BaseChart {
     if (labelIdx[labelIdx.length - 1] !== n - 1) {
       if (n - 1 - labelIdx[labelIdx.length - 1] < every && labelIdx.length > 1) labelIdx[labelIdx.length - 1] = n - 1;
       else labelIdx.push(n - 1);
+    }
+    // Edge labels are start/end anchored, so they reach a full label width inward:
+    // drop the inner neighbour when it would collide (e.g. "11월 5일11월 8일").
+    if (!isBar && labelIdx.length > 2) {
+      const gap = minLabelW * 1.5;
+      if (xAt(labelIdx[1]) - xAt(labelIdx[0]) < gap) labelIdx.splice(1, 1);
+      const L = labelIdx.length;
+      if (L > 2 && xAt(labelIdx[L - 1]) - xAt(labelIdx[L - 2]) < gap) labelIdx.splice(L - 2, 1);
     }
     labelIdx.forEach((i) => {
       const anchor = isBar ? 'middle' : (i === 0 ? 'start' : i === n - 1 ? 'end' : 'middle');
@@ -267,6 +277,7 @@ class XYChart extends BaseChart {
           const rect = s('rect', { x, y: y1, width: barW, height: hgt, rx: Math.min(3, barW / 3), class: 'chart-bar' });
           const color = highlight.has(i) && o.highlightColor ? o.highlightColor : sr.color;
           paint(rect, 'fill', color);
+          if (firstPaint) rect.style.setProperty('--bi', String(Math.min(i, 60)));
           plot.append(rect);
         });
         if (highlight.has(i)) {
@@ -314,7 +325,7 @@ class XYChart extends BaseChart {
           } else {
             areaD = `${lineD}L${pts[pts.length - 1].x},${yAt(0)}L${pts[0].x},${yAt(0)}Z`;
           }
-          const area = s('path', { d: areaD });
+          const area = s('path', { d: areaD, class: firstPaint ? 'chart-area-fade' : null });
           paint(area, 'fill', sr.color);
           area.style.setProperty('fill-opacity', stacked ? '0.55' : '0.10');
           plot.append(area);
@@ -322,6 +333,7 @@ class XYChart extends BaseChart {
         const line = s('path', { d: lineD, fill: 'none', 'stroke-width': stacked ? 1.25 : 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
         paint(line, 'stroke', sr.color);
         if (sr.dashed) line.setAttribute('stroke-dasharray', '4 4');
+        else if (firstPaint) { line.setAttribute('pathLength', '1'); line.classList.add('chart-line-draw'); }
         plot.append(line);
         if (n <= 2 || o.dots) {
           pts.forEach((p) => plot.append(paint(s('circle', { cx: p.x, cy: p.y, r: 2.5 }), 'fill', sr.color)));
@@ -513,7 +525,7 @@ export function sparkline(values, color = TONES.info) {
   const area = s('path', { d: `${d}L${pts[pts.length - 1].x},${hgt}L${pts[0].x},${hgt}Z` });
   paint(area, 'fill', color);
   area.style.setProperty('fill-opacity', '0.12');
-  const line = s('path', { d, fill: 'none', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke' });
+  const line = s('path', { d, fill: 'none', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke', pathLength: 1, class: 'chart-line-draw' });
   paint(line, 'stroke', color);
   svg.append(area, line);
   return svg;

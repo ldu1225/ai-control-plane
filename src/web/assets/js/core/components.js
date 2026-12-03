@@ -3,13 +3,14 @@
  */
 import { h, append, mount, debounce, downloadText, toCsv, copyText } from './dom.js';
 import { icon } from './icons.js';
-import { t } from './i18n.js';
+import { t, getLocale } from './i18n.js';
 import { fmt, isNum, initials, DASH, parseDate, diffDays } from './format.js';
 import { isAbort } from './api.js';
 import {
   session, isAdmin, store, PRESETS, PRESET_LABELS, MAX_RANGE_DAYS, computeRange, availableMonthsFor, monthRange, today,
 } from './state.js';
 import { sparkline } from './charts.js';
+import { countUpText } from './motion.js';
 import { noticeText, serverText } from './messages.js';
 
 /* ------------------------------------------------------------------ layout */
@@ -133,8 +134,38 @@ export function progress(ratio, tone) {
   return h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round((ratio || 0) * 100) }, fill);
 }
 
+function hueOf(text) {
+  let hsh = 0;
+  const str = String(text || '');
+  for (let i = 0; i < str.length; i += 1) hsh = ((hsh << 5) - hsh + str.charCodeAt(i)) | 0;
+  return Math.abs(hsh) % 360;
+}
+
 export function avatar(text, cls = '') {
-  return h('span', { class: ['avatar', cls], 'aria-hidden': 'true' }, initials(text));
+  const el = h('span', { class: ['avatar', 'tinted', cls], 'aria-hidden': 'true' }, initials(text));
+  el.style.setProperty('--av-h', String(hueOf(text)));
+  return el;
+}
+
+const KPI_ICON_RULES = [
+  [/차단|정지|block|suspend|deny|거부/i, 'lock', 'rose'],
+  [/비용|cost|spend|청구|금액|예산|budget|credit|크레딧|단가|price|과금/i, 'dollar', 'teal'],
+  [/토큰|token/i, 'layers', 'violet'],
+  [/오류|error|실패|fail|위반|violation|급증|spike/i, 'alert-triangle', 'rose'],
+  [/armor|보안|security/i, 'shield', 'rose'],
+  [/에이전트|agent/i, 'box', 'amber'],
+  [/모델|model/i, 'cpu', 'sky'],
+  [/프로젝트|project/i, 'folder', 'emerald'],
+  [/그룹|group/i, 'users', 'indigo'],
+  [/사용자|user|people|seat|좌석|계정|account|라이선스|license/i, 'users', 'blue'],
+  [/요청|request|호출|call|invocation|프롬프트|prompt|변경|change/i, 'activity', 'indigo'],
+  [/비율|share|rate|coverage|커버리지|%/i, 'pie', 'sky'],
+];
+
+function kpiIconFor(label) {
+  const text = typeof label === 'string' ? label : '';
+  for (const [re, ic, tone] of KPI_ICON_RULES) if (re.test(text)) return [ic, tone];
+  return ['bar-chart', 'indigo'];
 }
 
 export function userCell(email, sub, { masked, compact } = {}) {
@@ -230,14 +261,19 @@ export function deltaBadge(ratio, goodWhen = 'up') {
     fmt.pct(Math.abs(ratio)));
 }
 
-export function kpi({ label, value, unit, delta, goodWhen = 'up', meta, spark, sparkColor, tip, onClick, disabled }) {
-  const el = h('div', { class: ['kpi', disabled ? 'disabled' : '', onClick ? 'clickable' : ''], tabindex: onClick ? 0 : null, role: onClick ? 'link' : null },
+export function kpi({ label, value, unit, delta, goodWhen = 'up', meta, spark, sparkColor, tip, onClick, disabled, icon: iconName, tone }) {
+  if (!iconName) [iconName, tone] = [kpiIconFor(label)[0], tone || kpiIconFor(label)[1]];
+  const valueEl = h('span', { class: 'kpi-num' }, disabled ? t('Module disabled') : value);
+  const el = h('div', { class: ['kpi', disabled ? 'disabled' : '', onClick ? 'clickable' : '', tone ? `tone-${tone}` : ''], tabindex: onClick ? 0 : null, role: onClick ? 'link' : null },
     h('div', { class: 'kpi-head' },
-      h('div', { class: 'kpi-label' }, h('span', { title: typeof label === 'string' ? label : null }, label),
+      h('div', { class: 'kpi-label' },
+        iconName ? h('span', { class: 'kpi-ico', 'aria-hidden': 'true' }, icon(iconName, { size: 14 })) : null,
+        h('span', { title: typeof label === 'string' ? label : null }, label),
         tip ? h('span', { class: 'info', 'data-tip': tip, tabindex: 0, 'aria-label': tip }, icon('info', { size: 13 })) : null),
       spark && !disabled ? sparkline(spark, sparkColor) : null),
-    h('div', { class: 'kpi-value', title: typeof value === 'string' ? value : null }, disabled ? t('Module disabled') : value, unit && !disabled ? h('span', { class: 'unit' }, unit) : null),
+    h('div', { class: 'kpi-value', title: typeof value === 'string' ? value : null }, valueEl, unit && !disabled ? h('span', { class: 'unit' }, unit) : null),
     h('div', { class: 'kpi-meta' }, disabled ? null : deltaBadge(delta, goodWhen), disabled ? null : meta));
+  if (!disabled && typeof value === 'string') countUpText(valueEl, value);
   if (onClick) {
     el.addEventListener('click', onClick);
     el.addEventListener('keydown', (e) => { if (e.key === 'Enter') onClick(); });
@@ -1093,7 +1129,11 @@ export function openDateRangePopover(anchor, {
         h('div', { class: 'month-grid' }, months.map((ym) => {
           const mr = monthRange(ym);
           const pressed = Boolean(mr && curStart === mr.start && curEnd === mr.end && preset !== 'cap');
-          return chip(ym, { pressed, title: mr ? fmt.dateRange(mr.start, mr.end) : ym, onClick: () => selectMonth(ym) });
+          let label = ym;
+          try {
+            label = new Intl.DateTimeFormat(getLocale() === 'ko' ? 'ko-KR' : 'en-US', { year: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(`${ym}-01T00:00:00Z`));
+          } catch (e) { label = ym; }
+          return chip(label, { pressed, title: mr ? fmt.dateRange(mr.start, mr.end) : ym, onClick: () => selectMonth(ym) });
         }))) : null);
     body.style.setProperty('max-height', 'min(82vh, 560px)');
     body.style.setProperty('overflow-y', 'auto');

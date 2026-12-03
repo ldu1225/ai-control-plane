@@ -130,6 +130,62 @@ function renderPage(ctx, body, d) {
   return null;
 }
 
+/* License editions by Discovery Engine subscription tier (product names, same wording as the Antigravity page). */
+const LICENSE_TIER_LABELS = {
+  SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT: 'Search + Assistant',
+  SUBSCRIPTION_TIER_SEARCH: 'Search',
+  SUBSCRIPTION_TIER_ENTERPRISE: 'Enterprise',
+  SUBSCRIPTION_TIER_ENTERPRISE_PLUS: 'Enterprise Plus',
+  SUBSCRIPTION_TIER_ENTERPRISE_EMERGING: 'Enterprise (emerging markets)',
+  SUBSCRIPTION_TIER_STANDARD: 'Standard',
+  SUBSCRIPTION_TIER_NOTEBOOK_LM: 'NotebookLM',
+  SUBSCRIPTION_TIER_NOTEBOOK_LM_ENTERPRISE: 'NotebookLM Enterprise',
+};
+
+/** Friendly edition name of a subscription tier (unknown tiers: "SUBSCRIPTION_TIER_FOO_BAR" -> "Foo Bar"). */
+function licenseTierLabel(tier) {
+  const raw = String(tier || '').trim();
+  if (!raw) return '';
+  if (raw === 'SUBSCRIPTION_TIER_CONSUMPTION_ONLY') return t('Pay-as-you-go');
+  if (LICENSE_TIER_LABELS[raw]) return LICENSE_TIER_LABELS[raw];
+  return raw.replace(/^SUBSCRIPTION_TIER_/, '').toLowerCase().split('_').filter(Boolean)
+    .map((w) => (w === 'and' ? '+' : w.charAt(0).toUpperCase() + w.slice(1))).join(' ');
+}
+
+/** Localized license configuration state (LicenseConfig.state). */
+function licenseStateLabel(state) {
+  switch (state) {
+    case 'ACTIVE': return t('Active');
+    case 'EXPIRED': return t('Expired');
+    case 'NOT_STARTED': return t('Not started');
+    case 'STATE_UNSPECIFIED': return t('Unknown');
+    default: return state ? String(state) : DASH;
+  }
+}
+
+/** Localized seat assignment state (UserLicense.licenseAssignmentState). */
+function seatStateLabel(state) {
+  switch (state) {
+    case 'ASSIGNED': return t('Assigned');
+    case 'UNASSIGNED': return t('Unassigned');
+    case 'NO_LICENSE': return t('No license');
+    case 'NO_LICENSE_ATTEMPTED_LOGIN': return t('No license (sign-in attempted)');
+    case 'BLOCKED': return t('Blocked');
+    case 'LICENSE_ASSIGNMENT_STATE_UNSPECIFIED': return t('Unknown');
+    default: return state ? String(state) : DASH;
+  }
+}
+
+function licenseConfigCell(r) {
+  const tail = String(r.name || '').split('/').pop();
+  const main = r.displayName || tail || DASH;
+  // The ID line only adds information when a display name is set and differs from it.
+  const showId = Boolean(r.displayName && tail && r.displayName !== tail);
+  return h('div', { class: 'cell-stack' },
+    h('span', { class: 'cell-main', title: tail || null }, main),
+    showId ? h('span', { class: 'cell-sub cell-mono' }, tail) : null);
+}
+
 function renderLicenses(host, d) {
   const purchased = d.purchased;
   const assigned = d.assigned;
@@ -154,11 +210,11 @@ function renderLicenses(host, d) {
     d.userLicensesAvailable === false ? banner({ tone: 'neutral', title: t('Seat-level data unavailable'), text: t('The userLicenses API did not return data. Seat totals are based on license configurations only.') }) : null,
     (d.configs && d.configs.length) ? dataTable({
       columns: [
-        { key: 'displayName', label: t('Configuration'), render: (r) => { const tail = String(r.name || '').split('/').pop(); return h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main' }, r.displayName || tail || DASH), h('span', { class: 'cell-sub cell-mono' }, tail || DASH)); } },
+        { key: 'displayName', label: t('Configuration'), render: (r) => licenseConfigCell(r), value: (r) => r.displayName || String(r.name || '').split('/').pop() },
         ...byProject,
         ...byLocation,
-        { key: 'subscriptionTier', label: t('Tier'), render: (r) => r.subscriptionTier || DASH },
-        { key: 'state', label: t('State'), render: (r) => badge(r.state || DASH, r.state === 'ACTIVE' ? 'success' : 'neutral', { size: 'sm', dot: true }) },
+        { key: 'subscriptionTier', label: t('Tier'), render: (r) => (r.subscriptionTier ? h('span', { title: r.subscriptionTier }, licenseTierLabel(r.subscriptionTier)) : DASH), value: (r) => licenseTierLabel(r.subscriptionTier), csv: (r) => r.subscriptionTier || '' },
+        { key: 'state', label: t('State'), render: (r) => badge(licenseStateLabel(r.state), r.state === 'ACTIVE' ? 'success' : (r.state === 'EXPIRED' ? 'danger' : 'neutral'), { size: 'sm', dot: true }), value: (r) => licenseStateLabel(r.state), csv: (r) => r.state || '' },
         { key: 'licenseCount', label: t('Seats'), align: 'num', format: fmt.int },
         { key: 'startDate', label: t('Term'), render: (r) => (r.startDate ? `${fmt.date(r.startDate, 'long')} \u2013 ${r.endDate ? fmt.date(r.endDate, 'long') : t('Open')}` : DASH) },
       ],
@@ -170,7 +226,7 @@ function renderLicenses(host, d) {
         { key: 'email', label: t('User'), render: (r) => userCell(r.email) },
         ...byProject,
         ...byLocation,
-        { key: 'state', label: t('Assignment'), render: (r) => badge(r.state || DASH, r.state === 'ASSIGNED' ? 'success' : 'neutral', { size: 'sm' }) },
+        { key: 'state', label: t('Assignment'), render: (r) => badge(seatStateLabel(r.state), r.state === 'ASSIGNED' ? 'success' : (r.state === 'BLOCKED' ? 'danger' : 'neutral'), { size: 'sm' }), value: (r) => seatStateLabel(r.state), csv: (r) => r.state || '' },
         { key: 'lastLogin', label: t('Last sign-in'), render: (r) => (r.lastLogin ? fmt.dateTime(r.lastLogin) : t('Never')), value: (r) => r.lastLogin || '' },
         { key: 'idleDays', label: t('Idle days'), align: 'num', render: (r) => (isNum(r.idleDays) ? h('span', { class: r.idleDays >= (d.idleThresholdDays || 30) ? 'text-warning fw-600' : '' }, fmt.int(r.idleDays)) : DASH), value: (r) => r.idleDays },
       ],

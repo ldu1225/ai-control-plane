@@ -465,7 +465,7 @@ function gateList(gates, backend) {
     return h('div', { class: ['gate', tone] },
       h('span', { class: 'gate-icon' }, icon(tone === 'pass' ? 'check' : tone === 'warn' ? 'alert-triangle' : 'x', { size: 15 })),
       h('div', { class: 'cell-stack' },
-        h('div', { class: 'row' }, h('span', { class: 'gate-id' }, g.id), h('span', { class: 'fw-600' }, t(txt[0]))),
+        h('div', { class: 'row' }, h('span', { class: 'gate-id', title: g.id }, String(g.id || '').split('_')[0]), h('span', { class: 'fw-600' }, t(txt[0]))),
         h('div', { class: 'gate-detail' }, g.detail ? serverText(g.detail) : t(txt[1]))),
       statusBadge(g.status, { size: 'sm' }));
   }));
@@ -680,6 +680,33 @@ function userStatusCell(u, ctx, s) {
     u.restoreAt ? h('span', { class: 'cell-sub' }, t('Back {time}', { time: fmt.dateTimeDay(u.restoreAt, tz) })) : null);
 }
 
+/* Automatic re-read of the page after the Caps API was slow or unreachable (ms). */
+const CAPS_RETRY_MS = 30000;
+
+/**
+ * The one banner shown when Antigravity usage could not be read. A slow or unreachable Caps API is a transient
+ * outage (retried automatically); only the other reasons point at missing read permissions.
+ */
+function usageUnavailableBanner(ctx, reason) {
+  if (reason === 'caps_api_timeout' || reason === 'caps_api_unavailable') {
+    const timer = setTimeout(() => {
+      if (ctx.signal && ctx.signal.aborted) return;
+      if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) ctx.rerender();
+    }, CAPS_RETRY_MS);
+    if (ctx.signal) ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    return banner({
+      tone: 'warning',
+      title: reason === 'caps_api_timeout' ? t('Caps API is responding slowly') : t('Caps API is temporarily unreachable'),
+      text: t('Usage and caps could not be read from the Caps API just now. This page retries automatically in {n} seconds; permissions do not need to change.', { n: Math.round(CAPS_RETRY_MS / 1000) }),
+      actions: button({ label: t('Retry now'), icon: 'refresh', size: 'sm', onClick: () => ctx.rerender() }),
+    });
+  }
+  if (reason === 'caps_api_permission') {
+    return banner({ tone: 'warning', title: t('Antigravity usage could not be read'), text: t('The Caps API refused the request (unauthenticated or forbidden). Check the Caps API key and the IAM roles of the runtime service account in Settings.') });
+  }
+  return banner({ tone: 'warning', title: t('Antigravity usage could not be read'), text: t('The inference log query failed. Grant the service identity roles/logging.viewer (or read access to the BigQuery sink table) and check the data source notices above.') });
+}
+
 const LICENSE_TIER_LABELS = {
   SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT: 'Search + Assistant',
   SUBSCRIPTION_TIER_SEARCH: 'Search',
@@ -809,7 +836,7 @@ function renderStatus(ctx, body, s, hooks) {
   }
   const totQb = extractQuota(totals);
   if (usageUnavailable) {
-    body.append(banner({ tone: 'warning', title: t('Antigravity usage could not be read'), text: t('The inference log query failed. Grant the service identity roles/logging.viewer (or read access to the BigQuery sink table) and check the data source notices above.') }));
+    body.append(usageUnavailableBanner(ctx, s.usageUnavailableReason));
   } else if (missingMetaLocs.length) {
     body.append(banner({ tone: 'warning', title: t('Metadata logging is off in an active location'), text: t('AI developer tools is turned on in {missing}, but Metadata logging is off there. Antigravity calls routed to that location (for example global for Gemini 4 and preview models) do not write {log}. Open Gemini Enterprise > Settings > AI developer tools > Compliance, switch the location to each listed region, and turn on Metadata logging.', { missing: formatLocationList(missingMetaLocs), log: prereq.inferenceLog || t('set in Settings') }) }));
   } else if (prereq.telemetryDetected === false) {
@@ -5594,7 +5621,7 @@ function liveEnforcementPipelineStrip(ctx, s, hooks, goTab) {
         type: 'button',
         role: 'listitem',
         class: ['ag-gate-tile', tone],
-        title: `${g.id} \u00b7 ${t(txt[0])}${detail ? ` \u2014 ${detail}` : ''}`,
+        title: `${String(g.id || '').split('_')[0]} \u00b7 ${t(txt[0])}${detail ? ` \u2014 ${detail}` : ''}`,
         onclick: () => goTab('operations'),
       },
       h('span', { class: 'ag-gate-top' },
@@ -5899,7 +5926,10 @@ function normalizeProjectCapItem(raw, defaultCcy) {
   const spent = isNum(p.spent) ? p.spent : 0;
   let pct = isNum(p.utilizationPct) ? p.utilizationPct : (hasCap && amount > 0 ? (spent / amount) * 100 : 0);
   if (!Number.isFinite(pct) || pct < 0) pct = 0;
-  const paused = Boolean(p.paused || p.state === 'paused' || p.state === 'enforced');
+  // A cap lifted for this period is not paused, even while its deny policy is still being removed (releasing).
+  const lifted = Boolean(p.lifted);
+  const releasing = Boolean(p.releasing);
+  const paused = !lifted && Boolean(p.paused || p.state === 'paused' || p.state === 'enforced');
   let state = p.state || '';
   if (!state) {
     if (paused) state = 'paused';
@@ -5922,6 +5952,9 @@ function normalizeProjectCapItem(raw, defaultCcy) {
     utilizationPct: pct,
     state,
     paused,
+    lifted,
+    releasing,
+    action: hasCap ? (p.action || 'hard_cap') : null,
     currency: p.currency || defaultCcy || 'USD',
     services,
     topModels,
@@ -6078,7 +6111,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
       h('div', { class: 'ag-drill-stat' },
         h('span', { class: 'ag-drill-stat-label' }, t('Breakdown')),
         h('span', { class: 'ag-drill-stat-val' }, t('{m}M · {g}G · {u}U', { m: fmt.int(topModels.length), g: fmt.int(groups.length), u: fmt.int(users.length) })))),
-    h('div', { class: 'ag-drill-hero-badges' }, projectCapStatusPill(p), rangePill));
+    h('div', { class: 'ag-drill-hero-badges' }, projectCapStatusPill(p), projectCapActionChip(p), rangePill));
 
   const subHost = h('div', { class: 'ag-drill-body' });
   let subTab = 'models';
@@ -6213,7 +6246,21 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
   });
 }
 
+/** "Notify only" chip of a project cap that only alerts (action notify) instead of pausing the project. */
+function projectCapActionChip(p) {
+  if (!p || !p.hasCap || p.action !== 'notify') return null;
+  return badge(t('Notify only'), 'info', { size: 'sm', title: t('This cap sends alerts only; the project is not paused when it is reached.') });
+}
+
 function projectCapStatusPill(p) {
+  if (p.releasing) {
+    return h('span', { class: ['ag-status-pill', 'provisioning'], title: t('The cap is lifted for this period; access resumes within about a minute.') },
+      h('span', { class: 'ag-pulse-dot', 'aria-hidden': 'true' }),
+      t('Lift being applied'));
+  }
+  if (p.lifted) {
+    return h('span', { class: ['ag-status-pill', 'active'], title: t('The cap is lifted until the next period starts.') }, t('Lifted this period'));
+  }
   if (p.paused || p.state === 'paused') {
     return h('span', { class: ['ag-status-pill', 'paused'] },
       h('span', { class: 'ag-pulse-dot', 'aria-hidden': 'true' }),
@@ -6445,7 +6492,8 @@ function projectCapsTabSection(ctx, s) {
         h('div', { class: 'ag-pcard-title' },
           h('span', { class: 'ag-pcard-id', title: p.projectId }, p.projectId),
           h('div', { class: 'row wrap' },
-            h('span', { class: ['ag-role-chip', p.role] }, p.role === 'hub' ? 'HUB' : 'SPOKE'),
+            h('span', { class: ['ag-role-chip', p.role] }, p.role === 'hub' ? t('Hub') : t('Spoke')),
+            projectCapActionChip(p),
             (drill.topModels.length || drill.users.length) ? h('span', { class: 'ag-pcard-counts' },
               t('{m} models · {u} users', { m: fmt.int(drill.topModels.length), u: fmt.int(drill.users.length) })) : null)),
         projectCapStatusPill(p));

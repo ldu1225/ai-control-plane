@@ -79,7 +79,11 @@ USERS_PAGE = 500            # Caps maximum page size of /v1/caps/users
 USERS_MAX_PAGES = 20        # 10,000 people
 USAGE_PAGE = 1000
 USAGE_MAX_PAGES = 10
-FRESH_AFTER_WRITE = 60      # seconds: status reads after a write pass fresh=true
+# Seconds after a write during which reads passed fresh=true. Off (0): the Caps API drops its own caches on every write,
+# and fresh=true makes it re-read the IAM deny policy of every attachment point live, which exhausted the IAM read
+# quota (429 RESOURCE_EXHAUSTED, ~30 s of backoff per read) and pushed every read after a write past the timeout (live
+# QA on duleetest: 34 s Caps reads, 61 s status, writes refused with 503).
+FRESH_AFTER_WRITE = 0
 ELIGIBLE_USERS_TTL = 300    # seconds: cache discovered licensed + IAM eligible users
 IAM_POLICY_TTL = 300        # seconds: shared per-project getIamPolicy cache across eligible + group discovery
 PROJECT_COVERAGE_TTL = 180  # seconds: cache per-project Caps capabilities + vertex-logging coverage probes
@@ -237,7 +241,7 @@ def after_write(ctx):
 
 
 def _fresh(client):
-    return bool(client.written_within(FRESH_AFTER_WRITE))
+    return bool(FRESH_AFTER_WRITE and client.written_within(FRESH_AFTER_WRITE))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -308,6 +312,18 @@ def _warn(ctx, path, err):
         LOG.error("caps read failed path=%s: %s", path, type(err).__name__)
         ctx.warn(caps_usage.source_label(path), "internal_error", "The Caps API answer (%s) could not be processed."
                  % path)
+
+
+def _unavailable_reason(err):
+    """caps_api_timeout | caps_api_unavailable | caps_api_permission | caps_api_error for a failed Caps read."""
+    if isinstance(err, CapsApiError):
+        if err.code == "caps_api_timeout":
+            return "caps_api_timeout"
+        if err.status in (401, 403):
+            return "caps_api_permission"
+        if err.unavailable:
+            return "caps_api_unavailable"
+    return "caps_api_error"
 
 
 def _note(ctx, path, reply):
@@ -1248,7 +1264,10 @@ def caps_onboarding_plan(ctx):
         })
     org_ok, org_can_iam = perm_res.get(("org", hub.get("orgId")), (False, False)) if hub.get("orgId") else (False, False)
 
-    cause = "iam_missing" if scan_all is True else "scan_projects_and_iam"
+    if cov.get("allCovered"):
+        cause = "none"  # every workspace project is already covered; no onboarding needed
+    else:
+        cause = "iam_missing" if scan_all is True else "scan_projects_and_iam"
     commands = _build_onboarding_commands(hub, target_projects, health_info.get("managedProjects"), scan_all)
     return {
         "hub": hub,
@@ -1702,6 +1721,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                     service_rows[email] = row   # shown read-only (Users), never acted on from here
     else:
         _warn(ctx, USERS_PATH, u_reply)
+    # Why usage is unavailable (usageUnavailableReason), so the page names the real cause: a slow or unreachable Caps
+    # API is not a missing logging permission.
+    usage_reason = None if ok_u else _unavailable_reason(u_reply)
     mode = mode or p.get("enforcement_mode") or ag.get("enforcement_mode") or "manual"
     backend = p.get("enforcement_backend") or "iam_deny"
     policy_zone = timeutil.get_zone(p.get("reset_timezone") or anchors["tz"])
@@ -1772,6 +1794,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                 if not ok_s:
                     _warn(ctx, USAGE_USERS_PATH, val_s)
                     usage_ok = False
+                    usage_reason = usage_reason or _unavailable_reason(val_s)
                     seg_rows.append({})
                     continue
                 _note(ctx, USAGE_USERS_PATH, val_s[0])
@@ -2177,7 +2200,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     }
     all_iam_groups = sorted(set(elig.get("iamGroups") or ()) | set(groups_snap.get("iamEmails") or ()))
     payload = {
-        "policy": policy_out, "usageSource": SOURCE if usage_ok else "unavailable", "gates": gates,
+        "policy": policy_out, "usageSource": SOURCE if usage_ok else "unavailable",
+        "usageUnavailableReason": None if usage_ok else (usage_reason or "caps_api_error"), "gates": gates,
         "population": {"total": len(users) if known_population else None,
                        "active": active_count,
                        "unused": unused_count,
@@ -2585,7 +2609,18 @@ def _state_of(payload, internal, email):
     return caps_state((internal.get("capsRows") or {}).get(email))
 
 
-def _require_status(ctx, fresh=True, mode=None):
+def _drop_local_reads(ctx):
+    """Before a write decides from the current state: drop this process's cached Caps answers (it will drop them after
+    the write anyway), so the decision never rests on a copy up to a minute old, without asking the Caps API for its
+    slow fresh=true recompute (the Caps API drops its own caches on every write)."""
+    client = caps_client.client_for(ctx)
+    if client is not None:
+        client.invalidate()
+
+
+def _require_status(ctx, fresh=False, mode=None):
+    if not fresh:
+        _drop_local_reads(ctx)
     payload, internal = compute_status(ctx, mode=mode, fresh=fresh)
     if not internal["readable"]:
         raise ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
@@ -2608,11 +2643,13 @@ def single_user_cap_row(ctx, email, client=None, fresh=False):
     return (reply.data if isinstance(reply.data, dict) else {}), True
 
 
-def _require_single_user_state(ctx, email, fresh=True):
+def _require_single_user_state(ctx, email, fresh=False):
     """Fast single-user state lookup for exception_save / exception_delete / user_action when `email` is known:
     uses GET /v1/caps/policy + GET /v1/caps/users/{email} instead of scanning all 20k rows in /v1/caps/users.
     Falls back cleanly to _require_status(ctx) if GET /v1/caps/users/{email} returns 404 (legacy Caps API)."""
     client = _require_client(ctx)
+    if not fresh:
+        _drop_local_reads(ctx)
     ag = ctx.settings["governance"]["antigravity"]
     now = governance.utcnow()
     res = client.run_parallel({
@@ -3022,6 +3059,35 @@ def _rule_body(kind, until, note, caps=None, cap_scope=None, project_caps=None, 
     return body
 
 
+def _caps_target(ctx):
+    """(person key, None) for body.email, or (None, uid) for body.uid. Unlike governance._target_email (the retired
+    local path), a workforce identity principal (principal://.../subject/...) is accepted as well: the Caps API keys
+    people by e-mail or workforce principal, and the pages send that key as `email`. Service accounts and other
+    principals are refused (the person caps do not apply to them)."""
+    raw = ctx.body.get("email")
+    if raw is not None:
+        key = identity.person_key(raw) if isinstance(raw, str) else None
+        if not key:
+            raise ApiError("bad_request", "Field 'email' must be the email address of a user.")
+        return key, None
+    uid = ctx.body.get("uid")
+    if not isinstance(uid, str) or len(uid) != 16 or any(c not in "0123456789abcdef" for c in uid):
+        raise ApiError("bad_request", "Field 'email' or 'uid' is required.")
+    return None, uid
+
+
+def _refuse_lockout(ctx, email):
+    """A block or disallow never targets the signed-in administrator, or a dashboard administrator listed by e-mail
+    (domain wildcards such as *@example.com are not counted, or nobody in the domain could be blocked): 409."""
+    me = str(getattr(getattr(ctx, "identity", None), "email", "") or "").strip().lower()
+    if me and email == me:
+        raise ApiError("conflict", "You cannot block your own account.")
+    admins = ((getattr(ctx, "settings", None) or {}).get("security") or {}).get("admins") or []
+    if email in {str(a).strip().lower() for a in admins if isinstance(a, str) and "*" not in a}:
+        raise ApiError("conflict", "This user is a dashboard administrator. Remove administrator privileges in "
+                                   "Settings > Access control first.")
+
+
 def exception_save(ctx):
     """POST .../exceptions in Caps mode (see the module docstring for the mapping)."""
     from .. import config as _cfg
@@ -3066,9 +3132,13 @@ def exception_save(ctx):
                 "creditMonth": governance._optional_cap(body, "creditMonth", False, 1e6)}
         if all(v is None for v in caps.values()) and not project_caps:
             raise ApiError("bad_request", "Set at least one individual cap.")
-    email, uid = governance._target_email(ctx)
+    email, uid = _caps_target(ctx)
+    if email and kind == "block":
+        _refuse_lockout(ctx, email)
     if email:
-        single = _require_single_user_state(ctx, email)
+        # Regular read (this process's cached copies dropped first, the Caps API drops its own on every write): a
+        # fresh=true recompute re-reads every deny policy live and exhausted the IAM read quota.
+        single = _require_single_user_state(ctx, email, fresh=False)
         previous = single["state"]
         until = _until_text(single["periodEnd"]) if scope == "period" else None
         auto_mode = single["mode"] == "auto"
@@ -3078,6 +3148,8 @@ def exception_save(ctx):
         if user is None:
             raise ApiError("not_found", "User not found.")
         email = user["email"]
+        if kind == "block":
+            _refuse_lockout(ctx, email)
         previous = _state_of(payload, internal, email)
         until = _until_text(_period_end(ctx, internal)) if scope == "period" else None
         auto_mode = _auto_mode(ctx, internal)
@@ -3121,16 +3193,25 @@ def exception_delete(ctx):
     """POST .../exceptions/delete in Caps mode. A block rule is lifted with .../unblock (which also removes the Caps
     block rule); with restoreAccess false the permanent block becomes a block until the period end. An allow or limit
     rule is removed with DELETE /v1/caps/users/{email}."""
-    email, _ = governance._target_email(ctx)
+    email, uid = _caps_target(ctx)
     if not email:
-        raise ApiError("bad_request", "Field 'email' is required.")
+        # A uid (as the review queue and older pages send it) is resolved through the status.
+        payload, internal = _require_status(ctx)
+        user = _find_user(payload, internal, uid=uid)
+        if user is None:
+            raise ApiError("not_found", "User not found.")
+        email = user["email"]
     restore_access = ctx.body.get("restoreAccess", True)
     if not isinstance(restore_access, bool):
         raise ApiError("bad_request", "Field 'restoreAccess' must be true or false.")
-    single = _require_single_user_state(ctx, email)
+    # Regular read first (fast); a fresh read only when it shows no rule, before answering 404.
+    single = _require_single_user_state(ctx, email, fresh=False)
+    current = exception_of(email, single["row"], _mirror(ctx, single["now"]))
+    if current is None:
+        single = _require_single_user_state(ctx, email, fresh=True)
+        current = exception_of(email, single["row"], _mirror(ctx, single["now"]))
     now = single["now"]
     cap_row = single["row"]
-    current = exception_of(email, cap_row, _mirror(ctx, now))
     if current is None:
         raise ApiError("not_found", "No exception rule exists for this user.")
     previous = single["state"]
@@ -3181,16 +3262,31 @@ def user_action(ctx):
         if identity.is_person_key(cand) and uid_for(cand) == uid:
             hint_email = cand
     if hint_email:
-        single = _require_single_user_state(ctx, hint_email)
+        single = _require_single_user_state(ctx, hint_email, fresh=False)
+        try:
+            governance.check_transition(single["state"], action)
+        except ValueError:
+            # The regular read may predate a change made elsewhere: confirm with a fresh read before refusing.
+            single = _require_single_user_state(ctx, hint_email, fresh=True)
         if single["backend"] == "notify_only":
             raise ApiError("conflict", governance.NOTIFY_ONLY_REFUSED)
         email, state = hint_email, single["state"]
         period_end = single["periodEnd"]
     else:
-        payload, internal = _require_status(ctx)
+        payload, internal = _require_status(ctx, fresh=False)
+        user = _find_user(payload, internal, uid=uid)
+        stale_doubt = user is None
+        if user is not None:
+            try:
+                governance.check_transition(user["state"], action)
+            except ValueError:
+                stale_doubt = True
+        if stale_doubt:
+            # Confirm with a fresh read before refusing (the regular read may predate a change made elsewhere).
+            payload, internal = _require_status(ctx, fresh=True)
+            user = _find_user(payload, internal, uid=uid)
         if internal["backend"] == "notify_only":
             raise ApiError("conflict", governance.NOTIFY_ONLY_REFUSED)
-        user = _find_user(payload, internal, uid=uid)
         if user is None:
             raise ApiError("not_found", "User not found.")
         email, state = user["email"], user["state"]
@@ -3201,6 +3297,8 @@ def user_action(ctx):
         if action == "allow":
             raise ApiError("conflict", "The user already has access.")
         raise ApiError("conflict", "The user does not currently have access that can be disallowed.")
+    if action == "disallow":
+        _refuse_lockout(ctx, email)
     new_state = governance.TARGET_STATE[action]
     fw = Forwarder(ctx)
     exception = None

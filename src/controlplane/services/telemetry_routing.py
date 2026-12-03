@@ -147,9 +147,12 @@ def _mutate(ctx, fn):
     return aux_docs(getattr(ctx, "app", None)).mutate(STATE_DOC, apply)
 
 
-def _event(kind, route, detail, **extra):
+def _event(kind, route, detail, code=None, params=None, **extra):
+    """A route history entry. `detail` is the English sentence kept for older pages; `detailCode` and `detailParams`
+    carry the same facts as data, so the page renders them in the reader's language (no server-built English)."""
     item = {"at": now_iso(), "kind": kind, "route": (route or {}).get("id"), "sink": (route or {}).get("sink"),
-            "title": (route or {}).get("title"), "detail": str(detail)[:300]}
+            "title": (route or {}).get("title"), "detail": str(detail)[:300], "detailCode": code,
+            "detailParams": dict(params or {})}
     item.update(extra)
     return item
 
@@ -594,10 +597,13 @@ def save_route(ctx):
 
     def mutate(doc):
         doc["routes"] = [r for r in doc["routes"] if r.get("id") != route["id"]] + [route]
+        rpol = route_policy(route, pol)
         doc["events"].append(_event("updated" if existing else "created", route,
                                     "%d logs, sampling %s%%, retention %s days" % (
-                                        len(logs), route_policy(route, pol)["samplePercent"],
-                                        route_policy(route, pol)["retentionDays"])))
+                                        len(logs), rpol["samplePercent"], rpol["retentionDays"]),
+                                    code="route_saved", params={"logs": len(logs),
+                                                                "samplePercent": rpol["samplePercent"],
+                                                                "retentionDays": rpol["retentionDays"]}))
     _mutate(ctx, mutate)
     try:
         apply_retention(ctx, route, pol)
@@ -649,7 +655,8 @@ def route_action(ctx):
                     r.update({"status": "active", "pausedAt": None, "pausedReason": None})
                 r["updatedAt"], r["updatedBy"] = now_iso(), actor
         doc["events"].append(_event({"pause": "paused", "resume": "resumed", "delete": "deleted",
-                                     "apply": "applied"}[action], route, "by %s" % actor))
+                                     "apply": "applied"}[action], route, "by %s" % actor,
+                                    code="by_actor", params={"actor": actor}))
     _mutate(ctx, mutate)
     if hasattr(ctx.app, "cache"):
         ctx.app.cache.clear()
@@ -710,27 +717,33 @@ def run_enforcement(ctx, trigger="manual", follow=False):
             try:
                 set_disabled(ctx, route, False)
                 changes[route["id"]] = {"status": "active", "pausedAt": None, "pausedReason": None}
-                events.append(_event("resumed", route, "budget period reset"))
+                events.append(_event("resumed", route, "budget period reset", code="budget_period_reset"))
                 summary["resumed"] += 1
                 status = "active"
             except GcpError as err:
                 summary["errors"] += 1
-                events.append(_event("error", route, "resume failed (%s)" % err.kind))
+                events.append(_event("error", route, "resume failed (%s)" % err.kind, code="resume_failed",
+                                     params={"error": err.kind}))
         over_route = bool(rp["dailyGb"] and used > rp["dailyGb"] * GIB)
         if status == "active" and (over_route or total_over):
             reason = "route budget %.3f GiB" % rp["dailyGb"] if over_route else "total budget %.3f GiB" % pol["dailyBudgetGb"]
+            over_params = {"budget": "route" if over_route else "total",
+                           "budgetGb": rp["dailyGb"] if over_route else pol["dailyBudgetGb"]}
             if pol["overBudgetAction"] == "pause":
                 try:
                     set_disabled(ctx, route, True)
                     changes[route["id"]] = {"status": "paused_budget", "pausedAt": now_iso(), "pausedReason": reason}
-                    events.append(_event("paused", route, "over %s" % reason, bytes=used))
+                    events.append(_event("paused", route, "over %s" % reason, code="over_budget",
+                                         params=over_params, bytes=used))
                     summary["paused"] += 1
                 except GcpError as err:
                     summary["errors"] += 1
-                    events.append(_event("error", route, "pause failed (%s)" % err.kind))
+                    events.append(_event("error", route, "pause failed (%s)" % err.kind, code="pause_failed",
+                                         params={"error": err.kind}))
             elif route.get("lastAlertDay") != today.isoformat():
                 changes.setdefault(route["id"], {})["lastAlertDay"] = today.isoformat()
-                events.append(_event("over_budget", route, "over %s" % reason, bytes=used))
+                events.append(_event("over_budget", route, "over %s" % reason, code="over_budget", params=over_params,
+                                     bytes=used))
         changes.setdefault(route["id"], {})["lastCheck"] = {"at": now_iso(), "bytesToday": used}
     if follow or trigger in ("daily", "manual"):
         if state.get("lastRetentionDay") != today.isoformat():
@@ -793,7 +806,8 @@ def _follow_groups(ctx, routes, pol, events, changes):
                 continue
             extra = volumes.get(lg.get("shortName") or "", 0) * rp["samplePercent"] / 100.0
             if budget is not None and current + extra > budget:
-                events.append(_event("skipped", route, "%s would exceed the total budget" % lg.get("shortName")))
+                events.append(_event("skipped", route, "%s would exceed the total budget" % lg.get("shortName"),
+                                     code="would_exceed_total_budget", params={"log": lg.get("shortName")}))
                 continue
             if len(route.get("logs") or []) + len(new_logs) >= MAX_LOGS_PER_ROUTE:
                 break
@@ -805,11 +819,13 @@ def _follow_groups(ctx, routes, pol, events, changes):
         try:
             apply_sink(ctx, updated, pol)
             changes.setdefault(route["id"], {})["logs"] = updated["logs"]
-            events.append(_event("followed", route, "added %d log(s): %s" % (len(new_logs), ", ".join(
-                urllib.parse.unquote(n.split("/logs/", 1)[-1]) for n in new_logs)[:200])))
+            short = [urllib.parse.unquote(n.split("/logs/", 1)[-1]) for n in new_logs]
+            events.append(_event("followed", route, "added %d log(s): %s" % (len(new_logs), ", ".join(short)[:200]),
+                                 code="logs_added", params={"count": len(new_logs), "logs": short[:20]}))
             added_total += len(new_logs)
         except ApiError as err:
-            events.append(_event("error", route, "group update failed (%s)" % err.message))
+            events.append(_event("error", route, "group update failed (%s)" % err.message, code="group_update_failed",
+                                 params={"error": err.message}))
     return added_total
 
 

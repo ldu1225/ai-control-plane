@@ -47,6 +47,61 @@ export function priceSourceLabel(source) {
   return source;
 }
 
+/** Localized Cloud Billing credit type (credits.type of the billing export). */
+function creditTypeLabel(type) {
+  switch (type) {
+    case 'DISCOUNT': return t('Discount');
+    case 'COMMITTED_USAGE_DISCOUNT': return t('Committed use discount');
+    case 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE': return t('Committed use discount (spend-based)');
+    case 'SUSTAINED_USAGE_DISCOUNT': return t('Sustained use discount');
+    case 'FREE_TIER': return t('Free tier');
+    case 'PROMOTION': return t('Promotion');
+    case 'FEE_UTILIZATION_OFFSET': return t('Fee utilization offset');
+    case 'RESELLER_MARGIN': return t('Reseller margin');
+    case 'SUBSCRIPTION_BENEFIT': return t('Subscription benefit');
+    default: return type ? String(type) : t('Other');
+  }
+}
+
+/** Localized trigger of a pricing sync run. */
+function syncTriggerLabel(trigger) {
+  switch (trigger) {
+    case 'scheduled': return t('Scheduled');
+    case 'manual': return t('Manual');
+    case 'daily': return t('Daily');
+    case 'startup': return t('Startup');
+    default: return String(trigger);
+  }
+}
+
+/** Localized result detail of one pricing source ("71 models from 7 services", "27 models", "Catalog API timeout"). */
+function sourceDetailText(detail) {
+  const s = String(detail || '');
+  let m = /^(\d+) models from (\d+) services$/.exec(s);
+  if (m) return t('{models} models from {services} services', { models: fmt.int(Number(m[1])), services: fmt.int(Number(m[2])) });
+  m = /^(\d+) models$/.exec(s);
+  if (m) return t('{n} models', { n: fmt.int(Number(m[1])) });
+  m = /^(\d+) rates$/.exec(s);
+  if (m) return t('{n} rates', { n: fmt.int(Number(m[1])) });
+  m = /^Catalog API (\w+)$/.exec(s);
+  if (m) return t('Catalog API error ({kind})', { kind: m[1] });
+  return serverText(s);
+}
+
+/** Localized billing unit of a non-token media or speech SKU (pricing_sync._extract_unit_price). */
+function billingUnitLabel(unit) {
+  switch (String(unit || '').toLowerCase()) {
+    case 'second': return t('Second');
+    case 'minute': return t('Minute');
+    case 'clip': return t('Clip');
+    case '30s clip': return t('30-second clip');
+    case 'track': return t('Track');
+    case 'image': return t('Image');
+    case '1m characters': return t('1M characters');
+    default: return unit ? String(unit) : DASH;
+  }
+}
+
 export function pricingSyncText(p, preferredCurrency) {
   const ccy = (preferredCurrency || (p && p.displayCurrency) || 'USD').toUpperCase();
   const modelsCount = Array.isArray(p && p.models) ? p.models.length : 0;
@@ -335,7 +390,7 @@ function renderPage(ctx, body, d) {
   const side = k.hasCredits
     ? card({
       title: t('Credits applied'), subtitle: t('By credit type'),
-      body: hbarList(mapList(d.credits, (c, i) => ({ label: c.name ? `${c.type} \u00b7 ${c.name}` : c.type, value: Math.abs(c.amount || 0), color: colorAt(i + 3) })), { format: moneyC }),
+      body: hbarList(mapList(d.credits, (c, i) => ({ label: c.name ? `${creditTypeLabel(c.type)} \u00b7 ${c.name}` : creditTypeLabel(c.type), value: Math.abs(c.amount || 0), color: colorAt(i + 3) })), { format: moneyC }),
     })
     : card({
       title: t('Cost policy'), subtitle: t('How spend is measured'),
@@ -395,7 +450,7 @@ function renderPricingMonitor(ctx, host, p, activeCcy) {
 
   const statsRow = h('div', { class: 'stat-row' },
     stat(dispCcy === 'USD' ? t('Pricing currency') : t('Exchange rate (USD/{currency})', { currency: dispCcy }), fxStatVal, fxStatSub),
-    stat(t('Last synced'), p.syncedAt ? fmt.dateTime(p.syncedAt) : t('Not checked yet'), p.trigger ? t('Trigger: {t}', { t: p.trigger }) : null),
+    stat(t('Last synced'), p.syncedAt ? fmt.dateTime(p.syncedAt) : t('Not checked yet'), p.trigger ? t('Trigger: {t}', { t: syncTriggerLabel(p.trigger) }) : null),
     stat(t('Daily schedule'), schedLabel, schedSub),
     stat(t('Tracked model rates'), fmt.int(models.length), p.unacknowledgedCount > 0 ? t('{n} unacknowledged changes', { n: p.unacknowledgedCount }) : t('Up to date')),
     unitPrices.length ? stat(t('Media & speech unit rates'), fmt.int(unitPrices.length), t('Catalog list prices')) : null);
@@ -416,7 +471,7 @@ function renderPricingMonitor(ctx, host, p, activeCcy) {
   const sourceList = sources.length ? h('div', { class: 'row wrap' },
     sources.map((s) => h('span', { class: 'row' },
       statusBadge(s.status === 'ok' ? 'ok' : 'warning', { size: 'sm' }),
-      h('span', { class: 'muted' }, `${s.id}${s.detail ? `: ${serverText(s.detail)}` : ''}`)))) : null;
+      h('span', { class: 'muted', title: s.detail ? `${s.id}: ${s.detail}` : s.id }, `${String(s.id || '').startsWith('fx:') ? `${t('exchange rate feed')} (${s.id.slice(3)})` : priceSourceLabel(s.id)}${s.detail ? `: ${sourceDetailText(s.detail)}` : ''}`)))) : null;
 
   const columns = [
     {
@@ -485,7 +540,7 @@ function renderPricingMonitor(ctx, host, p, activeCcy) {
           h('span', { class: 'cell-main' }, u.label || u.key),
           h('span', { class: 'cell-sub' }, u.service || '')),
       },
-      { key: 'unitLabel', label: t('Billing unit'), render: (u) => h('span', { class: 'cell-mono' }, u.unitLabel || u.unit || '') },
+      { key: 'unitLabel', label: t('Billing unit'), render: (u) => h('span', { title: u.unitLabel || u.unit || '' }, billingUnitLabel(u.unitLabel || u.unit)), value: (u) => u.unitLabel || u.unit || '' },
       {
         key: 'usdPrice', label: t('List price (USD)'), align: 'num',
         value: (u) => u.usdPrice || 0,

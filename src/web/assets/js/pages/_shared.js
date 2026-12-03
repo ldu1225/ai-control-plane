@@ -4,7 +4,7 @@
 import { h, mount, append } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
-import { fmt, change, isNum, DASH, getTimezone } from '../core/format.js';
+import { fmt, change, isNum, DASH, getTimezone, readableContent, clientLabel } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { store, on, rangeParams, computeRange, availableMonthsFor, monthRange, today, isAdmin, session } from '../core/state.js';
 import {
@@ -1154,7 +1154,10 @@ function activitySection(d, range = null) {
   const agSeries = ((d.activity && d.activity.series) || []).find((sr) => sr.key === 'antigravityRequests');
   const hasAg = Boolean(agSeries && (agSeries.values || []).some((v) => isNum(v) && v > 0));
   const actOpts = (view) => ({
-    ...fromTimeline(d.activity, { include: view === 'antigravity' ? ['antigravityRequests'] : WORKSPACE_KEYS, colors: ACT_COLORS }),
+    ...fromTimeline(d.activity, {
+      include: view === 'antigravity' ? ['antigravityRequests'] : WORKSPACE_KEYS, colors: ACT_COLORS,
+      names: { gePrompts: t('Gemini Enterprise prompts'), agentCalls: t('Agent calls'), notebooklmPrompts: t('Gemini Notebook prompts'), antigravityRequests: t('Antigravity requests') },
+    }),
     height: 200, integer: true,
   });
   let actChart = null;
@@ -1175,7 +1178,7 @@ function agySection(d) {
     (() => {
       const c = card({ title: t('Antigravity clients'), body: dataTable({
         columns: [
-          { key: 'client', label: t('Client'), render: (r) => h('span', { class: 'cell-mono' }, r.client) },
+          { key: 'client', label: t('Client'), render: (r) => h('span', { title: r.client || '' }, clientLabel(r.client) || DASH), value: (r) => clientLabel(r.client) },
           { key: 'requests', label: t('Requests'), align: 'num', format: fmt.int },
           { key: 'tokens', label: t('Tokens'), align: 'num', format: fmt.compact },
         ],
@@ -1219,7 +1222,7 @@ function listSections(d) {
         { key: 'time', label: t('Time'), render: (r) => fmt.dateTime(r.time), value: (r) => r.time },
         { key: 'verdict', label: t('Verdict'), render: (r) => statusBadge(r.verdict, { size: 'sm' }) },
         { key: 'filters', label: t('Filters'), render: (r) => h('div', { class: 'chips' }, (r.filters || []).map((f) => h('span', { class: 'chip' }, filterName(f)))) },
-        { key: 'text', label: t('Content'), render: (r) => (r.restricted ? h('span', { class: 'muted' }, t('Restricted')) : h('span', { class: 'truncate', title: r.text || '' }, r.text || DASH)) },
+        { key: 'text', label: t('Content'), render: (r) => { if (r.restricted) return h('span', { class: 'muted' }, t('Restricted')); const text = readableContent(r.text); return h('span', { class: 'truncate', title: text }, text || DASH); } },
       ],
       rows: d.armorEvents, searchable: false, pageSize: 6,
     }) }));
@@ -1286,6 +1289,18 @@ export function capPeriodText(p) {
 
 /* Audit log action ids (control plane and Caps API) shown as labels; unknown ids are shown as they are. */
 const ACTION_LABELS = {
+  project_cap_save: 'Project hard cap saved',
+  project_cap_delete: 'Project hard cap deleted',
+  project_cap_lift: 'Project block lifted',
+  default_model_rule_save: 'Default model rule saved',
+  default_model_rule_delete: 'Default model rule removed',
+  group_model_rule_save: 'Group model rule saved',
+  group_model_rule_delete: 'Group model rule removed',
+  model_rules_evaluate: 'Model rules evaluated',
+  'antigravity.caps_onboarding.apply': 'Caps API IAM roles applied',
+  'antigravity.vertex_logging.enable': 'Vertex logging enabled',
+  'workspace.projects_excluded': 'Workspace projects excluded',
+  notify: 'Notification sent',
   enforce_run: 'Enforcement run',
   exception_save: 'Exception rule saved',
   exception_delete: 'Exception rule removed',
@@ -1361,7 +1376,11 @@ export function ruleSourceLabel(ruleSource, groups = []) {
 export function actionCell(action) {
   const raw = action == null ? '' : String(action);
   const label = Object.prototype.hasOwnProperty.call(ACTION_LABELS, raw) ? ACTION_LABELS[raw] : null;
-  if (!label) return h('span', { class: 'cell-mono', title: raw }, raw || DASH);
+  if (!label) {
+    if (!raw) return h('span', null, DASH);
+    const human = raw.replace(/^[a-z]+\./, '').replace(/[._]+/g, ' ').trim();
+    return h('span', { title: raw }, human ? human.charAt(0).toUpperCase() + human.slice(1) : raw);
+  }
   return h('span', { title: raw }, t(label));
 }
 
@@ -1855,7 +1874,8 @@ async function userAction(drawer, d, action, onChanged) {
   });
   if (!ok) return;
   try {
-    const res = await api.post('/api/v1/governance/antigravity/user-action', { uid: d.user.uid, action });
+    // The email lets the BFF read just this person's state instead of the whole status (it is checked against uid).
+    const res = await api.post('/api/v1/governance/antigravity/user-action', { uid: d.user.uid, action, email: email || undefined });
     const r = res.data;
     toast({ title: t('IAM policy updated'), text: `${r.email}: ${t(IAM_STATE_LABELS[r.previousState] || r.previousState)} \u2192 ${t(IAM_STATE_LABELS[r.newState] || r.newState)}`, tone: 'success' });
     drawer.close();

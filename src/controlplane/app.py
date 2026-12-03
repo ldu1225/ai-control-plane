@@ -180,7 +180,7 @@ _route("GET", "/api/v1/governance/antigravity/iam-groups", _CAPS(caps_groups.dis
 _route("GET", "/api/v1/governance/antigravity/caps-onboarding", _CAPS(caps_governance.caps_onboarding_plan),
        module="antigravity", admin_read=True)
 _route("POST", "/api/v1/governance/antigravity/caps-onboarding/apply", _CAPS(caps_governance.caps_onboarding_apply),
-       module="antigravity", admin=True, mask=False)
+       module="antigravity", admin=True, rate="governance", mask=False)
 _route("POST", "/api/v1/governance/antigravity/vertex-logging/enable", _CAPS(caps_governance.enable_vertex_logging),
        module="antigravity", admin=True, rate="governance", mask=False)
 _route("GET", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.list_groups), module="antigravity",
@@ -329,7 +329,28 @@ class App:
         self.cache.clear()
 
     def invalidate_governance(self):
-        self.cache.clear()
+        """After a cap, block, rule, group or budget write: drops every cached answer that can show caps state, but
+        keeps the routes that never read it (gateways, Model Armor, Gemini Enterprise, NotebookLM, telemetry, the
+        agent pages, pricing, available months). Clearing those too sent every page back to a cold read (10-30 s
+        Cloud Logging / BigQuery queries) after each administrator write."""
+        self.cache.clear_matching(lambda key: not _unaffected_by_governance(key))
+
+
+# Cached routes and memos that never read caps, blocks, rules, groups or budgets (invalidate_governance keeps them).
+_GOVERNANCE_UNAFFECTED_ROUTES = ("/api/v1/agent-platform/", "/api/v1/model-armor/", "/api/v1/gemini-enterprise/",
+                                 "/api/v1/notebooklm/", "/api/v1/telemetry/", "/api/v1/system/available-months",
+                                 "/api/v1/finops/pricing", "/api/v1/models/catalog")
+_GOVERNANCE_UNAFFECTED_MEMOS = ("agent_gateways",)
+
+
+def _unaffected_by_governance(key):
+    if not isinstance(key, tuple) or len(key) < 2:
+        return False
+    if key[0] == "route":
+        return isinstance(key[1], str) and key[1].startswith(_GOVERNANCE_UNAFFECTED_ROUTES)
+    if key[0] == "memo":
+        return key[1] in _GOVERNANCE_UNAFFECTED_MEMOS
+    return False
 
 
 def _cache_key(path, params, rng, version):
