@@ -2069,7 +2069,61 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const hasOrgCmd = Boolean(cmds.gcloudOrg && hub.orgId);
     if (mode === 'org' && !hasOrgCmd) mode = 'projects';
 
+    const buildPrepareCmd = (isOrg, picked, iamCode) => {
+      const hubProj = hub.projectId || 'HUB_PROJECT';
+      const lines = ['# 1. Create BigQuery Log Router sinks (partitioned tables) & Vertex AI logging inside ~/gcp-ai-usage-caps-api'];
+      if (isOrg && hub.orgId) {
+        lines.push(`./scripts/prepare.sh --project ${hubProj} --scope-type organization --scope-ids ${hub.orgId} --aggregated-sink`);
+      } else {
+        const spokes = picked.filter((p) => p !== hubProj);
+        lines.push(`./scripts/prepare.sh --project ${hubProj}${spokes.length ? ` --managed-projects ${spokes.join(',')}` : ''}`);
+      }
+      if (iamCode) {
+        lines.push('', '# 2. Grant Caps API & Enforcer IAM roles so SCAN_ALL_PROJECTS picks them up without redeploying Cloud Run', iamCode);
+      }
+      return lines.join('\n');
+    };
+
     if (!projs.length) {
+      let extraMode = hasOrgCmd ? 'org' : 'projects';
+      let customIds = '';
+      const extraSlot = h('div', { class: 'onboard-cmd-box' });
+      const parseIds = (raw) => Array.from(new Set(
+        String(raw || '').split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter((s) => /^[a-z][a-z0-9-]{4,30}$/.test(s)),
+      ));
+      const renderExtra = () => {
+        const isOrg = extraMode === 'org' && hasOrgCmd;
+        const picked = parseIds(customIds);
+        if (!isOrg && !picked.length) {
+          mount(extraSlot, banner({
+            tone: 'info',
+            title: t('Enter spoke project IDs to generate commands'),
+            text: t('Type one or more GCP project IDs above (separated by spaces or commas), or switch to "Connect entire organization once".'),
+          }));
+          return;
+        }
+        const iamCode = isOrg ? (cmds.gcloudOrg || '') : _buildDynamicProjectsCommand(d, picked);
+        mount(extraSlot,
+          h('p', { class: 'onboard-hint' }, t('Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.')),
+          codeBlock(buildPrepareCmd(isOrg, picked, iamCode), { copy: true, wrap: false }));
+      };
+      const idInput = h('input', {
+        type: 'text',
+        class: 'input',
+        placeholder: 'spoke-project-1, spoke-project-2',
+        'aria-label': t('New spoke project IDs'),
+        oninput: (ev) => { customIds = ev.target.value; renderExtra(); },
+      });
+      const inputRow = h('div', { class: 'onboard-step-block' },
+        h('label', { class: 'onboard-hint' }, t('Spoke project IDs to add (comma or space separated)')),
+        idInput);
+      const syncInputVis = () => { inputRow.hidden = extraMode === 'org'; };
+      const modeSeg = hasOrgCmd ? segmented([
+        { value: 'org', label: t('Connect entire organization once') },
+        { value: 'projects', label: t('Connect specific project IDs') },
+      ], extraMode, (v) => { extraMode = v; syncInputVis(); renderExtra(); }) : null;
+      syncInputVis();
+      renderExtra();
       mount(host,
         banner({
           tone: 'success',
@@ -2078,7 +2132,14 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
             covered: fmt.int(d.coveredCount || d.totalProjects || 0),
             total: fmt.int(d.totalProjects || 0),
           }),
-        }));
+        }),
+        h('div', { class: 'onboard-step-block' },
+          h('div', { class: 'onboard-step-head' },
+            h('span', { class: 'onboard-step-num' }, '+'),
+            h('span', { class: 'onboard-step-title' }, t('Add new spoke projects or connect entire organization'))),
+          modeSeg,
+          inputRow,
+          extraSlot));
       return;
     }
 
@@ -2152,21 +2213,6 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const prepSlot = h('div', { class: 'onboard-cmd-box' });
     const cmdSlot = h('div', { class: 'onboard-cmd-box' });
     const selCountEl = h('span', { class: 'onboard-sel-count' });
-
-    const buildPrepareCmd = (isOrg, picked, iamCode) => {
-      const hubProj = hub.projectId || 'HUB_PROJECT';
-      const lines = ['# 1. Create BigQuery Log Router sinks (partitioned tables) & Vertex AI logging inside ~/gcp-ai-usage-caps-api'];
-      if (isOrg && hub.orgId) {
-        lines.push(`./scripts/prepare.sh --project ${hubProj} --scope-type organization --scope-ids ${hub.orgId} --aggregated-sink`);
-      } else {
-        const spokes = picked.filter((p) => p !== hubProj);
-        lines.push(`./scripts/prepare.sh --project ${hubProj}${spokes.length ? ` --managed-projects ${spokes.join(',')}` : ''}`);
-      }
-      if (iamCode) {
-        lines.push('', '# 2. Grant Caps API & Enforcer IAM roles so SCAN_ALL_PROJECTS picks them up without redeploying Cloud Run', iamCode);
-      }
-      return lines.join('\n');
-    };
 
     const renderCommandArea = () => {
       const picked = projs.map((p) => p.id).filter((id) => selected.has(id));

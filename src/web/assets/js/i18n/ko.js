@@ -5308,6 +5308,12 @@ const KO = {
   "For small or temporary test projects only: grants IAM roles and enables Vertex AI logging without BigQuery Log Router sinks (reads Cloud Logging directly; 30-day retention).": "소규모·임시 테스트 프로젝트 전용: BigQuery 로그 싱크 없이 IAM 권한과 Vertex AI 로깅만 설정합니다(Cloud Logging 직접 조회 · 기본 30일 보관).",
   "Prerequisites: Project Owner on the selected spoke projects + Owner (or BigQuery/Pub/Sub Admin) on the hub project. No organization admin permission required.": "필요 권한: 선택한 스포크 프로젝트 소유자(Owner) + 허브 프로젝트 소유자(또는 BigQuery/Pub/Sub 관리자). 조직 관리자 권한 없이 바로 실행할 수 있습니다.",
   "Prerequisites: Organization Admin (or Org IAM Admin + Org Role Admin), Org Logging Config Writer (for --aggregated-sink), Org IAM Deny Admin (for blocking), plus Hub Project Owner. Typically run once by the landing zone / org admin.": "필요 권한: 조직 레벨 — Organization Admin(또는 조직 IAM·역할 관리자), Logging Config Writer(--aggregated-sink 통합 싱크용), IAM Deny Admin(차단 활성화 시) + 허브 프로젝트 소유자. 보통 랜딩존/조직 관리자가 1회 실행합니다.",
+  "Enter spoke project IDs to generate commands": "연결할 스포크 프로젝트 ID를 입력하세요",
+  "Type one or more GCP project IDs above (separated by spaces or commas), or switch to "Connect entire organization once".": "위에 GCP 프로젝트 ID를 하나 이상 입력하거나(쉼표/공백 구분), '조직 전체 1회 연결'로 전환하면 명령어가 자동 생성됩니다.",
+  "New spoke project IDs": "추가할 스포크 프로젝트 ID",
+  "Spoke project IDs to add (comma or space separated)": "추가할 스포크 프로젝트 ID (쉼표 또는 공백 구분)",
+  "Connect specific project IDs": "프로젝트 ID 직접 지정",
+  "Add new spoke projects or connect entire organization": "새 스포크 프로젝트 또는 조직 전체 추가 연결",
 };
 
 export default KO;
