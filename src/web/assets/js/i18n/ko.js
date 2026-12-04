@@ -5302,6 +5302,10 @@ const KO = {
   "Token usage trend by model": "모델별 토큰 사용 추이",
   "Request trend by model": "모델별 요청 추이",
   "Spend and token consumption across every connected project.": "연결된 모든 프로젝트의 비용과 토큰 사용 추이입니다.",
+  "Run in Cloud Shell — BigQuery sink + IAM (Recommended)": "Cloud Shell에서 실행 — BigQuery 로그 싱크 + IAM (운영 권장)",
+  "Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.": "운영 환경 권장: 일자별 파티션 BigQuery 로그 라우터 싱크, 실시간 Pub/Sub, IAM 권한, Vertex AI 추론 로깅을 한 번에 구성합니다. Cloud Shell의 gcp-ai-usage-caps-api 폴더에서 실행하세요.",
+  "Quick / Test only (IAM + Vertex logging without BigQuery sink) & service account details": "간편 / 테스트용 (BigQuery 싱크 없이 IAM + Vertex 로깅만) 및 서비스 계정 정보",
+  "For small or temporary test projects only: grants IAM roles and enables Vertex AI logging without BigQuery Log Router sinks (reads Cloud Logging directly; 30-day retention).": "소규모·임시 테스트 프로젝트 전용: BigQuery 로그 싱크 없이 IAM 권한과 Vertex AI 로깅만 설정합니다(Cloud Logging 직접 조회 · 기본 30일 보관).",
 };
 
 export default KO;

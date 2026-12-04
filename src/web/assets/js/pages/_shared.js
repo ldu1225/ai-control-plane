@@ -2295,13 +2295,20 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const step3 = h('div', { class: 'onboard-step-block' },
       h('div', { class: 'onboard-step-head' },
         h('span', { class: 'onboard-step-num' }, '3'),
-        h('span', { class: 'onboard-step-title' }, t('Run in Cloud Shell (copy & paste)'))),
-      cmdSlot);
+        h('span', { class: 'onboard-step-title' }, t('Run in Cloud Shell — BigQuery sink + IAM (Recommended)'))),
+      cmds.prepareScript
+        ? h('div', { class: 'onboard-cmd-box' },
+            h('p', { class: 'onboard-hint' }, t('Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.')),
+            codeBlock(cmds.prepareScript, { copy: true, wrap: false }))
+        : cmdSlot);
 
-    // Collapsible Advanced Details (service accounts + prepare.sh) — hidden by default so UI stays clean!
+    // Collapsible Quick / Test-only IAM-only path (Cloud Logging direct read, no BigQuery sink) + SA info
     const advDetails = h('details', { class: 'onboard-advanced' },
-      h('summary', null, t('Advanced: service account details & deployment script (prepare.sh)')),
+      h('summary', null, t('Quick / Test only (IAM + Vertex logging without BigQuery sink) & service account details')),
       h('div', { class: 'onboard-advanced-body' },
+        cmds.prepareScript ? h('div', { class: 'onboard-cmd-box' },
+          h('p', { class: 'onboard-hint' }, t('For small or temporary test projects only: grants IAM roles and enables Vertex AI logging without BigQuery Log Router sinks (reads Cloud Logging directly; 30-day retention).')),
+          cmdSlot) : null,
         h('div', { class: 'onboard-sa-strip' },
           hub.runtimeServiceAccount ? h('div', { class: 'onboard-sa-item' },
             h('span', { class: 'ws-scope-fact-label' }, t('Caps API SA')),
@@ -2311,10 +2318,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
             h('span', { class: 'cell-mono' }, hub.enforcerServiceAccount)) : null,
           hub.orgId ? h('div', { class: 'onboard-sa-item' },
             h('span', { class: 'ws-scope-fact-label' }, t('Organization')),
-            h('span', { class: 'cell-mono' }, `organizations/${hub.orgId}`)) : null),
-        cmds.prepareScript ? h('div', { class: 'onboard-cmd-box' },
-          h('p', { class: 'onboard-hint' }, t('Run from the gcp-ai-usage-caps-api repo to also configure BigQuery Log Router sinks and Vertex AI inference logging.')),
-          codeBlock(cmds.prepareScript, { copy: true, wrap: false })) : null));
+            h('span', { class: 'cell-mono' }, `organizations/${hub.orgId}`)) : null)));
 
     mount(host, introNote, step1, step2, step3, advDetails);
   };
