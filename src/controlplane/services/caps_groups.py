@@ -1093,7 +1093,7 @@ def _reconcile_summary(res):
     return found or None
 
 
-MAX_IAM_GROUP_SCAN_PROJECTS = 300
+MAX_IAM_GROUP_SCAN_PROJECTS = 20
 IAM_DISCOVERY_TTL = 300
 
 

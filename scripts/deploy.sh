@@ -316,6 +316,7 @@ ORGANIZATION_NAME="${ORGANIZATION_NAME:-Your Organization}"
 PRODUCT_NAME="${PRODUCT_NAME:-}"
 DEFAULT_LOCALE="${DEFAULT_LOCALE:-ko}"
 WORKSPACE_TIMEZONE="${WORKSPACE_TIMEZONE:-Asia/Seoul}"
+AUDIT_PROJECT="$(normalize_project_id "${AUDIT_PROJECT:-}")"
 AUDIT_DATASET="$(trim_ws "${AUDIT_DATASET:-ge_analytics}")"
 CREATE_LOG_SINK="${CREATE_LOG_SINK:-true}"
 DATASET_LOCATION_EXPLICIT=0
@@ -396,18 +397,36 @@ MAX_INSTANCES="${MAX_INSTANCES:-3}"
 # ---------------------------------------------------------------------------------- validation
 WHERE_LABEL="$( [[ -f "$CONFIG" ]] && basename "$CONFIG" || echo "--project" )"
 validate_project_id "$PROJECT_ID" "$WHERE_LABEL"
+[[ -z "$AUDIT_PROJECT" ]] || validate_project_id "$AUDIT_PROJECT" "${WHERE_LABEL} (AUDIT_PROJECT)"
 [[ -z "$BILLING_PROJECT_ID" ]] || validate_project_id "$BILLING_PROJECT_ID" "${WHERE_LABEL} (BILLING_PROJECT_ID)"
 [[ "$REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || die "invalid REGION '${REGION}' (for example 'asia-northeast3')"
 
 # Auto-default ADMIN_EMAILS to the active deploying gcloud account when omitted or left as template placeholder.
+# Never write a service account (*.gserviceaccount.com) into ADMIN_EMAILS or user:<sa> into IAP_MEMBERS.
 [[ "$ADMIN_EMAILS" != *example.com* ]] || ADMIN_EMAILS=""
+_CLEAN_ADMINS="$(strip_service_account_emails "$ADMIN_EMAILS")"
+if [[ "$_CLEAN_ADMINS" != "$(trim_ws "$ADMIN_EMAILS")" && -n "$(trim_ws "$ADMIN_EMAILS")" ]]; then
+  warn "ignoring service account entry in ADMIN_EMAILS (${ADMIN_EMAILS}); service accounts cannot sign in via Google OAuth/IAP."
+  warn "[한국어 안내] ADMIN_EMAILS에 포함된 서비스 계정(${ADMIN_EMAILS})을 제외했습니다(서비스 계정은 Google OAuth/IAP 로그인에 사용할 수 없습니다)."
+  ADMIN_EMAILS="$_CLEAN_ADMINS"
+fi
 if [[ -z "$ADMIN_EMAILS" && "$ACCESS_MODE" != "password" ]]; then
-  ADMIN_EMAILS="$ACCOUNT"
-  info "ADMIN_EMAILS defaulted to active gcloud account: ${ADMIN_EMAILS}"
+  if is_service_account_email "$ACCOUNT"; then
+    warn "active gcloud account (${ACCOUNT}) is a service account, so ADMIN_EMAILS was left empty. Pass --admins <email> for Google sign-in, or sign in with the built-in 'admin' account (password in Secret Manager ${ADMIN_SECRET_NAME}) and add admins in Settings > Access control."
+    warn "[한국어 안내] 현재 활성 gcloud 계정(${ACCOUNT})이 서비스 계정이므로 ADMIN_EMAILS를 비워 두었습니다. Google 로그인 관리자를 지정하려면 --admins <이메일>을 전달하거나, 먼저 내장 'admin' 계정(Secret Manager ${ADMIN_SECRET_NAME} 비밀번호)으로 로그인한 뒤 설정 > 접근 제어에서 관리자를 추가하세요."
+  else
+    ADMIN_EMAILS="$ACCOUNT"
+    info "ADMIN_EMAILS defaulted to active gcloud account: ${ADMIN_EMAILS}"
+  fi
 fi
 if [[ "$ACCESS_MODE" == "iap" && -z "$IAP_MEMBERS" ]]; then
-  IAP_MEMBERS="user:${ACCOUNT}"
-  info "IAP_MEMBERS defaulted to user:${ACCOUNT}"
+  if is_service_account_email "$ACCOUNT"; then
+    warn "active gcloud account (${ACCOUNT}) is a service account, so IAP_MEMBERS was not defaulted to user:${ACCOUNT}. Pass IAP_MEMBERS (for example user:<email> or group:<email>) or --admins <email>."
+    warn "[한국어 안내] 현재 활성 gcloud 계정(${ACCOUNT})이 서비스 계정이므로 IAP_MEMBERS에 user:${ACCOUNT}를 자동 설정하지 않았습니다. IAP_MEMBERS(예: user:<이메일> 또는 group:<이메일>) 또는 --admins <이메일>을 지정하세요."
+  else
+    IAP_MEMBERS="user:${ACCOUNT}"
+    info "IAP_MEMBERS defaulted to user:${ACCOUNT}"
+  fi
 fi
 
 [[ "$SERVICE_NAME" =~ ^[a-z][a-z0-9-]{1,40}[a-z0-9]$ ]] || die "SERVICE_NAME must be 3-42 lowercase letters, digits and hyphens, starting with a letter and ending with a letter or digit"
@@ -1550,7 +1569,7 @@ fi
 # ------------------------------------------------------------------------------- 7. deploy
 log "7/8 Deploying Cloud Run"
 DEPLOY_START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-ENV_VARS="^##^PROJECT_ID=${PROJECT_ID}##AUDIT_DATASET_ID=${AUDIT_DATASET}##WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+ENV_VARS="^##^PROJECT_ID=${PROJECT_ID}##AUDIT_PROJECT=${AUDIT_PROJECT:-$PROJECT_ID}##AUDIT_DATASET_ID=${AUDIT_DATASET}##WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
 ENV_VARS+="##ORGANIZATION_NAME=${ORGANIZATION_NAME}##DEFAULT_LOCALE=${DEFAULT_LOCALE}##ADMIN_EMAILS=${ADMIN_EMAILS}"
 ENV_VARS+="##SETTINGS_BUCKET=${SETTINGS_BUCKET}##DISCOVERY_ENGINE_LOCATIONS=${DISCOVERY_ENGINE_LOCATIONS}"
 ENV_VARS+="##AGENT_ENGINE_REGIONS=${AGENT_ENGINE_REGIONS}"
@@ -1962,7 +1981,7 @@ case "$EFFECTIVE_ACCESS_MODE" in
   password) info "Dashboard URL : ${BASE_URL}/login (ID/Password sign-in: account 'admin')" ;;
   google)
     if [[ "$BRIDGE_READY" == "1" ]]; then
-      info "Dashboard URL : ${BASE_URL}/login (Google sign-in: ${ADMIN_EMAILS}${ALLOWED_USERS:+, viewers: $ALLOWED_USERS})"
+      info "Dashboard URL : ${BASE_URL}/login (Google sign-in: ${ADMIN_EMAILS:-built-in 'admin' password login; pass --admins <email>}${ALLOWED_USERS:+, viewers: $ALLOWED_USERS})"
     else
       EFFECTIVE_ACCESS_MODE="password"
       info "Dashboard URL : ${BASE_URL}/login (ID/Password sign-in: account 'admin'; Google sign-in bridge unavailable)"

@@ -429,9 +429,24 @@ class Ctx:
     @property
     def central_audit_project(self):
         """Project of the central audit dataset that an organization or folder aggregated log sink fills with every
-        project's entries (workspace.audit_project), or "" when each scanned project has its own audit dataset."""
+        project's entries (workspace.audit_project, or auto-inherited from cached Caps API health when unset), or ""
+        when each scanned project has its own audit dataset."""
         value = self.ws.get("audit_project") or ""
-        return value if config.valid_project(value) else ""
+        if config.valid_project(value):
+            return value
+        client = getattr(getattr(self, "app", None), "caps_client", None)
+        if client is not None and getattr(client, "configured", False):
+            cache = getattr(self.app, "cache", None)
+            if cache is not None and hasattr(cache, "get"):
+                hit, got = cache.get(("caps_api_health",))
+                if hit and isinstance(got, dict):
+                    ap = got.get("auditProject") or got.get("audit_project") or ""
+                    if config.valid_project(ap):
+                        return ap
+            ap = getattr(client, "audit_project", "") or ""
+            if config.valid_project(ap):
+                return ap
+        return ""
 
     @property
     def max_bytes(self):
@@ -570,6 +585,8 @@ class Ctx:
                 loc = self.registry.dataset_location(proj, dataset, self.quota_project)
                 groups = self.registry.tables(proj, dataset, self.quota_project, self.max_bytes)
             except (GcpError, ValueError):
+                if idx > 0:
+                    self._dataset_failed[(proj, dataset)] = True
                 continue
             if not loc:
                 continue
@@ -613,6 +630,8 @@ class Ctx:
             except (GcpError, ValueError) as err:
                 if idx == 0:
                     first_err = (proj, err)
+                else:
+                    self._dataset_failed[(proj, dataset)] = True
                 continue
             if target_loc and proj_loc and proj_loc != target_loc:
                 continue
@@ -630,6 +649,8 @@ class Ctx:
                 bad_schema = True
                 continue
             matched.append(src)
+        if any_dataset_ok and first_err is not None:
+            self._dataset_failed[(first_err[0], dataset)] = True
         if len(matched) == 1:
             return matched[0]
         if len(matched) > 1:
@@ -669,7 +690,16 @@ class Ctx:
                 self.warn(label, "unsupported_schema", "Table has no TIMESTAMP column to filter on.")
             return None
         scoped = copy.copy(src)
-        scoped.project_filter = tuple(self.projects)
+        scope_type = self.ws.get("scope_type") or "projects"
+        org_wide = (scope_type == "organization"
+                    or (scope_type == "projects" and bool(self.ws.get("scan_all_projects", True))))
+        if self.selected_project == "all" and org_wide:
+            scoped.project_filter = None
+            excluded = tuple(sorted(self.excluded_projects))
+            scoped.exclude_projects = excluded or None
+        else:
+            scoped.project_filter = tuple(self.projects)
+            scoped.exclude_projects = None
         return scoped
 
     def billing_source(self, warn_unconfigured=False):

@@ -1911,7 +1911,8 @@ export function filterName(key) {
  * - Step 2: Check/uncheck uncovered projects to dynamically build the exact copy-ready gcloud command, or apply/exclude directly
  * - Step 3: Clear 1-2-3 Cloud Shell walkthrough with copyable command (zero horizontal clipping) + collapsible advanced details
  */
-const _SAFE_PROJ_RE = /^[a-z][a-z0-9-]{4,29}$/;
+const _SAFE_PROJ_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+const _SAFE_DATASET_RE = /^[A-Za-z0-9_]{1,1024}$/;
 const _SAFE_ROLE_RE = /^roles\/[a-zA-Z0-9._-]+$/;
 const _SAFE_SA_RE = /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.iam\.gserviceaccount\.com$/;
 const _SAFE_TOKEN_RE = /^[a-z][a-z0-9-]{1,62}$/;
@@ -2070,13 +2071,15 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     if (mode === 'org' && !hasOrgCmd) mode = 'projects';
 
     const buildPrepareCmd = (isOrg, picked, iamCode) => {
-      const hubProj = hub.projectId || 'HUB_PROJECT';
+      const hubProj = _SAFE_PROJ_RE.test(String(hub.projectId || '')) ? hub.projectId : 'HUB_PROJECT';
+      const rawDs = String(hub.auditDataset || '').trim();
+      const dsFlag = (rawDs && rawDs !== 'ge_analytics' && _SAFE_DATASET_RE.test(rawDs)) ? ` --dataset ${rawDs}` : '';
       const lines = ['# 1. Create BigQuery Log Router sinks (partitioned tables) & Vertex AI logging inside ~/gcp-ai-usage-caps-api'];
       if (isOrg && hub.orgId) {
-        lines.push(`./scripts/prepare.sh --project ${hubProj} --scope-type organization --scope-ids ${hub.orgId} --aggregated-sink`);
+        lines.push(`./scripts/prepare.sh --project ${hubProj}${dsFlag} --scope-type organization --scope-ids ${hub.orgId} --aggregated-sink`);
       } else {
         const spokes = picked.filter((p) => p !== hubProj);
-        lines.push(`./scripts/prepare.sh --project ${hubProj}${spokes.length ? ` --managed-projects ${spokes.join(',')}` : ''}`);
+        lines.push(`./scripts/prepare.sh --project ${hubProj}${dsFlag}${spokes.length ? ` --managed-projects ${spokes.join(',')}` : ''}`);
       }
       if (iamCode) {
         lines.push('', '# 2. Grant Caps API & Enforcer IAM roles so SCAN_ALL_PROJECTS picks them up without redeploying Cloud Run', iamCode);
@@ -2089,11 +2092,12 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
       let customIds = '';
       const extraSlot = h('div', { class: 'onboard-cmd-box' });
       const parseIds = (raw) => Array.from(new Set(
-        String(raw || '').split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter((s) => /^[a-z][a-z0-9-]{4,30}$/.test(s)),
+        String(raw || '').split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter((s) => _SAFE_PROJ_RE.test(s)),
       ));
       const renderExtra = () => {
         const isOrg = extraMode === 'org' && hasOrgCmd;
         const picked = parseIds(customIds);
+        const hubProj = String(hub.projectId || '').trim().toLowerCase();
         if (!isOrg && !picked.length) {
           mount(extraSlot, banner({
             tone: 'info',
@@ -2102,10 +2106,19 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
           }));
           return;
         }
-        const iamCode = isOrg ? (cmds.gcloudOrg || '') : _buildDynamicProjectsCommand(d, picked);
+        const spokes = isOrg ? [] : picked.filter((p) => p !== hubProj);
+        if (!isOrg && !spokes.length) {
+          mount(extraSlot, banner({
+            tone: 'warning',
+            title: t('Enter at least one spoke project ID'),
+            text: t('{hub} is already the hub project. Enter one or more spoke project IDs to connect, or switch to organization-wide connection.', { hub: hubProj }),
+          }));
+          return;
+        }
+        const iamCode = isOrg ? (cmds.gcloudOrg || '') : _buildDynamicProjectsCommand(d, spokes);
         mount(extraSlot,
           h('p', { class: 'onboard-hint' }, t('Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.')),
-          codeBlock(buildPrepareCmd(isOrg, picked, iamCode), { copy: true, wrap: false }));
+          codeBlock(buildPrepareCmd(isOrg, spokes, iamCode), { copy: true, wrap: false }));
       };
       const idInput = h('input', {
         type: 'text',
@@ -2126,12 +2139,23 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
       renderExtra();
       mount(host,
         banner({
-          tone: 'success',
-          title: t('All active workspace projects are covered by Caps API'),
-          text: t('{covered}/{total} active projects are tracked and enforced.', {
-            covered: fmt.int(d.coveredCount || d.totalProjects || 0),
-            total: fmt.int(d.totalProjects || 0),
-          }),
+          tone: d.truncated ? 'info' : 'success',
+          title: d.truncated
+            ? t('First {checked} of {workspaceTotal} workspace projects are covered by Caps API', {
+              checked: fmt.int(d.totalProjects || 0),
+              workspaceTotal: fmt.int(d.workspaceTotalProjects || d.totalProjects || 0),
+            })
+            : t('All active workspace projects are covered by Caps API'),
+          text: d.truncated
+            ? t('{covered}/{checked} sampled projects are tracked and enforced (coverage checks up to {checked} of {workspaceTotal} workspace projects).', {
+              covered: fmt.int(d.coveredCount || d.totalProjects || 0),
+              checked: fmt.int(d.totalProjects || 0),
+              workspaceTotal: fmt.int(d.workspaceTotalProjects || d.totalProjects || 0),
+            })
+            : t('{covered}/{total} active projects are tracked and enforced.', {
+              covered: fmt.int(d.coveredCount || d.totalProjects || 0),
+              total: fmt.int(d.totalProjects || 0),
+            }),
         }),
         h('div', { class: 'onboard-step-block' },
           h('div', { class: 'onboard-step-head' },
@@ -2379,7 +2403,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const advDetails = h('details', { class: 'onboard-advanced' },
       h('summary', null, t('Quick / Test only (IAM + Vertex logging without BigQuery sink) & service account details')),
       h('div', { class: 'onboard-advanced-body' },
-        cmds.prepareScript ? h('div', { class: 'onboard-cmd-box' },
+        (cmds.gcloudProjects || cmds.gcloudOrg) ? h('div', { class: 'onboard-cmd-box' },
           h('p', { class: 'onboard-hint' }, t('For small or temporary test projects only: grants IAM roles and enables Vertex AI logging without BigQuery Log Router sinks (reads Cloud Logging directly; 30-day retention).')),
           cmdSlot) : null,
         h('div', { class: 'onboard-sa-strip' },

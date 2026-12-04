@@ -575,7 +575,25 @@ class ActivitySemanticsTest(unittest.TestCase):
 
     def test_duplicate_deliveries_are_dropped(self):
         sql, _ = self._sql()
-        self.assertIn("QUALIFY ROW_NUMBER() OVER (PARTITION BY a.`insertId`, a.`timestamp`) = 1", sql)
+        self.assertIn(
+            "QUALIFY a.`insertId` IS NULL OR a.`insertId` = '' OR ROW_NUMBER() OVER (PARTITION BY a.`insertId`, a.`timestamp`) = 1",
+            sql,
+        )
+
+    def test_duplicate_deliveries_include_log_name_when_present(self):
+        from controlplane.schema import TableSchema
+        with_log = TableSchema.from_dicts([
+            {"name": "timestamp", "type": "TIMESTAMP"},
+            {"name": "insertId", "type": "STRING"},
+            {"name": "logName", "type": "STRING"},
+            {"name": "jsonPayload", "type": "RECORD", "fields": [
+                {"name": "logmetadata", "type": "RECORD", "fields": [{"name": "methodname", "type": "STRING"}]}]},
+        ])
+        sql, _ = self._sql(with_log)
+        self.assertIn(
+            "QUALIFY a.`insertId` IS NULL OR a.`insertId` = '' OR ROW_NUMBER() OVER (PARTITION BY a.`insertId`, a.`timestamp`, a.`logName`) = 1",
+            sql,
+        )
 
     def test_prompts_exclude_product_calls_and_scheduled_runs(self):
         sql, caps = self._sql()

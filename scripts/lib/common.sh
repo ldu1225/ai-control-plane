@@ -238,6 +238,30 @@ caller_iam_member() {
   fi
 }
 
+# True when $1 is a Google Cloud service account email (*.gserviceaccount.com).
+is_service_account_email() {
+  local acct
+  acct="$(trim_ws "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ "$acct" == *.gserviceaccount.com ]]
+}
+
+# Drops any *.gserviceaccount.com entries from a comma-separated email list (used to clean stale ADMIN_EMAILS).
+strip_service_account_emails() {
+  local raw="${1:-}" tok kept=()
+  IFS=',' read -r -a _toks <<<"$raw"
+  for tok in ${_toks[@]+"${_toks[@]}"}; do
+    tok="$(trim_ws "$tok")"
+    [[ -n "$tok" ]] || continue
+    if is_service_account_email "$tok"; then
+      continue
+    fi
+    kept+=("$tok")
+  done
+  if [[ ${#kept[@]} -gt 0 ]]; then
+    (IFS=','; printf '%s' "${kept[*]}")
+  fi
+}
+
 # iap_org_domain PROJECT
 # Primary domain of the project's organization (the organization resource's display name). Prints nothing when the
 # project has no organization or the caller may not read it (roles/resourcemanager.organizationViewer).
@@ -330,7 +354,7 @@ explicit, entry_domains = [], []
 for raw in entries:
     token = raw.strip().lower()
     dom = domain_of(token)
-    if not dom:
+    if not dom or dom.endswith("gserviceaccount.com"):
         continue
     principal = "domain:" + dom if token.startswith("*@") else "user:" + token
     if principal not in explicit:
@@ -340,6 +364,9 @@ for raw in entries:
 for raw in re.split(r"[,\s]+", os.environ.get("ACP_IAP_EXTRA") or ""):
     member = raw.strip()
     if not member:
+        continue
+    low_m = member.lower()
+    if low_m.endswith(".gserviceaccount.com") and not low_m.startswith("serviceaccount:"):
         continue
     if not re.match(r"^(allUsers|allAuthenticatedUsers|user:|group:|domain:|serviceAccount:|principal)", member):
         member = ("domain:" + member[2:]) if member.startswith("*@") else \

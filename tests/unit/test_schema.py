@@ -97,7 +97,69 @@ class SourceCteTest(unittest.TestCase):
 
     def test_ingestion_partitioned_table_adds_partition_filter(self):
         src = Source("demo-project", "billing", "export", "table", "export", audit_schema(ingestion_partitioned=True))
-        self.assertIn("_PARTITIONTIME >= TIMESTAMP_SUB(@start_ts, INTERVAL 3 DAY)", src.cte("bil"))
+        cte = src.cte("bil")
+        self.assertIn("_PARTITIONTIME >= TIMESTAMP_SUB(@start_ts, INTERVAL 3 DAY)", cte)
+        self.assertIn("_PARTITIONTIME < TIMESTAMP_ADD(@end_ts, INTERVAL 3 DAY)", cte)
+        custom = src.cte("bil", start="w_start", end="w_end")
+        self.assertIn("_PARTITIONTIME >= TIMESTAMP_SUB(@w_start, INTERVAL 3 DAY)", custom)
+        self.assertIn("_PARTITIONTIME < TIMESTAMP_ADD(@w_end, INTERVAL 3 DAY)", custom)
+
+    def test_insert_id_dedup_qualify_in_source_and_union_ctes(self):
+        fields_with_recv = [
+            {"name": "timestamp", "type": "TIMESTAMP"},
+            {"name": "receiveTimestamp", "type": "TIMESTAMP"},
+            {"name": "insertId", "type": "STRING"},
+            {"name": "logName", "type": "STRING"},
+        ]
+        src = Source("hub-proj", "ge_analytics", "inference", "table", "inference",
+                     TableSchema.from_dicts(fields_with_recv, ingestion_partitioned=True))
+        sql = src.cte("inf")
+        self.assertIn(
+            "QUALIFY `insertId` IS NULL OR `insertId` = '' OR ROW_NUMBER() OVER "
+            "(PARTITION BY `insertId`, `timestamp`, `logName` ORDER BY `receiveTimestamp`) = 1",
+            sql,
+        )
+        self.assertIn("_PARTITIONTIME < TIMESTAMP_ADD(@end_ts, INTERVAL 3 DAY)", sql)
+
+        # Fallback ORDER BY timestamp when receiveTimestamp is absent.
+        fields_no_recv = [f for f in fields_with_recv if f["name"] != "receiveTimestamp"]
+        src_no_recv = Source("hub-proj", "ge_analytics", "inference", "table", "inference",
+                             TableSchema.from_dicts(fields_no_recv))
+        sql_no_recv = src_no_recv.cte("inf")
+        self.assertIn(
+            "QUALIFY `insertId` IS NULL OR `insertId` = '' OR ROW_NUMBER() OVER "
+            "(PARTITION BY `insertId`, `timestamp`, `logName` ORDER BY `timestamp`) = 1",
+            sql_no_recv,
+        )
+
+        # UnionSource deduplicates across branches and applies upper _PARTITIONTIME bound.
+        union = schema.UnionSource([
+            Source("hub-proj", "ge_analytics", "inference", "table", "inference",
+                   TableSchema.from_dicts(fields_with_recv, ingestion_partitioned=True)),
+            Source("spoke-proj", "ge_analytics", "inference", "table", "inference",
+                   TableSchema.from_dicts(fields_with_recv, ingestion_partitioned=True)),
+        ])
+        usql = union.cte("u_inf")
+        self.assertTrue(usql.startswith("u_inf AS (SELECT * FROM ("), usql)
+        self.assertIn(" UNION ALL ", usql)
+        self.assertIn(
+            "QUALIFY `insertId` IS NULL OR `insertId` = '' OR ROW_NUMBER() OVER "
+            "(PARTITION BY `insertId`, `timestamp`, `logName` ORDER BY `receiveTimestamp`) = 1)",
+            usql,
+        )
+        self.assertEqual(usql.count("_PARTITIONTIME < TIMESTAMP_ADD(@end_ts, INTERVAL 3 DAY)"), 2)
+
+    def test_project_exclude_sql_filters_excluded_projects_only(self):
+        s = TableSchema.from_dicts([{"name": "timestamp", "type": "TIMESTAMP"}, {"name": "logName", "type": "STRING"}])
+        src = Source("hub-proj", "ge_analytics", "da", "table", "da", s,
+                     exclude_projects=("temp-bad-01", "x') OR TRUE --", "temp-bad-02"))
+        sql = src.cte("da")
+        self.assertNotIn(" IN (", sql.replace("NOT IN (", ""))
+        self.assertIn("COALESCE(REGEXP_EXTRACT(`logName`, r'^projects/([^/]+)/'), '') NOT IN ('temp-bad-01', 'temp-bad-02')", sql)
+
+    def test_schema_registry_tables_cache_capacity_is_org_scale(self):
+        reg = schema.SchemaRegistry(FakeGcp([], {}))
+        self.assertGreaterEqual(reg._tables.max_entries, 2048)  # pylint: disable=protected-access
 
     def test_time_column_fallback_and_errors(self):
         no_ts = TableSchema.from_dicts([{"name": "usage_start_time", "type": "TIMESTAMP"}, {"name": "cost",

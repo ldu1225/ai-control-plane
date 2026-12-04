@@ -3724,6 +3724,65 @@ class VpcScHardeningTest(unittest.TestCase):
                 saved = fh.read()
             self.assertIn('CLOUD_BUILD_WORKER_POOL="corp_pool_1"', saved)
 
+    def test_deploy_sets_audit_project_env_var_by_default_and_honors_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, _ = self._deploy(tmp, "--dry-run")
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertIn("AUDIT_PROJECT=demo-hub-proj##AUDIT_DATASET_ID=ge_analytics", res.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _, _ = self._deploy(tmp, "--dry-run", cfg_extra='AUDIT_PROJECT="central-logs-01"\n')
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertIn("AUDIT_PROJECT=central-logs-01##AUDIT_DATASET_ID=ge_analytics", res.stderr)
+
+    def test_service_account_deployer_guard_in_install_and_deploy(self):
+        sa = "deployer-svc@demo-hub-proj.iam.gserviceaccount.com"
+        say = json.dumps({"config get-value account": sa})
+
+        # 1) install.sh under SA deployer writes empty ADMIN_EMAILS (never the SA) and prints KR + EN guidance.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            copy_scripts(ws, *SCRIPT_FILES)
+            env, _ = fake_env(tmp, ACP_SAVE_ENV_ON_DRY_RUN="1", FAKE_SAY=say)
+            res = run_script(
+                os.path.join(ws, "scripts/install.sh"),
+                ["--project", "demo-hub-proj", "--caps-api-url", os.environ["CAPS_API_BASE_URL"], "--yes", "--dry-run"],
+                env, cwd=ws,
+            )
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            with open(os.path.join(ws, "deploy.demo-hub-proj.env"), encoding="utf-8") as fh:
+                saved = fh.read()
+            self.assertIn('ADMIN_EMAILS=""', saved)
+            self.assertNotIn(sa, saved)
+            self.assertIn("--admins", res.stderr)
+            self.assertIn("[한국어 안내]", res.stderr)
+            self.assertIn("ADMIN_EMAILS=##SETTINGS_BUCKET=", res.stderr)
+
+        # 2) deploy.sh strips stale SA from .env ADMIN_EMAILS and does not default IAP_MEMBERS to user:<sa>.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _ = fake_env(tmp, FAKE_SAY=say)
+            cfg = os.path.join(tmp, "deploy.env")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f'PROJECT_ID="demo-hub-proj"\nADMIN_EMAILS="{sa}"\n'
+                    'ACCESS_MODE="google"\nCREATE_LOG_SINK="false"\n'
+                )
+            res = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", cfg, "--dry-run"], env)
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertIn("ignoring service account entry in ADMIN_EMAILS", res.stderr)
+            self.assertIn("[한국어 안내]", res.stderr)
+            self.assertIn("ADMIN_EMAILS=##SETTINGS_BUCKET=", res.stderr)
+            self.assertNotIn(f"ADMIN_EMAILS={sa}", res.stderr)
+
+            # In ACCESS_MODE=iap under SA without explicit IAP_MEMBERS -> refuses instead of user:<sa>.
+            cfg_iap = os.path.join(tmp, "deploy-iap.env")
+            with open(cfg_iap, "w", encoding="utf-8") as fh:
+                fh.write('PROJECT_ID="demo-hub-proj"\nACCESS_MODE="iap"\n')
+            res_iap = run_script(os.path.join(ROOT, "scripts/deploy.sh"), ["--config", cfg_iap, "--dry-run"], env)
+            self.assertNotEqual(res_iap.returncode, 0)
+            self.assertNotIn(f"IAP_MEMBERS defaulted to user:{sa}", res_iap.stdout)
+            self.assertIn("ACCESS_MODE=iap needs IAP_MEMBERS", res_iap.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

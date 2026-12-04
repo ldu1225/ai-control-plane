@@ -199,6 +199,13 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
     if not config.LOG_NAME_RE.match(log_id):
         return {}, None
     projects = list(getattr(ctx, "projects", None) or [ctx.project])
+    # Skip per-project Cloud Logging entries:list fan-out at org scale or when a central BQ audit sink is active
+    # (Cloud Logging Read API quota is 60 req/min on the hub quota project).
+    central_audit = getattr(ctx, "central_audit_project", None)
+    if central_audit is None:
+        central_audit = (getattr(ctx, "ws", None) or {}).get("audit_project") or ""
+    if len(projects) > 15 or central_audit:
+        return {}, None
     tz = timeutil.get_zone(tz_name)
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     cache_key = ("finops_agy_log", tuple(projects), iso(start_ts), iso(end_ts), tz_name)

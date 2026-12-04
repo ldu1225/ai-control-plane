@@ -921,6 +921,9 @@ def _call_safe(fn):
         return False, err
 
 
+MAX_DEV_TOOLS_LOGGING_PROJECTS = 20
+
+
 def dev_tools_logging_status(ctx):
     """Reads Gemini Enterprise AI developer tools compliance settings across multi-region locations (global, us, eu)
     to detect active locations where Metadata logging is still off.
@@ -928,7 +931,7 @@ def dev_tools_logging_status(ctx):
     Gemini Enterprise configures AI developer tools and Metadata logging separately per location, while Antigravity
     routes Gemini 4 and preview models to `global`. Read-only; failures never break the status page."""
     raw_projects = getattr(ctx, "projects", None) or [getattr(ctx, "project", None)]
-    projects = tuple(p for p in raw_projects if config.valid_project(p))
+    projects = tuple(dict.fromkeys(p for p in raw_projects if config.valid_project(p)))[:MAX_DEV_TOOLS_LOGGING_PROJECTS]
     locs = list(DEV_TOOLS_LOCATIONS)
     if hasattr(ctx, "ws"):
         for loc in discovery_locations(ctx):

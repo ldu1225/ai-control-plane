@@ -225,6 +225,60 @@ class CentralAuditCtxTest(unittest.TestCase):
         self.assertNotIn("central-logs", registry.projects_called())
         self.assertTrue(ctx.audit_dataset_ready())
 
+    def test_central_audit_project_auto_inherits_cached_caps_health(self):
+        from controlplane.cache import TTLCache
+        ctx = make_ctx(audit_project="")
+        ctx.app.cache = TTLCache(64)
+        ctx.app.cache.set(("caps_api_health",), {"auditProject": "caps-hub-01"}, 60)
+        # Unconfigured caps_client -> stays empty
+        self.assertEqual(ctx.central_audit_project, "")
+        # Configured caps_client -> auto-inherits cached audit_project
+        ctx.app.caps_client = type("_FakeClient", (), {"configured": True})()
+        self.assertEqual(ctx.central_audit_project, "caps-hub-01")
+        # Explicit workspace.audit_project still wins over cached Caps health
+        explicit = make_ctx(audit_project="explicit-hub")
+        explicit.app.cache = ctx.app.cache
+        explicit.app.caps_client = ctx.app.caps_client
+        self.assertEqual(explicit.central_audit_project, "explicit-hub")
+
+    def test_audit_source_caches_failed_spoke_datasets(self):
+        registry = FakeRegistry({"acme-prod": [LOGICAL]})  # acme-dev-01 raises 404
+        ctx = make_ctx(registry, audit_project="")
+        first = ctx.audit_source(LOGICAL)
+        self.assertIsNotNone(first)
+        calls_after_first = [c for c in registry.calls if c[1] == "acme-dev-01"]
+        self.assertTrue(calls_after_first)
+        self.assertIn(("acme-dev-01", DATASET), ctx._dataset_failed)  # pylint: disable=protected-access
+        registry.calls.clear()
+        second = ctx.audit_source(LOGICAL)
+        self.assertIsNotNone(second)
+        self.assertNotIn("acme-dev-01", registry.projects_called())
+
+    def test_org_wide_central_audit_omits_in_allowlist_and_keeps_exclusions(self):
+        registry = FakeRegistry({"central-logs": [LOGICAL]})
+        # 1) Auto-discovery (scan_all_projects=True) + selected_project=all -> no IN (...) allowlist (projects #301+ kept)
+        ctx_all = make_ctx(registry, scan_all_projects=True, excluded_projects=[])
+        src_all = ctx_all.audit_source(LOGICAL)
+        self.assertIsNone(src_all.project_filter)
+        self.assertIsNone(src_all.exclude_projects)
+        self.assertNotIn(" IN (", src_all.cte("da"))
+
+        # 2) Organization scope + exclusions -> no IN (...), emits NOT IN (excluded)
+        ctx_org = make_ctx(registry, scope_type="organization", scope_ids=["123456"],
+                           scan_all_projects=False, excluded_projects=["temp-drop-01"])
+        src_org = ctx_org.audit_source(LOGICAL)
+        self.assertIsNone(src_org.project_filter)
+        self.assertEqual(src_org.exclude_projects, ("temp-drop-01",))
+        sql_org = src_org.cte("da")
+        self.assertNotIn(" IN (", sql_org.replace("NOT IN (", ""))
+        self.assertIn("NOT IN ('temp-drop-01')", sql_org)
+
+        # 3) Explicit single spoke filter (?project=acme-dev-01) -> keeps IN ('acme-dev-01')
+        ctx_one = make_ctx(registry, scan_all_projects=True, params={"project": "acme-dev-01"})
+        src_one = ctx_one.audit_source(LOGICAL)
+        self.assertEqual(src_one.project_filter, ("acme-dev-01",))
+        self.assertIn(FILTER % "'acme-dev-01'", src_one.cte("da"))
+
 
 def discovered(count, parent="folders/100"):
     return {"projects": [{"id": "scope-proj-%03d" % i, "name": "Scope %d" % i, "parent": parent, "number": str(i),

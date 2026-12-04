@@ -29,11 +29,15 @@ UPLOAD_METHODS = r"(?i)^UploadSessionFile$"
 # ---------------------------------------------------------------------------
 
 def _dedupe(alias, src, insert_id):
-    """Log sinks deliver at least once: entries with the same insertId and timestamp are one entry."""
+    """Log sinks deliver at least once: entries with the same insertId, timestamp and logName are one entry."""
     if not insert_id:
         return ""
-    return " WHERE TRUE QUALIFY ROW_NUMBER() OVER (PARTITION BY %s, %s.%s) = 1" % (
-        insert_id, alias, quote_ident(src.time_column()))
+    part = [insert_id, "%s.%s" % (alias, quote_ident(src.time_column()))]
+    log_name = expr(alias, src.schema, "logName", cast="STRING")
+    if log_name:
+        part.append(log_name)
+    return " WHERE TRUE QUALIFY %s IS NULL OR %s = '' OR ROW_NUMBER() OVER (PARTITION BY %s) = 1" % (
+        insert_id, insert_id, ", ".join(part))
 
 
 def _system_text(col):

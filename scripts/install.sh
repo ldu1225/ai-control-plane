@@ -417,7 +417,10 @@ if [[ -z "$TARGET_PROJECTS" && "$AUTO_YES" == "0" && ( -t 0 || "${ACP_FORCE_WIZA
 
     DEF_ADMINS="${CLI_ADMINS:-}"
     [[ -n "$DEF_ADMINS" || -z "$PREV_PROJECT" ]] || DEF_ADMINS="$(saved_setting "$PREV_PROJECT" ADMIN_EMAILS)"
-    DEF_ADMINS="${DEF_ADMINS:-$ACCOUNT}"
+    DEF_ADMINS="$(strip_service_account_emails "$DEF_ADMINS")"
+    if [[ -z "$DEF_ADMINS" ]] && ! is_service_account_email "$ACCOUNT"; then
+      DEF_ADMINS="$ACCOUNT"
+    fi
     read -r -p "  $((3 + STEP_OFFSET)). Administrator email(s) (comma-separated) [${DEF_ADMINS}]: " INPUT_ADMINS
     CLI_ADMINS="$(trim_ws "${INPUT_ADMINS:-$DEF_ADMINS}")"
 
@@ -531,20 +534,40 @@ if [[ "$DRY_RUN" != "1" || "${ACP_SAVE_ENV_ON_DRY_RUN:-0}" == "1" ]]; then
       printf '# AI Control Plane settings for %s, saved by scripts/install.sh (git-ignored).\n' "$pid" >"$ENV_OUT"
       printf '# scripts/install.sh and scripts/deploy.sh --project %s read them; flags on the command line win.\n' "$pid" >>"$ENV_OUT"
       NEW_REGION="${CLI_REGION:-asia-northeast3}"
+      INIT_ADMINS="$(strip_service_account_emails "${CLI_ADMINS:-}")"
+      if [[ -z "$INIT_ADMINS" ]]; then
+        if is_service_account_email "$ACCOUNT"; then
+          warn "active gcloud account (${ACCOUNT}) is a service account; leaving ADMIN_EMAILS empty in $(basename "$ENV_OUT"). Pass --admins <email> or sign in with the built-in 'admin' Secret Manager password."
+          warn "[한국어 안내] 현재 활성 gcloud 계정(${ACCOUNT})이 서비스 계정이므로 $(basename "$ENV_OUT")의 ADMIN_EMAILS를 비워 두었습니다. --admins <이메일>을 전달하거나 내장 'admin' 계정(Secret Manager 비밀번호)으로 로그인하세요."
+        else
+          INIT_ADMINS="$ACCOUNT"
+        fi
+      fi
       # No DATASET_LOCATION unless --dataset-location is given (saved below): deploy.sh puts the dataset in REGION, so
       # when an organization policy refuses the first region, a re-run with --region moves the dataset location too.
       PAIRS+=("SCAN_PROJECTS=" "REGION=${NEW_REGION}" "DEFAULT_LOCALE=ko"
-        "WORKSPACE_TIMEZONE=Asia/Seoul" "ACCESS_MODE=google" "ADMIN_EMAILS=${CLI_ADMINS:-$ACCOUNT}"
+        "WORKSPACE_TIMEZONE=Asia/Seoul" "ACCESS_MODE=google" "ADMIN_EMAILS=${INIT_ADMINS}"
         "ALLOWED_USERS=" "ENABLE_DATA_ACCESS_LOGS=true" "ENABLE_GE_OBSERVABILITY=true" "GE_PROMPT_LOGGING=true"
         "ENABLE_GOVERNANCE_ACTIONS=true")
-    elif [[ -n "$CLI_REGION" ]]; then
-      # Earlier installers saved DATASET_LOCATION equal to the region of that run. Such a value follows a new --region
-      # (it is emptied, so deploy.sh uses REGION); a different saved location or --dataset-location is kept. An
-      # existing dataset never moves: deploy.sh only creates a missing one.
-      OLD_REGION="$(saved_setting "$pid" REGION)"
-      OLD_DSLOC="$(saved_setting "$pid" DATASET_LOCATION)"
-      if [[ -n "$OLD_DSLOC" && "$(lower_trim "$OLD_DSLOC")" == "$(lower_trim "$OLD_REGION")" ]]; then
-        PAIRS+=("DATASET_LOCATION=")
+    else
+      if [[ -z "$CLI_ADMINS" ]]; then
+        OLD_ADMINS="$(saved_setting "$pid" ADMIN_EMAILS)"
+        CLEAN_OLD_ADMINS="$(strip_service_account_emails "$OLD_ADMINS")"
+        if [[ -n "$(trim_ws "$OLD_ADMINS")" && "$CLEAN_OLD_ADMINS" != "$(trim_ws "$OLD_ADMINS")" ]]; then
+          warn "removing stale service account ADMIN_EMAILS (${OLD_ADMINS}) from $(basename "$ENV_OUT"). Pass --admins <email> or sign in with the built-in 'admin' Secret Manager password."
+          warn "[한국어 안내] $(basename "$ENV_OUT")에 저장된 서비스 계정 ADMIN_EMAILS(${OLD_ADMINS})를 제거했습니다. --admins <이메일>을 전달하거나 내장 'admin' 계정(Secret Manager 비밀번호)으로 로그인하세요."
+          PAIRS+=("ADMIN_EMAILS=${CLEAN_OLD_ADMINS}")
+        fi
+      fi
+      if [[ -n "$CLI_REGION" ]]; then
+        # Earlier installers saved DATASET_LOCATION equal to the region of that run. Such a value follows a new --region
+        # (it is emptied, so deploy.sh uses REGION); a different saved location or --dataset-location is kept. An
+        # existing dataset never moves: deploy.sh only creates a missing one.
+        OLD_REGION="$(saved_setting "$pid" REGION)"
+        OLD_DSLOC="$(saved_setting "$pid" DATASET_LOCATION)"
+        if [[ -n "$OLD_DSLOC" && "$(lower_trim "$OLD_DSLOC")" == "$(lower_trim "$OLD_REGION")" ]]; then
+          PAIRS+=("DATASET_LOCATION=")
+        fi
       fi
     fi
     if [[ "$CLI_LINK_PROJECTS" == "none" ]]; then

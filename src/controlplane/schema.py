@@ -314,11 +314,58 @@ def project_filter_sql(schema, projects):
                                                                   ", ".join("'%s'" % pid for pid in ids))
 
 
+def project_exclude_sql(schema, excluded):
+    """WHERE condition dropping log entries whose logName belongs to an excluded project, or None.
+
+    Uses COALESCE so non-project log entries (such as organizations/<id>/logs/...) are never dropped by NULL NOT IN."""
+    if not isinstance(excluded, (tuple, list, set, frozenset)) or not excluded:
+        return None
+    node = (getattr(schema, "tree", None) or {}).get("logname")
+    if node is None or node.type != "STRING" or node.mode == "REPEATED":
+        return None
+    items = sorted(excluded) if isinstance(excluded, (set, frozenset)) else excluded
+    ids, seen = [], set()
+    for pid in items:
+        if isinstance(pid, str) and pid not in seen and valid_project(pid) and FILTER_PROJECT_RE.match(pid):
+            seen.add(pid)
+            ids.append(pid)
+    if not ids:
+        return None
+    return "COALESCE(REGEXP_EXTRACT(%s, r'^projects/([^/]+)/'), '') NOT IN (%s)" % (
+        quote_ident(node.name), ", ".join("'%s'" % pid for pid in ids))
+
+
+def dedup_qualify_sql(schema, time_col):
+    """QUALIFY clause deduplicating repeated sink deliveries by (insertId, timestamp, logName).
+
+    Organization aggregated sinks and hub project sinks can both deliver identical Cloud Logging entries into one
+    central BigQuery dataset. Keeping the earliest delivery by receiveTimestamp (or time_col when absent) prevents
+    double-counting while preserving rows whose insertId is NULL or empty. Returns "" when insertId or logName is not
+    a top-level scalar STRING column."""
+    tree = getattr(schema, "tree", None) or {}
+    ins = tree.get("insertid")
+    logn = tree.get("logname")
+    if (ins is None or ins.type != "STRING" or ins.mode == "REPEATED"
+            or logn is None or logn.type != "STRING" or logn.mode == "REPEATED"):
+        return ""
+    q_ins = quote_ident(ins.name)
+    q_log = quote_ident(logn.name)
+    q_ts = quote_ident(time_col)
+    recv = tree.get("receivetimestamp")
+    if recv is not None and recv.type == "TIMESTAMP" and recv.mode != "REPEATED":
+        q_ord = quote_ident(recv.name)
+    else:
+        q_ord = q_ts
+    return (" QUALIFY %s IS NULL OR %s = '' OR ROW_NUMBER() OVER ("
+            "PARTITION BY %s, %s, %s ORDER BY %s) = 1"
+            % (q_ins, q_ins, q_ins, q_ts, q_log, q_ord))
+
+
 class Source:
     """A resolved table (plain or date-sharded) with its schema."""
 
     def __init__(self, project, dataset, logical, kind, table, schema, latest=None, location=None, created=None,
-                 project_filter=None):
+                 project_filter=None, exclude_projects=None):
         self.project = project
         self.dataset = dataset
         self.logical = logical
@@ -332,6 +379,8 @@ class Source:
         self.created = created
         # Project ids whose entries cte() keeps (tuple; central audit dataset), or None to keep every row.
         self.project_filter = project_filter
+        # Project ids whose entries cte() drops (tuple; org-wide central audit dataset), or None.
+        self.exclude_projects = exclude_projects
 
     @property
     def label(self):
@@ -365,12 +414,17 @@ class Source:
             where.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % sfx)
         if self.schema is not None and self.schema.ingestion_partitioned:
             where.append("_PARTITIONTIME >= TIMESTAMP_SUB(@%s, INTERVAL 3 DAY)" % start)
+            where.append("_PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)" % end)
         where.append("%s >= @%s" % (quote_ident(col), start))
         where.append("%s < @%s" % (quote_ident(col), end))
         scoped = project_filter_sql(self.schema, self.project_filter)
         if scoped:
             where.append(scoped)
-        return "%s AS (SELECT * FROM %s WHERE %s)" % (name, self.fq(), " AND ".join(where))
+        excl = project_exclude_sql(self.schema, getattr(self, "exclude_projects", None))
+        if excl:
+            where.append(excl)
+        qualify = dedup_qualify_sql(self.schema, col)
+        return "%s AS (SELECT * FROM %s WHERE %s%s)" % (name, self.fq(), " AND ".join(where), qualify)
 
 
 _SCALAR_UNION_TYPES = frozenset({"TIMESTAMP", "STRING", "INT64", "FLOAT64", "BOOL", "DATE", "NUMERIC", "BIGNUMERIC"})
@@ -488,15 +542,24 @@ class UnionSource:
                 where.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % sfx)
             if src.schema is not None and src.schema.ingestion_partitioned:
                 where.append("_PARTITIONTIME >= TIMESTAMP_SUB(@%s, INTERVAL 3 DAY)" % start)
+                where.append("_PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)" % end)
             where.append("%s >= @%s" % (quote_ident(col), start))
             where.append("%s < @%s" % (quote_ident(col), end))
             scoped = project_filter_sql(src.schema, getattr(src, "project_filter", None))
             if scoped:
                 where.append(scoped)
+            excl = project_exclude_sql(src.schema, getattr(src, "exclude_projects", None))
+            if excl:
+                where.append(excl)
             branches.append("SELECT %s FROM %s WHERE %s" % (", ".join(selects), src.fq(), " AND ".join(where)))
         if not branches:
             raise ValueError("no time column")
-        return "%s AS (%s)" % (name, " UNION ALL ".join(branches))
+        union_sql = " UNION ALL ".join(branches)
+        union_col = time_col if (time_col and self.schema and self.schema.node(time_col)) else self.time_column()
+        qualify = dedup_qualify_sql(self.schema, union_col) if union_col else ""
+        if qualify:
+            return "%s AS (SELECT * FROM (%s)%s)" % (name, union_sql, qualify)
+        return "%s AS (%s)" % (name, union_sql)
 
 
 def group_tables(rows):
@@ -528,7 +591,7 @@ def group_tables(rows):
 class SchemaRegistry:
     def __init__(self, gcp):
         self.gcp = gcp
-        self._tables = TTLCache(256)
+        self._tables = TTLCache(2048)
         self._schemas = TTLCache(1024)
 
     def tables(self, project, dataset, quota_project, max_bytes):

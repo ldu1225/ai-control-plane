@@ -5314,6 +5314,10 @@ const KO = {
   "Connect specific project IDs": "프로젝트 ID 직접 지정",
   "Add new spoke projects or connect entire organization": "새 스포크 프로젝트 또는 조직 전체 추가 연결",
   "Type one or more GCP project IDs above (separated by spaces or commas), or switch to organization-wide connection.": "위에 GCP 프로젝트 ID를 하나 이상 입력하거나(쉼표/공백 구분), 조직 전체 1회 연결로 전환하면 명령어가 자동 생성됩니다.",
+  "Enter at least one spoke project ID": "스포크 프로젝트 ID를 하나 이상 입력하세요",
+  "{hub} is already the hub project. Enter one or more spoke project IDs to connect, or switch to organization-wide connection.": "{hub}은(는) 이미 허브 프로젝트입니다. 연결할 스포크 프로젝트 ID를 하나 이상 입력하거나 조직 전체 1회 연결로 전환하세요.",
+  "First {checked} of {workspaceTotal} workspace projects are covered by Caps API": "워크스페이스 프로젝트 {workspaceTotal}개 중 확인된 {checked}개가 Caps API에 연결되었습니다",
+  "{covered}/{checked} sampled projects are tracked and enforced (coverage checks up to {checked} of {workspaceTotal} workspace projects).": "확인 대상 {checked}개 중 {covered}개가 추적·통제되고 있습니다(전체 {workspaceTotal}개 중 최대 {checked}개 확인).",
 };
 
 export default KO;

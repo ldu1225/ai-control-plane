@@ -387,6 +387,16 @@ class ModelsUsageTest(CapsRouteBase):
         self.assertIn("caps_api_unavailable", {w["code"] for w in ctx.warnings})
         self.assertEqual({m["key"] for m in out["models"]}, {"gemini-3.8-pro"})
 
+    def test_skips_monitoring_token_counts_when_caps_handles_platform_usage(self):
+        ctx = self.ctx(caps=True, finops=False)
+        with mock.patch("controlplane.services.monitoring.token_counts",
+                        side_effect=AssertionError("must not call monitoring.token_counts when Caps handles platform")), \
+                mock.patch("controlplane.services.monitoring.invocation_counts", return_value=MON_INV), \
+                mock.patch.object(governance, "audit_entries", return_value=[]):
+            out = models.usage(ctx)
+        self.assertEqual(out["tokenSource"], "logs")
+        self.assertEqual(out["totals"]["tokens"]["total"], 4660)
+
 
 class OverviewTest(CapsRouteBase):
     def run_overview(self, caps):

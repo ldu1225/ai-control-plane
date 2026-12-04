@@ -335,6 +335,61 @@ class CapsOnboardingAndExcludeTest(unittest.TestCase):
         self.assertIn("roles/aiplatform.admin", res2["results"][0]["command"])
         self.assertIn("--format=none >/dev/null", res2["results"][0]["command"])
 
+    def test_project_coverage_exposes_truncation_and_onboarding_forwards_refresh(self):
+        many = ["acme-spoke-%02d" % i for i in range(25)]
+        self.state.managed_projects = {"acme-hub"} | set(many)
+        _, ctx = self._app_and_ctx(projects=many)
+        cov = caps_governance.project_coverage(ctx, client=self.client)
+        self.assertTrue(cov["truncated"])
+        self.assertEqual(cov["totalProjects"], caps_governance.MAX_COVERAGE_PROJECTS)
+        self.assertEqual(cov["workspaceTotalProjects"], 26)  # hub + 25 spokes
+
+        # caps_onboarding_plan(refresh=1) must pass fresh=True to project_coverage and forward truncation fields.
+        seen_fresh = []
+        orig_cov = caps_governance.project_coverage
+
+        def spy_cov(c, client=None, policy=None, fresh=False):
+            seen_fresh.append(fresh)
+            return orig_cov(c, client=client, policy=policy, fresh=fresh)
+
+        _, ctx_ref = self._app_and_ctx(projects=many, params={"refresh": "1"})
+        with mock.patch.object(caps_governance, "project_coverage", side_effect=spy_cov):
+            plan = caps_governance.caps_onboarding_plan(ctx_ref)
+        self.assertEqual(seen_fresh, [True])
+        self.assertTrue(plan["truncated"])
+        self.assertEqual(plan["workspaceTotalProjects"], 26)
+
+    def test_org_scale_rest_fanout_and_negative_cache_guards(self):
+        import datetime as dt
+        from controlplane import gcp as gcp_mod
+        from controlplane.services import finops, governance
+        self.assertEqual(gcp_mod.MAX_NEGATIVE_CACHE_ENTRIES, 4096)
+        self.assertEqual(caps_groups.MAX_IAM_GROUP_SCAN_PROJECTS, 20)
+        self.assertEqual(governance.MAX_DEV_TOOLS_LOGGING_PROJECTS, 20)
+
+        # dev_tools_logging_status caps REST calls at 20 projects even when workspace has 30.
+        many = ["acme-spoke-%02d" % i for i in range(30)]
+        seen_urls = []
+        _, ctx = self._app_and_ctx(projects=many)
+        ctx.rest = lambda _m, url, **_kw: seen_urls.append(url) or {}
+        governance.dev_tools_logging_status(ctx)
+        seen_projs = {u.split("/projects/", 1)[1].split("/", 1)[0] for u in seen_urls}
+        self.assertLessEqual(len(seen_projs), 20)
+
+        # finops._agy_daily_model_tokens skips Cloud Logging entries:list fallback for >15 projects or central_audit_project.
+        now = dt.datetime(2026, 11, 10, tzinfo=dt.timezone.utc)
+        ctx_many = support.FakeCtx(settings=support.make_settings(
+            workspace={"project_id": "acme-hub", "projects": many[:20], "scan_all_projects": False, "audit_project": ""}
+        ))
+        with mock.patch.object(governance, "_logging_usage_project", side_effect=AssertionError("must not fan out")):
+            self.assertEqual(finops._agy_daily_model_tokens(ctx_many, now - dt.timedelta(days=1), now, "UTC"), ({}, None))
+
+        ctx_central = support.FakeCtx(settings=support.make_settings(
+            workspace={"project_id": "acme-hub", "projects": [], "scan_all_projects": False, "audit_project": "acme-hub"}
+        ))
+        with mock.patch.object(governance, "_logging_usage_project", side_effect=AssertionError("must not fan out")):
+            self.assertEqual(finops._agy_daily_model_tokens(ctx_central, now - dt.timedelta(days=1), now, "UTC"), ({}, None))
+
 
 if __name__ == "__main__":
     unittest.main()

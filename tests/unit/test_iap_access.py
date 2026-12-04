@@ -485,6 +485,16 @@ class ConfigureIapAccessScriptTest(unittest.TestCase):
         self.assertIn("OAUTH=custom", out)
         self.assertIn("맞춤 OAuth 클라이언트", out)
 
+    def test_service_accounts_are_never_bound_as_user_on_iap(self):
+        _, state = self.run_configure(
+            "gate", drs=False,
+            admins="deployer@demo.iam.gserviceaccount.com,owner@cymbal.example.com",
+            viewers="123456-compute@developer.gserviceaccount.com",
+            extra="user:deployer@demo.iam.gserviceaccount.com,bare-sa@demo.iam.gserviceaccount.com",
+        )
+        self.assertEqual(state["calls"], ["user:owner@cymbal.example.com"])
+        self.assertNotIn("gserviceaccount.com", " ".join(state["calls"]))
+
 
 if __name__ == "__main__":
     unittest.main()

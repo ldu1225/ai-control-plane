@@ -128,7 +128,8 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
         if need_models:
             if bsrc is not None:
                 sub_tasks["billing"] = lambda: models_service.billing_rows(c, bsrc, prev, per_bucket=False)
-            sub_tasks["tokens"] = lambda: monitoring.token_counts(c, prev.start_ts(), prev.end_ts())
+            if not has_caps:
+                sub_tasks["tokens"] = lambda: monitoring.token_counts(c, prev.start_ts(), prev.end_ts())
         sub = c.run(sub_tasks)
 
         caps_data = None
@@ -147,6 +148,8 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
             return {"modelTokens": None, "agyTokens": agy_total}
 
         caps_platform = bool(caps_data and caps_data.get("platformTokens"))
+        if has_caps and not caps_platform:
+            sub["tokens"] = c.run({"tokens": lambda: monitoring.token_counts(c, prev.start_ts(), prev.end_ts())})["tokens"]
         status = {"billing": bsrc is not None, "monitoring": False, "agy": False, "logs": False}
         per_model = {}
 

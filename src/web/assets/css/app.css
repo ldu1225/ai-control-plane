@@ -2199,6 +2199,7 @@ input:user-invalid {
 .onboard-step-block {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0;
 }
+.onboard-step-block[hidden] { display: none; }
 .onboard-step-head {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
 }

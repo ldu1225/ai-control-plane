@@ -396,7 +396,8 @@ def usage_data(ctx, rng):
     tasks = {}
     if bsrc is not None:
         tasks["billing"] = lambda: billing_rows(ctx, bsrc, rng)
-    tasks["tokens"] = lambda: monitoring.token_counts(ctx, rng.start_ts(), rng.end_ts())
+    if not caps:
+        tasks["tokens"] = lambda: monitoring.token_counts(ctx, rng.start_ts(), rng.end_ts())
     tasks["invocations"] = lambda: monitoring.invocation_counts(ctx, rng.start_ts(), rng.end_ts())
     if caps:
         # Antigravity tokens come only from the Caps API (without it the model list has billing and Monitoring
@@ -409,6 +410,10 @@ def usage_data(ctx, rng):
         if not ok:
             raise caps_data
     caps_platform = bool(caps_data and caps_data.get("platformTokens"))
+    if caps and not caps_platform:
+        # Only fall back to Cloud Monitoring token_counts when Caps does not handle platform usage (e.g.
+        # inference logs off or Caps outage), avoiding org-scale Monitoring fan-out when Caps is authoritative.
+        res["tokens"] = ctx.run({"tokens": lambda: monitoring.token_counts(ctx, rng.start_ts(), rng.end_ts())})["tokens"]
     models = {}
     products = {}
     currency = None
@@ -493,34 +498,35 @@ def usage_data(ctx, rng):
             ctx.warn_error(bsrc.label, rows, "The billing export table")
         else:
             status["billing"] = False
-    ok, value = res["tokens"]
     label_tokens = "monitoring:%s" % monitoring.TOKEN_METRIC
-    if ok and caps_platform:
+    if caps_platform:
         pass  # Gemini Platform tokens come from the Caps API (inference logs); Monitoring would count them again
-    elif ok:
-        status["monitoring"] = True
-        counts, split = value
-        if counts:
-            ctx.add_source(label_tokens)
-        for raw_id, entry_counts in counts.items():
-            key = normalize_model_id(raw_id)
-            entry = model(key, display_name_for_id(raw_id), authoritative=True)
-            entry["sources"].add("monitoring")
-            mon = entry["mon"] or {"input": 0, "output": 0, "cached": 0, "total": 0, "daily": {}, "dailyByKind": {}}
-            for slot in ("input", "output", "cached"):
-                mon[slot] += sum((entry_counts.get(slot) or {}).values())
-            for slot in ("input", "output", "cached", "other"):
-                for day, v in (entry_counts.get(slot) or {}).items():
-                    dbk = mon["dailyByKind"].setdefault(day, {"input": 0, "output": 0, "cached": 0, "other": 0})
-                    dbk[slot] += v
-            mon["total"] += sum((entry_counts.get("total") or {}).values())
-            for day, v in (entry_counts.get("total") or {}).items():
-                mon["daily"][day] = mon["daily"].get(day, 0) + v
-            entry["mon"] = mon
-        if not split:
-            ctx.warn(label_tokens, "partial_data", "Input and output token split is not available from Monitoring.")
     else:
-        ctx.warn_error(label_tokens, value, "Cloud Monitoring token metrics")
+        ok, value = res["tokens"]
+        if ok:
+            status["monitoring"] = True
+            counts, split = value
+            if counts:
+                ctx.add_source(label_tokens)
+            for raw_id, entry_counts in counts.items():
+                key = normalize_model_id(raw_id)
+                entry = model(key, display_name_for_id(raw_id), authoritative=True)
+                entry["sources"].add("monitoring")
+                mon = entry["mon"] or {"input": 0, "output": 0, "cached": 0, "total": 0, "daily": {}, "dailyByKind": {}}
+                for slot in ("input", "output", "cached"):
+                    mon[slot] += sum((entry_counts.get(slot) or {}).values())
+                for slot in ("input", "output", "cached", "other"):
+                    for day, v in (entry_counts.get(slot) or {}).items():
+                        dbk = mon["dailyByKind"].setdefault(day, {"input": 0, "output": 0, "cached": 0, "other": 0})
+                        dbk[slot] += v
+                mon["total"] += sum((entry_counts.get("total") or {}).values())
+                for day, v in (entry_counts.get("total") or {}).items():
+                    mon["daily"][day] = mon["daily"].get(day, 0) + v
+                entry["mon"] = mon
+            if not split:
+                ctx.warn(label_tokens, "partial_data", "Input and output token split is not available from Monitoring.")
+        else:
+            ctx.warn_error(label_tokens, value, "Cloud Monitoring token metrics")
     ok, value = res["invocations"]
     label_inv = "monitoring:%s" % monitoring.INVOCATION_METRIC
     if ok:

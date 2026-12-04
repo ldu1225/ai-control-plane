@@ -199,6 +199,12 @@ def caps_api_status(ctx, probe=True, fresh=False):
         managed = [str(p).strip().lower() for p in raw_mp if isinstance(p, str) and p.strip()] \
             if isinstance(raw_mp, list) else None
         scan_all = bool(data["scan_all_projects"]) if isinstance(data.get("scan_all_projects"), bool) else None
+        ap = _str_or_none(data.get("audit_project"))
+        if ap and config.valid_project(ap):
+            try:
+                client.audit_project = ap
+            except Exception:  # pylint: disable=broad-except
+                pass
         return {"reachable": ok, "version": version if isinstance(version, str) else None,
                 "error": None if ok else "caps_api_unavailable",
                 "managedProjects": managed, "scanAllProjects": scan_all,
@@ -208,7 +214,7 @@ def caps_api_status(ctx, probe=True, fresh=False):
                 "orgId": _str_or_none(data.get("org_id")),
                 "runtimeServiceAccount": _str_or_none(data.get("runtime_service_account")),
                 "enforcerServiceAccount": _str_or_none(data.get("enforcer_service_account")),
-                "auditProject": _str_or_none(data.get("audit_project")),
+                "auditProject": ap,
                 "auditDataset": _str_or_none(data.get("audit_dataset"))}
     if cache is None:
         got = load() if probe else None
@@ -953,12 +959,15 @@ def project_coverage(ctx, client=None, policy=None, fresh=False):
     """Cross-checks workspace projects scanned by AI Control Plane against the projects managed by the Caps API via
     GET /v1/projects/{project_id}/capabilities and GET /v1/projects/{project_id}/vertex-logging. Cached in app.cache."""
     client = client or _require_client(ctx)
-    ws_projects = list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
-    ws_projects = [p for p in dict.fromkeys(ws_projects) if isinstance(p, str) and p][:MAX_COVERAGE_PROJECTS]
+    raw_ws = list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
+    all_ws = [p for p in dict.fromkeys(raw_ws) if isinstance(p, str) and p]
+    truncated = len(all_ws) > MAX_COVERAGE_PROJECTS
+    ws_projects = all_ws[:MAX_COVERAGE_PROJECTS]
     cap_scope = (policy or {}).get("cap_scope") or ctx.settings["governance"]["antigravity"].get("cap_scope") or "total"
     if not ws_projects:
         return {"capScope": cap_scope, "workspaceProjects": [], "covered": [], "uncovered": [], "unknown": [],
-                "coveredCount": 0, "uncoveredCount": 0, "unknownCount": 0, "totalProjects": 0, "allCovered": True}
+                "coveredCount": 0, "uncoveredCount": 0, "unknownCount": 0, "totalProjects": 0,
+                "workspaceTotalProjects": 0, "truncated": False, "allCovered": True}
 
     health_info = caps_api_status(ctx, probe=True, fresh=fresh)
     raw_managed = health_info.get("managedProjects")
@@ -1014,6 +1023,8 @@ def project_coverage(ctx, client=None, policy=None, fresh=False):
             "uncoveredCount": len(uncovered),
             "unknownCount": len(unknown),
             "totalProjects": len(ws_projects),
+            "workspaceTotalProjects": len(all_ws),
+            "truncated": truncated,
             "allCovered": bool(ws_projects) and not uncovered and not unknown and any_ok,
         }
 
@@ -1031,6 +1042,8 @@ def project_coverage(ctx, client=None, policy=None, fresh=False):
             ctx.add_source(caps_usage.source_label(CAPABILITIES_PATH))
         out = dict(got)
         out["capScope"] = cap_scope
+        out["workspaceTotalProjects"] = len(all_ws)
+        out["truncated"] = truncated
         return out
     out = compute()
     out["capScope"] = cap_scope
@@ -1241,7 +1254,7 @@ def caps_onboarding_plan(ctx):
         if callable(invalidate):
             invalidate()
     health_info = caps_api_status(ctx, probe=True, fresh=refresh)
-    cov = project_coverage(ctx, client=client)
+    cov = project_coverage(ctx, client=client, fresh=refresh)
     raw_projects = (ctx.params or {}).get("projects")
     if isinstance(raw_projects, str) and raw_projects.strip():
         requested = [p.strip().lower() for p in raw_projects.split(",") if config.valid_project(p.strip().lower())]
@@ -1288,6 +1301,8 @@ def caps_onboarding_plan(ctx):
         "coveredCount": cov.get("coveredCount", 0),
         "uncoveredCount": cov.get("uncoveredCount", 0),
         "totalProjects": cov.get("totalProjects", 0),
+        "workspaceTotalProjects": cov.get("workspaceTotalProjects", cov.get("totalProjects", 0)),
+        "truncated": bool(cov.get("truncated")),
         "allCovered": bool(cov.get("allCovered")),
         "projects": project_rows,
         "roles": {
