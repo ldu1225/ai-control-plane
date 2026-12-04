@@ -2,7 +2,7 @@
 
 workspace.scope_type selects how the workspace finds its projects (services/base.py Ctx.all_projects):
 - projects (default): the hub project, pinned workspace.projects and, with scan_all_projects, all active projects that
-  projects:search returns (paginated up to workspace.scope_max_projects, default 300).
+  projects:search returns (paginated up to workspace.scope_max_projects, default 500).
 - folder / organization: the hub project, pinned workspace.projects and every active project under workspace.scope_ids
   (nested folders included), found here with a breadth-first walk of Cloud Resource Manager v3 (projects.list and
   folders.list by parent), up to workspace.scope_max_projects. With scope_filter gemini_enterprise only projects that
@@ -30,8 +30,10 @@ LOG = logging.getLogger("controlplane.scope")
 CRM = "https://cloudresourcemanager.googleapis.com/v3"
 SOURCE = "api:cloudresourcemanager.projects"
 SCOPE_TYPES = ("folder", "organization")
-DEFAULT_MAX_PROJECTS = 300
+DEFAULT_MAX_PROJECTS = 500
 MAX_PROJECTS = 5000
+MAX_GE_FILTER_PROJECTS = 25
+MAX_PROJECT_META_FETCH = 25
 MAX_DEPTH = 10            # folder levels walked below a scope id
 MAX_FOLDERS = 2000        # folders listed per discovery
 PAGE_SIZE = 300
@@ -74,7 +76,7 @@ def scope_ids(ctx):
 
 
 def max_projects(ctx):
-    """workspace.scope_max_projects within 1..5000 (default 300)."""
+    """workspace.scope_max_projects within 1..5000 (default 500)."""
     try:
         value = int(ctx.ws.get("scope_max_projects") or DEFAULT_MAX_PROJECTS)
     except (TypeError, ValueError):
@@ -335,12 +337,16 @@ def _error_code(err):
 
 def _ge_filter(ctx, projects):
     """Projects with ge set from their Gemini Enterprise license configurations: True when a location has any, None when
-    unknown; projects whose every location has none (or no Discovery Engine API) are left out."""
+    unknown; projects whose every location has none (or no Discovery Engine API) are left out. At org scale (>25
+    projects), probes only the bounded priority slice and keeps remaining projects with ge=None (unknown)."""
     from . import gemini_enterprise  # see _cache_key
     locations = list(gemini_enterprise.discovery_locations(ctx))
     if not locations:
         return projects
-    keys = [(entry["id"], loc) for entry in projects for loc in locations]
+    probe_limit = min(MAX_GE_FILTER_PROJECTS, max(10, 30 // max(1, len(locations))))
+    probe_entries = projects[:probe_limit]
+    overflow_entries = projects[probe_limit:]
+    keys = [(entry["id"], loc) for entry in probe_entries for loc in locations]
     # A child context keeps whatever license_configs records out of the request that runs this shared discovery.
     sub = ctx.child()
     outcomes = {}
@@ -348,11 +354,13 @@ def _ge_filter(ctx, projects):
         outcomes.update(ctx.run({key: (lambda k=key: gemini_enterprise.license_configs(sub, k[1], k[0]))
                                  for key in keys[start:start + GE_BATCH]}))
     kept = []
-    for entry in projects:
+    for entry in probe_entries:
         states = [_ge_state(outcomes.get((entry["id"], loc), (False, None))) for loc in locations]
         ge = True if True in states else (False if all(state is False for state in states) else None)
         if ge is not False:
             kept.append(dict(entry, ge=ge))
+    for entry in overflow_entries:
+        kept.append(dict(entry, ge=None))
     return kept
 
 
@@ -393,22 +401,31 @@ def project_metadata(ctx, projects=None):
     if not pids:
         return {}
     meta = {}
-    if not explicit and scope_spec(ctx) is not None:
-        by_id = {item.get("id"): item for item in (discover(ctx) or {}).get("projects") or ()
-                 if isinstance(item, dict)}
-        for pid in pids:
-            if pid in by_id:
-                item = by_id[pid]
-                dname = str(item.get("name") or pid)[:120]
-                meta[pid] = {
-                    "name": dname,
-                    "displayName": dname,
-                    "parent": item.get("parent"),
-                    "labels": dict(item.get("labels") or {}),
-                }
+    if not explicit:
+        discovered_items = None
+        if scope_spec(ctx) is not None:
+            discovered_items = (discover(ctx) or {}).get("projects") or ()
+        elif hasattr(ctx, "_crm_discovered"):
+            discovered_items = ctx._crm_discovered(blocking=True) or ()  # pylint: disable=protected-access
+        if discovered_items:
+            by_id = {item.get("id"): item for item in discovered_items if isinstance(item, dict) and item.get("id")}
+            for pid in pids:
+                if pid in by_id:
+                    item = by_id[pid]
+                    dname = str(item.get("displayName") or item.get("name") or pid)[:120]
+                    meta[pid] = {
+                        "name": dname,
+                        "displayName": dname,
+                        "parent": item.get("parent"),
+                        "labels": dict(item.get("labels") or {}),
+                    }
     missing = [pid for pid in pids if pid not in meta]
     if missing:
-        meta.update(_read_project_meta(ctx, missing))
+        from . import base as base_svc
+        bounded_missing, _total, _trunc = base_svc.rest_fanout_projects(
+            ctx, limit=MAX_PROJECT_META_FETCH, projects=missing
+        )
+        meta.update(_read_project_meta(ctx, bounded_missing))
     return {
         pid: dict(meta.get(pid) or {"name": pid, "displayName": pid, "parent": None, "labels": {}})
         for pid in pids

@@ -29,9 +29,9 @@ from ..httpkit import ApiError, now_iso
 from ..schema import SEGMENT_RE, build_expr, expr, quote_ident
 from ..security import uid_for
 from ..settings_store import aux_docs
+from . import agents, base as _base, monitoring
 from .base import (BUILTIN_PAGES, CORE_TABLES, TRANSIENT_CODES, bucket_or_sentinel, bucket_values, iso, parse_rfc3339,
                    period_sql, range_params, require_identity_admin, split_rollup, to_int)
-from . import agents, monitoring
 from . import telemetry_profile as profile
 from . import telemetry_routing as routing
 
@@ -115,13 +115,14 @@ def _explicit_datasets(ctx):
 
 def discover_datasets(ctx):
     disc = _tcfg(ctx.settings, "discovery")
-    active_projects = list(getattr(ctx, "projects", None) or [ctx.project])
+    max_proj = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(1, int(disc["max_projects"] or 8)))
+    active_projects, _total_p, _trunc_p = _base.rest_fanout_projects(ctx, limit=max_proj)
     sel = getattr(ctx, "selected_project", "all") or "all"
     out = []
     central = getattr(ctx, "central_audit_project", "")
     if isinstance(central, str) and central:
         out.append((central, ctx.audit_dataset))
-    for p in active_projects[:disc["max_projects"]]:
+    for p in active_projects[:max_proj]:
         if config.valid_project(p or "") and (p, ctx.audit_dataset) not in out:
             out.append((p, ctx.audit_dataset))
     if not out:
@@ -295,12 +296,16 @@ def _discover_tables(ctx, connectors_by_table, schemas_out):
 
 def _list_logs(ctx):
     """[{logName, shortName, project}] across scanned projects, or None when the log list failed."""
-    tasks = {proj: (lambda p=proj: ctx.gcp.paginate("%s/projects/%s/logs" % (LOGGING_V2, p),
-                                                    quota_project=ctx.quota_project, items_key="logNames",
-                                                    page_size=500, max_pages=1))
-             for proj in ctx.projects}
+    disc = _tcfg(ctx.settings, "discovery")
+    max_proj = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(1, int(disc["max_projects"] or 8)))
+    projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=max_proj)
+    if truncated_projects:
+        _base.warn_rest_truncated(ctx, "api:logging.logs", len(projects), total_projects, "Cloud Logging log discovery")
+    tasks = {proj: (lambda p=proj: _base.paginate(ctx, "%s/projects/%s/logs" % (LOGGING_V2, p),
+                                                  items_key="logNames", page_size=500, max_pages=1))
+             for proj in projects}
     results = ctx.run(tasks)
-    hidden = [h.lower() for h in _tcfg(ctx.settings, "discovery")["hidden_logs"] or []]
+    hidden = [h.lower() for h in disc["hidden_logs"] or []]
     out, seen, succeeded, truncated_any = [], set(), 0, False
     for proj, (ok, val) in results.items():
         if not ok:
@@ -396,7 +401,8 @@ def _sample_entries(ctx, logs, activity):
     disc = _tcfg(ctx.settings, "discovery")
     if not _live(ctx) or not logs:
         return [], {}
-    projs = [p for p in (getattr(ctx, "projects", None) or [ctx.project]) if config.valid_project(p or "")][:3]
+    projs, _total_p, _trunc_p = _base.rest_fanout_projects(ctx, limit=3)
+    projs = [p for p in projs if config.valid_project(p or "")]
     since = iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30))
     totals = {k: sum(v) for k, v in (activity or {}).items()}
     grand = float(sum(totals.values()) or 0)

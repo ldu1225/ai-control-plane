@@ -269,21 +269,27 @@ class PreflightTest(unittest.TestCase):
 
 
 class AdminPasswordDeployTest(unittest.TestCase):
-    def test_no_shared_default_admin_password_anywhere(self):
-        for rel in ("scripts/deploy.sh", "deploy.env.example", "src/controlplane/auth.py", "src/web/assets/js/login.js"):
+    def test_no_public_admin_password_leak(self):
+        for rel in ("deploy.env.example", "src/controlplane/auth.py", "src/controlplane/services/system.py",
+                    "src/web/assets/js/login.js"):
             text = read(rel)
             self.assertNotIn("admin / admin", text, rel)
             self.assertNotIn('or "admin")', text, rel)
             self.assertNotIn("defaultAdminPassword", text, rel)
 
-    def test_deploy_stores_a_random_initial_password_only_for_the_dashboard(self):
+    def test_deploy_mounts_initial_admin_password_only_for_dashboard_and_enforces_first_login_change(self):
         text = read("scripts", "deploy.sh")
         self.assertIn('ADMIN_INITIAL_PASSWORD=${ADMIN_SECRET_NAME}:latest', text)
-        self.assertIn("secrets.choice", text)
+        self.assertIn('add_secret_version "$ADMIN_SECRET_NAME"', text)
         bridge = text[text.index('gcloud run deploy "$BRIDGE_NAME"'):]
         self.assertIn('--set-secrets "$SECRETS"', bridge[:600])
         teardown = read("scripts", "teardown.sh")
         self.assertIn('"$ADMIN_SECRET_NAME"', teardown)
+        auth_src = read("src", "controlplane", "auth.py")
+        app_src = read("src", "controlplane", "app.py")
+        self.assertIn("def must_change_password(", auth_src)
+        self.assertIn("password_change_required", app_src)
+        self.assertIn("/api/v1/auth/change-password", app_src)
 
 
 if __name__ == "__main__":

@@ -359,7 +359,9 @@ def service_titles(ctx):
     """{service name: title} of the APIs enabled in the scanned projects (Service Usage API), {} when unreadable."""
     if not _live(ctx):
         return {}
-    projects = [p for p in list(getattr(ctx, "projects", None) or [ctx.project])[:3] if config.valid_project(p or "")]
+    from . import base as _base
+    bounded, _total, _trunc = _base.rest_fanout_projects(ctx, limit=3)
+    projects = [p for p in bounded if config.valid_project(p or "")]
     if not projects:
         return {}
     cache = _cache(ctx)
@@ -367,9 +369,9 @@ def service_titles(ctx):
     def fetch_project(proj):
         def _load_one():
             try:
-                items, _ = ctx.gcp.paginate("https://serviceusage.googleapis.com/v1/projects/%s/services" % proj,
-                                            quota_project=ctx.quota_project, items_key="services",
-                                            params={"filter": "state:ENABLED"}, page_size=200, max_pages=5)
+                items, _ = _base.paginate(ctx, "https://serviceusage.googleapis.com/v1/projects/%s/services" % proj,
+                                          items_key="services", params={"filter": "state:ENABLED"},
+                                          page_size=200, max_pages=5)
             except Exception:  # pylint: disable=broad-except
                 return {}
             proj_out = {}

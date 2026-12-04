@@ -11,7 +11,7 @@ import urllib.parse
 
 from . import __version__, caps_client, config, timeutil
 from .ai import AiEngine
-from .auth import GoogleSignIn, SignInBridge, safe_next
+from .auth import GoogleSignIn, PASSWORD_CHANGE_REQUIRED_MESSAGE, SignInBridge, safe_next
 from .cache import TTLCache
 from .gcp import Gcp, GcpError
 from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, StaticSite, csrf_valid, envelope, \
@@ -40,6 +40,13 @@ RANGE_PARAMS = {"start", "end", "granularity"}
 # GET ?refresh=1 on a route with refreshable=True drops its cached entry first (the page's Refresh button).
 REFRESH_PARAM = "refresh"
 ENFORCE_PATH = "/api/v1/governance/antigravity/enforce"
+PASSWORD_CHANGE_ALLOWED_API = frozenset({
+    ("GET", "/api/v1/auth/state"),
+    ("POST", "/api/v1/auth/login"),
+    ("POST", "/api/v1/auth/logout"),
+    ("POST", "/api/v1/auth/change-password"),
+    ("GET", "/api/v1/bootstrap"),
+})
 
 ROUTER = Router()
 
@@ -55,6 +62,7 @@ _route("GET", "/api/v1/session", system.session, handler=True, mask=False)
 # Sign-in (Google / ID-Password) and account access
 _route("GET", "/api/v1/auth/state", system.auth_state, handler=True, public=True, mask=False)
 _route("POST", "/api/v1/auth/login", system.password_login, handler=True, public=True, rate="login", mask=False)
+_route("POST", "/api/v1/auth/change-password", system.change_password, handler=True, rate="login", mask=False)
 _route("POST", "/api/v1/auth/logout", system.logout, handler=True, mask=False)
 _route("GET", "/api/v1/access", access.summary, admin_read=True, mask=False)
 _route("POST", "/api/v1/access/users", access.save_user, admin=True, mask=False)
@@ -396,6 +404,12 @@ class ControlPlaneHandler(BaseHandler):
                                     sessions=app.auth, settings_mgr=app.settings)
         guest = identity.auth_mode == GUEST_MODE
         app.limiter.check(identity.rate_key, (opts.get("general") if bearer else None) or "general")
+        if (not opts.get("public") and not bearer and app.auth is not None
+                and (method, path) not in PASSWORD_CHANGE_ALLOWED_API
+                and app.auth.must_change_password(identity.email)):
+            self.send_json(403, {"error": {"code": "password_change_required",
+                                           "message": PASSWORD_CHANGE_REQUIRED_MESSAGE}})
+            return
         if opts.get("admin_read") and not identity.is_admin:
             raise ApiError("forbidden", "Administrator privileges are required to view or manage access settings. "
                                         "Grant Administrator permissions to this account to proceed.")
@@ -516,12 +530,20 @@ class ControlPlaneHandler(BaseHandler):
                 raise ApiError("not_found", "Page not found.")
             self.send_redirect(location, cookies)
             return True
-        if app.auth is not None and not settings["security"].get("guest_access") and \
-                app.auth.user_from_headers(self.headers, settings) is None:
-            # Every application page requires a session (unless guest access is on); static assets stay public
-            # for the sign-in page.
-            self.send_redirect("/login?next=" + urllib.parse.quote(safe_next(path), safe="/"))
-            return True
+        if app.auth is not None:
+            claims = app.auth.user_from_headers(self.headers, settings)
+            if claims is not None and app.auth.must_change_password(claims.get("email")):
+                dest = "/login?change_password=1"
+                nxt = safe_next(path)
+                if nxt != "/":
+                    dest += "&next=" + urllib.parse.quote(nxt, safe="/")
+                self.send_redirect(dest)
+                return True
+            if not settings["security"].get("guest_access") and claims is None:
+                # Every application page requires a session (unless guest access is on); static assets stay public
+                # for the sign-in page.
+                self.send_redirect("/login?next=" + urllib.parse.quote(safe_next(path), safe="/"))
+                return True
         return False
 
     def _handle_bridge(self, path, query):

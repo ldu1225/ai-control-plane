@@ -346,6 +346,7 @@ CAPS_API_BASE_URL="$(trim_ws "${CAPS_API_BASE_URL:-}")"
 CAPS_API_BASE_URL="${CAPS_API_BASE_URL%/}"
 CAPS_API_PROJECT="$(normalize_project_id "${CAPS_API_PROJECT:-}")"
 CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
+AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -476,7 +477,7 @@ if [[ ${#LEGACY_ENFORCEMENT_KEYS[@]} -gt 0 ]]; then
 fi
 PREFLIGHT_STRICT="$(trim_ws "${PREFLIGHT_STRICT:-true}" | tr '[:upper:]' '[:lower:]')"
 ENABLE_LINKED_TELEMETRY_ROUTING="$(trim_ws "${ENABLE_LINKED_TELEMETRY_ROUTING:-true}" | tr '[:upper:]' '[:lower:]')"
-for flag in CREATE_LOG_SINK ENABLE_DATA_ACCESS_LOGS ENABLE_GE_OBSERVABILITY GE_PROMPT_LOGGING ENABLE_GOVERNANCE_ACTIONS PREPARE_LINKED_PROJECTS PREFLIGHT_STRICT ENABLE_LINKED_TELEMETRY_ROUTING; do
+for flag in CREATE_LOG_SINK ENABLE_DATA_ACCESS_LOGS ENABLE_GE_OBSERVABILITY GE_PROMPT_LOGGING ENABLE_GOVERNANCE_ACTIONS PREPARE_LINKED_PROJECTS PREFLIGHT_STRICT ENABLE_LINKED_TELEMETRY_ROUTING AUTO_UPGRADE_CAPS_API; do
   [[ "${!flag}" == "true" || "${!flag}" == "false" ]] || die "$flag must be true or false"
 done
 
@@ -623,6 +624,9 @@ caps_api_get() {
 }
 # Caps API preflight, before anything is built or deployed: the public health endpoint answers HTTP 200 (and
 # status "ok" when it reports one). The key is checked against GET /v1/caps/policy once it is known (step 1).
+CAPS_HEALTH_STATUS=""
+CAPS_HEALTH_SERVICE=""
+CAPS_HEALTH_VERSION=""
 if [[ "$DRY_RUN" == "1" ]]; then
   info "[dry-run] Caps API preflight skipped (a real run checks GET ${CAPS_API_BASE_URL}/v1/health and GET /v1/caps/policy with the key)"
 else
@@ -630,19 +634,25 @@ else
   CAPS_HEALTH_CODE="$(caps_api_get /v1/health)"
   [[ "$CAPS_HEALTH_CODE" == "200" ]] \
     || die "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
-  CAPS_HEALTH_STATUS="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYHEALTH'
+  _CAPS_HEALTH_META="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYHEALTH'
 import json, sys
 try:
     doc = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:  # pylint: disable=broad-except
     doc = None
-status = doc.get("status") if isinstance(doc, dict) else None
-print("" if status is None else str(status)[:40])
+if not isinstance(doc, dict):
+    print("||")
+else:
+    def _clean(key):
+        val = doc.get(key)
+        return "" if val is None else str(val).replace("|", "").strip()[:40]
+    print("%s|%s|%s" % (_clean("status"), _clean("service"), _clean("version")))
 PYHEALTH
 )"
+  IFS='|' read -r CAPS_HEALTH_STATUS CAPS_HEALTH_SERVICE CAPS_HEALTH_VERSION <<<"$_CAPS_HEALTH_META"
   [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
     || die "Caps API ${CAPS_API_BASE_URL} reports status '${CAPS_HEALTH_STATUS}' on GET /v1/health (expected ok); fix the Caps API first, then re-run"
-  info "Caps API healthy (GET /v1/health: HTTP 200)"
+  info "Caps API healthy (GET /v1/health: HTTP 200)${CAPS_HEALTH_VERSION:+ [v${CAPS_HEALTH_VERSION}]}"
 fi
 
 # Verify caller IAM permissions upfront (and auto-grant missing deployment roles when caller has IAM Admin).
@@ -1383,6 +1393,161 @@ else
   BUILD_USED="prebuilt"
 fi
 
+# Auto-upgrade an older hub Caps API (< 1.5.1) in the same project so large-org scale hardening (DENY_ATTACHMENT=auto,
+# bounded IAM Deny & Cloud Logging fan-out, and WORKSPACE_TIMEZONE alignment) takes effect without an extra manual step.
+# Best-effort only: failures log a warning and never block the AI Control Plane deployment.
+maybe_upgrade_hub_caps_api() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  [[ "$AUTO_UPGRADE_CAPS_API" == "true" ]] || return 0
+  [[ -n "$CAPS_API_PROJECT" && "$CAPS_API_PROJECT" == "$PROJECT_ID" ]] || return 0
+  [[ "$CAPS_HEALTH_SERVICE" == "gcp-ai-usage-caps-api" ]] || return 0
+  [[ -n "$CAPS_HEALTH_VERSION" ]] || return 0
+  local min_ver="1.5.1" need_upgrade="0"
+  need_upgrade="$(python3 - "$CAPS_HEALTH_VERSION" "$min_ver" <<'PYVER'
+import re, sys
+def _parse(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+cur, tgt = _parse(sys.argv[1]), _parse(sys.argv[2])
+print("1" if (cur is not None and tgt is not None and cur < tgt) else "0")
+PYVER
+)"
+  [[ "$need_upgrade" == "1" ]] || return 0
+
+  local caps_region="" caps_img="" caps_tmp="" caps_cfg="" caps_src="" caps_repo="https://github.com/ldu1225/gcp-ai-usage-caps-api"
+  local caps_uploaded="0" build_ok="0" org_id="" caps_env="" new_code="" new_ver=""
+  if [[ "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
+    caps_region="${BASH_REMATCH[1]}"
+  fi
+  if [[ -z "$caps_region" ]]; then
+    caps_region="$(gcloud run services list --project "$PROJECT_ID" --filter="metadata.name=${CAPS_API_SERVICE}" \
+      --format='value(region)' --limit=1 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  fi
+  [[ -n "$caps_region" ]] || caps_region="$REGION"
+  if ! gcloud run services describe "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  info "Caps API ${CAPS_API_SERVICE} is running v${CAPS_HEALTH_VERSION} (< v${min_ver}); upgrading hub service & enforcer to v${min_ver} (org-scale protection + DENY_ATTACHMENT=auto + ${WORKSPACE_TIMEZONE})..."
+  info "[한국어 안내] 허브의 Caps API(${CAPS_API_SERVICE})가 구버전(v${CAPS_HEALTH_VERSION})입니다. 대규모 조직(50~500개 프로젝트) 보호 및 한국시간(${WORKSPACE_TIMEZONE}) 적용을 위해 최신 v${min_ver}으로 자동 업그레이드합니다..."
+
+  # Ensure Artifact Registry repository and build SA permissions exist even when --image skipped step 4.
+  if ! gcloud artifacts repositories describe "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    gcloud artifacts repositories create "$AR_REPOSITORY" --repository-format=docker --location "$REGION" \
+      --project "$PROJECT_ID" --description "AI Control Plane images" --quiet >/dev/null 2>&1 || true
+  fi
+  gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" \
+    --member "serviceAccount:${RUN_SERVICE_AGENT}" --role roles/artifactregistry.reader --quiet >/dev/null 2>&1 || true
+  gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" \
+    --member "serviceAccount:${BUILD_SA}" --role roles/artifactregistry.writer --quiet >/dev/null 2>&1 || true
+  grant_member "$PROJECT_ID" "serviceAccount:${BUILD_SA}" "roles/logging.logWriter" >/dev/null 2>&1 || true
+
+  caps_img="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/${CAPS_API_SERVICE}:v${min_ver}-$(date -u +%Y%m%d-%H%M%S)"
+  caps_tmp="$(mktemp -d)"
+  caps_cfg="${caps_tmp}/cloudbuild-caps.yaml"
+
+  if [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then
+    # Private pool inside VPC-SC: download source in Cloud Shell and stage in the hub settings bucket.
+    if curl -fsSL "${caps_repo}/archive/refs/heads/main.tar.gz" -o "${caps_tmp}/caps.tar.gz" \
+        && tar -xzf "${caps_tmp}/caps.tar.gz" -C "$caps_tmp"; then
+      caps_src="$(find "$caps_tmp" -mindepth 1 -maxdepth 1 -type d -name 'gcp-ai-usage-caps-api-*' | head -n 1 || true)"
+    fi
+    if [[ -n "$caps_src" && -f "${caps_src}/Dockerfile" ]]; then
+      cat >"$caps_cfg" <<YAML
+steps:
+- name: 'gcr.io/cloud-builders/docker'
+  args: ['build', '-t', '${caps_img}', '.']
+images:
+- '${caps_img}'
+serviceAccount: 'projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA}'
+options:
+  logging: CLOUD_LOGGING_ONLY
+YAML
+      retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
+        --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null 2>&1 || true
+      caps_uploaded="1"
+      if gcloud builds submit "$caps_src" --project "$PROJECT_ID" --region "$POOL_REGION" \
+          --worker-pool "$CLOUD_BUILD_WORKER_POOL" \
+          --gcs-source-staging-dir "gs://${SETTINGS_BUCKET}/_build/caps-source" \
+          --config "$caps_cfg" --quiet; then
+        build_ok="1"
+      fi
+    fi
+  fi
+
+  if [[ "$build_ok" != "1" ]]; then
+    # Git-source build (--no-source): works without GCS upload (default pool or VPC-SC storage perimeter).
+    cat >"$caps_cfg" <<YAML
+steps:
+- name: 'gcr.io/cloud-builders/git'
+  args: ['clone', '--depth', '1', '${caps_repo}.git', 'src']
+- name: 'gcr.io/cloud-builders/docker'
+  dir: 'src'
+  args: ['build', '-t', '${caps_img}', '.']
+images:
+- '${caps_img}'
+serviceAccount: 'projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA}'
+options:
+  logging: CLOUD_LOGGING_ONLY
+YAML
+    local -a git_args=(--no-source --project "$PROJECT_ID" --config "$caps_cfg" --quiet)
+    if [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then
+      git_args+=(--region "$POOL_REGION" --worker-pool "$CLOUD_BUILD_WORKER_POOL")
+    else
+      git_args+=(--region "$REGION")
+    fi
+    if gcloud builds submit "${git_args[@]}"; then
+      build_ok="1"
+    fi
+  fi
+
+  if [[ "$caps_uploaded" == "1" ]]; then
+    gcloud storage buckets remove-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
+      --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null 2>&1 || true
+  fi
+  rm -rf "$caps_tmp"
+
+  if [[ "$build_ok" != "1" ]]; then
+    warn "could not build upgraded Caps API v${min_ver} image; leaving existing ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} unchanged"
+    return 1
+  fi
+
+  org_id="$(gcloud projects get-ancestors "$PROJECT_ID" --format='value(id,type)' 2>/dev/null \
+    | awk '$2=="organization"{print $1; exit}' | tr -d '[:space:]' || true)"
+  caps_env="^|^DENY_ATTACHMENT=auto|WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+  [[ "$org_id" =~ ^[0-9]+$ ]] && caps_env="${caps_env}|ORG_ID=${org_id}"
+
+  if ! gcloud run services update "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" \
+      --image "$caps_img" --update-env-vars "$caps_env" --quiet; then
+    warn "failed to update Cloud Run service ${CAPS_API_SERVICE} to ${caps_img}"
+    return 1
+  fi
+  if gcloud run jobs describe "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" >/dev/null 2>&1; then
+    gcloud run jobs update "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" \
+      --image "$caps_img" --update-env-vars "$caps_env" --quiet \
+      || warn "failed to update Cloud Run job ${CAPS_API_SERVICE}-enforcer to ${caps_img}"
+  fi
+
+  new_code="$(caps_api_get /v1/health)"
+  new_ver="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYVER2'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:  # pylint: disable=broad-except
+    doc = None
+print(str(doc.get("version") or "")[:40] if isinstance(doc, dict) else "")
+PYVER2
+)"
+  if [[ "$new_code" == "200" ]]; then
+    CAPS_HEALTH_VERSION="${new_ver:-$min_ver}"
+    info "Caps API upgraded automatically: ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} (DENY_ATTACHMENT=auto, WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}${org_id:+, ORG_ID=${org_id}})"
+  else
+    warn "Caps API upgrade finished but GET /v1/health returned HTTP ${new_code}; continuing dashboard deployment"
+  fi
+}
+
+maybe_upgrade_hub_caps_api || warn "hub Caps API auto-upgrade skipped; continuing AI Control Plane deployment"
+
 # ------------------------------------------------------------------------------- 5. secrets
 add_secret_version() {  # add_secret_version SECRET_NAME VALUE
   local secret="$1" value="$2" attempt
@@ -1473,18 +1638,16 @@ if [[ ("$ACCESS_MODE" == "google" || "$ACCESS_MODE" == "password") && "$SECRETS"
   fi
 fi
 
-# Built-in 'admin' account: a random initial password per deployment (there is no shared default such as admin/admin).
-# It is the way in when Google sign-in is unavailable (password-only fallback) and break-glass access otherwise; only
-# the dashboard service reads it (the sign-in bridge does not). Change it in Settings > Access control.
+# Built-in 'admin' account: fresh deployments initialize the Secret Manager secret to 'admin' so first sign-in works
+# unconditionally and immediately enforces a mandatory password change before any dashboard API can be accessed.
+# Existing deployments keep their existing secret untouched. Only the dashboard service reads it (not the sign-in bridge).
 ensure_secret_created "$ADMIN_SECRET_NAME" "$PROJECT_ID" "$REGION"
 if [[ "$DRY_RUN" == "1" ]]; then
-  info "[dry-run] ensure ${ADMIN_SECRET_NAME} holds a random initial admin password"
+  info "[dry-run] ensure ${ADMIN_SECRET_NAME} holds an initial admin password (fresh installs default to 'admin', changed on first sign-in)"
 else
   if [[ -z "$(gcloud secrets versions list "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" --filter='state=ENABLED' --limit 1 --format='value(name)' 2>/dev/null || true)" ]]; then
-    _ADMIN_VAL="$(python3 -c 'import secrets,string,sys; a=string.ascii_letters+string.digits; sys.stdout.write("".join(secrets.choice(a) for _ in range(20)))')"
-    add_secret_version "$ADMIN_SECRET_NAME" "$_ADMIN_VAL"
-    unset _ADMIN_VAL
-    info "created a random initial password for the built-in admin account (${ADMIN_SECRET_NAME})"
+    add_secret_version "$ADMIN_SECRET_NAME" "admin"
+    info "initialized built-in 'admin' password to 'admin' in ${ADMIN_SECRET_NAME} (mandatory password change on first sign-in)"
   fi
 fi
 run retry gcloud secrets add-iam-policy-binding "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" \
@@ -1989,7 +2152,7 @@ case "$EFFECTIVE_ACCESS_MODE" in
   *) info "Dashboard URL : ${BASE_URL}/login (${ADMIN_EMAILS})" ;;
 esac
 if [[ "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
-  info "Admin password: ${ADMIN_PW_CMD}   (built-in 'admin' account; change it in Settings > Access control)"
+  info "Initial login : ID 'admin' / Password 'admin' on fresh installs (mandatory password change on first sign-in; Secret Manager: ${ADMIN_PW_CMD})"
 fi
 if [[ -n "$OAUTH_CONNECT_SECRET" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
   info "Google OAuth  : any approved Google account (other organizations, partners, Gmail) can sign in once an administrator connects an OAuth client in Settings > Access control (no redeployment). Redirect URI: ${BASE_URL}/auth/google/callback"

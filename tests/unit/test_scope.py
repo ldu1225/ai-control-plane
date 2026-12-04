@@ -377,7 +377,7 @@ class ScopeProjectsEndpointTest(ScopeTestCase):
         data = scope.scope_projects(ctx)
         self.assertEqual(data, {
             "scopeType": "projects", "scopeIds": ["100"], "filter": "gemini_enterprise", "scanAllProjects": False,
-            "maxProjects": 300, "truncated": False, "auditProject": None,
+            "maxProjects": 500, "truncated": False, "auditProject": None,
             "projects": [{"id": "acme-prod", "name": "acme-prod", "displayName": "acme-prod", "parent": None,
                           "sameOrg": None, "labels": {"env": "prod"}, "ge": None, "source": "hub",
                           "capsManaged": None},

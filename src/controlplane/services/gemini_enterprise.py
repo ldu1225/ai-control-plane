@@ -10,6 +10,7 @@ from .. import timeutil
 from ..gcp import GcpError
 from ..schema import expr, quote_ident
 from ..security import uid_for
+from . import base as _base
 from .base import (GE_ACTIVITY, GE_INFERENCE, GE_MESSAGE, bucket_or_sentinel, bucket_sql, bucket_values, discovery_host,
                    discovery_locations, human_sql, iso, num, parse_rfc3339, period_sql, range_params, split_rollup,
                    to_int)
@@ -392,7 +393,7 @@ def license_configs(ctx, location="global", project=None):
     """License configurations distributed to this project in one location: (configs, active seats or None)."""
     project = project or ctx.project
     url = "%s/v1alpha/projects/%s/locations/%s/licenseConfigs" % (discovery_host(location), project, location)
-    items, _ = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="licenseConfigs", max_pages=5)
+    items, _ = _base.paginate(ctx, url, items_key="licenseConfigs", max_pages=5)
     configs = []
     active = {}
     for item in items:
@@ -413,6 +414,14 @@ def license_configs(ctx, location="global", project=None):
 
 LICENSE_PAGE_SIZE = 500
 DEFAULT_LICENSE_MAX_PAGES = 200
+MAX_LICENSE_REST_CALLS = 20
+TWO_STAGE_PROJECT_THRESHOLD = 5
+
+
+def _license_fanout_projects(ctx, locations, projects=None):
+    """Prioritized bounded project list for Discovery Engine license scans (never truncates single-project view)."""
+    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_LICENSE_REST_CALLS // max(1, len(locations))))
+    return _base.rest_fanout_projects(ctx, limit=proj_limit, projects=projects)
 
 
 def license_max_pages(ctx):
@@ -429,8 +438,8 @@ def user_licenses(ctx, location="global", project=None):
     project = project or ctx.project
     url = ("%s/v1alpha/projects/%s/locations/%s/userStores/default_user_store/userLicenses"
            % (discovery_host(location), project, location))
-    return ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="userLicenses",
-                            page_size=LICENSE_PAGE_SIZE, max_pages=license_max_pages(ctx))
+    return _base.paginate(ctx, url, items_key="userLicenses",
+                          page_size=LICENSE_PAGE_SIZE, max_pages=license_max_pages(ctx))
 
 
 class LicenseIndex:
@@ -498,25 +507,65 @@ def build_license_index(results, projects, locations):
 LICENSE_INDEX_TTL = 600
 
 
-def license_index(ctx, projects=None):
-    """LicenseIndex over `projects` (default: every workspace project) and the configured locations. Cached for ten
-    minutes per application; never raises (an unreadable license API gives an index with ok=False)."""
-    projects = list(projects or getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None)
-                    or [ctx.project])
-    locations = list(discovery_locations(ctx))
+def _fetch_license_tasks(ctx, projects, locations):
+    """Fetches licenseConfigs and userLicenses for (projects x locations).
 
-    def compute():
+    For small workspaces (<= 5 projects), fetches configs and userLicenses concurrently in one wave.
+    For larger orgs (> 5 projects), fetches licenseConfigs first and skips userLicenses on non-hub spokes that have
+    no license configs or have Discovery Engine disabled — avoiding dead REST fan-outs across non-AI spokes."""
+    from . import ge_features
+    if len(projects) <= TWO_STAGE_PROJECT_THRESHOLD:
         tasks = {}
         for proj in projects:
             for loc in locations:
+                if proj != ctx.project and ge_features._is_de_disabled(ctx, proj, loc):  # pylint: disable=protected-access
+                    continue
                 tasks[("configs", proj, loc)] = (lambda where=loc, p=proj: license_configs(ctx, where, p))
                 tasks[("users", proj, loc)] = (lambda where=loc, p=proj: user_licenses(ctx, where, p))
-        return build_license_index(ctx.run(tasks), projects, locations)
+        res = ctx.run(tasks) if tasks else {}
+        for proj in projects:
+            for loc in locations:
+                ok, val = res.get(("configs", proj, loc), (False, None))
+                if not ok and isinstance(val, GcpError) and ge_features._api_disabled(val):  # pylint: disable=protected-access
+                    ge_features._mark_de_disabled(ctx, proj, loc)  # pylint: disable=protected-access
+        return res
+
+    cfg_tasks = {}
+    for proj in projects:
+        for loc in locations:
+            if proj != ctx.project and ge_features._is_de_disabled(ctx, proj, loc):  # pylint: disable=protected-access
+                continue
+            cfg_tasks[("configs", proj, loc)] = (lambda where=loc, p=proj: license_configs(ctx, where, p))
+    res = ctx.run(cfg_tasks) if cfg_tasks else {}
+    user_tasks = {}
+    for proj in projects:
+        for loc in locations:
+            ok, val = res.get(("configs", proj, loc), (False, None))
+            if not ok and isinstance(val, GcpError) and ge_features._api_disabled(val):  # pylint: disable=protected-access
+                ge_features._mark_de_disabled(ctx, proj, loc)  # pylint: disable=protected-access
+            has_configs = bool(ok and isinstance(val, tuple) and val[0])
+            if proj == ctx.project or has_configs:
+                user_tasks[("users", proj, loc)] = (lambda where=loc, p=proj: user_licenses(ctx, where, p))
+    if user_tasks:
+        res.update(ctx.run(user_tasks))
+    return res
+
+
+def license_index(ctx, projects=None):
+    """LicenseIndex over `projects` (default: prioritized workspace slice) and the configured locations. Cached for
+    ten minutes per application; never raises (an unreadable license API gives an index with ok=False)."""
+    raw_projects = list(projects or getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None)
+                        or [ctx.project])
+    locations = list(discovery_locations(ctx))
+    selected, _total, _trunc = _license_fanout_projects(ctx, locations, projects=raw_projects)
+
+    def compute():
+        return build_license_index(_fetch_license_tasks(ctx, selected, locations), selected, locations)
 
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     if cache is None or not hasattr(cache, "get_or_compute"):
         return compute()
-    key = ("ge_license_index", tuple(projects), tuple(locations), license_max_pages(ctx))
+    key = ("ge_license_index", tuple(selected), tuple(locations), license_max_pages(ctx))
     value, _ = cache.get_or_compute(key, LICENSE_INDEX_TTL, compute, cacheable=lambda v: v.ok)
     return value
 
@@ -527,16 +576,18 @@ def licenses(ctx):
     today = timeutil.today_in(ctx.tz_name)
     tz = timeutil.get_zone(ctx.tz_name)
     locations = discovery_locations(ctx)
-    projects = getattr(ctx, "projects", None) or [ctx.project]
+    projects, total_projects, truncated_projects = _license_fanout_projects(ctx, locations)
+    if truncated_projects:
+        _base.warn_rest_truncated(ctx, "api:discoveryengine.licenseConfigs", len(projects), total_projects,
+                                  "Gemini Enterprise license scan")
     out = {"configs": None, "purchased": None, "assigned": None, "unassigned": None, "users": None,
            "idleThresholdDays": IDLE_LICENSE_DAYS, "idleAssigned": None, "userLicensesAvailable": False,
            "locations": locations}
-    tasks = {}
-    for proj in projects:
-        for loc in locations:
-            tasks[("configs", proj, loc)] = (lambda where=loc, p=proj: license_configs(ctx, where, p))
-            tasks[("users", proj, loc)] = (lambda where=loc, p=proj: user_licenses(ctx, where, p))
-    res = ctx.run(tasks)
+    if truncated_projects:
+        out["truncated"] = True
+        out["scannedProjects"] = len(projects)
+        out["totalProjects"] = total_projects
+    res = _fetch_license_tasks(ctx, projects, locations)
     configs, purchased, configs_ok = [], None, False
     seen_configs = set()
     users, users_ok = [], False
@@ -544,24 +595,30 @@ def licenses(ctx):
     for proj in projects:
         is_primary = proj == ctx.project
         for loc in locations:
-            ok, value = res[("configs", proj, loc)]
-            if ok:
-                configs_ok = True
-                loc_configs, _loc_purchased = value
-                for cfg in loc_configs:
-                    ckey = (cfg.get("name") or "", loc)
-                    if ckey in seen_configs:
-                        continue
-                    seen_configs.add(ckey)
-                    configs.append(cfg)
-                    if cfg.get("state") == "ACTIVE":
-                        purchased = (purchased or 0) + to_int(cfg.get("licenseCount"))
-                if loc_configs and purchased is None:
-                    purchased = 0
-                ctx.add_source("api:discoveryengine.licenseConfigs")
-            elif is_primary:
-                ctx.warn_error("api:discoveryengine.licenseConfigs", value, "The Discovery Engine license API (%s)" % loc)
-            ok, value = res[("users", proj, loc)]
+            cfg_entry = res.get(("configs", proj, loc))
+            if cfg_entry is not None:
+                ok, value = cfg_entry
+                if ok:
+                    configs_ok = True
+                    loc_configs, _loc_purchased = value
+                    for cfg in loc_configs:
+                        ckey = (cfg.get("name") or "", loc)
+                        if ckey in seen_configs:
+                            continue
+                        seen_configs.add(ckey)
+                        configs.append(cfg)
+                        if cfg.get("state") == "ACTIVE":
+                            purchased = (purchased or 0) + to_int(cfg.get("licenseCount"))
+                    if loc_configs and purchased is None:
+                        purchased = 0
+                    ctx.add_source("api:discoveryengine.licenseConfigs")
+                elif is_primary:
+                    ctx.warn_error("api:discoveryengine.licenseConfigs", value,
+                                   "The Discovery Engine license API (%s)" % loc)
+            user_entry = res.get(("users", proj, loc))
+            if user_entry is None:
+                continue
+            ok, value = user_entry
             if not ok:
                 if is_primary:
                     ctx.warn_error("api:discoveryengine.userLicenses", value,

@@ -10,6 +10,7 @@ import re
 from .. import config, timeutil
 from ..gcp import GcpError
 from ..security import uid_for
+from . import base as _base
 from .base import (AUDIT_ACTIVITY, AUDIT_DATA_ACCESS, GE_ACTIVITY, discovery_host, iso, money, parse_rfc3339,
                    range_params, to_int)
 from .billing import billing_fields
@@ -26,6 +27,8 @@ ENGINE_NAME_RE = re.compile(r"^projects/[A-Za-z0-9\-]+/locations/[a-z0-9\-]+/col
 ASSISTANT_NAME_RE = re.compile(r"^projects/[A-Za-z0-9\-]+/locations/[a-z0-9\-]+/collections/[A-Za-z0-9_\-]+/engines/"
                                r"[A-Za-z0-9_\-]+/assistants/[A-Za-z0-9_\-]+$")
 MAX_ENGINES = 25
+MAX_REASONING_REST_CALLS = 20
+MAX_DISCOVERY_REST_CALLS = 20
 ATTRIBUTION_NOTE = ("Model calls per identity are exact (Cloud Audit Logs). Tokens and cost are allocated "
                     "proportionally by call share of each model.")
 MODEL_METHOD_RE = r"(GenerateContent|StreamGenerateContent|Predict|RawPredict|StreamRawPredict|ChatCompletions)"
@@ -60,17 +63,19 @@ def _agent_type_de(agent):
 # ---------------------------------------------------------------------------
 
 def reasoning_engines(ctx):
-    regions = ctx.ws.get("agent_engine_regions") or []
-    projects = getattr(ctx, "projects", None) or [ctx.project]
+    regions = [r for r in (ctx.ws.get("agent_engine_regions") or []) if config.LOCATION_RE.match(r or "")]
+    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_REASONING_REST_CALLS // max(1, len(regions))))
+    projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
+    if truncated_projects:
+        _base.warn_rest_truncated(ctx, "api:aiplatform.reasoningEngines", len(projects), total_projects,
+                                  "Agent Engine inventory")
     tasks = {}
     for project in projects:
         for region in regions:
-            if not config.LOCATION_RE.match(region or ""):
-                continue
             url = "https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/reasoningEngines" % (
                 region, project, region)
-            tasks[(project, region)] = (lambda u=url: ctx.gcp.paginate(
-                u, quota_project=ctx.quota_project, items_key="reasoningEngines", page_size=100, max_pages=10))
+            tasks[(project, region)] = (lambda u=url: _base.paginate(
+                ctx, u, items_key="reasoningEngines", page_size=100, max_pages=10))
     engines = []
     ok_count = 0
     res = ctx.run(tasks)
@@ -95,8 +100,8 @@ def reasoning_engines(ctx):
 def _engine_agents(ctx, location, engine_name, warn=True):
     host = de_host(location)
     out = []
-    assistants, _ = ctx.gcp.paginate("%s/v1alpha/%s/assistants" % (host, engine_name),
-                                     quota_project=ctx.quota_project, items_key="assistants", max_pages=3)
+    assistants, _ = _base.paginate(ctx, "%s/v1alpha/%s/assistants" % (host, engine_name),
+                                   items_key="assistants", max_pages=3)
     valid = []
     for assistant in assistants:
         name = (assistant or {}).get("name") or ""
@@ -107,8 +112,8 @@ def _engine_agents(ctx, location, engine_name, warn=True):
         for name, assistant in valid:
             out.append(("assistant", assistant))
             try:
-                agents, _ = ctx.gcp.paginate("%s/v1alpha/%s/agents" % (host, name), quota_project=ctx.quota_project,
-                                             items_key="agents", page_size=100, max_pages=5)
+                agents, _ = _base.paginate(ctx, "%s/v1alpha/%s/agents" % (host, name),
+                                           items_key="agents", page_size=100, max_pages=5)
             except GcpError as err:
                 if warn:
                     ctx.warn_error("api:discoveryengine.agents", err, "Discovery Engine agents")
@@ -119,8 +124,8 @@ def _engine_agents(ctx, location, engine_name, warn=True):
         return out
 
     def _fetch_one(asst_name):
-        return ctx.gcp.paginate("%s/v1alpha/%s/agents" % (host, asst_name), quota_project=ctx.quota_project,
-                                items_key="agents", page_size=100, max_pages=5)
+        return _base.paginate(ctx, "%s/v1alpha/%s/agents" % (host, asst_name),
+                              items_key="agents", page_size=100, max_pages=5)
 
     fetched = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(valid)), thread_name_prefix="cp-de-asst") as pool:
@@ -146,25 +151,28 @@ def _engine_agents(ctx, location, engine_name, warn=True):
 
 def discovery_agents(ctx):
     from . import ge_features
-    locations = ctx.ws.get("discovery_engine_locations") or []
-    projects = getattr(ctx, "projects", None) or [ctx.project]
+    locations = [l for l in (ctx.ws.get("discovery_engine_locations") or []) if config.LOCATION_RE.match(l or "")]
+    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_DISCOVERY_REST_CALLS // max(1, len(locations))))
+    projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
+    if truncated_projects:
+        _base.warn_rest_truncated(ctx, "api:discoveryengine.engines", len(projects), total_projects,
+                                  "Discovery Engine agent inventory")
     found = []
     ok_count = 0
     loc_tasks = {}
     for project in projects:
         for location in locations:
-            if not config.LOCATION_RE.match(location or ""):
-                continue
             if ge_features._is_de_disabled(ctx, project, location):
                 continue
             url = "%s/v1alpha/projects/%s/locations/%s/collections/default_collection/engines" % (
                 de_host(location), project, location)
-            loc_tasks[(project, location)] = (lambda u=url: ctx.gcp.paginate(
-                u, quota_project=ctx.quota_project, items_key="engines", page_size=100, max_pages=3))
+            loc_tasks[(project, location)] = (lambda u=url: _base.paginate(
+                ctx, u, items_key="engines", page_size=100, max_pages=3))
     loc_res = ctx.run(loc_tasks)
     engine_tasks = {}
     engine_meta = {}
-    for (project, location), (ok, value) in loc_res.items():
+    ordered_items = sorted(loc_res.items(), key=lambda kv: (kv[0][0] != ctx.project, kv[0][0], kv[0][1]))
+    for (project, location), (ok, value) in ordered_items:
         is_primary = project == ctx.project
         if not ok:
             if isinstance(value, GcpError) and ge_features._api_disabled(value):
@@ -180,6 +188,8 @@ def discovery_agents(ctx):
         if len(names) > MAX_ENGINES and is_primary:
             ctx.warn("api:discoveryengine.engines", "truncated", "Only the first %d engines are inspected." % MAX_ENGINES)
         for name in names[:MAX_ENGINES]:
+            if len(engine_tasks) >= MAX_ENGINES:
+                break
             key = (project, location, name)
             engine_meta[key] = engine_by_name[name]
             engine_tasks[key] = (lambda n=name, loc=location, w=is_primary: _engine_agents(ctx, loc, n, warn=w))

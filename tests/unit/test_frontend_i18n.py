@@ -433,6 +433,20 @@ class FrontendHygieneTest(unittest.TestCase):
             f"UI services {js_services} drifted from BFF VALID_SERVICES {sorted(caps_control.VALID_SERVICES)}",
         )
 
+    def test_first_login_password_change_ui_contracts(self):
+        login_js = (JS_ROOT / "login.js").read_text(encoding="utf-8")
+        main_js = (JS_ROOT / "main.js").read_text(encoding="utf-8")
+        self.assertIn("/api/v1/auth/change-password", login_js)
+        self.assertIn("changePasswordView(", login_js)
+        self.assertIn("requiresPasswordChange(", login_js)
+        self.assertIn("minlength: 8", login_js)
+        # Login form itself must not block short initial passwords like 'admin'
+        pw_form = login_js.split("function passwordFormView(", 1)[1].split("function googleHintNote(", 1)[0]
+        self.assertNotIn("minlength", pw_form)
+        self.assertIn("mustChangePassword", main_js)
+        self.assertIn("password_change_required", main_js)
+        self.assertIn("/login?", main_js)
+
 
 if __name__ == "__main__":
     unittest.main()

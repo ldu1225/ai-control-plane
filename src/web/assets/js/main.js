@@ -99,18 +99,38 @@ function goToSignIn(reason) {
   window.location.assign(`/login?${params.toString()}`);
 }
 
+/** Full navigation to the mandatory initial administrator password-change form. */
+function goToPasswordChange() {
+  if (redirectingToSignIn) return;
+  redirectingToSignIn = true;
+  const next = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  const params = new URLSearchParams({ change_password: '1' });
+  if (next && next !== '/') params.set('next', next);
+  window.location.replace(`/login?${params.toString()}`);
+}
+
 async function boot() {
   initTooltips();
   setUnauthenticatedHandler(() => goToSignIn('session'));
-  setForbiddenHandler((err) => alertPermissionRequired({ reason: err && err.message }));
+  setForbiddenHandler((err) => {
+    if (err && err.code === 'password_change_required') {
+      goToPasswordChange();
+      return;
+    }
+    alertPermissionRequired({ reason: err && err.message });
+  });
   let bootRes;
   try {
     bootRes = await api.get('/api/v1/bootstrap');
   } catch (err) {
     if (err.status === 401) return goToSignIn(null);
+    if (err.code === 'password_change_required') return goToPasswordChange();
     return fatal(t('Unable to load the workspace'), errorText(err) || t('The server could not be reached.'));
   }
   const data = bootRes.data;
+  if (data && data.session && data.session.mustChangePassword) {
+    return goToPasswordChange();
+  }
   setCsrfToken(data.session && data.session.csrfToken);
   initState(data);
   setLocale(store.locale);
@@ -855,6 +875,7 @@ async function renderPage(force = false) {
     setUpdated(t('Updated {time}', { time: fmt.time(store.lastUpdated.toISOString()) }));
   } catch (err) {
     if (isAbort(err)) return;
+    if (err && err.code === 'password_change_required') return goToPasswordChange();
     setUpdated('');
     mount(container, errorState(err, { onRetry: () => renderPage() }));
   }
@@ -881,6 +902,10 @@ function applyBootPatch(patch) {
 
 export function reloadBootstrap() {
   return api.get('/api/v1/bootstrap').then((res) => {
+    if (res && res.data && res.data.session && res.data.session.mustChangePassword) {
+      goToPasswordChange();
+      return res.data;
+    }
     setCsrfToken(res.data.session && res.data.session.csrfToken);
     store.boot = res.data;
     applyBootPatch(res.data);

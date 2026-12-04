@@ -6,6 +6,7 @@ import datetime as dt
 import logging
 
 from ..gcp import GcpError
+from . import base as _base
 from .base import iso, parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.monitoring")
@@ -13,6 +14,7 @@ LOG = logging.getLogger("controlplane.monitoring")
 TOKEN_METRIC = "aiplatform.googleapis.com/publisher/online_serving/token_count"
 INVOCATION_METRIC = "aiplatform.googleapis.com/publisher/online_serving/model_invocation_count"
 MONITORING_URL = "https://monitoring.googleapis.com/v3/projects/%s/timeSeries"
+MAX_MONITORING_PROJECTS = 10
 
 
 def _point_value(point):
@@ -45,7 +47,7 @@ def _project_time_series(ctx, project, metric, group_by, start, end, max_pages=2
     tz = timeutil.get_zone(ctx.tz_name)
     for _ in range(max_pages):
         page_params = list(params) + ([("pageToken", token)] if token else [])
-        payload, _ = ctx.gcp.request("GET", url, quota_project=ctx.quota_project, params=page_params, timeout=45)
+        payload, _ = _base.request_get(ctx, url, params=page_params, timeout=45)
         for series in payload.get("timeSeries") or []:
             labels = {"resource.label.project_id": project}
             labels.update({"resource.label." + k: v for k, v in ((series.get("resource") or {}).get("labels") or {}).items()})
@@ -66,7 +68,10 @@ def _project_time_series(ctx, project, metric, group_by, start, end, max_pages=2
 
 def time_series(ctx, metric, group_by, start, end, max_pages=20):
     """Daily ALIGN_SUM/REDUCE_SUM series across scanned projects. Returns list of (labels dict, [(day, value)])."""
-    projects = list(getattr(ctx, "projects", None) or [ctx.project])
+    projects, total_projects, truncated = _base.rest_fanout_projects(ctx, limit=MAX_MONITORING_PROJECTS)
+    if truncated:
+        _base.warn_rest_truncated(ctx, "monitoring:%s" % metric, len(projects), total_projects,
+                                  "Cloud Monitoring (%s)" % metric.rsplit("/", 1)[-1])
 
     def load():
         if len(projects) <= 1:

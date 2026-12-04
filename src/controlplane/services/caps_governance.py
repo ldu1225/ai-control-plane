@@ -50,7 +50,7 @@ from ..caps_client import CapsApiError, CapsClient
 from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..security import uid_for
-from . import caps_usage, credit_ledger, governance
+from . import base as _base, caps_usage, credit_ledger, governance
 from .base import iso, parse_rfc3339, to_int
 from .governance import BLOCKED, CAPPED, EA, STATES
 
@@ -831,8 +831,11 @@ def eligible_users(ctx, cfg=None):
     Never raises and never emits page warnings when optional APIs are not available."""
     from . import gemini_enterprise, org_model
     cfg = cfg or governance.gov_config(ctx.settings)
-    ws_projects = list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
-    ws_projects = [p for p in ws_projects if isinstance(p, str) and p][:MAX_ELIGIBLE_PROJECTS]
+    raw_projects = [p for p in (getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
+                    if isinstance(p, str) and p]
+    ws_projects, _elig_total, _elig_trunc = _base.rest_fanout_projects(
+        ctx, limit=MAX_ELIGIBLE_PROJECTS, projects=raw_projects
+    )
     live = _gcp_eligible_ready(ctx)
 
     def compute():
@@ -961,8 +964,9 @@ def project_coverage(ctx, client=None, policy=None, fresh=False):
     client = client or _require_client(ctx)
     raw_ws = list(getattr(ctx, "all_projects", None) or getattr(ctx, "projects", None) or [ctx.project])
     all_ws = [p for p in dict.fromkeys(raw_ws) if isinstance(p, str) and p]
-    truncated = len(all_ws) > MAX_COVERAGE_PROJECTS
-    ws_projects = all_ws[:MAX_COVERAGE_PROJECTS]
+    ws_projects, total_ws, truncated = _base.rest_fanout_projects(
+        ctx, limit=MAX_COVERAGE_PROJECTS, projects=all_ws
+    )
     cap_scope = (policy or {}).get("cap_scope") or ctx.settings["governance"]["antigravity"].get("cap_scope") or "total"
     if not ws_projects:
         return {"capScope": cap_scope, "workspaceProjects": [], "covered": [], "uncovered": [], "unknown": [],
@@ -1258,9 +1262,10 @@ def caps_onboarding_plan(ctx):
     raw_projects = (ctx.params or {}).get("projects")
     if isinstance(raw_projects, str) and raw_projects.strip():
         requested = [p.strip().lower() for p in raw_projects.split(",") if config.valid_project(p.strip().lower())]
-        target_projects = [p for p in dict.fromkeys(requested) if p in set(cov.get("workspaceProjects") or []) or p in set(cov.get("uncovered") or [])]
+        allowed_set = set(cov.get("workspaceProjects") or []) | set(cov.get("uncovered") or [])
+        target_projects = [p for p in dict.fromkeys(requested) if p in allowed_set][:MAX_COVERAGE_PROJECTS]
     else:
-        target_projects = list(cov.get("uncovered") or [])
+        target_projects = list(cov.get("uncovered") or [])[:MAX_COVERAGE_PROJECTS]
 
     hub = _caps_hub_metadata(ctx, health_info=health_info)
     scan_all = health_info.get("scanAllProjects")
@@ -1362,16 +1367,34 @@ def caps_onboarding_apply(ctx):
                 raise ApiError("bad_request", "Invalid project ID: %s" % pid)
             if pid not in targets:
                 targets.append(pid)
-        for pid in targets:
+        def _apply_one(pid):
             try:
                 st, added = _merge_iam_roles(ctx, "projects/%s" % pid, role_members)
-                if st == "applied":
-                    applied_any = True
-                results.append({"project": pid, "status": st, "rolesAdded": added})
+                return {"project": pid, "status": st, "rolesAdded": added}
             except GcpError as err:
                 status = "permission_denied" if err.status in (401, 403) else "error"
-                results.append({"project": pid, "status": status, "rolesAdded": 0,
-                                "error": err.kind or "iam_error"})
+                return {"project": pid, "status": status, "rolesAdded": 0, "error": err.kind or "iam_error"}
+
+        if len(targets) > 1 and hasattr(ctx, "run"):
+            outcomes = ctx.run({pid: (lambda p=pid: _apply_one(p)) for pid in targets})
+            for pid in targets:
+                ok, val = outcomes.get(pid, (False, None))
+                if ok and isinstance(val, dict):
+                    row = val
+                elif isinstance(val, GcpError):
+                    st = "permission_denied" if val.status in (401, 403) else "error"
+                    row = {"project": pid, "status": st, "rolesAdded": 0, "error": val.kind or "iam_error"}
+                else:
+                    row = {"project": pid, "status": "error", "rolesAdded": 0, "error": "iam_error"}
+                if row["status"] == "applied":
+                    applied_any = True
+                results.append(row)
+        else:
+            for pid in targets:
+                row = _apply_one(pid)
+                if row["status"] == "applied":
+                    applied_any = True
+                results.append(row)
 
     if applied_any:
         after_write(ctx)
@@ -1505,7 +1528,20 @@ def enable_vertex_logging(ctx):
             "command": _vertex_logging_manual_command(pid, api_sa, api_disabled=False),
         }
 
-    results = [_enable_one(pid) for pid in targets]
+    if len(targets) > 1 and hasattr(ctx, "run"):
+        outcomes = ctx.run({pid: (lambda p=pid: _enable_one(p)) for pid in targets})
+        results = []
+        for pid in targets:
+            ok, val = outcomes.get(pid, (False, None))
+            if ok and isinstance(val, dict):
+                results.append(val)
+            else:
+                results.append({
+                    "project": pid, "status": "error", "enabled": None, "error": "error",
+                    "command": _vertex_logging_manual_command(pid, api_sa, api_disabled=False),
+                })
+    else:
+        results = [_enable_one(pid) for pid in targets]
     changed = any(r["status"] in ("enabled", "already_enabled") for r in results)
     if changed:
         after_write(ctx)
@@ -3567,17 +3603,35 @@ def legacy_deny_leftover(ctx, recorded, policy_id):
     points = sorted({p for p in recorded if isinstance(p, str)})
 
     def load():
+        batch = points[:LEGACY_DENY_MAX_READS]
         found, unknown = [], []
-        for point in points[:LEGACY_DENY_MAX_READS]:
+
+        def _check_one(point):
             url = LEGACY_DENY_URL % (urllib.parse.quote(point, safe=""), urllib.parse.quote(policy_id, safe=""))
             try:
                 ctx.rest("GET", url)
+                return "found"
             except GcpError as err:
                 if err.kind != "not_found":
                     LOG.info("legacy deny policy read failed kind=%s", err.kind)
+                    return "unknown"
+                return "absent"
+
+        if len(batch) > 1 and hasattr(ctx, "run"):
+            outcomes = ctx.run({pt: (lambda p=pt: _check_one(p)) for pt in batch})
+            for point in batch:
+                ok, state = outcomes.get(point, (False, "unknown"))
+                if ok and state == "found":
+                    found.append(point)
+                elif not ok or state == "unknown":
                     unknown.append(point)
-                continue
-            found.append(point)
+        else:
+            for point in batch:
+                state = _check_one(point)
+                if state == "found":
+                    found.append(point)
+                elif state == "unknown":
+                    unknown.append(point)
         return {"found": found, "unknown": unknown + points[LEGACY_DENY_MAX_READS:]}
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     if cache is None:

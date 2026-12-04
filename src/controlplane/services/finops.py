@@ -8,6 +8,7 @@ import logging
 from .. import config, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError
+from . import base as _base
 from .base import money, range_params, ratio, to_float
 from .billing import ai_clause, billing_fields, credits_sql, excluded_clause
 
@@ -447,7 +448,10 @@ def summary(ctx):
                                                f["account"] or "CAST(NULL AS STRING)", f["project"]))
         rows = ctx.query(sql, range_params(rng, with_prev=False), "finops")
         account = next((r.get("account") for r in rows if r.get("account")), None)
-        return sorted({r["project"] for r in rows if r.get("project")}), account
+        found = sorted({r["project"] for r in rows if r.get("project")})
+        if found:
+            _base.note_active_projects(ctx, found)
+        return found, account
 
     res = ctx.run({"daily": lambda: daily_totals(ctx, src, rng, project), "skus": skus, "credits": credit_rows,
                    "projects": projects})

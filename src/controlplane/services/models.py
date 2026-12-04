@@ -11,6 +11,7 @@ from ..cache import TTLCache
 from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..security import uid_for
+from . import base as _base
 from .base import (bucket_sql, money, range_params, ratio, to_float, to_int)
 from .billing import ai_clause, billing_fields, excluded_clause, is_excluded
 from . import caps_usage
@@ -549,6 +550,9 @@ def usage_data(ctx, rng):
         ctx.warn_error(label_inv, value, "Cloud Monitoring invocation metrics")
     if caps and caps_data is not None:
         _merge_caps_facts(caps_data, model, status, caps_platform)
+        active_pids = [r["project"] for r in caps_data.get("rows") or () if r.get("project")]
+        if active_pids:
+            _base.note_active_projects(ctx, active_pids)
     for entry in models.values():
         _add_unlogged_remainder(entry)
     for entry in models.values():

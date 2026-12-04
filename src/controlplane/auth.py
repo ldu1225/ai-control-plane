@@ -54,6 +54,9 @@ from .security import is_admin_email, uid_for
 LOG = logging.getLogger("controlplane.auth")
 
 PBKDF2_ITERATIONS = 200_000
+DEFAULT_INITIAL_ADMIN_PASSWORD = "admin"
+MIN_CHANGED_PASSWORD_LENGTH = 8
+PASSWORD_CHANGE_REQUIRED_MESSAGE = "You must change the initial administrator password before continuing."
 
 
 def hash_password(password):
@@ -317,15 +320,31 @@ class GoogleSignIn:
         return (self.settings.auth_state() or {}).get("accounts") or {}
 
     def initial_admin_password(self):
-        """Initial password of the built-in 'admin' account: ADMIN_INITIAL_PASSWORD (scripts/deploy.sh generates a
-        random one per deployment in Secret Manager). There is no built-in default password: without it the 'admin'
-        account cannot sign in with a password until an administrator sets one in Settings > Access control."""
-        return str(self.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip()
+        """Initial password of the built-in 'admin' account.
+
+        Uses ADMIN_INITIAL_PASSWORD when configured (injected from Secret Manager on Cloud Run); falls back
+        to the bootstrap password 'admin' when unset so first sign-in always works on a fresh deployment.
+        Any weak/default initial password triggers mandatory replacement before dashboard access; once a
+        custom passwordHash is stored in the settings store, this initial value is never accepted again.
+        """
+        configured = str(self.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip()
+        return configured if configured else DEFAULT_INITIAL_ADMIN_PASSWORD
 
     def default_admin_password_active(self):
         """True while the built-in 'admin' account still uses the deployment's initial password."""
         admin_meta = self._accounts().get("admin") or {}
         return not bool(admin_meta.get("passwordHash")) and bool(self.initial_admin_password())
+
+    def must_change_password(self, email):
+        """True while the built-in 'admin' account still uses a weak/default initial password and must
+        change it before accessing the dashboard. Existing deployments with a strong random Secret Manager
+        initial password (>= 8 characters and not 'admin') are unaffected."""
+        if str(email or "").strip().lower() != "admin":
+            return False
+        if not self.default_admin_password_active():
+            return False
+        initial = self.initial_admin_password()
+        return initial.lower() == DEFAULT_INITIAL_ADMIN_PASSWORD or len(initial) < MIN_CHANGED_PASSWORD_LENGTH
 
     def password_login(self, username, password, next_path, headers, settings):
         """Authenticates an ID/Email + Password login and returns (user_dict, redirect_path, cookies)."""
@@ -363,9 +382,72 @@ class GoogleSignIn:
         cookies = [self._cookie(SESSION_COOKIE, session, https, hours * 3600),
                    self._clear(NOTICE_COOKIE, https)]
         self._record_login(username)
-        LOG.info("password sign-in ok uid=%s role=%s", uid_for(username), role)
-        return ({"email": username, "name": name, "picture": "", "role": role},
-                safe_next(next_path or "/"), cookies)
+        must_change = self.must_change_password(username)
+        redirect_to = "/login?change_password=1" if must_change else safe_next(next_path or "/")
+        LOG.info("password sign-in ok uid=%s role=%s must_change=%s", uid_for(username), role, must_change)
+        return ({"email": username, "name": name, "picture": "", "role": role, "mustChangePassword": must_change},
+                redirect_to, cookies)
+
+    def change_password(self, identity, current_password, new_password, next_path, headers, settings):
+        """Changes the password of the signed-in account after verifying current_password.
+        Persists the PBKDF2-HMAC-SHA256 hash in the settings store so the mandatory first-login gate
+        clears immediately across instances and restarts."""
+        if self.settings is None:
+            raise ApiError("unavailable", "Password changes are unavailable without a settings store.")
+        username = str(getattr(identity, "email", "") or "").strip().lower()
+        if not username or username == "anonymous":
+            raise ApiError("unauthenticated", "Sign in to continue.")
+        if not isinstance(current_password, str) or not current_password or len(current_password) > 256:
+            raise ApiError("bad_request", "Current password is incorrect.")
+        accounts = self._accounts()
+        meta = accounts.get(username)
+        if meta and meta.get("passwordHash"):
+            verified = verify_password(current_password, meta["passwordHash"])
+        elif username == "admin":
+            initial = self.initial_admin_password()
+            verified = bool(initial) and hmac.compare_digest(current_password.encode("utf-8"),
+                                                             initial.encode("utf-8"))
+        else:
+            raise ApiError("bad_request", "This account does not use a password.")
+        if not verified:
+            LOG.info("password change rejected uid=%s reason=wrong_current", uid_for(username))
+            raise ApiError("bad_request", "Current password is incorrect.")
+        if not isinstance(new_password, str) or len(new_password) < MIN_CHANGED_PASSWORD_LENGTH or \
+                len(new_password) > 256:
+            raise ApiError("bad_request", "New password must be between 8 and 256 characters.")
+        if not new_password.strip():
+            raise ApiError("bad_request", "New password must not be blank.")
+        if hmac.compare_digest(new_password.encode("utf-8"), current_password.encode("utf-8")):
+            raise ApiError("bad_request", "New password must be different from the current password.")
+        norm_new = new_password.strip().lower()
+        if norm_new == username or (username == "admin" and norm_new == DEFAULT_INITIAL_ADMIN_PASSWORD):
+            raise ApiError("bad_request", "New password cannot be the same as the account ID.")
+        pw_hash = hash_password(new_password)
+        when = now_iso()
+        claims = self.sessions.verify(self._read(headers, SESSION_COOKIE))
+        current_ims = claims.get("ims") if isinstance(claims, dict) and isinstance(claims.get("ims"), int) else 0
+        sec = (settings or {}).get("security") or {}
+        role = "admin" if (username == "admin" or getattr(identity, "role", "") == "admin" or
+                           is_admin_email(username, sec.get("admins"))) else "viewer"
+        display_name = "Administrator" if username == "admin" else (getattr(identity, "name", "") or username)
+
+        def apply(auth):
+            accts = auth.setdefault("accounts", {})
+            cur = dict(accts.get(username) or {})
+            cur["role"] = "admin" if username == "admin" else (cur.get("role") or role)
+            if not cur.get("name"):
+                cur["name"] = display_name
+            cur["passwordHash"] = pw_hash
+            cur["updatedAt"] = when
+            accts[username] = cur
+            if current_ims > 1:
+                prev_rev = int((auth.get("revoked") or {}).get(username, 0))
+                if current_ims - 1 > prev_rev:
+                    auth.setdefault("revoked", {})[username] = current_ims - 1
+
+        self.settings.mutate_auth(apply, username)
+        LOG.info("password changed uid=%s", uid_for(username))
+        return {"ok": True, "redirect": safe_next(next_path or "/")}
 
     def user_from_headers(self, headers, settings):
         """Returns the session claims of an approved, unrevoked account or None."""

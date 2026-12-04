@@ -31,7 +31,7 @@ from ..httpkit import ApiError
 from ..schema import expr, quote_ident
 from ..security import is_human
 from ..settings_store import EMPTY_GOVERNANCE
-from . import credit_ledger
+from . import base as _base, credit_ledger
 from .base import discovery_host, discovery_locations, iso, parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.governance")
@@ -922,6 +922,7 @@ def _call_safe(fn):
 
 
 MAX_DEV_TOOLS_LOGGING_PROJECTS = 20
+MAX_DEV_TOOLS_LOGGING_CALLS = 24
 
 
 def dev_tools_logging_status(ctx):
@@ -930,14 +931,19 @@ def dev_tools_logging_status(ctx):
 
     Gemini Enterprise configures AI developer tools and Metadata logging separately per location, while Antigravity
     routes Gemini 4 and preview models to `global`. Read-only; failures never break the status page."""
-    raw_projects = getattr(ctx, "projects", None) or [getattr(ctx, "project", None)]
-    projects = tuple(dict.fromkeys(p for p in raw_projects if config.valid_project(p)))[:MAX_DEV_TOOLS_LOGGING_PROJECTS]
+    from . import ge_features
+    raw_projects = [p for p in (getattr(ctx, "projects", None) or [getattr(ctx, "project", None)])
+                    if config.valid_project(p)]
     locs = list(DEV_TOOLS_LOCATIONS)
     if hasattr(ctx, "ws"):
         for loc in discovery_locations(ctx):
             if loc not in locs and config.LOCATION_RE.match(loc or ""):
                 locs.append(loc)
     locations = tuple(locs)
+    proj_limit = min(MAX_DEV_TOOLS_LOGGING_PROJECTS, max(5, MAX_DEV_TOOLS_LOGGING_CALLS // max(1, len(locations))))
+    selected, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit,
+                                                                              projects=raw_projects)
+    projects = tuple(selected)
     empty = {"checked": False, "locations": [], "enabledLocations": [], "missingLocations": [], "allEnabled": None}
     if not projects or not locations:
         return empty
@@ -946,15 +952,21 @@ def dev_tools_logging_status(ctx):
         tasks = {}
         for proj in projects:
             for loc in locations:
+                if proj != getattr(ctx, "project", None) and ge_features._is_de_disabled(ctx, proj, loc):  # pylint: disable=protected-access
+                    continue
                 url = "%s/v1alpha/projects/%s/locations/%s/devToolsConfig" % (discovery_host(loc), proj, loc)
-                tasks[(proj, loc)] = (lambda u=url: ctx.rest("GET", u, timeout=15))
-        results = ctx.run(tasks) if hasattr(ctx, "run") else {k: _call_safe(fn) for k, fn in tasks.items()}
+                tasks[(proj, loc)] = (lambda u=url: ctx.rest("GET", u, timeout=15, quiet_statuses=(400, 404)))
+        results = ctx.run(tasks) if (tasks and hasattr(ctx, "run")) else {k: _call_safe(fn) for k, fn in tasks.items()}
         checked = False
         items, enabled, missing = [], [], []
         for proj in projects:
             for loc in locations:
                 ok, val = results.get((proj, loc), (False, None))
-                if not ok or not isinstance(val, dict):
+                if not ok:
+                    if isinstance(val, GcpError) and ge_features._api_disabled(val):  # pylint: disable=protected-access
+                        ge_features._mark_de_disabled(ctx, proj, loc)  # pylint: disable=protected-access
+                    continue
+                if not isinstance(val, dict):
                     continue
                 checked = True
                 if not val.get("devToolsEnabled"):
@@ -965,8 +977,12 @@ def dev_tools_logging_status(ctx):
                               "metadataLoggingEnabled": meta_on})
                 (enabled if meta_on else missing).append({"project": proj, "location": loc})
         all_on = (bool(enabled) and not missing) if (enabled or missing) else None
-        return {"checked": checked, "locations": items, "enabledLocations": enabled,
-                "missingLocations": missing, "allEnabled": all_on}
+        out = {"checked": checked, "locations": items, "enabledLocations": enabled,
+               "missingLocations": missing, "allEnabled": all_on}
+        if truncated_projects:
+            out["truncated"] = True
+            out["totalProjects"] = total_projects
+        return out
 
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     if cache is None:

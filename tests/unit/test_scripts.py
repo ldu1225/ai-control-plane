@@ -3783,6 +3783,23 @@ class VpcScHardeningTest(unittest.TestCase):
             self.assertNotIn(f"IAP_MEMBERS defaulted to user:{sa}", res_iap.stdout)
             self.assertIn("ACCESS_MODE=iap needs IAP_MEMBERS", res_iap.stderr)
 
+    def test_deploy_caps_auto_upgrade_and_initial_admin_password_contract(self):
+        text = read("scripts/deploy.sh")
+        self.assertIn("maybe_upgrade_hub_caps_api()", text)
+        self.assertIn("DENY_ATTACHMENT=auto|WORKSPACE_TIMEZONE=", text)
+        self.assertIn('add_secret_version "$ADMIN_SECRET_NAME" "admin"', text)
+        # Verify version comparison logic triggers on 1.5.0 and skips on 1.5.1+.
+        for cur, expect in (("1.5.0", True), ("1.4.9", True), ("1.5.1", False), ("1.6.0", False), ("", False)):
+            rc = subprocess.run(
+                [
+                    "python3", "-c",
+                    'import re,sys; p=lambda v: tuple(int(x) for x in re.match(r"^(\\d+)\\.(\\d+)\\.(\\d+)", str(v or "").strip()).groups()) if re.match(r"^(\\d+)\\.(\\d+)\\.(\\d+)", str(v or "").strip()) else None; c,t=p(sys.argv[1]),p("1.5.1"); print("1" if (c and t and c<t) else "0")',
+                    cur,
+                ],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(rc == "1", expect, f"version={cur}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,7 @@ import re
 from .. import config
 from ..gcp import GcpError
 from ..httpkit import ApiError
-from . import governance
+from . import base as _base, governance
 from .base import discovery_host, discovery_locations, require_identity_admin
 
 LOG = logging.getLogger("controlplane.ge_features")
@@ -82,6 +82,8 @@ MAX_KEYS_PER_APP = 64
 MAX_MODELS_PER_APP = 64
 MAX_ENGINE_PAGES = 5
 MAX_WIDGET_PROBES = 50
+MAX_INVENTORY_REST_CALLS = 30
+MAX_DEV_TOOLS_REST_CALLS = 36
 INTRANET = "APP_TYPE_INTRANET"
 
 DEV_TOOLS_DEFAULT_LOCATIONS = ("global", "us", "eu")
@@ -374,18 +376,20 @@ def inventory(ctx):
     availableModels: authoritative Gemini Enterprise model catalog from WidgetConfig (modelInfoView=ADMIN);
     otherEngines: engines that are not Gemini Enterprise apps (search-only apps); complete: every list was read."""
     _maybe_clear_disabled(ctx)
-    projects = list(getattr(ctx, "projects", None) or [ctx.project])
     locations = discovery_locations(ctx)
+    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_INVENTORY_REST_CALLS // max(1, len(locations))))
+    projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
+    if truncated_projects:
+        _base.warn_rest_truncated(ctx, SOURCE, len(projects), total_projects, "Gemini Enterprise app inventory")
     tasks = {}
-    apps, keys, model_keys, other, read, complete = [], set(), set(), 0, 0, True
+    apps, keys, model_keys, other, read, complete = [], set(), set(), 0, 0, not truncated_projects
     for project in projects:
         for location in locations:
             if _is_de_disabled(ctx, project, location):
                 read += 1
                 continue
-            tasks[(project, location)] = (lambda u=_engines_url(project, location): ctx.gcp.paginate(
-                u, quota_project=ctx.quota_project, items_key="engines", page_size=100,
-                max_pages=MAX_ENGINE_PAGES))
+            tasks[(project, location)] = (lambda u=_engines_url(project, location): _base.paginate(
+                ctx, u, items_key="engines", page_size=100, max_pages=MAX_ENGINE_PAGES))
     unreadable = {}  # linked project -> locations whose list failed
     for (project, location), (ok, value) in sorted(ctx.run(tasks).items()):
         if not ok:
@@ -437,6 +441,8 @@ def inventory(ctx):
         "otherEngines": other,
         "complete": complete,
         "projects": projects,
+        "totalProjects": total_projects,
+        "truncated": truncated_projects,
         "locations": locations,
         "apiVersion": API_VERSION,
         "unreadableProjects": sorted(unreadable),
@@ -961,10 +967,14 @@ def dev_tools_inventory(ctx):
     Discovery Engine locations). Returns live AI Developer Tools settings and Antigravity authorized models per
     (project, location)."""
     _maybe_clear_disabled(ctx)
-    projects = list(getattr(ctx, "projects", None) or [ctx.project])
     locations = _dev_tools_locations(ctx)
+    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_DEV_TOOLS_REST_CALLS // max(1, len(locations))))
+    projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
+    if truncated_projects:
+        _base.warn_rest_truncated(ctx, DEV_TOOLS_SOURCE, len(projects), total_projects,
+                                  "AI developer tools inventory")
     tasks = {}
-    configs, observed_models, observed_3p, read, complete = [], set(), set(), 0, True
+    configs, observed_models, observed_3p, read, complete = [], set(), set(), 0, not truncated_projects
     for project in projects:
         for location in locations:
             if _is_de_disabled(ctx, project, location):
@@ -1011,6 +1021,8 @@ def dev_tools_inventory(ctx):
     return {
         "configs": configs if read else None,
         "projects": projects,
+        "totalProjects": total_projects,
+        "truncated": truncated_projects,
         "locations": locations,
         "observedModels": sorted(observed_models),
         "observedThirdPartyModels": sorted(observed_3p),

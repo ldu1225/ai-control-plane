@@ -27,7 +27,7 @@ from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
 from ..security import is_admin_email, uid_for
 from ..settings_store import StoreError, aux_docs
-from . import caps_governance, caps_usage, governance
+from . import base as _base, caps_governance, caps_usage, governance
 from .base import iso, parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.caps_groups")
@@ -1336,8 +1336,11 @@ def _discover_iam_groups_raw(ctx, ws_projects, fresh=False):
 def _discover_iam_groups_core(ctx, existing_groups=None, fresh=False):
     """Shared discovery core combining Caps API Cloud Identity groups, Control Plane SA Cloud Identity listing,
     and workspace projects' IAM `group:<email>` bindings."""
-    ws_projects = list(getattr(ctx, "projects", None) or getattr(ctx, "all_projects", None) or [ctx.project])
-    ws_projects = [p for p in dict.fromkeys(ws_projects) if isinstance(p, str) and p][:MAX_IAM_GROUP_SCAN_PROJECTS]
+    raw_projects = [p for p in dict.fromkeys(getattr(ctx, "projects", None) or getattr(ctx, "all_projects", None) or [ctx.project])
+                    if isinstance(p, str) and p]
+    ws_projects, total_ws_projects, truncated_projects = _base.rest_fanout_projects(
+        ctx, limit=MAX_IAM_GROUP_SCAN_PROJECTS, projects=raw_projects
+    )
 
     managed_by_gg = {}
     if existing_groups is not None:
@@ -1380,6 +1383,8 @@ def _discover_iam_groups_core(ctx, existing_groups=None, fresh=False):
         "groups": groups,
         "scannedProjects": raw["scannedProjects"],
         "totalProjects": raw["totalProjects"],
+        "workspaceTotalProjects": total_ws_projects,
+        "truncated": truncated_projects,
         "unreadableProjects": list(raw["unreadableProjects"]),
         "cloudIdentityChecked": raw["cloudIdentityChecked"],
         "capsServiceAccount": raw["capsServiceAccount"],

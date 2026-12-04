@@ -373,71 +373,80 @@ class GoogleSignInFlowTest(unittest.TestCase):
         self.assertEqual(res.status, 403)
 
     def test_password_login_and_account_management(self):
-        # 1. The public sign-in state never reveals whether the built-in admin still uses its initial password
+        # 1. The public sign-in state never reveals initial-password or password-change status
         state = self.request("GET", "/api/v1/auth/state").json()["data"]
         self.assertTrue(state.get("passwordEnabled"))
         self.assertNotIn("defaultAdminPassword", state)
+        self.assertNotIn("mustChangePassword", state)
         csrf = state["csrfToken"]
 
         def login(user, password):
             return self.request("POST", "/api/v1/auth/login", cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
                                 body={"username": user, "password": password, "next": "/"})
 
-        # 2. No built-in default password: admin/admin is rejected when no initial password is configured
-        self.assertEqual(login("admin", "admin").status, 401)
+        # 2. When ADMIN_INITIAL_PASSWORD is unset, admin/admin signs in for first login and forces a password change
+        first = login("admin", "admin")
+        self.assertEqual(first.status, 200)
+        self.assertTrue(first.json()["data"]["mustChangePassword"])
+        self.assertEqual(first.json()["data"]["redirect"], "/login?change_password=1")
 
-        # 3. The deployment's initial password (Secret Manager -> ADMIN_INITIAL_PASSWORD) signs the built-in admin in
+        # 3. Existing deployment with a strong Secret Manager password (ADMIN_INITIAL_PASSWORD) works without forcing change
         initial = {"ADMIN_INITIAL_PASSWORD": "Init-Pass-2026-x9"}
         with mock.patch.dict(self.app.auth.environ, initial):
             self.assertEqual(login("admin", "wrong").status, 401)
             self.assertEqual(login("admin", "admin").status, 401)
             self.assertTrue(self.app.auth.default_admin_password_active())
+            self.assertFalse(self.app.auth.must_change_password("admin"))
             ok = login("admin", initial["ADMIN_INITIAL_PASSWORD"])
         self.assertEqual(ok.status, 200)
         self.assertEqual(ok.json()["data"]["user"]["email"], "admin")
         self.assertEqual(ok.json()["data"]["user"]["role"], "admin")
+        self.assertFalse(ok.json()["data"]["mustChangePassword"])
         admin_sess = ok.cookies()["cp_session"][0]
-        boot = self.request("GET", "/api/v1/bootstrap", cookies={"cp_session": admin_sess}).json()["data"]
-        self.assertEqual((boot["session"]["email"], boot["session"]["role"], boot["session"]["canWrite"]),
-                         ("admin", "admin", True))
+        with mock.patch.dict(self.app.auth.environ, initial):
+            boot = self.request("GET", "/api/v1/bootstrap", cookies={"cp_session": admin_sess}).json()["data"]
+            self.assertEqual((boot["session"]["email"], boot["session"]["role"], boot["session"]["canWrite"]),
+                             ("admin", "admin", True))
+            self.assertFalse(boot["session"]["mustChangePassword"])
 
-        # 3. Built-in admin can create custom ID/Password accounts (admin & viewer) and change admin password
-        r1 = self.post("/api/v1/access/users", admin_sess,
-                       {"email": "team-viewer", "role": "viewer", "password": "viewer-pass-123"})
-        self.assertEqual(r1.status, 200)
-        r2 = self.post("/api/v1/access/users", admin_sess,
-                       {"email": "team-admin", "role": "admin", "password": "admin-pass-456"})
-        self.assertEqual(r2.status, 200)
+            # 4. Built-in admin can create custom ID/Password accounts (admin & viewer) and change admin password
+            r1 = self.post("/api/v1/access/users", admin_sess,
+                           {"email": "team-viewer", "role": "viewer", "password": "viewer-pass-123"})
+            self.assertEqual(r1.status, 200)
+            r2 = self.post("/api/v1/access/users", admin_sess,
+                           {"email": "team-admin", "role": "admin", "password": "admin-pass-456"})
+            self.assertEqual(r2.status, 200)
 
-        # 4. Log in with team-viewer and verify read-only viewer role
-        v_login = self.request("POST", "/api/v1/auth/login",
-                               cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
-                               body={"username": "team-viewer", "password": "viewer-pass-123"})
-        self.assertEqual(v_login.status, 200)
-        v_sess = v_login.cookies()["cp_session"][0]
-        v_boot = self.request("GET", "/api/v1/bootstrap", cookies={"cp_session": v_sess}).json()["data"]
-        self.assertEqual((v_boot["session"]["email"], v_boot["session"]["role"], v_boot["session"]["canWrite"]),
-                         ("team-viewer", "viewer", False))
-        self.assertEqual(self.post("/api/v1/settings", v_sess, {"section": "product", "values": {"name": "X"}}).status,
-                         403)
+            # 5. Log in with team-viewer and verify read-only viewer role
+            v_login = self.request("POST", "/api/v1/auth/login",
+                                   cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+                                   body={"username": "team-viewer", "password": "viewer-pass-123"})
+            self.assertEqual(v_login.status, 200)
+            v_sess = v_login.cookies()["cp_session"][0]
+            v_boot = self.request("GET", "/api/v1/bootstrap", cookies={"cp_session": v_sess}).json()["data"]
+            self.assertEqual((v_boot["session"]["email"], v_boot["session"]["role"], v_boot["session"]["canWrite"]),
+                             ("team-viewer", "viewer", False))
+            self.assertEqual(self.post("/api/v1/settings", v_sess, {"section": "product", "values": {"name": "X"}}).status,
+                             403)
 
-        # 5. Update built-in admin password; the initial password stops working, the new password works
-        r3 = self.post("/api/v1/access/users", admin_sess,
-                       {"email": "admin", "role": "admin", "password": "new-admin-pw"})
-        self.assertEqual(r3.status, 200)
+            # 6. Update built-in admin password; the initial password stops working, the new password works
+            r3 = self.post("/api/v1/access/users", admin_sess,
+                           {"email": "admin", "role": "admin", "password": "new-admin-pw"})
+            self.assertEqual(r3.status, 200)
         state2 = self.request("GET", "/api/v1/auth/state").json()["data"]
         self.assertNotIn("defaultAdminPassword", state2)
+        self.assertNotIn("mustChangePassword", state2)
         with mock.patch.dict(self.app.auth.environ, initial):
             self.assertFalse(self.app.auth.default_admin_password_active())
             self.assertEqual(login("admin", initial["ADMIN_INITIAL_PASSWORD"]).status, 401)
         self.assertEqual(login("admin", "admin").status, 401)
         self.assertEqual(login("admin", "new-admin-pw").status, 200)
 
-        # 6. Built-in admin cannot be deleted or demoted
+        # 7. Built-in admin cannot be deleted or demoted
         self.assertEqual(self.post("/api/v1/access/users/delete", admin_sess, {"email": "admin"}).status, 409)
         self.assertEqual(self.post("/api/v1/access/users", admin_sess, {"email": "admin", "role": "viewer"}).status, 409)
 
-        # 7. Delete custom ID account and verify immediate session revocation
+        # 8. Delete custom ID account and verify immediate session revocation
         del_res = self.post("/api/v1/access/users/delete", admin_sess, {"email": "team-viewer"})
         self.assertEqual(del_res.status, 200)
         self.assertEqual(self.request("GET", "/api/v1/bootstrap", cookies={"cp_session": v_sess}).status, 401)
@@ -701,6 +710,224 @@ class SignInBridgeTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class FirstLoginPasswordChangeTest(unittest.TestCase):
+    """First-login admin/admin flow and server-side mandatory password-change enforcement."""
+
+    def _start_app(self, extra_env=None):
+        tmp = tempfile.TemporaryDirectory()
+        cfg = os.path.join(tmp.name, "config.yaml")
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write(BRIDGE_A_CONFIG)
+        env = {"CONFIG_PATH": cfg, "SESSION_SECRET": ENV["SESSION_SECRET"]}
+        if extra_env:
+            env.update(extra_env)
+        with mock.patch.dict(os.environ, {"CONFIG_PATH": cfg}):
+            app = app_module.App(environ=env)
+        srv = _serve(app)
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return app, srv.server_address[1]
+
+    def _req(self, port, method, path, cookies=None, headers=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        hdrs = dict(headers or {})
+        if cookies:
+            hdrs["Cookie"] = "; ".join("%s=%s" % kv for kv in cookies.items())
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=data, headers=hdrs)
+        resp = conn.getresponse()
+        out = Response(resp.status, resp.getheaders(), resp.read())
+        conn.close()
+        return out
+
+    def _run_fresh_first_login_lifecycle(self, extra_env):
+        app, port = self._start_app(extra_env=extra_env)
+
+        # 1. Unauthenticated /api/v1/auth/state does NOT leak defaultAdminPassword or mustChangePassword
+        pub = self._req(port, "GET", "/api/v1/auth/state")
+        self.assertEqual(pub.status, 200)
+        pub_data = pub.json()["data"]
+        self.assertNotIn("defaultAdminPassword", pub_data)
+        self.assertNotIn("mustChangePassword", pub_data)
+        self.assertIsNone(pub_data["user"])
+        csrf = pub_data["csrfToken"]
+
+        # 2. admin/admin login succeeds and flags mustChangePassword=True + /login?change_password=1
+        login_res = self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "admin", "next": "/"},
+        )
+        self.assertEqual(login_res.status, 200, login_res.body)
+        login_data = login_res.json()["data"]
+        self.assertTrue(login_data["mustChangePassword"])
+        self.assertTrue(login_data["user"]["mustChangePassword"])
+        self.assertEqual(login_data["redirect"], "/login?change_password=1")
+        sess = login_res.cookies()["cp_session"][0]
+        self.assertTrue(sess)
+
+        # 3. Signed-in /api/v1/auth/state and /api/v1/bootstrap report mustChangePassword=True; /health works; / redirects
+        authed_state = self._req(port, "GET", "/api/v1/auth/state", cookies={"cp_session": sess}).json()["data"]
+        self.assertTrue(authed_state["mustChangePassword"])
+        self.assertTrue(authed_state["user"]["mustChangePassword"])
+        boot = self._req(port, "GET", "/api/v1/bootstrap", cookies={"cp_session": sess})
+        self.assertEqual(boot.status, 200)
+        self.assertTrue(boot.json()["data"]["session"]["mustChangePassword"])
+        self.assertEqual(self._req(port, "GET", "/health").status, 200)
+        home = self._req(port, "GET", "/", cookies={"cp_session": sess})
+        self.assertEqual(home.status, 302)
+        self.assertEqual(home.header("Location"), "/login?change_password=1")
+
+        # 4. ALL other /api/v1/* endpoints are blocked with HTTP 403 password_change_required
+        blocked_calls = [
+            ("GET", "/api/v1/settings", None),
+            ("GET", "/api/v1/access", None),
+            ("GET", "/api/v1/overview/summary", None),
+            ("GET", "/api/v1/session", None),
+            ("POST", "/api/v1/access/users", {"email": "other", "role": "viewer", "password": "OtherUser!2026"}),
+            ("POST", "/api/v1/settings", {"section": "product", "values": {"name": "Blocked"}}),
+        ]
+        for method, path, body in blocked_calls:
+            res = self._req(
+                port, method, path,
+                cookies={"cp_session": sess, "cp_csrf": csrf},
+                headers={"X-CSRF-Token": csrf} if method == "POST" else None,
+                body=body,
+            )
+            self.assertEqual(res.status, 403, (method, path, res.body))
+            self.assertEqual(res.json()["error"]["code"], "password_change_required", (method, path, res.body))
+
+        # 5. POST /api/v1/auth/change-password requires CSRF
+        no_csrf = self._req(
+            port, "POST", "/api/v1/auth/change-password",
+            cookies={"cp_session": sess},
+            body={"currentPassword": "admin", "newPassword": "NewStrongPass!2026"},
+        )
+        self.assertEqual(no_csrf.status, 403)
+        self.assertEqual(no_csrf.json()["error"]["code"], "csrf_failed")
+
+        # 6. POST /api/v1/auth/change-password validates current and new passwords strictly
+        def change_pw(current_pw, new_pw, session=sess):
+            return self._req(
+                port, "POST", "/api/v1/auth/change-password",
+                cookies={"cp_session": session, "cp_csrf": csrf},
+                headers={"X-CSRF-Token": csrf},
+                body={"currentPassword": current_pw, "newPassword": new_pw},
+            )
+
+        for bad_cur, bad_new in [
+            ("wrong", "NewStrongPass!2026"),
+            ("admin", "admin"),
+            ("admin", "   admin   "),
+            ("admin", "short7!"),
+            ("admin", "        "),
+        ]:
+            bad_res = change_pw(bad_cur, bad_new)
+            self.assertEqual(bad_res.status, 400, (bad_cur, bad_new, bad_res.body))
+            self.assertTrue(app.auth.must_change_password("admin"))
+
+        # 7. Valid strong new password succeeds and permanently disables 'admin'
+        ok = change_pw("admin", "NewStrongPass!2026")
+        self.assertEqual(ok.status, 200, ok.body)
+        self.assertEqual(ok.json()["data"], {"ok": True, "redirect": "/"})
+        self.assertFalse(app.auth.must_change_password("admin"))
+        self.assertFalse(app.auth.default_admin_password_active())
+
+        # Existing session now accesses APIs and pages cleanly
+        self.assertEqual(self._req(port, "GET", "/api/v1/settings", cookies={"cp_session": sess}).status, 200)
+        self.assertEqual(self._req(port, "GET", "/api/v1/access", cookies={"cp_session": sess}).status, 200)
+        self.assertEqual(self._req(port, "GET", "/", cookies={"cp_session": sess}).status, 200)
+        state_after = self._req(port, "GET", "/api/v1/auth/state", cookies={"cp_session": sess}).json()["data"]
+        self.assertFalse(state_after["mustChangePassword"])
+        self.assertFalse(state_after["user"]["mustChangePassword"])
+
+        # Cannot set admin password back to 'admin' via /api/v1/access/users
+        reset_admin = self._req(
+            port, "POST", "/api/v1/access/users",
+            cookies={"cp_session": sess, "cp_csrf": csrf},
+            headers={"X-CSRF-Token": csrf},
+            body={"email": "admin", "role": "admin", "password": "admin"},
+        )
+        self.assertEqual(reset_admin.status, 400)
+
+        # 'admin' password is permanently rejected (401); new password signs in with mustChangePassword=False
+        old_login = self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "admin"},
+        )
+        self.assertEqual(old_login.status, 401)
+        new_login = self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "NewStrongPass!2026"},
+        )
+        self.assertEqual(new_login.status, 200)
+        self.assertFalse(new_login.json()["data"]["mustChangePassword"])
+        self.assertEqual(new_login.json()["data"]["redirect"], "/")
+        new_sess = new_login.cookies()["cp_session"][0]
+        self.assertEqual(self._req(port, "GET", "/api/v1/settings", cookies={"cp_session": new_sess}).status, 200)
+
+        # Logout still works cleanly
+        out = self._req(
+            port, "POST", "/api/v1/auth/logout",
+            cookies={"cp_session": new_sess, "cp_csrf": csrf},
+            headers={"X-CSRF-Token": csrf},
+            body={},
+        )
+        self.assertEqual(out.status, 200)
+
+    def test_fresh_deployment_with_env_admin_forces_password_change(self):
+        self._run_fresh_first_login_lifecycle({"ADMIN_INITIAL_PASSWORD": "admin"})
+
+    def test_fresh_deployment_with_unset_env_forces_password_change(self):
+        self._run_fresh_first_login_lifecycle({})
+
+    def test_logout_allowed_while_password_change_required(self):
+        _app, port = self._start_app(extra_env={"ADMIN_INITIAL_PASSWORD": "admin"})
+        csrf = self._req(port, "GET", "/api/v1/auth/state").json()["data"]["csrfToken"]
+        res = self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "admin"},
+        )
+        self.assertEqual(res.status, 200)
+        sess = res.cookies()["cp_session"][0]
+        out = self._req(
+            port, "POST", "/api/v1/auth/logout",
+            cookies={"cp_session": sess, "cp_csrf": csrf},
+            headers={"X-CSRF-Token": csrf},
+            body={},
+        )
+        self.assertEqual(out.status, 200)
+        self.assertEqual(out.json()["data"]["redirect"], "/login?signed_out=1")
+
+    def test_existing_deployment_with_strong_secret_manager_password_skips_forced_change(self):
+        app, port = self._start_app(extra_env={"ADMIN_INITIAL_PASSWORD": "Init-Pass-2026-x9"})
+        csrf = self._req(port, "GET", "/api/v1/auth/state").json()["data"]["csrfToken"]
+        self.assertEqual(self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "admin"},
+        ).status, 401)
+        ok = self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "Init-Pass-2026-x9"},
+        )
+        self.assertEqual(ok.status, 200)
+        self.assertFalse(ok.json()["data"]["mustChangePassword"])
+        self.assertEqual(ok.json()["data"]["redirect"], "/")
+        self.assertFalse(app.auth.must_change_password("admin"))
+        sess = ok.cookies()["cp_session"][0]
+        self.assertEqual(self._req(port, "GET", "/api/v1/settings", cookies={"cp_session": sess}).status, 200)
+        self.assertEqual(self._req(port, "GET", "/api/v1/access", cookies={"cp_session": sess}).status, 200)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ const notice = {
   error: query.get('error'),
   signedOut: query.get('signed_out') === '1',
   reason: query.get('reason'),
+  changePassword: query.get('change_password') === '1',
 };
 let state = null;
 let loadFailed = false;
@@ -95,6 +96,10 @@ function nextTarget() {
 function startUrl() {
   const next = nextTarget();
   return next === '/' ? '/auth/google/start' : `/auth/google/start?next=${encodeURIComponent(next)}`;
+}
+
+function requiresPasswordChange() {
+  return Boolean(state && state.user && (state.mustChangePassword || state.user.mustChangePassword));
 }
 
 function isSameOriginPath(value) {
@@ -293,6 +298,22 @@ function passwordFormView() {
         password,
         next: nextTarget(),
       });
+      if (res && res.data && res.data.mustChangePassword) {
+        state = {
+          ...(state || {}),
+          user: res.data.user || { email: username, role: 'admin', mustChangePassword: true },
+          mustChangePassword: true,
+        };
+        notice.changePassword = true;
+        try {
+          const nxt = query.get('next');
+          const qs = new URLSearchParams({ change_password: '1' });
+          if (nxt) qs.set('next', nxt);
+          window.history.replaceState(null, '', `/login?${qs.toString()}${window.location.hash}`);
+        } catch (histErr) { /* not critical */ }
+        render();
+        return;
+      }
       const target = res && res.data && res.data.redirect;
       window.location.replace(isSameOriginPath(target) ? target : nextTarget());
     } catch (err) {
@@ -347,6 +368,144 @@ function signInView() {
         ? t('Sign in with your assigned ID and password, or use an approved Google account.')
         : t('Sign in with your assigned account ID and password.'))),
     google ? googleHintNote() : null,
+  ];
+}
+
+function changePasswordView(user) {
+  const currentInput = h('input', {
+    type: 'password',
+    class: 'input login-input',
+    name: 'currentPassword',
+    placeholder: '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022',
+    autocomplete: 'current-password',
+    required: 'required',
+    'aria-label': t('Current password'),
+  });
+  const newInput = h('input', {
+    type: 'password',
+    class: 'input login-input',
+    name: 'newPassword',
+    placeholder: t('At least 8 characters'),
+    autocomplete: 'new-password',
+    minlength: 8,
+    maxlength: 256,
+    required: 'required',
+    'aria-label': t('New password'),
+  });
+  const confirmInput = h('input', {
+    type: 'password',
+    class: 'input login-input',
+    name: 'confirmPassword',
+    placeholder: t('Re-enter new password'),
+    autocomplete: 'new-password',
+    minlength: 8,
+    maxlength: 256,
+    required: 'required',
+    'aria-label': t('Confirm new password'),
+  });
+  const errSlot = h('div', { class: 'login-form-error' });
+  const submitBtn = h('button', {
+    type: 'submit',
+    class: ['btn', 'btn-primary', 'btn-block', 'login-btn'],
+  }, icon('key', { size: 15 }), t('Change password and continue'));
+  const signOutBtn = h('button', {
+    type: 'button',
+    class: ['btn', 'btn-ghost', 'btn-block', 'login-btn'],
+  }, icon('logout', { size: 15 }), t('Sign out'));
+  signOutBtn.addEventListener('click', () => signOut(signOutBtn));
+
+  const form = h('form', { class: 'login-form', novalidate: 'novalidate' },
+    errSlot,
+    h('label', { class: 'login-field' },
+      h('span', { class: 'login-label' }, t('Current password')),
+      currentInput),
+    h('label', { class: 'login-field' },
+      h('span', { class: 'login-label' }, t('New password')),
+      newInput),
+    h('label', { class: 'login-field' },
+      h('span', { class: 'login-label' }, t('Confirm new password')),
+      confirmInput),
+    submitBtn);
+
+  const showError = (text, focusEl) => {
+    mount(errSlot, alertBox({
+      tone: 'danger',
+      title: t('Password change failed'),
+      text,
+    }));
+    if (focusEl) focusEl.focus();
+  };
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    mount(errSlot);
+    const currentPassword = currentInput.value;
+    const newPassword = newInput.value;
+    const confirmPassword = confirmInput.value;
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      showError(t('Enter your current password and a new password.'),
+        !currentPassword ? currentInput : (!newPassword ? newInput : confirmInput));
+      return;
+    }
+    if (newPassword.length < 8 || newPassword.length > 256) {
+      showError(t('New password must be at least 8 characters.'), newInput);
+      return;
+    }
+    if (!newPassword.trim()) {
+      showError(t('New password must not be blank.'), newInput);
+      return;
+    }
+    if (newPassword === currentPassword) {
+      showError(t('New password must be different from the current password.'), newInput);
+      return;
+    }
+    const acctId = String((user && user.email) || '').trim().toLowerCase();
+    if (acctId && newPassword.trim().toLowerCase() === acctId) {
+      showError(t('New password cannot be the same as the account ID.'), newInput);
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showError(t('New passwords do not match.'), confirmInput);
+      return;
+    }
+    submitBtn.disabled = true;
+    submitBtn.classList.add('is-busy');
+    try {
+      const res = await api.post('/api/v1/auth/change-password', {
+        currentPassword,
+        newPassword,
+        next: nextTarget(),
+      });
+      const target = res && res.data && res.data.redirect;
+      window.location.replace(isSameOriginPath(target) ? target : nextTarget());
+    } catch (err) {
+      submitBtn.disabled = false;
+      submitBtn.classList.remove('is-busy');
+      const msg = (err && err.message) ? t(err.message) : t('The request could not be completed.');
+      const focusTarget = (err && typeof err.message === 'string' && err.message.toLowerCase().includes('current'))
+        ? currentInput : newInput;
+      showError(msg, focusTarget);
+      focusTarget.select();
+    }
+  });
+
+  queueMicrotask(() => {
+    if (document.contains(currentInput)) currentInput.focus();
+  });
+
+  return [
+    heading(
+      t('Change initial administrator password'),
+      t('You signed in with the initial administrator password. Set a new password before accessing {product}.', { product: productName() }),
+    ),
+    alertBox({
+      tone: 'warning',
+      title: t('Password change required'),
+      text: t('Choose a new password of at least 8 characters. After saving, the initial password can no longer be used.'),
+    }),
+    accountBox(user),
+    form,
+    h('div', { class: 'login-actions' }, signOutBtn),
   ];
 }
 
@@ -410,6 +569,7 @@ function errorView() {
 function renderCard() {
   let body;
   if (loadFailed || !state) body = errorView();
+  else if (state.authMode === 'google' && state.user && !isLogoutPath && requiresPasswordChange()) body = changePasswordView(state.user);
   else if (state.authMode === 'google' && state.user) body = signedInView(state.user);
   else if (state.authMode === 'google') body = signInView();
   else body = otherModeView(state.authMode);
@@ -449,7 +609,10 @@ function renderAside() {
 }
 
 function render() {
-  document.title = `${isLogoutPath && state && state.user ? t('Sign out') : t('Sign in')} \u00b7 ${productName()}`;
+  const titleText = requiresPasswordChange() && !isLogoutPath
+    ? t('Change initial administrator password')
+    : (isLogoutPath && state && state.user ? t('Sign out') : t('Sign in'));
+  document.title = `${titleText} \u00b7 ${productName()}`;
   renderCard();
   renderFooter();
   renderAside();

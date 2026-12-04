@@ -77,7 +77,7 @@ DEFAULTS = {
         # up to scope_max_projects.
         "scope_type": "projects",
         "scope_ids": [],
-        "scope_max_projects": 300,
+        "scope_max_projects": 500,
         # gemini_enterprise: keep only scope projects with a Gemini Enterprise subscription distributed to them
         # (license configurations in a discovery_engine_locations location); none: keep every scope project.
         "scope_filter": "gemini_enterprise",

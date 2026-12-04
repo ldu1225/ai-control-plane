@@ -29,7 +29,7 @@ import urllib.parse
 from .. import config, timeutil
 from ..gcp import GcpError, log_safe
 from ..httpkit import ApiError
-from . import agents, governance
+from . import agents, base as _base, governance
 from .base import discovery_host, discovery_locations, iso, parse_rfc3339, ratio, require_identity_admin, to_int
 
 LOG = logging.getLogger("controlplane.agent_gateway")
@@ -86,6 +86,8 @@ MAX_REQUEST_ENTRIES = 2000
 MAX_DECISION_ENTRIES = 2000
 MAX_VERDICT_ENTRIES = 500
 MAX_TRAFFIC_PROJECTS = 5
+MAX_GATEWAY_SCAN_PROJECTS = 25
+MAX_GE_APP_REST_CALLS = 25
 MAX_ROWS = 50
 LOG_RETRY_DELAYS = (0.8, 1.8, 3.5)
 LOG_READ_DEADLINE_SECONDS = 12.0
@@ -170,14 +172,15 @@ def _api_disabled(err):
         "SERVICE_DISABLED" in text or "has not been used in project" in text or "it is disabled" in text)
 
 
-def _project_gateways(ctx, project, regions):
+def _project_gateways(ctx, project, regions, fallback_on_denied=True):
     """Gateways of one project: one list across all locations, or one list per region when that is refused."""
     url = "%s/v1/projects/%s/locations/%%s/agentGateways" % (NETWORK_SERVICES, project)
     try:
         items, unreachable, truncated = _list_all(ctx, url % "-", "agentGateways", {"returnPartialSuccess": "true"})
         return {"items": items, "unreachable": sorted({_short(u) for u in unreachable}), "truncated": truncated}
     except GcpError as err:
-        if _api_disabled(err) or err.kind not in ("invalid", "not_found", "denied", "http") or not regions:
+        if (_api_disabled(err) or (not fallback_on_denied and err.kind == "denied")
+                or err.kind not in ("invalid", "not_found", "denied", "http") or not regions):
             raise
         first = err
     items, failed, truncated, last = [], [], False, None
@@ -439,14 +442,22 @@ def _ge_apps(ctx):
     """Gemini Enterprise apps: (apps, complete). An app without a gateway is listed only when the API marks it
     as a Gemini Enterprise app, so search-only engines are not reported as ungoverned. complete is True when
     every location of the primary project was read (a project without the Discovery Engine API has no apps)."""
+    from . import ge_features
+    locations = discovery_locations(ctx)
+    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_GE_APP_REST_CALLS // max(1, len(locations))))
+    projects, _total, _trunc = _base.rest_fanout_projects(ctx, limit=proj_limit, projects=_projects(ctx))
     tasks = {}
-    for project in _projects(ctx):
-        for location in discovery_locations(ctx):
+    for project in projects:
+        for location in locations:
+            if project != ctx.project and ge_features._is_de_disabled(ctx, project, location):  # pylint: disable=protected-access
+                continue
             tasks[(project, location)] = (lambda u=_engines_url(project, location): _list_all(
                 ctx, u, "engines", max_pages=3)[0])
     apps, complete = [], True
     for (project, location), (ok, value) in ctx.run(tasks).items():
         if not ok:
+            if isinstance(value, GcpError) and ge_features._api_disabled(value):  # pylint: disable=protected-access
+                ge_features._mark_de_disabled(ctx, project, location)  # pylint: disable=protected-access
             if project == ctx.project and not (isinstance(value, GcpError) and _api_disabled(value)):
                 complete = False
                 ctx.warn_error(SRC_ENGINES, value, "Discovery Engine in %s" % location)
@@ -491,7 +502,11 @@ def _referenced(ctx, gateway, project, location, name):
     Enterprise app to a gateway of its own project, so those are the lists that must be readable; raises
     ApiError when they are not."""
     tasks = {}
-    for candidate in _workspace_projects(ctx):
+    ws_candidates = _workspace_projects(ctx)
+    bounded_candidates, _total, _trunc = _base.rest_fanout_projects(
+        ctx, limit=MAX_GATEWAY_SCAN_PROJECTS, projects=[project] + [p for p in ws_candidates if p != project]
+    )
+    for candidate in bounded_candidates:
         url = "https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/reasoningEngines" % (
             location, candidate, location)
         tasks[("agents", candidate)] = (lambda u=url: _list_all(ctx, u, "reasoningEngines"))
@@ -608,13 +623,24 @@ def _sink_rows(project, sinks):
 def inventory_data(ctx):
     """Gateways with their governance configuration, the workloads of the workspace and the posture summary."""
     regions = scan_regions(ctx)
-    projects = _projects(ctx)
+    projects, total_projects, truncated_projects = _base.rest_fanout_projects(
+        ctx, limit=MAX_GATEWAY_SCAN_PROJECTS, projects=_projects(ctx)
+    )
+    if truncated_projects:
+        _base.warn_rest_truncated(ctx, SRC_GATEWAYS, len(projects), total_projects, "Agent Gateway inventory")
+    scope_info = {"projects": projects, "regions": regions}
+    if truncated_projects:
+        scope_info["truncated"] = True
+        scope_info["totalProjects"] = total_projects
     out = {"status": "ok", "gateways": None, "workloads": None, "kpis": None, "exports": None,
-           "scope": {"projects": projects, "regions": regions},
+           "scope": scope_info,
            "manage": {"projects": _workspace_projects(ctx), "regions": regions,
                       "geRegions": dict(GE_GATEWAY_REGION)},
            "limits": {"egressPolicies": EGRESS_POLICY_LIMIT, "registryResources": REGISTRY_RESOURCE_LIMIT}}
-    listed = ctx.run({p: (lambda p=p: _project_gateways(ctx, p, regions)) for p in projects})
+    listed = ctx.run({
+        p: (lambda p=p: _project_gateways(ctx, p, regions, fallback_on_denied=(p == ctx.project or len(projects) == 1)))
+        for p in projects
+    })
     gateways = []
     unreadable = False
     for project in projects:

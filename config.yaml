@@ -30,7 +30,7 @@ server:
 workspace:
   project_id: "your-gcp-project-id"   # values starting with "your-" mean "not configured"
   scan_all_projects: true             # auto-discover all active projects visible to the service account
-  scope_max_projects: 300             # maximum auto-discovered or folder/organization scope projects (1-5000)
+  scope_max_projects: 500             # maximum auto-discovered or folder/organization scope projects (1-5000)
   quota_project_id: ""                # empty = project_id
   timezone: "UTC"                     # IANA name, for example Asia/Seoul
   default_range_days: 14

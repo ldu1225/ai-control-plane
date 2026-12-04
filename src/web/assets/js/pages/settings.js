@@ -693,7 +693,7 @@ function scopeCard(ctx, data, editable) {
     ids: (Array.isArray(eff.scope_ids) ? eff.scope_ids : []).map(scopeNumber).filter(Boolean),
     projects: (Array.isArray(eff.projects) ? eff.projects : []).map((p) => String(p).toLowerCase()),
     scanAll: Boolean(eff.scan_all_projects),
-    max: isNum(eff.scope_max_projects) ? eff.scope_max_projects : 300,
+    max: isNum(eff.scope_max_projects) ? eff.scope_max_projects : 500,
     filter: eff.scope_filter === 'none' ? 'none' : 'gemini_enterprise',
     audit: typeof eff.audit_project === 'string' ? eff.audit_project : '',
   };

@@ -220,6 +220,8 @@ def save_user(ctx):
     for member in members:
         if member == "admin" and role != "admin":
             raise ApiError("conflict", "The built-in 'admin' account must remain an administrator.")
+        if member == "admin" and has_password and raw_password.strip().lower() == "admin":
+            raise ApiError("bad_request", "Administrator password cannot be 'admin'.")
         if member == ctx.identity.email and role != "admin":
             raise ApiError("conflict", "You cannot remove your own administrator role.")
         if role == "viewer" and member in base_admins:

@@ -7,13 +7,41 @@ import datetime as dt
 import decimal
 import logging
 import os
+import re
 import threading
+import time
+import urllib.parse
 
 from .. import config
 from ..gcp import GcpError
 from ..httpkit import ApiError
 
 LOG = logging.getLogger("controlplane.services")
+
+DEFAULT_REST_FANOUT_LIMIT = 25
+ACTIVE_PROJECTS_TTL = 1800
+MAX_ACTIVE_PROJECTS_RECORDED = 100
+NEGATIVE_DISABLED_TTL = 600
+NEGATIVE_SPOKE_TTL = 300
+MAX_REST_NEG_ENTRIES = 4096
+
+_PROJ_LOC_RE = re.compile(r"/projects/([^/]+)(?:/locations/([^/]+))?")
+_REGIONAL_HOST_RE = re.compile(r"^(?:(?:global|us|eu|[a-z]+-[a-z]+\d+)-)?([a-z0-9]+\.googleapis\.com)$")
+_INVENTORY_NEG_SUFFIXES = (
+    "/licenseConfigs",
+    "/userLicenses",
+    "/devToolsConfig",
+    "/engines",
+    "/reasoningEngines",
+    "/agentGateways",
+    "/authzPolicies",
+    "/authzExtensions",
+    "/telemetryPolicies",
+    "/projectOverageConfig",
+    "/timeSeries",
+    "/metricDescriptors",
+    "/logs",
+)
 
 AUDIT_ACTIVITY = "cloudaudit_googleapis_com_activity"
 AUDIT_DATA_ACCESS = "cloudaudit_googleapis_com_data_access"
@@ -48,6 +76,261 @@ def discovery_locations(ctx):
     """Configured Gemini Enterprise locations that are well formed (default: global)."""
     locations = ctx.ws.get("discovery_engine_locations") or ["global"]
     return [loc for loc in locations if config.LOCATION_RE.match(loc or "")]
+
+
+def _url_scope(url):
+    parsed = urllib.parse.urlsplit(url or "")
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    m = _PROJ_LOC_RE.search(path)
+    project = m.group(1) if m else None
+    location = m.group(2) if m else None
+    rm = _REGIONAL_HOST_RE.match(host)
+    base_service = rm.group(1) if rm else host
+    return host, base_service, project, location, path
+
+
+def _is_service_disabled_err(err):
+    if not isinstance(err, GcpError):
+        return False
+    if err.status != 403 and err.kind != "denied":
+        return False
+    text = "%s %s" % (err.message or "", err.reason or "")
+    return ("SERVICE_DISABLED" in text or "has not been used in project" in text or "it is disabled" in text)
+
+
+def _is_refresh_requested(ctx):
+    params = getattr(ctx, "params", None) or {}
+    return str(params.get("refresh") or params.get("fresh") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _neg_store(ctx):
+    """Per-app bounded negative REST cache that auto-clears whenever app.cache.clear() increments _clear_gen."""
+    app = getattr(ctx, "app", None)
+    if app is None:
+        return None
+    lock = getattr(app, "_rest_neg_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        try:
+            app._rest_neg_lock = lock
+            app._rest_neg_data = {}
+            app._rest_neg_gen = -1
+        except AttributeError:
+            return None
+    cache = getattr(app, "cache", None)
+    cur_gen = getattr(cache, "_clear_gen", 0) if cache is not None else 0
+    with lock:
+        if getattr(app, "_rest_neg_gen", -1) != cur_gen:
+            app._rest_neg_data.clear()
+            app._rest_neg_gen = cur_gen
+    return lock, app._rest_neg_data
+
+
+def clear_rest_negative_cache(ctx, project=None):
+    store = _neg_store(ctx)
+    if store is None:
+        return
+    lock, data = store
+    with lock:
+        if not project:
+            data.clear()
+            return
+        for key in [k for k in data if project in k or ("/projects/%s/" % project) in str(k[-1])]:
+            del data[key]
+
+
+def _lookup_rest_negative(ctx, url):
+    if _is_refresh_requested(ctx):
+        return None
+    store = _neg_store(ctx)
+    if store is None:
+        return None
+    lock, data = store
+    if not data:
+        return None
+    host, base_service, project, location, path = _url_scope(url)
+    candidates = []
+    if project and host:
+        candidates.append(("service_disabled", host, project))
+    if project and base_service == "discoveryengine.googleapis.com":
+        candidates.append(("precondition", host, project, location or ""))
+    if path.endswith(_INVENTORY_NEG_SUFFIXES) or (project and project != getattr(ctx, "project", None)):
+        candidates.append(("neg_get", host, path))
+    if not candidates:
+        return None
+    now = time.monotonic()
+    with lock:
+        for key in candidates:
+            hit = data.get(key)
+            if hit is None:
+                continue
+            if hit[0] <= now:
+                del data[key]
+                continue
+            kind, status, message, reason = hit[1:]
+            return GcpError(kind, status=status, message=message, reason=reason)
+    return None
+
+
+def _remember_rest_negative(ctx, url, err):
+    if not isinstance(err, GcpError):
+        return
+    store = _neg_store(ctx)
+    if store is None:
+        return
+    host, base_service, project, location, path = _url_scope(url)
+    hub = getattr(ctx, "project", None)
+    key = None
+    ttl = 0
+    if project and host and _is_service_disabled_err(err):
+        key = ("service_disabled", host, project)
+        ttl = NEGATIVE_DISABLED_TTL
+    elif (project and err.status == 400 and err.reason == "FAILED_PRECONDITION"
+          and base_service == "discoveryengine.googleapis.com"):
+        key = ("precondition", host, project, location or "")
+        ttl = NEGATIVE_DISABLED_TTL
+    elif (err.status == 404 or err.kind == "not_found") and path.endswith("/projectOverageConfig"):
+        key = ("neg_get", host, path)
+        ttl = NEGATIVE_DISABLED_TTL
+    elif project and project != hub and (err.status in (403, 404) or err.kind in ("denied", "not_found")):
+        if path.endswith(_INVENTORY_NEG_SUFFIXES) or err.kind == "denied" or err.status == 403:
+            key = ("neg_get", host, path)
+            ttl = NEGATIVE_SPOKE_TTL
+    if key is None or ttl <= 0:
+        return
+    lock, data = store
+    now = time.monotonic()
+    with lock:
+        data[key] = (now + ttl, err.kind, err.status, err.message, err.reason)
+        if len(data) > MAX_REST_NEG_ENTRIES:
+            for old_key in [k for k, v in data.items() if v[0] <= now]:
+                del data[old_key]
+            while len(data) > MAX_REST_NEG_ENTRIES:
+                oldest = min(data, key=lambda k: data[k][0])
+                del data[oldest]
+
+
+def note_active_projects(ctx, projects):
+    """Records recently active AI project IDs in app.cache so REST fan-outs prioritize active spokes first."""
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    hub = getattr(ctx, "project", None)
+    if cache is None or not hub or not hasattr(cache, "get") or not hasattr(cache, "set"):
+        return
+    cleaned = []
+    for raw in projects or ():
+        pid = str(raw or "").strip().lower()
+        if pid and config.valid_project(pid) and pid not in cleaned:
+            cleaned.append(pid)
+    if not cleaned:
+        return
+    key = ("active_ai_projects", hub)
+    hit, existing = cache.get(key)
+    merged = list(cleaned)
+    if hit and isinstance(existing, (list, tuple)):
+        for pid in existing:
+            if pid not in merged:
+                merged.append(pid)
+    try:
+        cache.set(key, merged[:MAX_ACTIVE_PROJECTS_RECORDED], ACTIVE_PROJECTS_TTL, stale_ttl=0)
+    except TypeError:
+        cache.set(key, merged[:MAX_ACTIVE_PROJECTS_RECORDED], ACTIVE_PROJECTS_TTL)
+
+
+def _cached_active_projects(ctx):
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    hub = getattr(ctx, "project", None)
+    if cache is None or not hub or not hasattr(cache, "get"):
+        return ()
+    hit, existing = cache.get(("active_ai_projects", hub))
+    if hit and isinstance(existing, (list, tuple)):
+        return tuple(existing)
+    return ()
+
+
+def rest_fanout_projects(ctx, limit=DEFAULT_REST_FANOUT_LIMIT, projects=None):
+    """Prioritized bounded project slice for heavy per-project REST fan-outs.
+
+    Always returns `(selected_projects, total_projects, truncated)` in deterministic priority order:
+      1. Hub project (`ctx.project`)
+      2. Explicitly pinned `workspace.projects`
+      3. Recently active BQ/Caps AI projects (if cached)
+      4. Remaining workspace projects in discovery order
+
+    When the caller selected a single spoke (`?project=spoke-42`), `ctx.projects == ['spoke-42']`, so
+    `rest_fanout_projects` always returns `(['spoke-42'], 1, False)` with zero truncation.
+    """
+    if projects is None and hasattr(ctx, "rest_fanout_projects"):
+        return ctx.rest_fanout_projects(limit=limit)
+    raw = list(projects) if projects is not None else list(getattr(ctx, "projects", None) or [getattr(ctx, "project", None)])
+    candidates = []
+    seen = set()
+    for p in raw:
+        if isinstance(p, str) and p and p not in seen:
+            seen.add(p)
+            candidates.append(p)
+    total = len(candidates)
+    cap = max(1, int(limit or DEFAULT_REST_FANOUT_LIMIT))
+    if total <= 1:
+        return candidates, total, False
+    cand_set = set(candidates)
+    hub = getattr(ctx, "project", None)
+    ws = getattr(ctx, "ws", None) or {}
+    pinned = [p for p in (ws.get("projects") or ()) if isinstance(p, str) and p in cand_set]
+    active = [p for p in _cached_active_projects(ctx) if p in cand_set]
+    ordered = []
+    added = set()
+    for bucket in (([hub] if hub and hub in cand_set else ()), pinned, active, candidates):
+        for pid in bucket:
+            if pid not in added:
+                added.add(pid)
+                ordered.append(pid)
+    selected = ordered[:cap]
+    return selected, total, total > len(selected)
+
+
+def warn_rest_truncated(ctx, source, shown, total, what):
+    """Emits a non-fatal truncation notice when a heavy REST scan was capped on selected_project == 'all'."""
+    if total <= shown:
+        return
+    ctx.warn(
+        source,
+        "truncated",
+        "%s scanned %d of %d workspace projects (prioritizing hub, pinned, and active projects). "
+        "Select a specific project to inspect it directly; BigQuery analytics cover all projects."
+        % (what, shown, total),
+    )
+
+
+def request_get(ctx, url, **kwargs):
+    """GET via ctx.gcp.request with spoke negative caching (403/404/SERVICE_DISABLED)."""
+    cached_err = _lookup_rest_negative(ctx, url)
+    if cached_err is not None:
+        raise cached_err
+    try:
+        return ctx.gcp.request("GET", url, quota_project=ctx.quota_project, **kwargs)
+    except GcpError as err:
+        _remember_rest_negative(ctx, url, err)
+        raise
+
+
+def paginate(ctx, url, **kwargs):
+    """Paginates a Google Cloud REST list endpoint with spoke negative caching (403/404/SERVICE_DISABLED)."""
+    method = kwargs.get("method", "GET")
+    if method == "GET":
+        cached_err = _lookup_rest_negative(ctx, url)
+        if cached_err is not None:
+            raise cached_err
+    else:
+        _, _, proj, _, _ = _url_scope(url)
+        if proj:
+            clear_rest_negative_cache(ctx, project=proj)
+    try:
+        return ctx.gcp.paginate(url, quota_project=ctx.quota_project, **kwargs)
+    except GcpError as err:
+        if method == "GET":
+            _remember_rest_negative(ctx, url, err)
+        raise
 
 
 def num(value, default=0):
@@ -225,8 +508,8 @@ class Ctx:
         return "all"
 
     def _crm_discovered(self, blocking=True):
-        """Returns cached or freshly discovered [{id, name, displayName, parent}] from Cloud Resource Manager
-        (paginated projects:search up to workspace.scope_max_projects, default 300; no 25-project cap)."""
+        """Returns cached or freshly discovered [{id, name, displayName, parent, labels}] from Cloud Resource Manager
+        (paginated projects:search up to workspace.scope_max_projects, default 500; no 25-project cap)."""
         if not (self.project and config.valid_project(self.project)
                 and self.project not in ("demo-project", "my-project")
                 and (config.workspace_configured(self.settings) or os.environ.get("K_SERVICE"))
@@ -249,34 +532,49 @@ class Ctx:
 
         def discover():
             try:
-                max_pages = max(1, (limit + 99) // 100 + 1)
-                raw_items, more = self.gcp.paginate(
-                    "https://cloudresourcemanager.googleapis.com/v3/projects:search",
-                    quota_project=self.quota_project,
-                    items_key="projects",
-                    page_size=100,
-                    max_pages=max_pages,
-                )
+                page_size = scope.PAGE_SIZE
+                max_pages = min(scope.MAX_PROJECT_PAGES, max(10, (limit + 24) // 25 + 1))
                 found = []
                 seen = set()
-                truncated = bool(more)
-                for item in raw_items or ():
-                    if not isinstance(item, dict) or item.get("state") != "ACTIVE":
-                        continue
-                    pid = (item.get("projectId") or "").strip().lower()
-                    if not config.valid_project(pid) or pid.startswith("ai-control-plane-auth-") or pid in seen:
-                        continue
+                truncated = False
+                token = None
+                for page_idx in range(max_pages):
+                    req_params = {"pageSize": page_size}
+                    if token:
+                        req_params["pageToken"] = token
+                    payload, _ = self.gcp.request(
+                        "GET",
+                        "https://cloudresourcemanager.googleapis.com/v3/projects:search",
+                        quota_project=self.quota_project,
+                        params=req_params,
+                    )
+                    for item in (payload or {}).get("projects") or ():
+                        if not isinstance(item, dict) or item.get("state") != "ACTIVE":
+                            continue
+                        pid = (item.get("projectId") or "").strip().lower()
+                        if not config.valid_project(pid) or pid.startswith("ai-control-plane-auth-") or pid in seen:
+                            continue
+                        if len(found) >= limit:
+                            truncated = True
+                            break
+                        seen.add(pid)
+                        dname = str(item.get("displayName") or pid)[:120]
+                        found.append({
+                            "id": pid,
+                            "name": dname,
+                            "displayName": dname,
+                            "parent": str(item.get("parent") or "")[:120] or None,
+                            "labels": scope._labels(item.get("labels")),  # pylint: disable=protected-access
+                        })
+                    token = (payload or {}).get("nextPageToken")
                     if len(found) >= limit:
-                        truncated = True
+                        if token:
+                            truncated = True
                         break
-                    seen.add(pid)
-                    dname = str(item.get("displayName") or pid)[:120]
-                    found.append({
-                        "id": pid,
-                        "name": dname,
-                        "displayName": dname,
-                        "parent": str(item.get("parent") or "")[:120] or None,
-                    })
+                    if not token:
+                        break
+                    if page_idx + 1 >= max_pages:
+                        truncated = True
                 return {"projects": found, "truncated": truncated}
             except Exception:  # pylint: disable=broad-except
                 return {"projects": [], "truncated": False}
@@ -418,6 +716,36 @@ class Ctx:
             return sel
         return self.project
 
+    def rest_fanout_projects(self, limit=DEFAULT_REST_FANOUT_LIMIT, projects=None):
+        """Prioritized bounded project slice `(selected, total, truncated)` for per-project REST fan-outs.
+
+        Order: hub project (`self.project`) -> pinned `workspace.projects` -> recently active BQ/Caps projects ->
+        remaining projects. Single-project selections (`?project=spoke-42`) are never truncated."""
+        raw = list(projects) if projects is not None else list(self.projects)
+        candidates = []
+        seen = set()
+        for p in raw:
+            if isinstance(p, str) and p and p not in seen:
+                seen.add(p)
+                candidates.append(p)
+        total = len(candidates)
+        cap = max(1, int(limit or DEFAULT_REST_FANOUT_LIMIT))
+        if total <= 1:
+            return candidates, total, False
+        cand_set = set(candidates)
+        pinned = [p for p in (self.ws.get("projects") or ()) if isinstance(p, str) and p in cand_set]
+        active = [p for p in _cached_active_projects(self) if p in cand_set]
+        ordered = []
+        added = set()
+        for bucket in (([self.project] if self.project and self.project in cand_set else ()),
+                       pinned, active, candidates):
+            for pid in bucket:
+                if pid not in added:
+                    added.add(pid)
+                    ordered.append(pid)
+        selected = ordered[:cap]
+        return selected, total, total > len(selected)
+
     @property
     def quota_project(self):
         return config.quota_project(self.settings)
@@ -501,7 +829,23 @@ class Ctx:
                               max_bytes=max_bytes or self.max_bytes, max_rows=max_rows, timeout=timeout).rows
 
     def rest(self, method, url, **kwargs):
-        return self.gcp.request(method, url, quota_project=self.quota_project, **kwargs)[0]
+        if method == "GET":
+            cached_err = _lookup_rest_negative(self, url)
+            if cached_err is not None:
+                raise cached_err
+        else:
+            _, _, proj, _, _ = _url_scope(url)
+            if proj:
+                clear_rest_negative_cache(self, project=proj)
+        try:
+            return self.gcp.request(method, url, quota_project=self.quota_project, **kwargs)[0]
+        except GcpError as err:
+            if method == "GET":
+                _remember_rest_negative(self, url, err)
+            raise
+
+    def paginate(self, url, **kwargs):
+        return paginate(self, url, **kwargs)
 
     def _emit_dataset_failure(self, project, dataset, err):
         key = (project, dataset)
@@ -544,7 +888,10 @@ class Ctx:
         accessible dataset with missing tables means zero recorded events yet rather than an error."""
         dataset = self.audit_dataset
         central = self.central_audit_project
-        projects = [central] if central else self.projects
+        if central:
+            projects = [central]
+        else:
+            projects, _total, _trunc = self.rest_fanout_projects(limit=DEFAULT_REST_FANOUT_LIMIT)
         first_err = None
         for idx, proj in enumerate(projects):
             if (proj, dataset) in self._dataset_failed:
@@ -571,7 +918,7 @@ class Ctx:
         if getattr(self, "_cached_audit_loc_ready", False):
             return self._cached_audit_loc
         dataset = self.audit_dataset
-        projects = self.projects
+        projects, _total, _trunc = self.rest_fanout_projects(limit=DEFAULT_REST_FANOUT_LIMIT)
         if len(projects) <= 1 or not hasattr(self.registry, "dataset_location"):
             self._cached_audit_loc = None
             self._cached_audit_loc_ready = True
@@ -613,7 +960,11 @@ class Ctx:
             return self._central_audit_source(central, logical, optional)
         dataset = self.audit_dataset
         label = "bigquery:%s.%s" % (dataset, logical)
-        projects = self.projects
+        projects, total_projects, truncated = self.rest_fanout_projects(limit=DEFAULT_REST_FANOUT_LIMIT)
+        if truncated and not optional:
+            warn_rest_truncated(self, "bigquery:%s" % dataset, len(projects), total_projects,
+                                "Per-project BigQuery dataset scan (configure workspace.audit_project for org-wide "
+                                "central sink)")
         target_loc = self._audit_target_location()
         matched = []
         any_dataset_ok = False

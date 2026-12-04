@@ -24,9 +24,12 @@ def session_object(ctx, handler):
     identity = ctx.identity
     masked = identity.role != "admin" and (identity.auth_mode == GUEST_MODE or
                                            bool(ctx.settings["security"].get("mask_pii_for_viewers", False)))
+    sign_in = getattr(ctx.app, "auth", None)
+    must_change = bool(identity.auth_mode == "google" and sign_in is not None
+                       and sign_in.must_change_password(identity.email))
     return {"email": identity.email, "role": identity.role, "authMode": identity.auth_mode, "csrfToken": token,
             "canWrite": identity.can_write, "piiMasked": masked, "name": identity.name,
-            "picture": identity.picture}, cookie
+            "picture": identity.picture, "mustChangePassword": must_change}, cookie
 
 
 def bootstrap(ctx, handler):
@@ -113,14 +116,16 @@ def auth_state(ctx, handler):
     token, cookie = issue_csrf_token(handler.headers, handler.is_https)
     user = None
     denied = None
+    must_change = None
     sign_in = getattr(app, "auth", None)
     if mode == "google" and sign_in is not None:
         claims = sign_in.user_from_headers(handler.headers, s)
         if claims:
             role = "admin" if (claims["email"] == "admin" or claims.get("role") == "admin" or
                                is_admin_email(claims["email"], s["security"].get("admins"))) else "viewer"
+            must_change = bool(sign_in.must_change_password(claims["email"]))
             user = {"email": claims["email"], "name": claims.get("name") or "", "picture": claims.get("picture") or "",
-                    "role": role}
+                    "role": role, "mustChangePassword": must_change}
         else:
             denied = sign_in.denied_email(handler.headers)
     data = {
@@ -137,6 +142,8 @@ def auth_state(ctx, handler):
         "deniedEmail": denied,
         "csrfToken": token,
     }
+    if user is not None:
+        data["mustChangePassword"] = must_change
     data["googleHint"] = _google_hint(app) if data["googleEnabled"] else None
     return data, [("Set-Cookie", cookie)]
 
@@ -163,7 +170,27 @@ def password_login(ctx, handler):
     password = body.get("password")
     next_path = body.get("next") or "/"
     user, redirect_to, cookies = sign_in.password_login(username, password, next_path, handler.headers, s)
-    return {"user": user, "redirect": redirect_to}, [("Set-Cookie", c) for c in cookies]
+    return {"user": user, "mustChangePassword": bool(user.get("mustChangePassword")),
+            "redirect": redirect_to}, [("Set-Cookie", c) for c in cookies]
+
+
+def change_password(ctx, handler):
+    """POST /api/v1/auth/change-password: change the signed-in account's password."""
+    s = ctx.settings
+    app = ctx.app
+    mode = resolve_auth_mode(s["security"]["auth_mode"], app.environ)
+    sign_in = getattr(app, "auth", None)
+    if mode != "google" or sign_in is None:
+        raise ApiError("bad_request", "Password sign-in is not enabled on this deployment.")
+    body = ctx.body or {}
+    return sign_in.change_password(
+        ctx.identity,
+        body.get("currentPassword"),
+        body.get("newPassword"),
+        body.get("next") or "/",
+        handler.headers,
+        s,
+    )
 
 
 def logout(ctx, handler):
