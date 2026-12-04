@@ -2098,7 +2098,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
           mount(extraSlot, banner({
             tone: 'info',
             title: t('Enter spoke project IDs to generate commands'),
-            text: t('Type one or more GCP project IDs above (separated by spaces or commas), or switch to "Connect entire organization once".'),
+            text: t('Type one or more GCP project IDs above (separated by spaces or commas), or switch to organization-wide connection.'),
           }));
           return;
         }
