@@ -5292,6 +5292,15 @@ const KO = {
   "Field 'email' must be the email address of a user.": "'email' 필드는 사용자의 이메일 주소여야 합니다.",
   "Caps API: {message}": "Caps API: {message}",
   "Your account has Read-Only (Viewer) access. You can view the dashboards and analytics, but modifying settings or running controls requires Administrator permissions.": "현재 계정은 읽기 전용(뷰어) 권한입니다. 대시보드와 분석은 볼 수 있지만, 설정 변경이나 통제 실행에는 관리자 권한이 필요합니다.",
+  "AI spend trend by project": "프로젝트별 AI 비용 추이",
+  "Token usage trend by project": "프로젝트별 토큰 사용 추이",
+  "Request trend by project": "프로젝트별 요청 추이",
+  "AI spend trend by user": "사용자별 AI 비용 추이",
+  "Token usage trend by user": "사용자별 토큰 사용 추이",
+  "Request trend by user": "사용자별 요청 추이",
+  "AI spend trend by model": "모델별 AI 비용 추이",
+  "Token usage trend by model": "모델별 토큰 사용 추이",
+  "Request trend by model": "모델별 요청 추이",
 };
 
 export default KO;

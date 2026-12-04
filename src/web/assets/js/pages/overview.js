@@ -744,9 +744,9 @@ function buildExplorer({ ctx, trends, pc, ccy, policy, projById, userByEmail }) 
     }
 
     const titles = {
-      project: { cost: t('Daily AI spend by project'), tokens: t('Daily token usage by project'), requests: t('Daily requests by project') },
-      user: { cost: t('Daily AI spend by user'), tokens: t('Daily token usage by user'), requests: t('Daily requests by user') },
-      model: { cost: t('Daily AI spend by model'), tokens: t('Daily token usage by model'), requests: t('Daily requests by model') },
+      project: { cost: t('AI spend trend by project'), tokens: t('Token usage trend by project'), requests: t('Request trend by project') },
+      user: { cost: t('AI spend trend by user'), tokens: t('Token usage trend by user'), requests: t('Request trend by user') },
+      model: { cost: t('AI spend trend by model'), tokens: t('Token usage trend by model'), requests: t('Request trend by model') },
     };
     const sumEl = h('span', { class: 'gv-ex-sum tabular' });
     countUpText(sumEl, fmtMetric(totalVisible, st.metric), { duration: 650 });
