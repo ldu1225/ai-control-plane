@@ -156,7 +156,7 @@ function renderOverview(ctx, body, d, board) {
     body.append(reveal(governanceCenter(ctx, nav), 1));
   }
 
-  body.append(sectionHead(t('Usage & cost trends'), t('Daily spend and token consumption across every connected project.')));
+  body.append(sectionHead(t('Usage & cost trends'), t('Spend and token consumption across every connected project.')));
   const row1 = h('div', { class: 'grid' });
   const spendCard = chartCard({
     title: t('Spend trend'), subtitle: rangeText(),

@@ -1062,7 +1062,7 @@ class ChargebackTest(CapsWriteBase):
         # "other" showed 0.002087 for a Gemini-only user, and creditPerUser was null although Caps applied $10.
         from controlplane.services import caps_chargeback
         report = {"month": "2026-12", "complete": False, "currency": "USD", "users": [
-            {"email": "dulee@example.com", "cost": 60.56, "credit": 10.0, "chargeable": 50.56,
+            {"email": "alice@example.com", "cost": 60.56, "credit": 10.0, "chargeable": 50.56,
              "byModel": [{"model": "gemini-4-argon", "cost": 59.911671}, {"model": "gemini-3.1-pro", "cost": 0.646242}]},
             {"email": "admin@example.com", "cost": 0.37, "credit": 0.37, "chargeable": 0.0,
              "byModel": [{"model": "gemini-4-hydrogen", "cost": 0.372665}]},
@@ -1072,11 +1072,11 @@ class ChargebackTest(CapsWriteBase):
         with mock.patch.object(caps_chargeback, "billing_report", return_value=report):
             out = caps_chargeback.governance_billing_report(self.ctx(params={"month": "2026-11"}))
         by = {u["email"]: u for u in out["users"]}
-        self.assertEqual((by["dulee@example.com"]["gemini"], by["dulee@example.com"]["other"]), (60.56, 0.0))
+        self.assertEqual((by["alice@example.com"]["gemini"], by["alice@example.com"]["other"]), (60.56, 0.0))
         self.assertEqual((by["admin@example.com"]["gemini"], by["admin@example.com"]["other"]), (0.37, 0.0))
         self.assertEqual((by["carol@example.com"]["gemini"], by["carol@example.com"]["other"]), (1.0, 4.0))
         self.assertAlmostEqual(out["totals"]["gemini"] + out["totals"]["other"], 65.93, places=6)
-        # the test workspace sets credit_per_user_month 10; without it the Caps ledger cap (dulee) is used
+        # the test workspace sets credit_per_user_month 10; without it the Caps ledger cap (alice) is used
         self.assertEqual((out["creditPerUser"], out["creditPerUserSource"]), (10.0, "settings"))
         self.assertEqual(caps_chargeback.caps_credit_per_user({}, out["users"]), (10.0, "caps_observed"))
 

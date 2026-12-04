@@ -5301,6 +5301,7 @@ const KO = {
   "AI spend trend by model": "모델별 AI 비용 추이",
   "Token usage trend by model": "모델별 토큰 사용 추이",
   "Request trend by model": "모델별 요청 추이",
+  "Spend and token consumption across every connected project.": "연결된 모든 프로젝트의 비용과 토큰 사용 추이입니다.",
 };
 
 export default KO;

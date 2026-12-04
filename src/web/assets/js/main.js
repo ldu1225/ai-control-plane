@@ -729,6 +729,7 @@ function paletteItems() {
 
 function openPalette() {
   closePopover();
+  document.querySelectorAll('dialog.drawer[open]').forEach((d) => d.close());
   if (document.querySelector('dialog.palette')) return;
   const input = h('input', { type: 'text', placeholder: t('Search pages, settings and actions'), 'aria-label': t('Command search'), autocomplete: 'off' });
   const list = h('div', { class: 'palette-list', role: 'listbox' });
@@ -823,6 +824,7 @@ async function renderPage(force = false) {
   const controller = new AbortController();
   current.controller = controller;
   closePopover();
+  document.querySelectorAll('dialog.drawer[open]').forEach((d) => d.close());
   const { params, query } = parseHash();
   const container = h('div', { class: 'page' });
   // Personal widgets live next to the page (not inside it), so page re-renders never remove them.

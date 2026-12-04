@@ -98,16 +98,6 @@ class RouteRegistrationTest(unittest.TestCase):
             ("POST", "/api/v1/governance/antigravity/project-caps", {"module": "antigravity", "admin": True, "rate": "governance"}),
             ("POST", "/api/v1/governance/antigravity/project-caps/delete", {"module": "antigravity", "admin": True, "rate": "governance"}),
             ("POST", "/api/v1/governance/antigravity/project-caps/lift", {"module": "antigravity", "admin": True, "rate": "governance"}),
-            ("GET", "/api/v1/governance/antigravity/model-control", {
-                "module": "antigravity",
-                "cache": True,
-                "ttl": 60,
-                "mask": {"nulls": ("budget", "etag")},
-                "viewer_view": caps_control.model_control_viewer_view,
-            }),
-            ("POST", "/api/v1/governance/antigravity/model-rules/group", {"module": "antigravity", "admin": True, "rate": "governance"}),
-            ("POST", "/api/v1/governance/antigravity/model-rules/default", {"module": "antigravity", "admin": True, "rate": "governance"}),
-            ("POST", "/api/v1/governance/antigravity/model-rules/evaluate", {"module": "antigravity", "admin": True, "rate": "governance"}),
         ]
         for method, path, opts in expected:
             self.assertIn((method, path), app_mod.ROUTER.routes, "Missing route %s %s" % (method, path))
@@ -115,6 +105,19 @@ class RouteRegistrationTest(unittest.TestCase):
             self.assertTrue(hasattr(fn, "caps"), "Route %s %s must be wrapped with _CAPS" % (method, path))
             for key, val in opts.items():
                 self.assertEqual(route_opts.get(key), val, "Route %s %s option %s mismatch" % (method, path, key))
+
+        retired_model_routes = [
+            ("GET", "/api/v1/governance/antigravity/model-control"),
+            ("POST", "/api/v1/governance/antigravity/model-rules/group"),
+            ("POST", "/api/v1/governance/antigravity/model-rules/default"),
+            ("POST", "/api/v1/governance/antigravity/model-rules/evaluate"),
+        ]
+        for method, path in retired_model_routes:
+            self.assertIn((method, path), app_mod.ROUTER.routes, "Missing retired route %s %s" % (method, path))
+            fn, _ = app_mod.ROUTER.routes[(method, path)]
+            with self.assertRaises(ApiError) as cm:
+                fn(support.FakeCtx())
+            self.assertEqual(cm.exception.status, 410, "Route %s %s must return 410 Gone" % (method, path))
 
     def test_require_wrapper_returns_503_when_caps_unconfigured(self):
         ctx = support.FakeCtx()

@@ -672,7 +672,7 @@ def _add_unlogged_remainder(entry):
     Platform tokens come from Caps inference logs ("logs", no Monitoring): the billed Gemini Platform tokens (billing
     token SKUs of monitored services) of the projects that have no inference-log rows for this model in the range.
 
-    The inference-log sink can be missing in a project (live E2E 2026-12-03: dulee-ai-test billed 19,724
+    The inference-log sink can be missing in a project (live E2E 2026-12-03: spoke-project billed 19,724
     gemini-2.5-flash tokens with no log rows). A single-project view of such a project shows its billed tokens; the
     all-projects view used the logs of the other projects only and showed fewer tokens than that single project. With
     the per-project rule (logs where a project has them, billed tokens where it has none) the all-projects figure is

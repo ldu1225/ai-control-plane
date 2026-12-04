@@ -310,7 +310,7 @@ def _flash_log(day, inp, out, project):
 
 class UnloggedBillingRemainderTest(unittest.TestCase):
     """Live E2E 2026-12-03 (USG-06): with Caps inference logs as the Gemini Platform token source, a project without
-    the log sink (dulee-ai-test) showed 19,724 billed tokens alone, but the all-projects view showed only the 12,049
+    the log sink (spoke-project) showed 19,724 billed tokens alone, but the all-projects view showed only the 12,049
     logged tokens of the hub. The all-projects figure must never be lower than a single project's."""
 
     def setUp(self):
@@ -330,9 +330,9 @@ class UnloggedBillingRemainderTest(unittest.TestCase):
         return {m["key"]: m for m in out["models"]}, out
 
     def test_all_projects_not_below_single_project(self):
-        hub_log = [_flash_log(D2, 9000, 3049, "duleetest")]
-        hub_bill = _flash_billing(D2, 9000, 3045, "duleetest")           # logged project: logs win
-        sink_less_bill = _flash_billing(D2, 15000, 4724, "dulee-ai-test")  # 19,724 billed, nothing logged
+        hub_log = [_flash_log(D2, 9000, 3049, "hub-project")]
+        hub_bill = _flash_billing(D2, 9000, 3045, "hub-project")           # logged project: logs win
+        sink_less_bill = _flash_billing(D2, 15000, 4724, "spoke-project")  # 19,724 billed, nothing logged
         single, _ = self._usage(sink_less_bill, [])
         hub, _ = self._usage(hub_bill, hub_log)
         every, out = self._usage(hub_bill + sink_less_bill, hub_log)
@@ -347,11 +347,11 @@ class UnloggedBillingRemainderTest(unittest.TestCase):
         self.assertEqual(out["tokenSource"], "logs")
 
     def test_logged_project_never_mixes_billed_tokens(self):
-        every, _ = self._usage(_flash_billing(D1, 50000, 0, "duleetest"), [_flash_log(D2, 100, 0, "duleetest")])
+        every, _ = self._usage(_flash_billing(D1, 50000, 0, "hub-project"), [_flash_log(D2, 100, 0, "hub-project")])
         self.assertEqual(every["gemini-2.5-flash"]["tokens"]["total"], 100)
 
     def test_caps_rows_without_project_add_nothing(self):
-        bill = _flash_billing(D2, 15000, 4724, "dulee-ai-test")
+        bill = _flash_billing(D2, 15000, 4724, "spoke-project")
         every, _ = self._usage(bill, [_flash_log(D2, 100, 0, "")])
         self.assertEqual(every["gemini-2.5-flash"]["tokens"]["total"], 100)
 

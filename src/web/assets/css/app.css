@@ -3694,5 +3694,5 @@ dialog.modal { border-radius: 20px; }
 .kpi .kpi-value, .ov-kpis .kpi .kpi-value { font-size: clamp(17px, 12.5cqi, 28px); }
 /* Antigravity user table: fit all columns at 1366px+ without horizontal scroll */
 .share-cell .progress { width: 52px; }
-.agy-user-cell { min-width: 196px; }
+.agy-user-cell { min-width: 184px; }
 .table tbody td.wrap { overflow-wrap: anywhere; word-break: break-word; }

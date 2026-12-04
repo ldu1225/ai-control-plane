@@ -208,14 +208,16 @@ _route("POST", "/api/v1/governance/antigravity/project-caps/delete", _CAPS(caps_
        module="antigravity", admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/project-caps/lift", _CAPS(caps_control.lift_project_cap),
        module="antigravity", admin=True, rate="governance")
-_route("GET", "/api/v1/governance/antigravity/model-control", _CAPS(caps_control.model_control), module="antigravity",
-       mask={"nulls": ("budget", "etag")}, cache=True, ttl=60, viewer_view=caps_control.model_control_viewer_view)
-_route("POST", "/api/v1/governance/antigravity/model-rules/group", _CAPS(caps_control.save_group_model_rule),
-       module="antigravity", admin=True, rate="governance")
-_route("POST", "/api/v1/governance/antigravity/model-rules/default", _CAPS(caps_control.save_default_model_rule),
-       module="antigravity", admin=True, rate="governance")
-_route("POST", "/api/v1/governance/antigravity/model-rules/evaluate", _CAPS(caps_control.evaluate_model_rules),
-       module="antigravity", admin=True, rate="governance")
+# Retired (410 Gone): post-hoc model-rule blocking was removed from the UI because GCP IAM Deny cannot target a
+# single model without blocking the whole AI service; keep the 4 routes retired so no hidden rule can silently block.
+_route("GET", "/api/v1/governance/antigravity/model-control",
+       caps_governance.gone(caps_governance.GONE_MODEL_CONTROL), module="antigravity")
+_route("POST", "/api/v1/governance/antigravity/model-rules/group",
+       caps_governance.gone(caps_governance.GONE_MODEL_CONTROL), module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/model-rules/default",
+       caps_governance.gone(caps_governance.GONE_MODEL_CONTROL), module="antigravity", admin=True, rate="governance")
+_route("POST", "/api/v1/governance/antigravity/model-rules/evaluate",
+       caps_governance.gone(caps_governance.GONE_MODEL_CONTROL), module="antigravity", admin=True, rate="governance")
 # Current and next cap periods for period settings being edited (computation only, no data).
 _route("GET", "/api/v1/governance/antigravity/period-preview", caps_governance.period_preview, module="antigravity",
        mask=False)

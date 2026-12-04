@@ -110,6 +110,9 @@ GONE_CAP = ("Ad hoc cap runs are not available with the Caps API. Save the caps 
             "now instead.")
 GONE_SETUP = ("The allow-policy swap is retired with the Caps API, which enforces with IAM deny policies only, so no "
               "marker roles are created. Marker roles left from earlier are released by the maintenance tick.")
+GONE_MODEL_CONTROL = ("Post-hoc model-rule blocking has been retired from the AI Control Plane. GCP IAM Deny cannot "
+                      "target individual models without blocking the entire service; configure allowed models per "
+                      "project in Google Cloud Console (DevToolsConfig) instead.")
 NOT_CONFIGURED = ("This page needs the Caps API, which now runs every usage cap, block and enforcement for the AI "
                   "Control Plane, and it is not configured. Install the Caps API first, then deploy the control "
                   "plane with CAPS_API_BASE_URL and the API key secret (CAPS_API_KEY), see README section 8.")
