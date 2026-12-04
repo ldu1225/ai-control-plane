@@ -2090,8 +2090,16 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
 
     // Step 1: Clear 2-option connection mode picker
     const modeCards = h('div', { class: ['onboard-mode-grid', hasOrgCmd ? '' : 'single'], role: 'radiogroup', 'aria-label': t('Connection method') });
-    const makeModeCard = (key, titleText, roleBadgeText, descText, recommended = false) => {
+    const makeModeCard = (key, titleText, roleBadgeText, descText, tipText, recommended = false) => {
       const active = mode === key;
+      const helpBadge = tipText ? h('span', {
+        class: 'info-tip',
+        'data-tip': tipText,
+        tabindex: 0,
+        role: 'img',
+        'aria-label': tipText,
+        onclick: (ev) => ev.stopPropagation(),
+      }, icon('help', { size: 14 })) : null;
       const el = h('button', {
         type: 'button',
         role: 'radio',
@@ -2106,6 +2114,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
         h('div', { class: 'onboard-mode-top' },
           h('span', { class: 'onboard-mode-radio', 'aria-hidden': 'true' }),
           h('span', { class: 'onboard-mode-title' }, titleText),
+          helpBadge,
           recommended ? badge(t('Recommended'), 'info', { size: 'sm' }) : null),
         h('div', { class: 'onboard-mode-role' }, badge(roleBadgeText, active ? 'info' : 'neutral', { size: 'sm' })),
         h('p', { class: 'onboard-mode-desc' }, descText));
@@ -2117,6 +2126,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
         t('Connect selected projects only'),
         t('For Project Owner'),
         t('Check the projects you want to connect below. Grants IAM roles and enables Vertex AI logging only on checked projects.'),
+        t('Prerequisites: Project Owner on the selected spoke projects + Owner (or BigQuery/Pub/Sub Admin) on the hub project. No organization admin permission required.'),
       ),
     );
     if (hasOrgCmd) {
@@ -2126,6 +2136,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
           t('Connect entire organization once'),
           t('For Organization Admin'),
           t('Run one command on organizations/{org} so all current and future projects connect automatically via IAM inheritance.', { org: hub.orgId }),
+          t('Prerequisites: Organization Admin (or Org IAM Admin + Org Role Admin), Org Logging Config Writer (for --aggregated-sink), Org IAM Deny Admin (for blocking), plus Hub Project Owner. Typically run once by the landing zone / org admin.'),
           true,
         ),
       );

@@ -5306,6 +5306,8 @@ const KO = {
   "Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.": "운영 환경 권장: 일자별 파티션 BigQuery 로그 라우터 싱크, 실시간 Pub/Sub, IAM 권한, Vertex AI 추론 로깅을 한 번에 구성합니다. Cloud Shell의 gcp-ai-usage-caps-api 폴더에서 실행하세요.",
   "Quick / Test only (IAM + Vertex logging without BigQuery sink) & service account details": "간편 / 테스트용 (BigQuery 싱크 없이 IAM + Vertex 로깅만) 및 서비스 계정 정보",
   "For small or temporary test projects only: grants IAM roles and enables Vertex AI logging without BigQuery Log Router sinks (reads Cloud Logging directly; 30-day retention).": "소규모·임시 테스트 프로젝트 전용: BigQuery 로그 싱크 없이 IAM 권한과 Vertex AI 로깅만 설정합니다(Cloud Logging 직접 조회 · 기본 30일 보관).",
+  "Prerequisites: Project Owner on the selected spoke projects + Owner (or BigQuery/Pub/Sub Admin) on the hub project. No organization admin permission required.": "필요 권한: 선택한 스포크 프로젝트 소유자(Owner) + 허브 프로젝트 소유자(또는 BigQuery/Pub/Sub 관리자). 조직 관리자 권한 없이 바로 실행할 수 있습니다.",
+  "Prerequisites: Organization Admin (or Org IAM Admin + Org Role Admin), Org Logging Config Writer (for --aggregated-sink), Org IAM Deny Admin (for blocking), plus Hub Project Owner. Typically run once by the landing zone / org admin.": "필요 권한: 조직 레벨 — Organization Admin(또는 조직 IAM·역할 관리자), Logging Config Writer(--aggregated-sink 통합 싱크용), IAM Deny Admin(차단 활성화 시) + 허브 프로젝트 소유자. 보통 랜딩존/조직 관리자가 1회 실행합니다.",
 };
 
 export default KO;
