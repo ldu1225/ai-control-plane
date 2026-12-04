@@ -1211,13 +1211,17 @@ def _build_onboarding_commands(hub, uncovered, managed_projects, scan_all):
             ]
         org_cmd = "\n".join(org_lines)
 
-    all_spokes = [p for p in dict.fromkeys(list(managed_projects or ()) + safe_uncovered) if config.valid_project(p) and p != hub_proj]
-    managed_csv = ",".join(all_spokes)
+    new_spokes = [p for p in safe_uncovered if p != hub_proj]
+    managed_csv = ",".join(new_spokes)
     prep_lines = [
-        "# Run from the gcp-ai-usage-caps-api repository to also create Log Router sinks & Vertex logging",
+        "# Run from the gcp-ai-usage-caps-api directory (no Cloud Run redeploy needed when SCAN_ALL_PROJECTS=true)",
         "./scripts/prepare.sh --project %s%s" % (hub_proj, (" --managed-projects %s" % managed_csv) if managed_csv else ""),
-        "./scripts/deploy.sh --project %s --region %s%s" % (hub_proj, region, (" --managed-projects %s" % managed_csv) if managed_csv else ""),
     ]
+    if scan_all is not True:
+        prep_lines += [
+            "gcloud run services update %s --project=%s --region=%s --update-env-vars=SCAN_ALL_PROJECTS=true" % (svc, hub_proj, region),
+            "gcloud run jobs update %s --project=%s --region=%s --update-env-vars=SCAN_ALL_PROJECTS=true" % (job, hub_proj, region),
+        ]
     return {
         "gcloudProjects": "\n".join(proj_lines),
         "gcloudOrg": org_cmd,

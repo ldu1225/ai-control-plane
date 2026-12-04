@@ -2137,9 +2137,29 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
         h('span', { class: 'onboard-step-title' }, t('Choose connection method'))),
       modeCards);
 
-    // Step 3 slot (command + 1-2-3 Cloud Shell guide) — updated dynamically whenever checkboxes change
+    // Step 3 primary slot (BigQuery sink prepare.sh) & quick-test slot (gcloud IAM-only) — both update live with checkboxes
+    const prepSlot = h('div', { class: 'onboard-cmd-box' });
     const cmdSlot = h('div', { class: 'onboard-cmd-box' });
     const selCountEl = h('span', { class: 'onboard-sel-count' });
+
+    const buildPrepareCmd = (isOrg, picked) => {
+      const hubProj = hub.projectId || 'HUB_PROJECT';
+      const lines = ['# Run in Cloud Shell inside ~/gcp-ai-usage-caps-api (no Cloud Run redeploy needed)'];
+      if (isOrg && hub.orgId) {
+        lines.push(`./scripts/prepare.sh --project ${hubProj} --scope-type organization --scope-ids ${hub.orgId} --aggregated-sink`);
+      } else {
+        const spokes = picked.filter((p) => p !== hubProj);
+        lines.push(`./scripts/prepare.sh --project ${hubProj}${spokes.length ? ` --managed-projects ${spokes.join(',')}` : ''}`);
+      }
+      if (d.capsScanAllProjects !== true) {
+        const region = hub.region || 'asia-northeast3';
+        const svc = hub.serviceName || 'gcp-ai-usage-caps-api';
+        const job = hub.enforcerJob || 'gcp-ai-usage-caps-api-enforcer';
+        lines.push(`gcloud run services update ${svc} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`);
+        lines.push(`gcloud run jobs update ${job} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`);
+      }
+      return lines.join('\n');
+    };
 
     const renderCommandArea = () => {
       const picked = projs.map((p) => p.id).filter((id) => selected.has(id));
@@ -2168,13 +2188,13 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
           h('span', { class: 'onboard-guide-step' }, t('After seeing the done message, click "Re-check coverage" at the bottom left.'))));
 
       if (!isOrg && !picked.length) {
-        mount(cmdSlot,
-          guide,
-          banner({
-            tone: 'warning',
-            title: t('No projects selected'),
-            text: t('Check at least one project in step 2 to generate the Cloud Shell command.'),
-          }));
+        const emptyWarn = banner({
+          tone: 'warning',
+          title: t('No projects selected'),
+          text: t('Check at least one project in step 2 to generate the Cloud Shell command.'),
+        });
+        mount(prepSlot, emptyWarn.cloneNode(true));
+        mount(cmdSlot, guide, emptyWarn);
         return;
       }
 
@@ -2187,6 +2207,10 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
           onClick: (ev) => applyIam(ev.currentTarget, { scope: 'organization' }),
         })
         : null;
+
+      mount(prepSlot,
+        h('p', { class: 'onboard-hint' }, t('Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.')),
+        codeBlock(buildPrepareCmd(isOrg, picked), { copy: true, wrap: false }));
 
       mount(cmdSlot,
         orgDirectBtn ? h('div', { class: 'onboard-direct-bar' },
@@ -2296,11 +2320,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
       h('div', { class: 'onboard-step-head' },
         h('span', { class: 'onboard-step-num' }, '3'),
         h('span', { class: 'onboard-step-title' }, t('Run in Cloud Shell — BigQuery sink + IAM (Recommended)'))),
-      cmds.prepareScript
-        ? h('div', { class: 'onboard-cmd-box' },
-            h('p', { class: 'onboard-hint' }, t('Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.')),
-            codeBlock(cmds.prepareScript, { copy: true, wrap: false }))
-        : cmdSlot);
+      prepSlot);
 
     // Collapsible Quick / Test-only IAM-only path (Cloud Logging direct read, no BigQuery sink) + SA info
     const advDetails = h('details', { class: 'onboard-advanced' },
