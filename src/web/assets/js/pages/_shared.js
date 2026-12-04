@@ -2153,21 +2153,17 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const cmdSlot = h('div', { class: 'onboard-cmd-box' });
     const selCountEl = h('span', { class: 'onboard-sel-count' });
 
-    const buildPrepareCmd = (isOrg, picked) => {
+    const buildPrepareCmd = (isOrg, picked, iamCode) => {
       const hubProj = hub.projectId || 'HUB_PROJECT';
-      const lines = ['# Run in Cloud Shell inside ~/gcp-ai-usage-caps-api (no Cloud Run redeploy needed)'];
+      const lines = ['# 1. Create BigQuery Log Router sinks (partitioned tables) & Vertex AI logging inside ~/gcp-ai-usage-caps-api'];
       if (isOrg && hub.orgId) {
         lines.push(`./scripts/prepare.sh --project ${hubProj} --scope-type organization --scope-ids ${hub.orgId} --aggregated-sink`);
       } else {
         const spokes = picked.filter((p) => p !== hubProj);
         lines.push(`./scripts/prepare.sh --project ${hubProj}${spokes.length ? ` --managed-projects ${spokes.join(',')}` : ''}`);
       }
-      if (d.capsScanAllProjects !== true) {
-        const region = hub.region || 'asia-northeast3';
-        const svc = hub.serviceName || 'gcp-ai-usage-caps-api';
-        const job = hub.enforcerJob || 'gcp-ai-usage-caps-api-enforcer';
-        lines.push(`gcloud run services update ${svc} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`);
-        lines.push(`gcloud run jobs update ${job} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`);
+      if (iamCode) {
+        lines.push('', '# 2. Grant Caps API & Enforcer IAM roles so SCAN_ALL_PROJECTS picks them up without redeploying Cloud Run', iamCode);
       }
       return lines.join('\n');
     };
@@ -2221,7 +2217,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
 
       mount(prepSlot,
         h('p', { class: 'onboard-hint' }, t('Recommended for production: creates BigQuery Log Router sinks (partitioned tables), real-time Pub/Sub, IAM roles, and Vertex AI inference logging. Run from the gcp-ai-usage-caps-api directory in Cloud Shell.')),
-        codeBlock(buildPrepareCmd(isOrg, picked), { copy: true, wrap: false }));
+        codeBlock(buildPrepareCmd(isOrg, picked, code), { copy: true, wrap: false }));
 
       mount(cmdSlot,
         orgDirectBtn ? h('div', { class: 'onboard-direct-bar' },
