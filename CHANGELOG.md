@@ -2,6 +2,22 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.4.0 — 2026-12-07
+
+Enterprise org-scale hardening (50–500+ projects), automatic hub Caps API v1.5.1 upgrade, mandatory first-login password change, and Antigravity / executive governance UX overhaul. Recommended with Caps API v1.5.1+.
+
+### Added
+
+- **Enterprise 50–500+ project scale hardening**: Raised `workspace.scope_max_projects` default from 300 to 500, added central `AUDIT_PROJECT` support with BigQuery `insertId` deduplication and `_PARTITIONTIME` upper bounds, bounded per-project REST fan-out across all 14 services (`base.rest_fanout_projects` + spoke negative cache), and added org-scale stress regression tests.
+- **Automatic hub Caps API upgrade (`< v1.5.1 → v1.5.1`)**: `deploy.sh` detects older same-project hub Caps API deployments, rebuilds and updates the service & enforcer job with `DENY_ATTACHMENT=auto`, `WORKSPACE_TIMEZONE`, and `ORG_ID` while preserving `--no-invoker-iam-check`, `--clear-network`, and secrets.
+- **First-login `admin` / `admin` with mandatory password change**: Fresh installs initialize `SERVICE_NAME-admin-password` to `admin` and enforce immediate password change (`302 /login?change_password=1`, API `403 password_change_required`, `POST /api/v1/auth/change-password`) before unlocking the dashboard; existing custom secrets are preserved on upgrade.
+- **Executive Governance & Antigravity Command Center**: Regular-quota vs overage (`quotaBreakdown`/`costBasis`) visibility, GCP IAM / Cloud Identity group auto-discovery & inheritance, billing-free project hard caps tab, 3-step org-wide & spoke BigQuery onboarding wizard, 1-click Vertex logging enablement, custom date range pickers, hierarchical project/group drill-downs, and unified motion design.
+
+### Fixed
+
+- **VPC-SC / Private Worker Pool / DRS installer resilience**: `--vpc-network none` (`--clear-network`), Cloud Run transient NIC retries, non-interactive `gcloud` prompts, and service-account deployer guard.
+- **Security & consistency**: Blocked SQL `FROM`-modifier / TVF allowlist bypass in AI Analyst, cross-instance settings/auth generation probe, project-filter token totals consistency (`all = Σ projects`), SWR caching on Caps BFF, and retired post-hoc `/api/v1/governance/antigravity/model-control` routes to `410 Gone`.
+
 ## 2.3.1 — 2026-12-02
 
 Fixes from the full end-to-end review after the Caps API migration. Use it with Caps API v1.4.12 or later (v1.4.11 keeps working).

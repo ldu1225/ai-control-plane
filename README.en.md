@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.3.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.4.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -406,7 +406,7 @@ What the script automates end-to-end on a brand-new project:
 1. Open `/login` at the printed URL and select **Sign in with Google** (or sign in directly through Google IAP when Direct Cloud Run IAP was selected automatically).
 2. Accounts in `--admins` (`ADMIN_EMAILS`) sign in as administrators immediately; accounts in `--viewers` (`ALLOWED_USERS`) sign in as viewers immediately.
 3. Additional users or domains can be added anytime in **Settings > Access control**.
-4. The built-in `admin` account has no shared default password. The first deployment (while the secret has no version) generates a random initial password in Secret Manager (`SERVICE_NAME-admin-password`); the end of the deployment prints the command to read it (`gcloud secrets versions access latest --secret=ai-control-plane-admin-password --project=PROJECT_ID`). In organizations where Google sign-in is unavailable (automatic fallback to ID/password sign-in), sign in with it and change it in **Settings > Access control**. The sign-in page never shows account or password hints.
+4. On a fresh deployment (while the `SERVICE_NAME-admin-password` secret has no version), the built-in `admin` account is initialized with the first-login password `admin` and enforces an immediate password change at `/login?change_password=1` before granting dashboard or API access (`403 password_change_required`). Once changed to a new password (8+ characters), `admin` is permanently rejected (`401`). Existing deployments keep their existing Secret Manager password untouched on upgrade. Organizations where Google sign-in is unavailable can sign in immediately with `admin`/`admin`, set a strong password, and proceed.
 
 ### 3.4 Post-deployment checks
 
@@ -931,7 +931,7 @@ Splits Antigravity usage cost by person, project and organization unit, and clos
 
 Foundations for many projects, external identity providers and editions:
 
-- **Scope**: set `workspace.scope_type` to `folder` or `organization` and `workspace.scope_ids` to numeric ids to find every project below (nested folders included), up to `workspace.scope_max_projects` (default 300). `workspace.scope_filter: gemini_enterprise` (default) keeps projects with a Gemini Enterprise license configuration and never drops projects it cannot check. The runtime service account needs `roles/browser` on the folder or organization. Customers choose the scope themselves: in **Settings > Workspace and data sources > Workspace scope**, search the projects, folders and organizations the service account can see by name or ID and add them (up to 500 results at a time; narrow the search when there are more), or enter IDs directly.
+- **Scope**: set `workspace.scope_type` to `folder` or `organization` and `workspace.scope_ids` to numeric ids to find every project below (nested folders included), up to `workspace.scope_max_projects` (default 500). `workspace.scope_filter: gemini_enterprise` (default) keeps projects with a Gemini Enterprise license configuration and never drops projects it cannot check. The runtime service account needs `roles/browser` on the folder or organization. Customers choose the scope themselves: in **Settings > Workspace and data sources > Workspace scope**, search the projects, folders and organizations the service account can see by name or ID and add them (up to 500 results at a time; narrow the search when there are more), or enter IDs directly.
 - **Central audit dataset**: when an organization or folder aggregated sink writes every project's logs into one dataset, set `workspace.audit_project` (`AUDIT_PROJECT`) to that project. Only that dataset is read, filtered by `logName` when a project is selected. Inside a VPC Service Controls perimeter the sink's writer identity needs an ingress rule.
 - **Workforce identity (external IdP) users**: usage and cost are counted. Suspensions and blocks are applied by the Caps API's IAM deny policy; how it handles workforce principals is described in the Caps API documentation.
 - **Monthly credit by edition**: with `governance.antigravity.credit_source: license` (default) each person's monthly credit follows the subscription tier of their assigned license (`credit_by_tier`, default Standard 10 / Plus 15 / Standard emerging markets and pay-as-you-go 0). Unknown tiers or unreadable licenses fall back to `credit_per_user_month`; an individual limit rule with a monthly credit wins. Caps and reports use the same value.
@@ -1055,7 +1055,7 @@ Items changed in the UI are marked "Customized", and you can use **Reset to defa
 | `product` | `name`, `tagline` | Product name and tagline (white label) |
 | `branding` | `organization_name`, `logo_url`, `accent_color`, `default_locale`, `default_theme` | Organization identity. The logo is an HTTPS URL or an `/assets/` path |
 | `workspace` | `project_id`, `projects`, `scan_all_projects`, `quota_project_id`, `timezone`, `default_range_days`, `audit_dataset` | Primary and linked projects, auto-discovery and default query settings |
-| `workspace` | `scope_type` (`projects` default / `folder` / `organization`), `scope_ids`, `scope_max_projects` (default 300), `scope_filter`, `audit_project`, `license_max_pages` | Folder and organization scopes and the central audit dataset ([7.12](#712-chargeback-people-projects-organization)) |
+| `workspace` | `scope_type` (`projects` default / `folder` / `organization`), `scope_ids`, `scope_max_projects` (default 500), `scope_filter`, `audit_project`, `license_max_pages` | Folder and organization scopes and the central audit dataset ([7.12](#712-chargeback-people-projects-organization)) |
 | `workspace.billing` | `project_id`, `dataset`, `table`, `account_id` | Billing export location |
 | `workspace` | `discovery_engine_locations`, `agent_engine_regions`, `telemetry_datasets` | API locations and additional telemetry datasets |
 | `security` | `auth_mode`, `admins`, `allowed_users`, `google_client_id`, `public_base_url`, `session_hours`, `sign_in_bridge_url`, `bridge_return_url`, `iap_audience`, `mask_pii_for_viewers`, `guest_access`, `guest_redact_terms` | Authentication and permissions |
@@ -1138,7 +1138,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.3.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.4.0 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform

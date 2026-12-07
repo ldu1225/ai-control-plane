@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.3.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.4.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -402,7 +402,7 @@ scripts/deploy.sh --project my-project-id --link-projects project-b,project-c \
 1. 출력된 주소의 `/login`으로 접속해 **Google 계정으로 로그인**을 누릅니다(Direct IAP로 자동 전환된 조직 환경에서는 주소 접속 즉시 Google IAP 로그인이 실행됩니다).
 2. `--admins`(`ADMIN_EMAILS`)로 지정한 계정은 즉시 관리자로, `--viewers`(`ALLOWED_USERS`)로 지정한 계정은 즉시 뷰어로 접속됩니다.
 3. 추가 사용자는 **설정 > 액세스 제어** 화면에서 이메일 또는 도메인을 바로 등록·승인할 수 있습니다.
-4. 기본 관리자 계정 `admin`에는 공용 기본 비밀번호가 없습니다. 처음 배포할 때(시크릿에 버전이 없을 때) 무작위 초기 비밀번호를 만들어 Secret Manager(`SERVICE_NAME-admin-password`)에 저장하고, 배포 마지막에 출력되는 `Admin password:` 명령(`gcloud secrets versions access latest --secret=ai-control-plane-admin-password --project=PROJECT_ID`)으로 확인합니다. Google 로그인을 쓸 수 없는 조직(ID/비밀번호 로그인으로 자동 전환)에서는 이 계정으로 들어온 뒤 **설정 > 액세스 제어**에서 비밀번호를 바꾸세요. 로그인 화면에는 계정이나 비밀번호 안내가 표시되지 않습니다.
+4. 기본 관리자 계정 `admin`은 신규 최초 배포 시 초기 비밀번호 `admin`으로 설정되어 Secret Manager(`SERVICE_NAME-admin-password`)에 저장되며, 최초 로그인 직후 **강제 비밀번호 변경 화면**(`/login?change_password=1`)이 표시됩니다. 새 비밀번호(8자 이상)로 변경하기 전에는 대시보드 및 모든 API가 차단(`403 password_change_required`)되며, 변경 즉시 초기 비밀번호 `admin`은 영구 폐기됩니다. 이미 기존 비밀번호가 저장된 배포의 재배포에서는 기존 비밀번호를 그대로 유지합니다. Google 로그인을 쓸 수 없는 조직(ID/비밀번호 로그인으로 자동 전환)에서도 이 계정으로 즉시 첫 로그인 후 비밀번호를 변경해 사용할 수 있습니다.
 
 ### 3.4 배포 후 확인
 
@@ -925,7 +925,7 @@ Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고
 
 여러 프로젝트, 외부 IdP, 에디션을 다루는 기반 설정입니다.
 
-- **범위**: `workspace.scope_type`을 `folder` 또는 `organization`으로 바꾸고 `workspace.scope_ids`에 숫자 ID를 넣으면 하위 프로젝트(중첩 폴더 포함)를 `workspace.scope_max_projects`(기본 300)까지 찾습니다. `workspace.scope_filter: gemini_enterprise`(기본)는 Gemini Enterprise 라이선스 구성이 배포된 프로젝트만 남기며, 권한 문제로 확인할 수 없는 프로젝트는 빼지 않습니다. 런타임 서비스 계정에 범위(폴더·조직) 수준 `roles/browser`가 필요합니다. 범위는 고객이 직접 고릅니다: **설정 > 워크스페이스 및 데이터 소스 > 워크스페이스 범위**에서 서비스 계정이 볼 수 있는 프로젝트·폴더·조직을 이름이나 ID로 검색해 추가하거나(한 번에 최대 500건, 더 있으면 검색어로 좁힘), ID를 직접 입력합니다.
+- **범위**: `workspace.scope_type`을 `folder` 또는 `organization`으로 바꾸고 `workspace.scope_ids`에 숫자 ID를 넣으면 하위 프로젝트(중첩 폴더 포함)를 `workspace.scope_max_projects`(기본 500)까지 찾습니다. `workspace.scope_filter: gemini_enterprise`(기본)는 Gemini Enterprise 라이선스 구성이 배포된 프로젝트만 남기며, 권한 문제로 확인할 수 없는 프로젝트는 빼지 않습니다. 런타임 서비스 계정에 범위(폴더·조직) 수준 `roles/browser`가 필요합니다. 범위는 고객이 직접 고릅니다: **설정 > 워크스페이스 및 데이터 소스 > 워크스페이스 범위**에서 서비스 계정이 볼 수 있는 프로젝트·폴더·조직을 이름이나 ID로 검색해 추가하거나(한 번에 최대 500건, 더 있으면 검색어로 좁힘), ID를 직접 입력합니다.
 - **중앙 감사 데이터셋**: 조직·폴더 집계 싱크로 모든 프로젝트의 로그를 한 데이터셋에 모으면 `workspace.audit_project`(`AUDIT_PROJECT`)에 그 프로젝트를 지정합니다. 그 데이터셋 하나만 읽고, 프로젝트를 선택하면 `logName`으로 거릅니다. VPC Service Controls 경계 안이면 싱크 서비스 계정의 인그레스 규칙이 필요합니다.
 - **Workforce ID(외부 IdP) 사용자**: 사용량과 금액은 집계합니다. 정지와 차단은 Caps API의 IAM 거부 정책이 하며, Workforce 주체를 다루는 방식은 Caps API 문서를 따릅니다.
 - **에디션별 월 크레딧**: `governance.antigravity.credit_source: license`(기본)이면 라이선스 배정의 구독 등급으로 사람별 월 크레딧을 정합니다(`credit_by_tier`, 기본 Standard 10 / Plus 15 / Standard 신흥 시장·종량제 0). 등급을 모르거나 라이선스를 읽지 못하면 `credit_per_user_month`를 쓰고, 개별 한도 규칙에 월 크레딧이 있으면 규칙이 우선합니다. 한도 판단과 리포트가 같은 값을 씁니다.
@@ -1049,7 +1049,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 | `product` | `name`, `tagline` | 제품명과 태그라인(화이트라벨) |
 | `branding` | `organization_name`, `logo_url`, `accent_color`, `default_locale`, `default_theme` | 조직 아이덴티티. 로고는 HTTPS URL 또는 `/assets/` 경로 |
 | `workspace` | `project_id`, `projects`, `scan_all_projects`, `quota_project_id`, `timezone`, `default_range_days`, `audit_dataset` | 대표·연동 관제 프로젝트, 자동 탐지 여부, 기본 조회 조건 |
-| `workspace` | `scope_type`(`projects` 기본 / `folder` / `organization`), `scope_ids`, `scope_max_projects`(기본 300), `scope_filter`, `audit_project`, `license_max_pages` | 폴더·조직 범위와 중앙 감사 데이터셋([7.12](#712-비용-정산-사람프로젝트조직)) |
+| `workspace` | `scope_type`(`projects` 기본 / `folder` / `organization`), `scope_ids`, `scope_max_projects`(기본 500), `scope_filter`, `audit_project`, `license_max_pages` | 폴더·조직 범위와 중앙 감사 데이터셋([7.12](#712-비용-정산-사람프로젝트조직)) |
 | `workspace.billing` | `project_id`, `dataset`, `table`, `account_id` | 결제 내보내기 위치 |
 | `workspace` | `discovery_engine_locations`, `agent_engine_regions`, `telemetry_datasets` | API 조회 위치와 추가 텔레메트리 데이터셋 |
 | `security` | `auth_mode`, `admins`, `allowed_users`, `google_client_id`, `public_base_url`, `session_hours`, `sign_in_bridge_url`, `bridge_return_url`, `iap_audience`, `mask_pii_for_viewers`, `guest_access`, `guest_redact_terms` | 인증과 권한 |
@@ -1132,7 +1132,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.3.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.4.0 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
