@@ -7,7 +7,7 @@
 
 .login-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  grid-template-columns: minmax(0, 1fr);
   min-height: 100vh;
 }
 
@@ -18,16 +18,16 @@
   padding: 40px 24px;
   background: var(--app-bg);
 }
-.login-panel { width: 100%; max-width: 420px; display: grid; gap: 18px; }
+.login-panel { width: 100%; max-width: 380px; display: grid; gap: 16px; }
 
 .login-card {
   display: grid;
-  gap: 22px;
-  padding: 36px 36px 30px;
+  gap: 20px;
+  padding: 32px 32px 28px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 20px;
-  box-shadow: var(--shadow-md), var(--card-sheen);
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgb(15 23 42 / .04);
 }
 .login-loading { display: grid; justify-items: center; gap: 18px; padding: 48px 0; }
 
@@ -37,7 +37,7 @@
 .login-brand .brand-org { font-size: 12.5px; }
 
 .login-head { display: grid; gap: 6px; }
-.login-title { font-size: 26px; line-height: 1.25; font-weight: 700; letter-spacing: -0.028em; color: var(--text); }
+.login-title { font-size: 22px; line-height: 1.25; font-weight: 700; letter-spacing: -0.028em; color: var(--text); }
 .login-desc { font-size: 14px; color: var(--text-2); }
 
 .login-alert { align-items: flex-start; }
@@ -128,55 +128,7 @@ a.login-btn:hover { text-decoration: none; }
 .login-lang button:hover { color: var(--text); }
 .login-lang button[aria-pressed="true"] { background: var(--surface-3); color: var(--text); }
 
-/* ---------- Brand side ---------- */
-.login-aside {
-  position: relative;
-  overflow: hidden;
-  color: #FFFFFF;
-  background:
-    radial-gradient(1100px 700px at 100% 0%, rgb(26 115 232 / .22), transparent 62%),
-    radial-gradient(800px 600px at 0% 100%, rgb(18 181 203 / .10), transparent 66%),
-    #0B1220;
-}
-.aside-inner {
-  position: relative;
-  display: grid; grid-template-rows: auto 1fr auto;
-  gap: 32px;
-  min-height: 100%;
-  padding: 48px 56px;
-}
-.aside-brand { display: flex; align-items: center; gap: 11px; font-weight: 650; font-size: 15px; letter-spacing: .01em; }
-.aside-glyph {
-  width: 32px; height: 32px;
-  display: grid; place-items: center;
-  background: transparent;
-}
-.aside-glyph svg { width: 100%; height: 100%; display: block; }
-.aside-glyph .brand-core-outer { fill: #F4F4F5; }
-.aside-glyph .brand-core-inner { fill: #111218; }
-.aside-copy { align-self: center; display: grid; gap: 18px; max-width: 520px; }
-.aside-eyebrow { font-size: 12px; font-weight: 650; letter-spacing: .12em; text-transform: uppercase; color: rgba(255, 255, 255, .72); }
-.aside-title { font-size: 34px; line-height: 1.22; font-weight: 700; letter-spacing: -0.03em; text-wrap: balance; }
-.aside-features { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 16px; }
-.aside-features li { display: flex; align-items: flex-start; gap: 14px; }
-.aside-feature-icon {
-  width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
-  display: grid; place-items: center;
-  background: rgba(255, 255, 255, .08);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .12);
-}
-.aside-feature-text { display: grid; gap: 2px; }
-.aside-feature-text strong { font-size: 14.5px; font-weight: 650; }
-.aside-feature-text span { font-size: 13.5px; line-height: 1.5; color: rgba(255, 255, 255, .78); }
-.aside-foot { font-size: 12.5px; color: rgba(255, 255, 255, .7); }
-
-html:lang(ko) .aside-title { word-break: keep-all; }
-
 /* ---------- Responsive ---------- */
-@media (max-width: 960px) {
-  .login-layout { grid-template-columns: minmax(0, 1fr); }
-  .login-aside { display: none; }
-}
 @media (max-width: 480px) {
   .login-main { padding: 24px 14px; place-items: start center; }
   .login-card { padding: 24px 20px 22px; gap: 18px; }

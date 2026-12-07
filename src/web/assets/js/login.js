@@ -14,12 +14,11 @@ import { h, s, mount } from './core/dom.js';
 import { t, setLocale, getLocale } from './core/i18n.js';
 import { icon } from './core/icons.js';
 import { api, setCsrfToken } from './core/api.js';
-import { applyAccent, brandMark, brandGlyph, accountAvatar } from './core/brand.js';
+import { applyAccent, brandMark, accountAvatar } from './core/brand.js';
 
 const PREFS_KEY = 'cp.prefs';
 const card = document.getElementById('login-card');
 const footer = document.getElementById('login-footer');
-const aside = document.getElementById('login-aside');
 const query = new URLSearchParams(window.location.search);
 const isLogoutPath = window.location.pathname === '/logout';
 const notice = {
@@ -30,12 +29,6 @@ const notice = {
 };
 let state = null;
 let loadFailed = false;
-
-const FEATURES = [
-  ['layers', 'One view of AI usage', 'Gemini Enterprise, Gemini Notebook, agents, models and cost in a single workspace.'],
-  ['shield-check', 'Governance with guardrails', 'Policy controls with safety checks and an auditable change history.'],
-  ['lock', 'Runs in your cloud', 'Deployed in your own Google Cloud project, under your organization\'s control.'],
-];
 
 /* ------------------------------------------------------------------ preferences */
 
@@ -360,7 +353,7 @@ function signInView() {
   const google = Boolean(state && state.googleEnabled !== false);
   const hasAltActions = google || guest;
   return [
-    heading(t('Sign in'), t('Sign in with your account ID and password to continue to {product}.', { product: productName() })),
+    heading(t('Sign in'), null),
     noticeAlert(),
     passwordFormView(),
     hasAltActions ? h('div', { class: 'login-divider' }, h('span', null, t('or'))) : null,
@@ -368,12 +361,7 @@ function signInView() {
       google ? googleButton() : null,
       guest ? linkButton(t('Continue as guest'), nextTarget(), 'ghost', 'arrow-right') : null,
       google && (notice.error === 'not_approved' || notice.error === 'blocked') && state && state.switchAccountUrl ? switchAccountButton(t('Use another account')) : null) : null,
-    note(guest
-      ? t('Guests can look around with identifiers hidden. Administration needs an account approved by your administrators.')
-      : (google
-        ? t('Sign in with your assigned ID and password, or use an approved Google account.')
-        : t('Sign in with your assigned account ID and password.'))),
-    google ? googleHintNote() : null,
+    google && (notice.error === 'not_approved' || notice.error === 'blocked') ? googleHintNote() : null,
   ];
 }
 
@@ -500,15 +488,7 @@ function changePasswordView(user) {
   });
 
   return [
-    heading(
-      t('Change initial administrator password'),
-      t('You signed in with the initial administrator password. Set a new password before accessing {product}.', { product: productName() }),
-    ),
-    alertBox({
-      tone: 'warning',
-      title: t('Password change required'),
-      text: t('Choose a new password of at least 8 characters. After saving, the initial password can no longer be used.'),
-    }),
+    heading(t('Change initial administrator password'), t('New password must be at least 8 characters.')),
     accountBox(user),
     form,
     h('div', { class: 'login-actions' }, signOutBtn),
@@ -533,9 +513,7 @@ function signedInView(user) {
     ];
   }
   return [
-    heading(t('You are signed in'), google
-      ? t('Continue to {product} or switch to another Google account.', { product: productName() })
-      : t('Continue to {product}.', { product: productName() })),
+    heading(t('You are signed in'), null),
     noticeAlert(),
     accountBox(user),
     h('div', { class: 'login-actions' },
@@ -601,19 +579,6 @@ function renderFooter() {
       langBtn('en', 'English'), langBtn('ko', '\ud55c\uad6d\uc5b4')));
 }
 
-function renderAside() {
-  const tagline = state && state.product && state.product.tagline;
-  mount(aside, h('div', { class: 'aside-inner' },
-    h('div', { class: 'aside-brand' }, h('span', { class: 'aside-glyph' }, brandGlyph(22)), h('span', null, productName())),
-    h('div', { class: 'aside-copy' },
-      h('p', { class: 'aside-eyebrow' }, t('AI governance workspace')),
-      h('h2', { class: 'aside-title' }, tagline ? t(tagline) : t('Unified governance for Gemini Enterprise and Gemini Platform')),
-      h('ul', { class: 'aside-features' }, FEATURES.map(([ic, title, desc]) => h('li', null,
-        h('span', { class: 'aside-feature-icon' }, icon(ic, { size: 16 })),
-        h('div', { class: 'aside-feature-text' }, h('strong', null, t(title)), h('span', null, t(desc))))))),
-    orgName() ? h('p', { class: 'aside-foot' }, t('Licensed to {org}', { org: orgName() })) : h('span')));
-}
-
 function render() {
   const titleText = requiresPasswordChange() && !isLogoutPath
     ? t('Change initial administrator password')
@@ -621,7 +586,6 @@ function render() {
   document.title = `${titleText} \u00b7 ${productName()}`;
   renderCard();
   renderFooter();
-  renderAside();
 }
 
 async function init() {
