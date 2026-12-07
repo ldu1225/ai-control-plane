@@ -40,6 +40,13 @@ WEB_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__
 RANGE_PARAMS = {"start", "end", "granularity"}
 # GET ?refresh=1 on a route with refreshable=True drops its cached entry first (the page's Refresh button).
 REFRESH_PARAM = "refresh"
+# Slow first-paint pages (5-13 s cold): a cold instance answers them from the durable last-good snapshot at once and
+# refreshes in the background (services/route_snapshots.py). Purged on every caps write and settings change.
+SNAPSHOT_ROUTES = frozenset((
+    "/api/v1/overview/summary", "/api/v1/users", "/api/v1/finops/summary", "/api/v1/models/catalog",
+    "/api/v1/governance/antigravity/caps-onboarding", "/api/v1/gemini-enterprise/summary",
+    "/api/v1/notebooklm/summary",
+))
 ENFORCE_PATH = "/api/v1/governance/antigravity/enforce"
 PASSWORD_CHANGE_ALLOWED_API = frozenset({
     ("GET", "/api/v1/auth/state"),
@@ -477,7 +484,8 @@ class ControlPlaneHandler(BaseHandler):
                     return {"data": value, "warnings": list(ctx.warnings), "sources": sorted(ctx.sources),
                             "generatedAt": now_iso()}
                 cacheable = lambda r: not any(w["code"] in svc_base.TRANSIENT_CODES for w in r["warnings"])
-                snap_name = opts.get("snapshot")
+                # Slow first-paint routes keep a durable last-good snapshot (snapshot=True, SNAPSHOT_ROUTES).
+                snap_name = opts.get("snapshot") or path in SNAPSHOT_ROUTES
                 result = None
                 if snap_name and not refresh_requested and not app.cache.has_any(key):
                     # Cold instance: answer with the last good result saved by any instance, refresh behind it.
@@ -488,6 +496,8 @@ class ControlPlaneHandler(BaseHandler):
                 if result is None:
                     snap_gen = route_snapshots.generation()
                     result, cached = app.cache.get_or_compute(key, ttl, compute, cacheable=cacheable)
+                    if snap_name:
+                        route_snapshots.mark_seen(key)
                     if snap_name and not cached and cacheable(result):
                         route_snapshots.save_async(app, key, result, snap_gen)
                 data, warnings, sources, generated = (result["data"], result["warnings"], result["sources"],

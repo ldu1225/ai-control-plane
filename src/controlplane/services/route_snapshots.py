@@ -1,10 +1,14 @@
-"""Durable last-good snapshots of slow cached routes (routes registered with snapshot=True).
+"""Durable last-good snapshots of cached GET routes.
 
-A cold Cloud Run instance has an empty in-memory cache, so the first visitor used to wait for every Caps API and
-BigQuery read behind the route (5-10 s for the overview "AI budget & cap governance" card). Each instance now saves
-the last good answer next to the settings document (aux/route_snapshots.json); a cold instance answers from that
-snapshot at once and refreshes it in the background. Writes that change caps state (App.invalidate_governance) and
-settings changes purge the snapshots, so a stale answer is never served after an administrator change.
+A cold Cloud Run instance has an empty in-memory cache, so the first visitor used to wait for every Caps API,
+Cloud Logging and BigQuery read behind a page (5-13 s for Users, the overview governance card, FinOps, the model
+catalog). Each instance now saves the last good answer of every cached GET route next to the settings document
+(aux/rs_<hash>.json, one small document per route and parameter set); a cold instance answers from that snapshot at
+once and refreshes it in the background (stale-while-revalidate across instances).
+
+Writes that change caps state (App.invalidate_governance) and settings changes bump a shared generation
+(aux/route_snapshot_gen.json); snapshots of an older generation are ignored, so a stale answer is never served after
+an administrator change. Snapshots older than MAX_AGE_SECONDS are ignored too.
 """
 
 import hashlib
@@ -17,38 +21,69 @@ from ..settings_store import aux_docs
 
 LOG = logging.getLogger("controlplane.route_snapshots")
 
-DOC = "route_snapshots"
+GEN_DOC = "route_snapshot_gen"
+DOC_PREFIX = "rs_"
 MAX_AGE_SECONDS = 24 * 3600
 MIN_SAVE_INTERVAL_SECONDS = 60
-MAX_ENTRIES = 16
 MAX_BYTES = 4 * 1024 * 1024
 
 _LOCK = threading.Lock()
-_STATE = {"gen": 0, "saved": {}}
+_STATE = {"gen": 0, "saved": {}, "seen": set()}
 
 
 def _sig(key):
     raw = json.dumps(key, sort_keys=True, default=str, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _doc_name(key):
+    return DOC_PREFIX + _sig(key)
 
 
 def generation():
+    """In-process generation, bumped by purge(); captured before a compute so a write in between drops its save."""
     with _LOCK:
         return _STATE["gen"]
 
 
-def load(app, key):
-    """The saved result envelope ({data, warnings, sources, generatedAt}) for key, or None."""
+def _shared_gen(app):
     try:
-        doc, _ = aux_docs(app).load(DOC)
+        doc, _ = aux_docs(app).load(GEN_DOC)
+        value = (doc or {}).get("gen")
+        return int(value) if isinstance(value, (int, float)) else 0
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("route snapshot generation unavailable: %s", type(err).__name__)
+        return None
+
+
+def mark_seen(key):
+    """Records that this process computed key; later cache misses (after invalidation) recompute instead of using
+    a snapshot, so snapshots only ever answer the first request of a cold process."""
+    with _LOCK:
+        seen = _STATE["seen"]
+        if len(seen) > 8192:
+            seen.clear()
+        seen.add(_sig(key))
+
+
+def load(app, key):
+    """The saved result envelope ({data, warnings, sources, generatedAt}) for key, or None. Only a key this process
+    has never computed is answered from a snapshot (a cold instance)."""
+    with _LOCK:
+        if _sig(key) in _STATE["seen"]:
+            return None
+    shared = _shared_gen(app)
+    if shared is None:
+        return None
+    try:
+        doc, _ = aux_docs(app).load(_doc_name(key))
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("route snapshot load failed: %s", type(err).__name__)
         return None
-    entry = (doc or {}).get(_sig(key)) if isinstance(doc, dict) else None
-    if not isinstance(entry, dict):
+    if not isinstance(doc, dict) or doc.get("gen") != shared:
         return None
-    ts = entry.get("ts")
-    result = entry.get("result")
+    ts = doc.get("ts")
+    result = doc.get("result")
     if not isinstance(ts, (int, float)) or time.time() - ts > MAX_AGE_SECONDS:
         return None
     if not isinstance(result, dict) or "data" not in result:
@@ -59,33 +94,35 @@ def load(app, key):
 
 
 def _save(app, key, result, gen):
-    sig = _sig(key)
+    name = _doc_name(key)
     now = time.time()
     with _LOCK:
         if gen != _STATE["gen"]:
             return False
-        last = _STATE["saved"].get(sig, 0)
-        if now - last < MIN_SAVE_INTERVAL_SECONDS:
+        if now - _STATE["saved"].get(name, 0) < MIN_SAVE_INTERVAL_SECONDS:
             return False
-        _STATE["saved"][sig] = now
+        _STATE["saved"][name] = now
+        if len(_STATE["saved"]) > 4096:
+            _STATE["saved"].clear()
     try:
         if len(json.dumps(result, default=str)) > MAX_BYTES:
             return False
     except (TypeError, ValueError):
+        return False
+    shared = _shared_gen(app)
+    if shared is None:
         return False
 
     def apply(doc):
         with _LOCK:
             if gen != _STATE["gen"]:
                 return False
-        doc[sig] = {"ts": now, "result": result}
-        for old in sorted(doc, key=lambda k: (doc[k] or {}).get("ts", 0) if isinstance(doc[k], dict) else 0)[
-                :max(0, len(doc) - MAX_ENTRIES)]:
-            doc.pop(old, None)
+        doc.clear()
+        doc.update({"gen": shared, "ts": now, "result": result})
         return True
 
     try:
-        return bool(aux_docs(app).mutate(DOC, apply))
+        return bool(aux_docs(app).mutate(name, apply))
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("route snapshot save failed: %s", type(err).__name__)
         return False
@@ -103,6 +140,7 @@ def refresh_async(app, key, ttl, compute, cacheable):
     def run():
         try:
             result, cached = app.cache.get_or_compute(key, ttl, compute, cacheable=cacheable)
+            mark_seen(key)
             if not cached and cacheable(result):
                 _save(app, key, result, gen)
         except Exception as err:  # pylint: disable=broad-except
@@ -112,18 +150,17 @@ def refresh_async(app, key, ttl, compute, cacheable):
 
 
 def purge(app):
-    """Drops every snapshot (after caps writes and settings changes). Never raises."""
+    """Invalidates every snapshot of every instance (after caps writes and settings changes). Never raises."""
     with _LOCK:
         _STATE["gen"] += 1
         _STATE["saved"].clear()
 
-    def clear(doc):
-        doc.clear()
+    def bump(doc):
+        value = doc.get("gen")
+        doc["gen"] = (int(value) if isinstance(value, (int, float)) else 0) + 1
         return True
 
     try:
-        doc, _ = aux_docs(app).load(DOC, fresh=True)
-        if doc:
-            aux_docs(app).mutate(DOC, clear)
+        aux_docs(app).mutate(GEN_DOC, bump)
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("route snapshot purge failed: %s", type(err).__name__)

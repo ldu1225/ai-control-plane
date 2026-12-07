@@ -18,8 +18,16 @@ def _app():
 
 
 class RouteSnapshotTest(unittest.TestCase):
+    def test_key_computed_in_this_process_never_uses_a_snapshot(self):
+        app = _app()
+        rs._save(app, KEY, RESULT, rs.generation())
+        self.assertIsNotNone(rs.load(app, KEY))
+        rs.mark_seen(KEY)
+        self.assertIsNone(rs.load(app, KEY))
+
     def setUp(self):
         rs._STATE["saved"].clear()
+        rs._STATE["seen"].clear()
 
     def test_save_then_load_round_trip(self):
         app = _app()
@@ -27,6 +35,13 @@ class RouteSnapshotTest(unittest.TestCase):
         self.assertTrue(rs._save(app, KEY, RESULT, rs.generation()))
         self.assertEqual(rs.load(app, KEY)["data"], RESULT["data"])
         self.assertIsNone(rs.load(app, KEY[:-1] + (8,)))  # another settings version never matches
+
+    def test_purge_from_another_instance_invalidates(self):
+        app = _app()
+        rs._save(app, KEY, RESULT, rs.generation())
+        other = types.SimpleNamespace(aux_docs=app.aux_docs, cache=TTLCache())  # same bucket, other process state
+        rs.purge(other)
+        self.assertIsNone(rs.load(app, KEY))
 
     def test_purge_drops_snapshots_and_blocks_in_flight_saves(self):
         app = _app()
