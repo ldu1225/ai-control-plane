@@ -748,35 +748,31 @@ def _people_of(raw):
 
 
 def group_directory(ctx):
-    """{group id: {"name", "members": [person keys]}} of the groups the control plane already manages (Caps API
-    GET /v1/groups, or the local group store when the Caps API has no groups), or None when they cannot be read.
-    Never raises."""
+    """{group id: {"name", "members": [person keys]}} of every group the control plane already shows on the
+    Antigravity Groups tab: Caps API groups (GET /v1/groups, or the local group store when the Caps API has none) plus
+    the inherited Google / Cloud Identity groups discovered from IAM. None when they cannot be read. Never raises."""
     from .. import caps_client
-    from ..caps_client import CapsApiError
     from . import caps_groups
     client = caps_client.client_for(ctx)
     if client is None:
         return None
     try:
-        try:
-            reply = client.get_all(caps_groups.GROUPS_PATH, {"limit": caps_groups.GROUPS_PAGE},
-                                   max_pages=caps_groups.GROUPS_MAX_PAGES)
-            items = [g for g in ((reply.data or {}).get("data") or []) if isinstance(g, dict)]
-        except CapsApiError as err:
-            if err.status != 404:
-                LOG.warning("groups unavailable for the organization model: status=%s", err.status)
-                return None
-            local = caps_groups._local_load(ctx).get("groups") or {}  # pylint: disable=protected-access
-            items = [dict(g, id=g.get("id") or gid) for gid, g in local.items() if isinstance(g, dict)]
+        snap = caps_groups.groups_snapshot(ctx, client=client, include_inherited=True)
     except Exception as err:  # pylint: disable=broad-except
         LOG.warning("groups unavailable for the organization model: %s", type(err).__name__)
         return None
+    if not snap or not snap.get("readable", True):
+        return None
     out = {}
-    for g in items:
+    for g in snap.get("groups") or ():
+        if not isinstance(g, dict):
+            continue
         gid = str(g.get("id") or "")
         if valid_group_id(gid):
             name = g.get("name") if isinstance(g.get("name"), str) and g.get("name").strip() else gid
-            out[gid] = {"name": HIDDEN_RE.sub("", name)[:200], "members": _people_of(g)}
+            members = g.get("effectiveMembers")
+            raw = {"effective_members": members} if isinstance(members, list) else g
+            out[gid] = {"name": HIDDEN_RE.sub("", name)[:200], "members": _people_of(raw)}
     return out
 
 
