@@ -45,7 +45,11 @@ REFRESH_PARAM = "refresh"
 SNAPSHOT_ROUTES = frozenset((
     "/api/v1/overview/summary", "/api/v1/users", "/api/v1/finops/summary", "/api/v1/models/catalog",
     "/api/v1/governance/antigravity/caps-onboarding", "/api/v1/gemini-enterprise/summary",
-    "/api/v1/notebooklm/summary",
+    "/api/v1/notebooklm/summary", "/api/v1/system/available-months", "/api/v1/gemini-enterprise/licenses",
+    "/api/v1/gemini-enterprise/features", "/api/v1/gemini-enterprise/file-uploads", "/api/v1/gemini-enterprise/dev-tools",
+    "/api/v1/models/usage", "/api/v1/model-armor/summary", "/api/v1/agent-platform/deployments",
+    "/api/v1/agent-platform/gateway", "/api/v1/agent-platform/gateways/traffic",
+    "/api/v1/governance/antigravity/enforcement", "/api/v1/governance/antigravity/agent-activity",
 ))
 ENFORCE_PATH = "/api/v1/governance/antigravity/enforce"
 PASSWORD_CHANGE_ALLOWED_API = frozenset({
