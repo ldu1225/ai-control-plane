@@ -202,7 +202,7 @@ def _drop_requests(ctx, members):
     ctx.app.settings.mutate_auth(apply, ctx.identity.email)
 
 
-def save_user(ctx):
+def save_user(ctx, handler=None):
     """POST /api/v1/access/users {email|emails, role, password?}: approve accounts, create ID/Password accounts,
     change roles, or update passwords."""
     role = ctx.body.get("role")
@@ -247,6 +247,8 @@ def save_user(ctx):
 
     id_or_pw_members = [m for m in members if has_password or "@" not in m or m in existing_accounts]
     explicit_members = [m for m in members if m != "*" and not m.startswith("*@")]
+    caller_email = str(getattr(ctx.identity, "email", "") or "").strip().lower()
+    rotated_self_ims = {"value": 0}
     if id_or_pw_members or explicit_members:
         when = now_iso()
 
@@ -255,6 +257,8 @@ def save_user(ctx):
             for member in explicit_members:
                 blocked.pop(member, None)
             accts = auth.setdefault("accounts", {})
+            revoked = auth.setdefault("revoked", {})
+            now_ms = int(time.time() * 1000)
             for member in id_or_pw_members:
                 if member == "*" or member.startswith("*@"):
                     continue
@@ -262,6 +266,13 @@ def save_user(ctx):
                 cur["role"] = "admin" if member == "admin" else role
                 if pw_hash:
                     cur["passwordHash"] = pw_hash
+                    prev_rev = int(revoked.get(member, 0))
+                    if member == caller_email:
+                        new_ims = max(now_ms + 1, prev_rev + 2)
+                        revoked[member] = new_ims - 1
+                        rotated_self_ims["value"] = new_ims
+                    else:
+                        revoked[member] = max(now_ms, prev_rev + 1)
                 cur["updatedAt"] = when
                 accts[member] = cur
         ctx.app.settings.mutate_auth(apply_accounts, ctx.identity.email)
@@ -270,6 +281,11 @@ def save_user(ctx):
         LOG.info("access granted member=%s role=%s pw=%s", uid_for(member), role, bool(pw_hash))
     out = summary(ctx)
     out["iapResults"] = iap_results
+    if rotated_self_ims["value"] and handler is not None and getattr(ctx.app, "auth", None) is not None:
+        cookie = ctx.app.auth.issue_rotated_session_cookie(
+            ctx.identity, handler.headers, ctx.settings, rotated_self_ims["value"]
+        )
+        return out, [("Set-Cookie", cookie)]
     return out
 
 

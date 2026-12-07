@@ -1316,7 +1316,8 @@ def ensure_background_discovery(app, actor="system:background", allow_uncached_a
 
 def discover(ctx):
     """Every telemetry source of the scanned projects, served immediately from the periodic snapshot when available."""
-    force_refresh = str((ctx.params or {}).get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    is_admin = bool(getattr(ctx.identity, "is_admin", False))
+    force_refresh = is_admin and str((ctx.params or {}).get("refresh") or "").strip().lower() in ("1", "true", "yes")
     app = getattr(ctx, "app", None)
     snap = _load_discovery_snapshot(ctx) if (app is not None and not force_refresh) else None
     if snap is not None:

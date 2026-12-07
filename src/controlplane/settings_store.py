@@ -806,19 +806,24 @@ class SettingsManager:
                 self.version += 1
 
     def maybe_reload(self):
-        if self._reloading:
-            return
-        now = time.monotonic()
-        if now - self._loaded_at < RELOAD_SECONDS:
-            probe = getattr(self.store, "generation", None)
-            if probe is None or now - getattr(self, "_probed_at", 0.0) < GENERATION_PROBE_SECONDS:
+        with self._lock:
+            if self._reloading:
                 return
-            self._probed_at = now
+            now = time.monotonic()
+            loaded_at = self._loaded_at
+            probed_at = getattr(self, "_probed_at", 0.0)
+            known_gen = self._generation
+        if now - loaded_at < RELOAD_SECONDS:
+            probe = getattr(self.store, "generation", None)
+            if probe is None or now - probed_at < GENERATION_PROBE_SECONDS:
+                return
+            with self._lock:
+                self._probed_at = now
             try:
                 current = probe()
             except Exception:  # a failed probe never breaks a request; the periodic reload still runs
                 current = None
-            if current is None or current == self._generation:
+            if current is None or current == known_gen:
                 return
         with self._lock:
             if self._reloading:
@@ -827,7 +832,33 @@ class SettingsManager:
         try:
             self.reload()
         finally:
-            self._reloading = False
+            with self._lock:
+                self._reloading = False
+
+    def sync_if_stale(self):
+        """Immediately checks the backing store generation (bypassing the periodic throttle) and reloads on change.
+        Used on authentication-critical paths (login, password change) so multi-instance updates propagate immediately."""
+        probe = getattr(self.store, "generation", None)
+        if probe is None:
+            return
+        with self._lock:
+            if self._reloading:
+                return
+            known_gen = self._generation
+        try:
+            current = probe()
+        except Exception:
+            return
+        with self._lock:
+            self._probed_at = time.monotonic()
+            if current is None or current == known_gen or self._reloading:
+                return
+            self._reloading = True
+        try:
+            self.reload()
+        finally:
+            with self._lock:
+                self._reloading = False
 
     # -- reading ------------------------------------------------------------------
     def snapshot(self):

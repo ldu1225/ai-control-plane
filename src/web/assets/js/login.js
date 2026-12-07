@@ -88,7 +88,7 @@ function orgName() {
 function nextTarget() {
   const raw = query.get('next') || '/';
   const target = raw.includes('#') || !window.location.hash ? raw : raw + window.location.hash;
-  if (!target.startsWith('/') || target.startsWith('//') || target.includes('\\') || target.length > 512) return '/';
+  if (!isSameOriginPath(target) || target.length > 512) return '/';
   if (/^\/(?:login|logout|auth\/|api\/)/.test(target)) return '/';
   return target;
 }
@@ -103,7 +103,13 @@ function requiresPasswordChange() {
 }
 
 function isSameOriginPath(value) {
-  return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//') && !value.includes('\\');
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return false;
+  if (/[\x00-\x1f\x7f]/.test(value)) return false;
+  try {
+    return new URL(value, window.location.origin).origin === window.location.origin;
+  } catch (e) {
+    return false;
+  }
 }
 
 /** Removes one-time notice parameters so a refresh does not repeat them. */

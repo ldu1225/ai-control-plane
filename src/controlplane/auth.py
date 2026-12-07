@@ -346,8 +346,14 @@ class GoogleSignIn:
         initial = self.initial_admin_password()
         return initial.lower() == DEFAULT_INITIAL_ADMIN_PASSWORD or len(initial) < MIN_CHANGED_PASSWORD_LENGTH
 
+    def _sync_auth_store(self):
+        sync = getattr(self.settings, "sync_if_stale", None)
+        if callable(sync):
+            sync()
+
     def password_login(self, username, password, next_path, headers, settings):
         """Authenticates an ID/Email + Password login and returns (user_dict, redirect_path, cookies)."""
+        self._sync_auth_store()
         username = str(username or "").strip().lower()
         password = str(password or "")
         if not username or not password or len(username) > 254 or len(password) > 256:
@@ -394,6 +400,7 @@ class GoogleSignIn:
         clears immediately across instances and restarts."""
         if self.settings is None:
             raise ApiError("unavailable", "Password changes are unavailable without a settings store.")
+        self._sync_auth_store()
         username = str(getattr(identity, "email", "") or "").strip().lower()
         if not username or username == "anonymous":
             raise ApiError("unauthenticated", "Sign in to continue.")
@@ -430,6 +437,7 @@ class GoogleSignIn:
         role = "admin" if (username == "admin" or getattr(identity, "role", "") == "admin" or
                            is_admin_email(username, sec.get("admins"))) else "viewer"
         display_name = "Administrator" if username == "admin" else (getattr(identity, "name", "") or username)
+        rotated_ims = {"value": 0}
 
         def apply(auth):
             accts = auth.setdefault("accounts", {})
@@ -440,14 +448,35 @@ class GoogleSignIn:
             cur["passwordHash"] = pw_hash
             cur["updatedAt"] = when
             accts[username] = cur
-            if current_ims > 1:
-                prev_rev = int((auth.get("revoked") or {}).get(username, 0))
-                if current_ims - 1 > prev_rev:
-                    auth.setdefault("revoked", {})[username] = current_ims - 1
+            prev_rev = int((auth.get("revoked") or {}).get(username, 0))
+            now_ms = int(time.time() * 1000)
+            new_ims = max(now_ms + 1, prev_rev + 2, current_ims + 2)
+            # Revoke EVERY prior session (including concurrent sessions issued in the same millisecond
+            # or after current_ims) and rotate the caller onto a fresh session cookie with ims=new_ims.
+            auth.setdefault("revoked", {})[username] = new_ims - 1
+            rotated_ims["value"] = new_ims
 
         self.settings.mutate_auth(apply, username)
+        https = request_is_https(headers)
+        hours = self.session_hours(settings)
+        new_claims = {"email": username, "name": display_name, "picture": "", "sub": "local:" + username,
+                      "pw": True, "role": role, "ims": rotated_ims["value"]}
+        new_session = self.sessions.sign(new_claims, hours * 3600)
+        cookies = [self._cookie(SESSION_COOKIE, new_session, https, hours * 3600),
+                   self._clear(NOTICE_COOKIE, https)]
         LOG.info("password changed uid=%s", uid_for(username))
-        return {"ok": True, "redirect": safe_next(next_path or "/")}
+        return {"ok": True, "redirect": safe_next(next_path or "/")}, cookies
+
+    def issue_rotated_session_cookie(self, identity, headers, settings, issued_ms):
+        """Builds a fresh signed session cookie for the caller after an administrative self-password update."""
+        username = str(getattr(identity, "email", "") or "").strip().lower()
+        role = "admin" if (username == "admin" or getattr(identity, "role", "") == "admin") else "viewer"
+        display_name = "Administrator" if username == "admin" else (getattr(identity, "name", "") or username)
+        https = request_is_https(headers)
+        hours = self.session_hours(settings)
+        claims = {"email": username, "name": display_name, "picture": "", "sub": "local:" + username,
+                  "pw": True, "role": role, "ims": int(issued_ms)}
+        return self._cookie(SESSION_COOKIE, self.sessions.sign(claims, hours * 3600), https, hours * 3600)
 
     def user_from_headers(self, headers, settings):
         """Returns the session claims of an approved, unrevoked account or None."""

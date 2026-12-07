@@ -526,6 +526,16 @@ def summary(ctx):
     return out
 
 
+def summary_viewer_view(data):
+    """Strips deployment billing account identifiers from non-admin FinOps responses."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if out.get("billingAccountId") is not None:
+        out["billingAccountId"] = None
+    return out
+
+
 def ai_spend(ctx, rng):
     """AI-only spend (gross, credits, net, previous net, trend) for the overview."""
     project_filter = getattr(ctx, "selected_project", "all") or "all"

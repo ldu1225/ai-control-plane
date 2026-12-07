@@ -429,10 +429,14 @@ class GoogleSignInFlowTest(unittest.TestCase):
             self.assertEqual(self.post("/api/v1/settings", v_sess, {"section": "product", "values": {"name": "X"}}).status,
                              403)
 
-            # 6. Update built-in admin password; the initial password stops working, the new password works
+            # 6. Update built-in admin password; initial password stops working, old session is revoked, rotated cookie works
+            old_admin_sess = admin_sess
             r3 = self.post("/api/v1/access/users", admin_sess,
                            {"email": "admin", "role": "admin", "password": "new-admin-pw"})
             self.assertEqual(r3.status, 200)
+            self.assertIn("cp_session", r3.cookies())
+            admin_sess = r3.cookies()["cp_session"][0]
+            self.assertEqual(self.request("GET", "/api/v1/bootstrap", cookies={"cp_session": old_admin_sess}).status, 401)
         state2 = self.request("GET", "/api/v1/auth/state").json()["data"]
         self.assertNotIn("defaultAdminPassword", state2)
         self.assertNotIn("mustChangePassword", state2)
@@ -832,14 +836,30 @@ class FirstLoginPasswordChangeTest(unittest.TestCase):
             self.assertEqual(bad_res.status, 400, (bad_cur, bad_new, bad_res.body))
             self.assertTrue(app.auth.must_change_password("admin"))
 
-        # 7. Valid strong new password succeeds and permanently disables 'admin'
+        # 7. Valid strong new password succeeds, rotates caller session, and revokes concurrent/old sessions
+        concurrent_res = self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "admin", "next": "/"},
+        )
+        self.assertEqual(concurrent_res.status, 200)
+        concurrent_sess = concurrent_res.cookies()["cp_session"][0]
+
+        old_sess = sess
         ok = change_pw("admin", "NewStrongPass!2026")
         self.assertEqual(ok.status, 200, ok.body)
         self.assertEqual(ok.json()["data"], {"ok": True, "redirect": "/"})
+        self.assertIn("cp_session", ok.cookies())
+        sess = ok.cookies()["cp_session"][0]
+        self.assertNotEqual(sess, old_sess)
         self.assertFalse(app.auth.must_change_password("admin"))
         self.assertFalse(app.auth.default_admin_password_active())
 
-        # Existing session now accesses APIs and pages cleanly
+        # Both the pre-change session and any concurrent admin/admin session are immediately revoked (401)
+        self.assertEqual(self._req(port, "GET", "/api/v1/settings", cookies={"cp_session": old_sess}).status, 401)
+        self.assertEqual(self._req(port, "GET", "/api/v1/settings", cookies={"cp_session": concurrent_sess}).status, 401)
+
+        # Rotated session now accesses APIs and pages cleanly
         self.assertEqual(self._req(port, "GET", "/api/v1/settings", cookies={"cp_session": sess}).status, 200)
         self.assertEqual(self._req(port, "GET", "/api/v1/access", cookies={"cp_session": sess}).status, 200)
         self.assertEqual(self._req(port, "GET", "/", cookies={"cp_session": sess}).status, 200)

@@ -183,7 +183,7 @@ def change_password(ctx, handler):
     if mode != "google" or sign_in is None:
         raise ApiError("bad_request", "Password sign-in is not enabled on this deployment.")
     body = ctx.body or {}
-    return sign_in.change_password(
+    payload, cookies = sign_in.change_password(
         ctx.identity,
         body.get("currentPassword"),
         body.get("newPassword"),
@@ -191,6 +191,7 @@ def change_password(ctx, handler):
         handler.headers,
         s,
     )
+    return payload, [("Set-Cookie", c) for c in cookies]
 
 
 def logout(ctx, handler):

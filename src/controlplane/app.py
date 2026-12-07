@@ -65,7 +65,7 @@ _route("POST", "/api/v1/auth/login", system.password_login, handler=True, public
 _route("POST", "/api/v1/auth/change-password", system.change_password, handler=True, rate="login", mask=False)
 _route("POST", "/api/v1/auth/logout", system.logout, handler=True, mask=False)
 _route("GET", "/api/v1/access", access.summary, admin_read=True, mask=False)
-_route("POST", "/api/v1/access/users", access.save_user, admin=True, mask=False)
+_route("POST", "/api/v1/access/users", access.save_user, admin=True, handler=True, mask=False)
 _route("POST", "/api/v1/access/users/delete", access.delete_user, admin=True, mask=False)
 _route("POST", "/api/v1/access/requests/dismiss", access.dismiss_request, admin=True, mask=False)
 _route("POST", "/api/v1/access/iap", access.allow_iap, admin=True, mask=False)
@@ -242,7 +242,8 @@ _route("GET", "/api/v1/governance/audit-log", _CAPS(caps_governance.audit_log), 
        ttl=30)
 _route("GET", "/api/v1/governance/antigravity/agent-activity", agent_activity.summary, module="antigravity", range=True,
        cache=True)
-_route("GET", "/api/v1/finops/summary", finops.summary, module="finops", range=True, cache=True)
+_route("GET", "/api/v1/finops/summary", finops.summary, module="finops", range=True, cache=True,
+       viewer_view=finops.summary_viewer_view)
 _route("GET", "/api/v1/finops/pricing", pricing_sync.get_pricing, module="finops", cache=True, ttl=60)
 _route("POST", "/api/v1/finops/pricing/sync", pricing_sync.trigger_sync, module="finops", admin=True,
        rate="governance", scheduler=True)
