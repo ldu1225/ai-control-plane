@@ -81,6 +81,13 @@ class TTLCache:
             self._data.move_to_end(key)
             return True, value
 
+    def has_any(self, key):
+        """True when `key` holds a fresh or still-servable stale entry (get_or_compute would answer it at once)."""
+        now = self._clock()
+        with self._lock:
+            hit = self._data.get(key)
+            return hit is not None and hit[1] > now
+
     def set(self, key, value, ttl, stale_ttl=None):
         if not ttl or ttl <= 0:
             return

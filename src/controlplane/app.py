@@ -21,6 +21,7 @@ from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier
     guest_scrub, is_loopback_host, mask_for_viewer, resolve_auth_mode, scheduler_identity
 from .settings_store import AuxDocStore, SettingsManager, UserDocStore, make_store
 from .services import base as svc_base
+from .services import route_snapshots
 from .services import access
 from .services import oauth_client
 from .services import agent_activity
@@ -160,7 +161,7 @@ _route("POST", "/api/v1/users/access-action", users.access_action, module="users
 # answers 503 caps_api_not_configured with a remediation message (caps_governance.require).
 _CAPS = caps_governance.require
 _route("GET", "/api/v1/governance/antigravity/status", _CAPS(caps_governance.status), module="antigravity", cache=True,
-       ttl=60)
+       ttl=60, snapshot=True)
 _route("GET", "/api/v1/governance/antigravity/usage", _CAPS(caps_governance.historical_usage), module="antigravity",
        cache=True, ttl=120)
 _route("GET", "/api/v1/governance/antigravity/billing-report", _CAPS(caps_chargeback.governance_billing_report),
@@ -209,7 +210,8 @@ _route("POST", "/api/v1/governance/antigravity/bulk-action", _CAPS(caps_groups.b
        admin=True, rate="governance")
 # Project spend caps and model access / user model rules (Caps API v1.5+).
 _route("GET", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.project_caps), module="antigravity",
-       mask={"nulls": ("budget", "etag")}, cache=True, ttl=30, viewer_view=caps_control.project_caps_viewer_view)
+       mask={"nulls": ("budget", "etag")}, cache=True, ttl=30, viewer_view=caps_control.project_caps_viewer_view,
+       snapshot=True)
 _route("POST", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.save_project_cap),
        module="antigravity", admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/project-caps/delete", _CAPS(caps_control.delete_project_cap),
@@ -341,6 +343,7 @@ class App:
 
     def on_settings_changed(self):
         self.cache.clear()
+        route_snapshots.purge(self)
 
     def invalidate_governance(self):
         """After a cap, block, rule, group or budget write: drops every cached answer that can show caps state, but
@@ -348,6 +351,7 @@ class App:
         agent pages, pricing, available months). Clearing those too sent every page back to a cold read (10-30 s
         Cloud Logging / BigQuery queries) after each administrator write."""
         self.cache.clear_matching(lambda key: not _unaffected_by_governance(key))
+        route_snapshots.purge(self)
 
 
 # Cached routes and memos that never read caps, blocks, rules, groups or budgets (invalidate_governance keeps them).
@@ -459,16 +463,28 @@ class ControlPlaneHandler(BaseHandler):
             if opts.get("cache") and method == "GET":
                 ttl = opts.get("ttl") or int(settings["server"].get("cache_ttl_seconds") or 0)
                 key = _cache_key(path, params, rng, version)
-                if opts.get("refreshable") and str(params.get(REFRESH_PARAM) or "").lower() in ("1", "true"):
+                refresh_requested = str(params.get(REFRESH_PARAM) or "").lower() in ("1", "true")
+                if opts.get("refreshable") and refresh_requested:
                     app.cache.delete(key)
 
                 def compute():
                     value = fn(ctx)
                     return {"data": value, "warnings": list(ctx.warnings), "sources": sorted(ctx.sources),
                             "generatedAt": now_iso()}
-                result, cached = app.cache.get_or_compute(
-                    key, ttl, compute,
-                    cacheable=lambda r: not any(w["code"] in svc_base.TRANSIENT_CODES for w in r["warnings"]))
+                cacheable = lambda r: not any(w["code"] in svc_base.TRANSIENT_CODES for w in r["warnings"])
+                snap_name = opts.get("snapshot")
+                result = None
+                if snap_name and not refresh_requested and not app.cache.has_any(key):
+                    # Cold instance: answer with the last good result saved by any instance, refresh behind it.
+                    result = route_snapshots.load(app, key)
+                    if result is not None:
+                        cached = True
+                        route_snapshots.refresh_async(app, key, ttl, compute, cacheable)
+                if result is None:
+                    snap_gen = route_snapshots.generation()
+                    result, cached = app.cache.get_or_compute(key, ttl, compute, cacheable=cacheable)
+                    if snap_name and not cached and cacheable(result):
+                        route_snapshots.save_async(app, key, result, snap_gen)
                 data, warnings, sources, generated = (result["data"], result["warnings"], result["sources"],
                                                       result["generatedAt"])
             else:
