@@ -6,10 +6,10 @@ import { h, s, mount } from './dom.js';
 import { fmt, isNum, addDays, DASH } from './format.js';
 import { t } from './i18n.js';
 
-export const PALETTE = ['#3B82F6', '#14B8A6', '#8B5CF6', '#F59E0B', '#EC4899', '#22C55E', '#06B6D4', '#EF4444', '#6366F1', '#84CC16', '#F97316', '#64748B'];
+export const PALETTE = ['#1A73E8', '#12B5CB', '#E8A100', '#9334E6', '#E52592', '#1E8E3E', '#F2711C', '#4F5BD5', '#D93025', '#7CB342', '#2B95D6', '#5F6B7A'];
 export const TONES = {
-  success: '#22C55E', danger: '#EF4444', warning: '#F59E0B', info: '#3B82F6', neutral: '#94A3B8',
-  violet: '#8B5CF6', teal: '#14B8A6', slate: '#64748B', accent: 'var(--accent)',
+  success: '#1E8E3E', danger: '#D93025', warning: '#E8A100', info: '#1A73E8', neutral: '#94A3B8',
+  violet: '#9334E6', teal: '#12B5CB', slate: '#5F6B7A', accent: 'var(--accent)',
 };
 
 export function colorAt(i) {
@@ -363,7 +363,7 @@ class XYChart extends BaseChart {
       svg.append(refG);
     }
 
-    const guide = s('line', { class: 'chart-guide', y1: m.top, y2: m.top + ph, x1: -10, x2: -10 });
+    const guide = s('line', { class: 'chart-guide', y1: m.top, y2: m.top + ph, x1: -10, x2: -10, visibility: 'hidden' });
     const focusDots = s('g');
     svg.append(guide, focusDots);
     const hit = s('rect', { x: m.left, y: m.top, width: pw, height: ph, class: 'chart-hit' });
@@ -375,6 +375,7 @@ class XYChart extends BaseChart {
       const gx = xAt(idx);
       guide.setAttribute('x1', gx);
       guide.setAttribute('x2', gx);
+      guide.setAttribute('visibility', 'visible');
       focusDots.replaceChildren();
       let total = 0;
       const rows = visible.map((sr) => {
@@ -403,6 +404,7 @@ class XYChart extends BaseChart {
     hit.addEventListener('mouseleave', () => {
       guide.setAttribute('x1', -10);
       guide.setAttribute('x2', -10);
+      guide.setAttribute('visibility', 'hidden');
       focusDots.replaceChildren();
       this.hideTooltip();
     });
