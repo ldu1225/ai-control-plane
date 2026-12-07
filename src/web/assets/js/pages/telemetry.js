@@ -328,9 +328,10 @@ function howItWorks() {
     ['layers', t('2. Bundled into dashboards'), t('Add a single source or bundle a whole log group into one dashboard with automatic field mapping.')],
     ['database', t('3. Cost-controlled BigQuery routing'), t('Export logs via Log Router with sampling, severity thresholds, retention days and daily GiB caps that auto-pause sinks.')],
   ];
-  return h('ol', { class: 'tx-steps', 'aria-label': t('How it works') }, steps.map(([ic, title, text]) => h('li', { class: 'tx-step' },
-    h('span', { class: 'tx-step-icon', 'aria-hidden': 'true' }, icon(ic, { size: 16 })),
-    h('div', null, h('div', { class: 'tx-step-title' }, title), h('div', { class: 'tx-step-text' }, text)))));
+  // One compact row: step titles stay visible, the explanation is a tooltip on each step.
+  return h('ol', { class: ['tx-steps', 'is-compact'], 'aria-label': t('How it works') }, steps.map(([ic, title, text]) => h('li', { class: 'tx-step', 'data-tip': text, tabindex: 0 },
+    h('span', { class: 'tx-step-icon', 'aria-hidden': 'true' }, icon(ic, { size: 14 })),
+    h('div', null, h('div', { class: 'tx-step-title' }, title)))));
 }
 
 function dashboardsSection(ctx, connectors) {
@@ -697,7 +698,7 @@ function sourcesSection(ctx, sources, env) {
         items.sort(byActivity);
         nodes.push(h('div', { class: 'stack' },
           groupHeader(ctx, gLabel, items, env),
-          h('div', { class: 'src-grid' }, items.map((s) => sourceCard(ctx, s, env)))));
+          cappedGrid(ctx, items, env, st.q || st.cat !== 'all')));
       });
     } else {
       CATEGORIES.forEach((c) => {
@@ -705,7 +706,7 @@ function sourcesSection(ctx, sources, env) {
         if (!items.length) return;
         nodes.push(h('div', { class: 'stack' },
           h('h3', { class: 'src-group-title' }, icon(c.icon, { size: 14 }), t(c.label), h('span', { class: 'muted' }, String(items.length))),
-          h('div', { class: 'src-grid' }, items.map((s) => sourceCard(ctx, s, env)))));
+          cappedGrid(ctx, items, env, st.q || st.cat !== 'all')));
       });
     }
     if (!active.length) {
@@ -735,6 +736,25 @@ function sourcesSection(ctx, sources, env) {
       addable.length ? search : null),
     addable.length ? chipsHost : null,
     listHost);
+}
+
+/** One row of source cards per group; the rest open on demand so the catalog stays scannable. */
+function cappedGrid(ctx, items, env, expanded) {
+  const LIMIT = 3;
+  const gridEl = h('div', { class: 'src-grid' }, (expanded ? items : items.slice(0, LIMIT)).map((s) => sourceCard(ctx, s, env)));
+  if (expanded || items.length <= LIMIT) return gridEl;
+  const more = button({
+    label: t('Show {n} more', { n: items.length - LIMIT }),
+    icon: 'chevron-down',
+    size: 'sm',
+    variant: 'ghost',
+    cls: 'src-show-more',
+    onClick: () => {
+      append(gridEl, items.slice(LIMIT).map((s) => sourceCard(ctx, s, env)));
+      more.remove();
+    },
+  });
+  return h('div', { class: 'stack-sm' }, gridEl, more);
 }
 
 function dashboardShows(s) {
@@ -777,17 +797,10 @@ function volumeNote(ctx, s, env) {
   const text = overReadCap
     ? t('High volume: live Logging dashboards read at most {n} entries per view. Route to BigQuery with cost controls for complete history.', { n: fmt.int(maxEntries) })
     : (reason || t('Gemini recommends routing this log to BigQuery for retention and SQL analytics.'));
-  return h('div', { class: 'src-note' }, icon('info', { size: 13 }),
-    h('span', null, text),
-    (s.logName || s.sinkFilter) && !s.routedBy
-      ? button({
-        label: t('Route to BigQuery'),
-        size: 'xs',
-        variant: 'ghost',
-        icon: 'database',
-        onClick: () => { if (requireAdmin(t('Route to BigQuery'))) openRouteModal(ctx, { source: s, env }); },
-      })
-      : null);
+  // The card actions already offer "Route to BigQuery"; the advice itself is a compact badge with a tooltip.
+  return h('div', { class: 'src-note' },
+    h('span', { class: 'src-note-pill', tabindex: 0, 'data-tip': text, 'aria-label': text },
+      icon('info', { size: 12 }), overReadCap ? t('High volume') : t('BigQuery recommended')));
 }
 
 function sourceAction(ctx, s, env) {
@@ -848,16 +861,15 @@ function sourceCard(ctx, s, env) {
           c.overridden ? badge(t('Customized'), 'neutral', { size: 'sm' }) : null,
           c.sensitive ? badge(t('Contains prompt or response text'), 'warning', { size: 'sm' }) : null,
           s.connectorId ? badge(t('Added'), 'success', { size: 'sm', dot: true }) : null))),
-    h('p', { class: 'src-what' }, cardWhat(c)),
-    h('div', { class: 'src-block' },
-      h('div', { class: 'src-label' }, t('Its dashboard shows')),
-      h('div', { class: 'chips' }, dashboardShows(s).map((x) => chip(x)))),
+    // Compact card: a two-line description (full text on hover), one line of what the dashboard shows, the activity
+    // line and the technical name; the volume advice is a badge with a tooltip instead of a paragraph.
+    h('p', { class: ['src-what', 'is-clamped'], title: cardWhat(c) || null }, cardWhat(c)),
+    h('p', { class: 'src-shows', title: dashboardShows(s).join(' \u00b7 ') },
+      h('span', { class: 'src-shows-k' }, t('Its dashboard shows')), ' ', dashboardShows(s).join(' \u00b7 ')),
     activityLine(s, env.days),
     volumeNote(ctx, s, env),
     h('div', { class: 'src-footer-wrap' },
-      h('div', { class: 'src-block' },
-        h('div', { class: 'src-label' }, s.kind === 'bigquery' ? t('BigQuery table') : t('Cloud Logging log name')),
-        h('code', { class: 'src-code', title: s.tech }, s.tech)),
+      h('code', { class: 'src-code', title: `${s.kind === 'bigquery' ? t('BigQuery table') : t('Cloud Logging log name')}: ${s.tech}` }, s.tech),
       h('div', { class: 'src-actions' }, sourceAction(ctx, s, env))));
 }
 

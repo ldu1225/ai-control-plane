@@ -904,8 +904,8 @@ function basisLine(ctx, d) {
   const c = d.close || {};
   let note = null;
   if (closed) note = t('Frozen at the month close on {time}.', { time: fmt.dateTime(c.closedAt) });
-  else if (d.current) note = t('The month is still running.');
-  else if (d.complete === false) note = t('Usage data for this month may still be incomplete.');
+  // The header already shows an "Open (current month)" badge, so a running month needs no extra sentence here.
+  else if (d.complete === false && !d.current) note = t('Usage data for this month may still be incomplete.');
   return h('div', { class: 'row wrap cb-basis' },
     badge(label, 'neutral', { title: t('Set by Regular quota billing in Settings > Governance policy.') }),
     qb && isAdmin() ? button({ label: t('Change'), variant: 'ghost', size: 'sm', onClick: () => ctx.navigate('#/settings/governance') }) : null,

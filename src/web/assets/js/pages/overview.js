@@ -13,13 +13,13 @@ import { h, s, append, mount } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH, initials } from '../core/format.js';
-import { api } from '../core/api.js';
+import { api, isAbort } from '../core/api.js';
 import { store, isModuleEnabled, rangeParams } from '../core/state.js';
-import { kpi, card, badge, button, segmented, dataTable, statusBadge, userCell, emptyState, load } from '../core/components.js';
+import { kpi, kpiSkeleton, card, badge, button, segmented, dataTable, statusBadge, userCell, emptyState, errorState, skeleton, warningsNotice, load } from '../core/components.js';
 import { serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, TONES, colorAt } from '../core/charts.js';
 import { countUpText, reveal, REDUCED_MOTION } from '../core/motion.js';
-import { pageFlow, fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer, actionCell } from './_shared.js';
+import { fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer, actionCell } from './_shared.js';
 import { widgetBoard } from '../core/widgets.js';
 
 export default async function render(ctx) {
@@ -49,13 +49,41 @@ export default async function render(ctx) {
       h('p', { class: 'ov-hero-desc' }, t('Governance posture across Gemini Enterprise, Gemini Platform, models and cloud spend.'))),
     actions.length ? h('div', { class: 'ov-hero-actions' }, ...actions) : null);
 
-  return pageFlow(ctx, {
-    header,
-    kpiCount: 8,
-    blocks: 2,
-    fetcher: () => fetchRange(ctx, '/api/v1/overview/summary'),
-    render: (body, d) => renderOverview(ctx, body, d, board),
-  });
+  // Progressive rendering: KPI and chart skeletons appear at once, the budget & cap governance panel loads from its
+  // own endpoints in parallel (it never waits for the summary), and each part fills in as its data arrives.
+  const nav = (hash) => () => ctx.navigate(hash);
+  const kpiCount = 6 + (isModuleEnabled('notebooklm') ? 1 : 0) + (isModuleEnabled('antigravity') ? 1 : 0);
+  const body = h('div', { class: 'stack-lg' });
+  const kpiHost = h('div', { class: 'ov-kpis', 'aria-busy': 'true' }, Array.from({ length: kpiCount }, kpiSkeleton));
+  const restHost = h('div', { class: 'stack-lg', 'aria-busy': 'true' }, overviewRestSkeleton());
+  mount(ctx.root, header, body);
+  append(body, [kpiHost, isModuleEnabled('antigravity') ? governanceCenter(ctx, nav) : null, restHost]);
+  try {
+    const res = await fetchRange(ctx, '/api/v1/overview/summary');
+    if (ctx.signal.aborted) return null;
+    const notice = warningsNotice(res.meta && res.meta.warnings);
+    if (notice) body.prepend(notice);
+    return renderOverview(ctx, { kpiHost, restHost }, res.data || {}, board);
+  } catch (err) {
+    if (isAbort(err) || ctx.signal.aborted) return null;
+    kpiHost.remove();
+    mount(restHost, card({ body: errorState(err, { onRetry: () => ctx.rerender() }) }));
+    restHost.removeAttribute('aria-busy');
+    return null;
+  }
+}
+
+/** Placeholder with the same grid as the final trend and activity rows, so nothing shifts when data lands. */
+function overviewRestSkeleton() {
+  const block = (span, height) => {
+    const c = card({ title: h('span', { class: ['skeleton', 'skeleton-line', 'skel-title'] }), body: skeleton('block', height) });
+    c.classList.add(`span-${span}`);
+    return c;
+  };
+  return [
+    h('div', { class: 'grid' }, block(7, 250), block(5, 250)),
+    h('div', { class: 'grid' }, block(4, 220), block(4, 220), block(4, 220)),
+  ];
 }
 
 function sumSeries(timeline) {
@@ -79,7 +107,11 @@ function sectionHead(title, desc, extra) {
     extra || null);
 }
 
-function renderOverview(ctx, body, d, board) {
+function renderOverview(ctx, hosts, d, board) {
+  const { kpiHost, restHost } = hosts;
+  const body = restHost;
+  mount(restHost);
+  restHost.removeAttribute('aria-busy');
   const k = d.kpis || {};
   const spend = k.aiSpend || {};
   const ccy = spend.currency || 'USD';
@@ -149,12 +181,7 @@ function renderOverview(ctx, body, d, board) {
       onClick: nav('#/antigravity'),
     }) : null);
   [...kpis.children].forEach((el, i) => reveal(el, i));
-  body.append(kpis);
-
-  // AI budget & cap governance (the heart of the page)
-  if (isModuleEnabled('antigravity')) {
-    body.append(reveal(governanceCenter(ctx, nav), 1));
-  }
+  kpiHost.replaceWith(kpis);
 
   body.append(sectionHead(t('Usage & cost trends'), t('Spend and token consumption across every connected project.')));
   const row1 = h('div', { class: 'grid' });
@@ -252,9 +279,24 @@ function renderOverview(ctx, body, d, board) {
   if (board) body.append(board);
   load(healthHost, () => api.get('/api/v1/health', null, { signal: ctx.signal }), (res) => {
     const checks = res.data.checks || [];
-    append(healthHost, [h('div', { class: 'checklist' }, checks.map((c) => h('div', { class: 'check-item' },
+    // Problems first and always visible; healthy sources collapse into one summary line.
+    const issueStates = new Set(['warning', 'warn', 'error', 'fail', 'failed', 'degraded']);
+    const isOk = (c) => !issueStates.has(String(c.status || '').toLowerCase());
+    const row = (c) => h('div', { class: 'check-item' },
       statusBadge(c.status, { size: 'sm' }),
-      h('div', { class: 'ci-text' }, h('div', null, t(c.label || c.id)), c.detail ? h('div', { class: 'ci-sub' }, serverText(c.detail)) : null))))]);
+      h('div', { class: 'ci-text' }, h('div', null, t(c.label || c.id)), c.detail ? h('div', { class: 'ci-sub' }, serverText(c.detail)) : null));
+    const bad = checks.filter((c) => !isOk(c));
+    const good = checks.filter(isOk);
+    append(healthHost, [
+      h('div', { class: ['health-summary', bad.length ? 'has-issues' : 'all-ok'] },
+        icon(bad.length ? 'alert-triangle' : 'check-circle', { size: 16 }),
+        h('span', null, bad.length
+          ? t('{n} sources need attention', { n: fmt.int(bad.length) })
+          : t('No issues across {n} sources', { n: fmt.int(good.length) }))),
+      bad.length ? h('div', { class: 'checklist' }, bad.map(row)) : null,
+      good.length ? h('details', { class: 'health-more' },
+        h('summary', null, t('Show {n} sources', { n: fmt.int(good.length) })),
+        h('div', { class: 'checklist' }, good.map(row))) : null]);
   }, { skeletonKind: 'lines', signal: ctx.signal });
   return null;
 }
