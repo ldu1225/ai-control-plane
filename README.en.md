@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.4.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.5.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -234,7 +234,7 @@ Public showcase (demo environment, ask your contact for the link): (home, AI Con
 | Model Armor | `model_armor` | Verdicts over time, matched filters, blocks by application and user, event details | BigQuery `modelarmor_googleapis_com_sanitize_operations` |
 | Models & Tokens | `model_usage` | Automatic model discovery, input/output/cached tokens per model, invocations, error rate, cost, catalog management | Cloud Monitoring, billing export, Antigravity logs, public price list |
 | Cost & FinOps | `finops` | Gross cost, credits, net cost, cost by service/SKU or per-model token cost estimate, daily `00:00` (configurable) official pricing & multi-currency FX sync with change alerts, spike detection and AI root-cause analysis | Billing export or Token-Based Reverse Cost Estimation (Cloud Billing Catalog API + official pricing docs + live FX) |
-| Chargeback | `chargeback` | Antigravity usage cost and seat cost allocated by person, project and organization unit (HR CSV tree), unassigned list, month close (immutable snapshot, optional BigQuery copy), monthly unit and project budgets, project hard caps | Caps API billing ledger (`/v1/billing/users`, same ledger as the monthly usage report) and project caps (`/v1/caps/projects`), Discovery Engine license API, Resource Manager project labels |
+| Chargeback | `chargeback` | Antigravity usage cost and seat cost allocated by person, project and organization unit (built by clicking, with group assignment; CSV optional), following the Regular quota billing toggle, unassigned list, month close (immutable snapshot, optional BigQuery copy), monthly unit and project budgets, project hard caps | Caps API billing ledger (`/v1/billing/users`, same ledger as the monthly usage report) and project caps (`/v1/caps/projects`), Discovery Engine license API, Resource Manager project labels |
 | Users & Access | `users` | 360-degree user view (usage across all services), Antigravity access state, Antigravity allow and disallow, blocking and restoring all AI access (all through the Caps API) | All sources, Caps API |
 | Antigravity Controls | `antigravity` | Caps API console: per-user period caps (cost/token/request) or credit caps, automatic suspension or manual review, exception rules, review queue, settlement periods, Run enforcement now, monthly usage report, audit log. Agent activity in your cloud | Caps API, Cloud Logging or BigQuery (agent activity audit logs) |
 | Telemetry Extensions | `telemetry` | Dynamic schema/field-stats + Gemini profiling of logs and tables, multi-log group bundling dashboards, and cost-controlled Log Router -> BigQuery routing (sampling, min severity, exclusions, retention, daily GiB caps with auto-pause/resume) | BigQuery, Cloud Logging, Cloud Monitoring, Gemini on Gemini Platform |
@@ -322,7 +322,7 @@ flowchart LR
 |   |       |-- caps_usage.py, caps_chargeback.py, caps_budgets.py   # Caps API usage, billing ledger, project caps
 |   |       |-- governance.py   # Antigravity cap policy helpers (settlement periods, rule validation, credit ledger)
 |   |       |-- budgets.py      # unit and project budgets
-|   |       |-- chargeback.py, org_model.py   # chargeback, organization CSV tree
+|   |       |-- chargeback.py, org_model.py   # chargeback, organization tree (click editor, optional CSV)
 |   |       |-- scope.py        # workspace scope (projects, folders, organization)
 |   |       |-- agent_detail.py, agent_gateway.py, users.py, maintenance.py, pricing_sync.py
 |   |       `-- ...             # the other modules (gemini_enterprise, telemetry, analyst and more)
@@ -910,12 +910,13 @@ Query results can contain raw text columns such as prompts. Therefore, when view
 
 ### 7.12 Chargeback (people, projects, organization)
 
-Splits Antigravity usage cost by person, project and organization unit, and closes each month. The amounts of an open month come from the Caps API billing ledger (`GET /v1/billing/users`, the same ledger as the monthly usage report) and are **list-price estimates** ([8.5](#85-cost-basis)), not invoice lines; organization units, seat costs and the month close are computed by AI Control Plane, and closed months show their stored snapshot: Google bills per project and the bill has no user dimension. Because Google applies the included credit as a shared pool, the sum over people can be higher than or equal to the actual bill. The allocation, the project label that names a unit, seat prices and the month close dataset are set in **Settings > Chargeback**.
+Splits Antigravity usage cost by person, project and organization unit, and closes each month. The amounts of an open month come from the Caps API billing ledger (`GET /v1/billing/users`, the same ledger as the monthly usage report) and are **list-price estimates** ([8.5](#85-cost-basis)), not invoice lines; organization units, seat costs and the month close are computed by AI Control Plane, and closed months show their stored snapshot: Google bills per project and the bill has no user dimension. The project label that names a unit, seat prices and the month close dataset are set in **Settings > Chargeback**.
 
-- **Allocation** (`chargeback.allocation_mode`): `credit_share` (default) charges each person what they used beyond their own included credit (the charged amount of the monthly usage report); `list` charges the list cost without credit.
-- **Projects**: each person's amount is split over the projects they used (`logName` of the inference log); the credit is split in proportion to each project's Gemini cost.
-- **Organization attribution**, in order: ① the person mapping of the organization CSV → ② a `project:` mapping in the CSV → ③ a project label (`chargeback.project_unit_label`) whose value equals a unit's cost center or unit id (spend attributed only this way never triggers a suspension or review, 8.4) → ④ unassigned. A person attributed to several units shows as `mixed`.
-- **Organization CSV**: header `principal,unit_path,cost_center`; principal is an e-mail, `user:EMAIL`, a workforce principal URI, `project:PROJECT_ID`, or empty (defines a unit). Parent units are created automatically. Limits: 5 MB, 200,000 rows, depth 10, 20,000 units. A dry run lists errors with row numbers and the changes before you apply; the file itself is not stored, only its SHA-256.
+- **Cost basis** (v2.5.0+): no separate credit allocation; amounts follow the **Settings > Governance policy > Regular quota billing** toggle (`governance.antigravity.exclude_included_quota`, synced with the Caps policy). Off: the full amount including regular (included) quota usage. On: only the billed overage amount. The page shows `Basis: regular quota included / overage only`. Months closed before v2.5.0 keep their stored snapshot (including the credit column).
+- **Projects**: each person's amount is split over the projects they used (`logName` of the inference log).
+- **Organization (click to build)**: in **Chargeback > Edit organization**, build the department / cost-center tree and assign already-known **people** (Caps users), **groups** (Caps groups plus Google / Cloud Identity groups discovered from IAM — the same list as the Antigravity Groups tab) and **projects** (workspace projects) by clicking, then save. No CSV needed.
+- **Organization attribution**, in order: ① person assignment → ② group assignment (live group members, falling back to the save-time snapshot) → ③ project assignment → ④ a project label (`chargeback.project_unit_label`) whose value equals a unit's cost center or unit id (spend attributed only this way never triggers a suspension or review, 8.4) → ④ unassigned. A person attributed to several units shows as `mixed`.
+- **Organization CSV** (optional, for bulk loads): header `principal,unit_path,cost_center`; principal is an e-mail, `user:EMAIL`, a workforce principal URI, `project:PROJECT_ID`, or empty (defines a unit). Parent units are created automatically. Limits: 5 MB, 200,000 rows, depth 10, 20,000 units. A dry run lists errors with row numbers and the changes before you apply; the file itself is not stored, only its SHA-256.
 
   ```csv
   principal,unit_path,cost_center
@@ -927,7 +928,7 @@ Splits Antigravity usage cost by person, project and organization unit, and clos
 - **Totals agree**: people = units = projects = total, to the cent; all are sums of the same integer-cent rows. A person who used a model without a price shows usage only, with `—` for amounts.
 - **Month close**: only past months can be closed. A closed month shows its snapshot; closing again stores a new close id (earlier closes are kept and every close is audited). With `chargeback.close_dataset`, rows are also appended to `<dataset>.chargeback_close` (the runtime service account needs `roles/bigquery.dataEditor` on that dataset).
 - **Unit and project budgets**: in **Chargeback > Monthly budgets**, give organization units and projects a monthly paid budget and choose what happens when it is used up (units: suspend, review or notify; projects: notify or hard cap, hard caps for workspace projects only) (8.3, 8.4).
-- **API**: `GET /api/v1/chargeback/summary?month=YYYY-MM`, `GET /api/v1/chargeback/report?month=YYYY-MM&level=user|unit|project`, `POST /api/v1/chargeback/close`, `GET /api/v1/org/tree`, `POST /api/v1/org/import`, `GET /api/v1/scope/projects`, `GET /api/v1/scope/candidates?kind=project|folder|organization&query=`, `GET` and `POST /api/v1/budgets`.
+- **API**: `GET /api/v1/chargeback/summary?month=YYYY-MM`, `GET /api/v1/chargeback/report?month=YYYY-MM&level=user|unit|project`, `POST /api/v1/chargeback/close`, `GET /api/v1/org/tree`, `GET /api/v1/org/editor`, `POST /api/v1/org/save`, `POST /api/v1/org/import`, `GET /api/v1/scope/projects`, `GET /api/v1/scope/candidates?kind=project|folder|organization&query=`, `GET` and `POST /api/v1/budgets`.
 
 Foundations for many projects, external identity providers and editions:
 
@@ -1010,7 +1011,7 @@ These three behaviors do not exist in the Caps API. AI Control Plane computes th
 
 - **Credit budgets (D1)**: weekly free credit (monthly credit ÷ 4), the personal monthly paid budget and monthly credit by license tier (`credit_by_tier`) are computed from Caps API usage. When a budget is used up, AI Control Plane sends `POST /v1/users/{email}/block` until the next restore time (`until`), and an `unblock` when access must come back.
 - **Review queue (D3)**: in manual review mode, people over their cap go to the queue; when an administrator approves a suspension, the Caps API blocks them.
-- **Organization unit budgets (D4)**: Caps API billing amounts are rolled up over the organization CSV tree ([7.12](#712-chargeback-people-projects-organization)); when a budget is used up, its suspend, review or notify action runs through the same block and review path. Spend attributed only by a project label never triggers a suspension or review. Threshold alerts (default 50, 80, 100 %) are sent once per month to the governance webhook (Slack or Google Chat only) by the maintenance tick, measured on the same Caps API figures; a threshold is recorded only after the webhook accepted the message, so a failed delivery is retried on the next tick. Without the Caps API the alert task is skipped and the maintenance status says why.
+- **Organization unit budgets (D4)**: Caps API billing amounts are rolled up over the organization tree ([7.12](#712-chargeback-people-projects-organization)); when a budget is used up, its suspend, review or notify action runs through the same block and review path. Spend attributed only by a project label never triggers a suspension or review. Threshold alerts (default 50, 80, 100 %) are sent once per month to the governance webhook (Slack or Google Chat only) by the maintenance tick, measured on the same Caps API figures; a threshold is recorded only after the webhook accepted the message, so a failed delivery is retried on the next tick. Without the Caps API the alert task is skipped and the maintenance status says why.
 
 ### 8.5 Cost basis
 
@@ -1138,7 +1139,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.4.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.5.0 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform

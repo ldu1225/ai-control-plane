@@ -2,6 +2,25 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.5.0 — 2026-12-07
+
+Design System v4, a minimal sign-in page, instant AI budget & cap governance on cold instances, and a much simpler Chargeback tab (click-built organization, no credit allocation). No installer, IAM or Terraform changes; recommended with Caps API v1.5.1+.
+
+### Added
+
+- **Design System v4**: self-hosted Pretendard Variable (no external font CDN — works under VPC-SC / egress restrictions), slate neutrals, flat page headers, KPIs and cards, solid fills, Material chart palette, calmer motion and balanced KPI wrapping.
+- **Click-based organization editor (Chargeback)**: build department / cost-center units and assign people, groups (Caps groups and IAM-discovered Google / Cloud Identity groups) and projects from lists the control plane already knows (`GET /api/v1/org/editor`, `POST /api/v1/org/save`, admin-only, CSRF-protected, server-side validation, optimistic concurrency). CSV import stays as an optional bulk path.
+- **Durable route snapshots**: the last good answer of `/api/v1/governance/antigravity/status` and `/project-caps` is kept next to the settings document, so a cold Cloud Run instance renders the overview "AI budget & cap governance" card at once (measured 8.0 s → 1.1 s) and refreshes in the background. Snapshots are purged on every caps/settings write.
+
+### Changed
+
+- **Chargeback amounts follow the Regular quota billing toggle** (`governance.antigravity.exclude_included_quota`): regular quota included vs billed overage only. The weekly / monthly included-credit allocation was removed (months closed earlier keep their snapshot). The page now leads with the basis label, the organization card, three KPIs (total charged, people, unassigned) and one "charged amount" column.
+- **Minimal sign-in page**: single centered card (ID / password, Google sign-in), no marketing panel or helper copy; the first-login password change keeps the same flow.
+
+### Fixed
+
+- **"Only part of the results is shown" on small workspaces**: workspaces with up to 12 projects are always scanned in full; larger organizations keep the bounded REST fan-out.
+
 ## 2.4.0 — 2026-12-07
 
 Enterprise org-scale hardening (50–500+ projects), automatic hub Caps API v1.5.1 upgrade, mandatory first-login password change, and Antigravity / executive governance UX overhaul. Recommended with Caps API v1.5.1+.

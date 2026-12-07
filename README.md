@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.4.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.5.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -234,7 +234,7 @@ AI Control Plane 설치 스크립트는 API 활성화, 결제 연결 확인, 전
 | Model Armor | `model_armor` | 판정 추이, 필터 일치, 애플리케이션과 사용자별 차단, 이벤트 상세 | BigQuery `modelarmor_googleapis_com_sanitize_operations` |
 | 모델 및 토큰 | `model_usage` | 모델 자동 탐지, 모델별 입력/출력/캐시 토큰, 호출 수, 오류율, 비용, 카탈로그 관리 | Cloud Monitoring, 결제 내보내기, Antigravity 로그, 공개 가격표 |
 | 비용 및 FinOps | `finops` | 총 비용, 크레딧, 순 비용, 서비스·SKU별 청구액 또는 모델별 토큰 역산 비용, 자정(`00:00`, 설정 가능) 공식 단가·다중 통화 환율 동기화 및 변동 알림, 급증 감지와 AI 원인 분석 | 결제 내보내기 (미연결 시 실측 토큰 × 공식 공개 단가·환율 역산) |
-| 비용 정산 | `chargeback` | 사람·프로젝트·조직(HR CSV 트리)별 Antigravity 사용 금액과 좌석 비용 배부, 미지정 목록, 월 마감(불변 스냅샷, 선택적 BigQuery 사본), 조직·프로젝트 월 예산, 프로젝트 하드 캡 | Caps API 정산 장부(`/v1/billing/users`, 월간 사용 리포트와 같은 장부)와 프로젝트 한도(`/v1/caps/projects`), Discovery Engine 라이선스 API, Resource Manager 프로젝트 라벨 |
+| 비용 정산 | `chargeback` | 사람·프로젝트·조직(클릭으로 구성, 그룹 지정 지원, CSV 선택)별 Antigravity 사용 금액과 좌석 비용 배부(Regular quota billing 토글 기준), 미지정 목록, 월 마감(불변 스냅샷, 선택적 BigQuery 사본), 조직·프로젝트 월 예산, 프로젝트 하드 캡 | Caps API 정산 장부(`/v1/billing/users`, 월간 사용 리포트와 같은 장부)와 프로젝트 한도(`/v1/caps/projects`), Discovery Engine 라이선스 API, Resource Manager 프로젝트 라벨 |
 | 사용자 및 액세스 | `users` | 사용자 360 뷰(서비스 전체 사용량), Antigravity 접근 상태, Antigravity 허용과 차단, 전체 AI 접근 차단과 복원(모두 Caps API로 실행) | 전체 소스, Caps API |
 | Antigravity 통제 | `antigravity` | Caps API 콘솔: 사용자별 기간 한도(비용/토큰/요청) 또는 크레딧 한도, 자동 정지 또는 수동 검토, 예외 규칙, 검토 대기열, 정산 기간, 지금 집행 실행, 월간 사용 리포트, 감사 로그. 클라우드에서 에이전트가 실행한 작업 | Caps API, Cloud Logging 또는 BigQuery(에이전트 작업 감사 로그) |
 | 텔레메트리 확장 | `telemetry` | 스키마·필드 통계 + Gemini 기반 동적 로그·테이블 분석 및 그룹 묶음 대시보드, 비용 제어형(샘플링·심각도·제외 필터·보존 기간·일일 GiB 한도 자동 일시 중지/재개) Log Router → BigQuery 자동 라우팅 | BigQuery, Cloud Logging, Cloud Monitoring, Gemini on Gemini Platform |
@@ -904,12 +904,13 @@ Gemini Notebook Data Access 감사 로그에서 활성 노트북, 사용자, 프
 
 ### 7.12 비용 정산 (사람·프로젝트·조직)
 
-Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고 월마다 마감합니다. 진행 중인 달의 금액은 Caps API 정산 장부(`GET /v1/billing/users`, 월간 사용 리포트와 같은 장부)의 **정가 기준 추정**이며 청구서 줄이 아닙니다([8.5](#85-비용-기준)). 조직 단위, 좌석 비용, 월 마감은 AI Control Plane이 계산하고, 마감한 달은 저장된 스냅샷을 보여 줍니다. Google 청구서는 프로젝트 단위이고 사용자 정보가 없기 때문입니다. 크레딧을 공유 풀로 적용하는 Google 방식 때문에 사람별 합계는 실제 청구액보다 크거나 같을 수 있습니다. 배부 방식, 조직 단위를 나타내는 프로젝트 라벨, 좌석 단가, 마감 사본 데이터셋은 **설정 > 비용 정산**에서 바꿉니다.
+Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고 월마다 마감합니다. 진행 중인 달의 금액은 Caps API 정산 장부(`GET /v1/billing/users`, 월간 사용 리포트와 같은 장부)의 **정가 기준 추정**이며 청구서 줄이 아닙니다([8.5](#85-비용-기준)). 조직 단위, 좌석 비용, 월 마감은 AI Control Plane이 계산하고, 마감한 달은 저장된 스냅샷을 보여 줍니다. Google 청구서는 프로젝트 단위이고 사용자 정보가 없기 때문입니다. 조직 단위를 나타내는 프로젝트 라벨, 좌석 단가, 마감 사본 데이터셋은 **설정 > 비용 정산**에서 바꿉니다.
 
-- **배부 방식**(`chargeback.allocation_mode`): `credit_share`(기본)는 사람마다 사용한 포함 크레딧을 뺀 금액(월간 사용 리포트의 청구 금액), `list`는 크레딧을 빼지 않은 정가 금액입니다.
-- **프로젝트 배분**: 사람의 금액을 그 사람이 사용한 프로젝트(추론 로그의 `logName`)별로 나눕니다. 크레딧은 프로젝트별 Gemini 금액 비율로 나눕니다.
-- **조직 귀속 우선순위**: ① 조직 CSV의 사람 매핑 → ② CSV의 `project:` 매핑 → ③ 프로젝트 라벨(`chargeback.project_unit_label`, 라벨 값이 조직의 cost center 또는 조직 ID와 같을 때. 라벨로만 귀속된 금액은 정지·검토를 일으키지 않음, 8.4) → ④ 미지정. 한 사람이 여러 조직에 걸리면 사람 표에 `혼합`으로 표시합니다.
-- **조직 CSV**: 헤더 `principal,unit_path,cost_center`. principal은 이메일, `user:EMAIL`, Workforce 주체 URI, `project:PROJECT_ID`, 또는 빈 값(조직만 정의)입니다. 상위 조직은 자동으로 만들어집니다. 상한은 5 MB, 200,000행, 깊이 10, 조직 20,000개입니다. 시험 실행으로 오류(행 번호)와 변경 내용을 확인한 뒤 적용하며, 원본 파일은 저장하지 않고 SHA-256만 기록합니다.
+- **정산 기준**(v2.5.0~): 별도 크레딧 배분 없이 **설정 > 거버넌스 정책 > Regular quota billing** 토글(`governance.antigravity.exclude_included_quota`, Caps 정책과 동기화)을 그대로 따릅니다. 꺼져 있으면 기본 쿼터 사용분을 포함한 전체 금액, 켜져 있으면 실제 과금된 초과(overage) 금액만 정산합니다. 화면 상단에 `기준: 기본 쿼터 포함 / 초과 과금만`으로 표시됩니다. v2.5.0 이전에 마감한 달은 당시 스냅샷(크레딧 열 포함)을 그대로 보여 줍니다.
+- **프로젝트 배분**: 사람의 금액을 그 사람이 사용한 프로젝트(추론 로그의 `logName`)별로 나눕니다.
+- **조직 구성(클릭)**: **비용 정산 > 조직 편집**에서 부서/코스트센터 트리를 만들고, 이미 알고 있는 **사람**(Caps 사용자), **그룹**(Caps 그룹과 IAM에서 찾은 Google·Cloud Identity 그룹 — Antigravity 그룹 탭과 같은 목록), **프로젝트**(워크스페이스 프로젝트)를 클릭으로 지정한 뒤 저장합니다. CSV는 필요 없습니다.
+- **조직 귀속 우선순위**: ① 사람 지정 → ② 그룹 지정(그룹 구성원은 실시간으로 읽고 실패 시 저장 시점 스냅샷) → ③ 프로젝트 지정 → ④ 프로젝트 라벨(`chargeback.project_unit_label`, 라벨 값이 조직의 cost center 또는 조직 ID와 같을 때. 라벨로만 귀속된 금액은 정지·검토를 일으키지 않음, 8.4) → ④ 미지정. 한 사람이 여러 조직에 걸리면 사람 표에 `혼합`으로 표시합니다.
+- **조직 CSV**(선택, 대량 등록용): 헤더 `principal,unit_path,cost_center`. principal은 이메일, `user:EMAIL`, Workforce 주체 URI, `project:PROJECT_ID`, 또는 빈 값(조직만 정의)입니다. 상위 조직은 자동으로 만들어집니다. 상한은 5 MB, 200,000행, 깊이 10, 조직 20,000개입니다. 시험 실행으로 오류(행 번호)와 변경 내용을 확인한 뒤 적용하며, 원본 파일은 저장하지 않고 SHA-256만 기록합니다.
 
   ```csv
   principal,unit_path,cost_center
@@ -921,7 +922,7 @@ Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고
 - **합계 일치**: 사람 합계 = 조직 합계 = 프로젝트 합계 = 총액이 센트 단위까지 같습니다. 모두 같은 정수 센트 행의 합입니다. 단가가 없는 모델을 쓴 사람은 사용량만 표시하고 금액은 `—`로 둡니다.
 - **월 마감**: 지난달만 마감할 수 있습니다. 마감한 달은 스냅샷을 그대로 보여 주고, 다시 마감하면 새 마감 ID로 저장합니다(이전 마감 보존, 감사 로그 기록). `chargeback.close_dataset`을 지정하면 `<dataset>.chargeback_close` 테이블에도 행을 추가합니다(런타임 서비스 계정에 그 데이터셋의 `roles/bigquery.dataEditor` 필요).
 - **조직·프로젝트 월 예산**: **비용 정산 > 월 예산**에서 조직 단위와 프로젝트마다 월 유료 예산을 두고, 소진되면 할 일(조직 단위: 정지·검토·알림, 프로젝트: 알림·하드 캡. 하드 캡은 워크스페이스 프로젝트만)을 고릅니다(8.3, 8.4).
-- **API**: `GET /api/v1/chargeback/summary?month=YYYY-MM`, `GET /api/v1/chargeback/report?month=YYYY-MM&level=user|unit|project`, `POST /api/v1/chargeback/close`, `GET /api/v1/org/tree`, `POST /api/v1/org/import`, `GET /api/v1/scope/projects`, `GET /api/v1/scope/candidates?kind=project|folder|organization&query=`, `GET`·`POST /api/v1/budgets`.
+- **API**: `GET /api/v1/chargeback/summary?month=YYYY-MM`, `GET /api/v1/chargeback/report?month=YYYY-MM&level=user|unit|project`, `POST /api/v1/chargeback/close`, `GET /api/v1/org/tree`, `GET /api/v1/org/editor`, `POST /api/v1/org/save`, `POST /api/v1/org/import`, `GET /api/v1/scope/projects`, `GET /api/v1/scope/candidates?kind=project|folder|organization&query=`, `GET`·`POST /api/v1/budgets`.
 
 여러 프로젝트, 외부 IdP, 에디션을 다루는 기반 설정입니다.
 
@@ -1132,7 +1133,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.4.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.5.0 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
