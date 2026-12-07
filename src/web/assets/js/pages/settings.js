@@ -1846,15 +1846,10 @@ function chargebackSettings(ctx, panel, data, editable) {
     subtitle: t('How usage cost is divided between people, projects and organization units.'),
     section: 'chargeback', data, editable, showDefaults: true,
     extraActions: on ? button({ label: t('Open Chargeback'), icon: 'pie', variant: 'ghost', onClick: () => ctx.navigate('#/chargeback') }) : null,
+    // The charged amount follows Regular quota billing (Governance policy): regular quota included, or billable
+    // overage only. There is no separate credit allocation.
+    intro: h('p', { class: 'muted' }, t('Amounts follow Regular quota billing in Governance policy: regular quota included, or billable overage only.')),
     fields: [
-      {
-        path: ['allocation_mode'], label: t('Allocation'), type: 'select',
-        options: [
-          { value: 'credit_share', label: t('Beyond the free credit of each person (recommended)') },
-          { value: 'list', label: t('Full list cost, without credit') },
-        ],
-        tip: t('Beyond the free credit: each person is charged what they used beyond their weekly free credit share, the same ledger as the Antigravity caps. Full list cost: usage at unit prices, without any credit.'),
-      },
       {
         path: ['project_unit_label'], label: t('Project label for the unit'), mono: true, placeholder: 'cost-center', maxlength: 63,
         check: (v) => (LABEL_KEY_RE.test(v) ? '' : t('Use a lowercase label key: letters, digits, "_" or "-", starting with a letter.')),

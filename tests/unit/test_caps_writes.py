@@ -1000,7 +1000,8 @@ class ChargebackTest(CapsWriteBase):
         self.assertGreaterEqual(len(pages), 3)
         self.assertTrue(all(int(q["limit"]) <= 500 for q in pages))
         alice = next(u for u in model["users"] if u["person"] == ALICE)
-        self.assertEqual((alice["cost"], alice["credit"], alice["chargeable"]), (14.0, 10.0, 4.0))
+        # Chargeback follows Regular quota billing (no regular quota traffic here): no credit is deducted.
+        self.assertEqual((alice["cost"], alice["credit"], alice["chargeable"]), (14.0, 0.0, 14.0))
         self.assertEqual(alice["unitId"], SALES)
         self.assertEqual(model["summary"]["costBasis"], "list_price")
         self.assertEqual(model["summary"]["usageSource"], "caps_api")
@@ -1051,10 +1052,10 @@ class ChargebackTest(CapsWriteBase):
             for key in ("model", "cost", "tokens", "requests", "costShare", "promptTokens", "cachedTokens",
                         "outputTokens", "costPartial", "credit"):
                 self.assertIn(key, m)
-        # the same ledger as the chargeback pages
+        # the same ledger as the chargeback pages (which charge the cost under the quota basis, without credit)
         model = chargeback.build(self.ctx(), "2026-11")
         cb_alice = next(u for u in model["users"] if u["person"] == ALICE)
-        self.assertEqual(cb_alice["chargeable"], alice["chargeable"])
+        self.assertEqual(cb_alice["chargeable"], alice["cost"])
         self.assertTrue(all(q.get("month") == "2026-11" for m, p, q in self.state.calls if p == "/v1/billing/users"))
 
     def test_governance_billing_report_other_and_credit_per_user(self):
@@ -1101,7 +1102,8 @@ class ChargebackTest(CapsWriteBase):
         ctx = self.ctx(settings=self.settings(cap_model="credit_budget", credit_per_user_month=99))
         model = chargeback.build(ctx, "2026-11")
         alice = next(u for u in model["users"] if u["person"] == ALICE)
-        self.assertEqual(alice["credit"], 10.0)          # the Caps credit, not the control plane's 99
+        # Neither the control plane's 99 nor the Caps credit: chargeback follows the quota basis only.
+        self.assertEqual((alice["credit"], alice["chargeable"]), (0.0, 14.0))
 
     def test_non_antigravity_only_users_are_dropped_from_chargeback(self):
         from controlplane.services import caps_chargeback

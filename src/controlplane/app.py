@@ -264,6 +264,11 @@ _route("GET", "/api/v1/org/tree", org_model.tree, module="chargeback", cache=Tru
 _route("POST", "/api/v1/org/import", org_model.import_csv, module="chargeback", admin=True, rate="governance",
        max_body=2 * org_model.MAX_CSV_BYTES + 64 * 1024,
        too_large="The CSV file is larger than %d MB." % (org_model.MAX_CSV_BYTES // (1024 * 1024)))
+# Click-based organization editor: the editable model with the people, groups and projects already known, and the
+# JSON save of the whole model (no CSV needed).
+_route("GET", "/api/v1/org/editor", org_model.editor, module="chargeback", admin_read=True)
+_route("POST", "/api/v1/org/save", org_model.save_model, module="chargeback", admin=True, rate="governance",
+       max_body=4 * 1024 * 1024)
 _route("GET", "/api/v1/chargeback/summary", chargeback.summary, module="chargeback", cache=True, ttl=300)
 _route("GET", "/api/v1/chargeback/report", chargeback.report, module="chargeback", cache=True, ttl=300)
 _route("POST", "/api/v1/chargeback/close", chargeback.close, module="chargeback", admin=True, rate="governance")

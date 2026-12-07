@@ -97,6 +97,23 @@ class ImportRouteTest(unittest.TestCase):
         status, payload = self.announce("/api/v1/chargeback/close", 100 * 1024, self.session())
         self.assertEqual((status, payload["error"]["message"]), (400, "Request body is too large."))
 
+    def test_org_save_needs_csrf_and_saves_the_clicked_model(self):
+        body = json.dumps({"units": [{"key": "t1", "name": "Company"}, {"key": "t2", "name": "Sales", "parent": "t1"}],
+                           "members": {"alice@example.com": "t2"}, "projects": {"demo-project": "t1"}}).encode("utf-8")
+        status, _, payload = self.call("POST", "/api/v1/org/save", body=body,
+                                       headers={"Content-Type": "application/json"})
+        self.assertEqual((status, payload["error"]["code"]), (403, "csrf_failed"))
+        status, _, payload = self.call("POST", "/api/v1/org/save", body=body, headers=self.session())
+        self.assertEqual(status, 200, payload)
+        self.assertEqual((payload["data"]["units"], payload["data"]["members"], payload["data"]["saved"]), (2, 1, True))
+        status, _, payload = self.call("GET", "/api/v1/org/editor", headers=self.session())
+        self.assertEqual(status, 200, payload)
+        self.assertEqual([u["path"] for u in payload["data"]["units"]], ["Company", "Company/Sales"])
+        self.assertEqual(list(payload["data"]["members"]), ["alice@example.com"])
+        status, _, payload = self.call("POST", "/api/v1/org/save", headers=self.session(),
+                                       body=json.dumps({"units": [{"key": "t1", "name": "A/B"}]}).encode("utf-8"))
+        self.assertEqual((status, payload["error"]["code"]), (400, "bad_request"))
+
 
 if __name__ == "__main__":
     unittest.main()

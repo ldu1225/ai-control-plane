@@ -461,12 +461,12 @@ class TreeTest(unittest.TestCase):
         rows = {u["id"]: u for u in result["units"]}
         self.assertEqual(rows[korea], {"id": korea, "name": "Korea", "parent": sales, "path": "Sales/Korea",
                                        "costCenter": "", "depth": 1, "members": 1, "membersTotal": 2,
-                                       "projects": ["ads-data", "sales-data"]})
+                                       "projects": ["ads-data", "sales-data"], "groups": []})
         self.assertEqual((rows[sales]["members"], rows[sales]["membersTotal"]), (0, 3))
         self.assertEqual((rows[seoul]["members"], rows[seoul]["membersTotal"]), (1, 1))
         self.assertEqual((rows[admin]["members"], rows[admin]["membersTotal"], rows[admin]["projects"]), (0, 0, []))
         self.assertEqual((rows[fin]["costCenter"], rows[fin]["projects"]), ("FIN-1", ["fin-data"]))
-        self.assertEqual(result["counts"], {"units": 6, "members": 4, "projects": 3})
+        self.assertEqual(result["counts"], {"units": 6, "members": 4, "projects": 3, "groups": 0})
         self.assertEqual((result["version"], result["empty"], result["updatedBy"], result["labelKey"]),
                          (1, False, ADMIN, "cost-center"))
         self.assertEqual((result["source"]["kind"], result["source"]["rows"]), ("csv", 8))
@@ -477,7 +477,8 @@ class TreeTest(unittest.TestCase):
     def test_empty_model(self):
         self.assertEqual(org_model.tree(make_ctx(settings={})),
                          {"version": 0, "updatedAt": None, "updatedBy": None, "source": {}, "empty": True,
-                          "labelKey": "", "counts": {"units": 0, "members": 0, "projects": 0}, "units": []})
+                          "labelKey": "", "counts": {"units": 0, "members": 0, "projects": 0, "groups": 0},
+                          "units": []})
 
 
 class LoadTest(unittest.TestCase):

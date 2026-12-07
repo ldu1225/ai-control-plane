@@ -2,8 +2,10 @@
 organization units, with an immutable month close.
 
 The amounts are computed, not invoice lines: the Caps API chargeback ledger (GET /v1/billing/users: tokens x list
-or contract price per model, the same ledger as the caps), minus the included credit each person used when
-chargeback.allocation_mode is credit_share. Invoiced cost with credits and discounts stays on the FinOps page (billing
+or contract price per model, the same ledger as the caps). What is charged follows the existing Regular quota billing
+setting (quota_basis: Caps policy / governance.antigravity.exclude_included_quota): with regular quota billed, the
+regular (seat-included) quota and overage usage are charged; with regular quota exempt, only the billed overage. No
+separate credit is deducted. Invoiced cost with credits and discounts stays on the FinOps page (billing
 export). Google bills per project, so each person's month is split over the projects they used (Caps per-project rows)
 and every (person, project) part is attributed to an organization unit (org_model.OrgModel.unit_for). All rollups
 are sums of the same integer-cent facts, so people, units, projects and the total always agree to the cent.
@@ -38,6 +40,9 @@ MONTHS_BACK = 12
 MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")   # fullmatch; ASCII digits only (\d also matches other scripts)
 LEVELS = ("user", "unit", "project")
 SUMS = ("requests", "tokens", "cost", "credit", "chargeable", "seat", "total")
+BILL_ALL = "bill_all"            # regular quota and overage usage are charged (Regular quota billing off)
+OVERAGE_ONLY = "overage_only"    # only the billed overage is charged (regular quota exempt, $0)
+QUOTA_MODES = (BILL_ALL, OVERAGE_ONLY)
 BQ_V2 = "https://bigquery.googleapis.com/bigquery/v2"
 CLOSE_TABLE = "chargeback_close"
 BQ_BATCH = 500
@@ -147,8 +152,16 @@ def _int(value):
 
 
 def usage_facts(row, mode):
-    """(person, project) facts of one billing report row. credit_share: what the person pays beyond the credit they
-    used; list: list cost without credit. Money is None when the person's cost is unknown (a model without price)."""
+    """(person, project) facts of one billing report row.
+
+    bill_all / overage_only (the chargeback modes): the amount follows the Regular quota billing setting
+    (governance.antigravity.exclude_included_quota, synced to the Caps policy): bill_all charges the list value of
+    regular (seat-included) quota and overage usage; overage_only charges only the billed overage. There is no credit:
+    credit is 0 and cost == chargeable. credit_share / list are kept for the legacy credit-budget cap ledger (governance
+    unit budgets): credit_share is what the person pays beyond the credit they used, list the cost without credit.
+    Money is None when the person's cost is unknown (a model without price)."""
+    if mode in QUOTA_MODES:
+        return _quota_facts(row, mode)
     person = row.get("email")
     cost = to_cents(row.get("cost"))
     charge = to_cents(row.get("chargeable"))
@@ -176,6 +189,79 @@ def usage_facts(row, mode):
             fact.update(credit=credit_parts[i], chargeable=charge_parts[i], cost=credit_parts[i] + charge_parts[i])
         facts.append(fact)
     return facts
+
+
+def _num(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def quota_amount(row, mode):
+    """The amount charged for one billing report row under the Regular quota billing mode, or None when unknown.
+
+    The row's quotaBreakdown (caps_usage) splits the usage into regular quota (seat-included, REGULAR_QUOTA) and
+    overage. Without a split (no regular-quota traffic, or an older Caps API) every token is overage, so both modes
+    charge the row cost."""
+    cost = _num(row.get("cost"))
+    qb = row.get("quotaBreakdown") if isinstance(row.get("quotaBreakdown"), dict) else None
+    if qb is None or not qb.get("hasIncluded"):
+        return cost
+    if mode == OVERAGE_ONLY:
+        overage = _num(qb.get("overageCost"))
+        if overage is None:
+            overage = _num((qb.get("overage") or {}).get("listValue"))
+        if overage is None and cost is not None:
+            included = _num(qb.get("includedBilledCost")) or 0.0
+            overage = max(0.0, cost - included)
+        return overage
+    total = _num(qb.get("totalListValue"))
+    if total is None:
+        included, overage = _num(qb.get("includedListValue")), _num(qb.get("overageCost"))
+        if included is not None and overage is not None:
+            total = included + overage
+    return total if total is not None else cost
+
+
+def _quota_facts(row, mode):
+    person = row.get("email")
+    amount = to_cents(quota_amount(row, mode))
+    parts = [p for p in row.get("byProject") or [] if isinstance(p, dict)]
+    if not parts:
+        parts = [{"project": "unknown", "requests": row.get("requests"), "tokens": row.get("tokens"),
+                  "cost": row.get("cost")}]
+    shares = None
+    if amount is not None:
+        amount = max(0, amount)
+        shares = allocate(amount, [p.get("cost") for p in parts],
+                          [p.get("tokens") or p.get("requests") for p in parts])
+    facts = []
+    for i, part in enumerate(parts):
+        fact = {"person": person, "project": str(part.get("project") or "unknown"),
+                "requests": _int(part.get("requests")), "tokens": _int(part.get("tokens")), "seat": 0,
+                "cost": None, "credit": None, "chargeable": None}
+        if shares is not None:
+            fact.update(cost=shares[i], credit=0, chargeable=shares[i])
+        facts.append(fact)
+    return facts
+
+
+def quota_basis(ctx):
+    """{"mode": "bill_all" | "overage_only", "source": "caps_policy" | "settings"}: the Regular quota billing setting
+    that chargeback follows. The Caps policy (exclude_included_quota, Caps API v1.5+) is the source of truth; the
+    control plane setting governance.antigravity.exclude_included_quota (synced to it on save) otherwise."""
+    from .. import caps_client
+    exclude, source = None, "settings"
+    if caps_client.client_for(ctx) is not None:
+        try:
+            from . import caps_governance
+            value = caps_governance.caps_policy(ctx).get("exclude_included_quota")
+            if isinstance(value, bool):
+                exclude, source = value, "caps_policy"
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.warning("caps policy unavailable for the chargeback basis: %s", type(err).__name__)
+    if exclude is None:
+        ag = ((ctx.settings or {}).get("governance") or {}).get("antigravity") or {}
+        exclude = ag.get("exclude_included_quota") is True
+    return {"mode": OVERAGE_ONLY if exclude else BILL_ALL, "source": source}
 
 
 def seat_facts(index, prices):
@@ -255,11 +341,13 @@ def _unit_public(org, unit_id):
 def build(ctx, month):
     """The live chargeback model of one month: {"summary": ..., "users": [...], "facts": [...]}."""
     cb = ctx.settings.get("chargeback") or {}
-    mode = cb.get("allocation_mode") or "credit_share"
+    basis = quota_basis(ctx)
+    mode = basis["mode"]
     label_key = cb.get("project_unit_label") or ""
     report = _billing_report(ctx, month)
     currency = report.get("currency") or "USD"
     org = org_model.load(ctx)
+    by_group = org_model.live_group_units(ctx, org)
     labels = _project_labels(ctx) if label_key else {}
     prices = config.tier_amounts(cb.get("seat_prices"))
     index = None
@@ -283,8 +371,15 @@ def build(ctx, month):
     for fact in facts:
         fact["unit"], fact["via"] = org.unit_for(fact["person"], fact["project"],
                                                  labels.get(fact["project"]) or {}, label_key)
-    return _rollup(month, report, org, facts, rows, index, mode, currency, bool(prices and index is not None),
-                   label_key, labels)
+        if fact["via"] != "member" and by_group:
+            unit = by_group.get(fact["person"]) or by_group.get(identity.person_key(fact["person"]) or "")
+            if unit is not None:
+                fact["unit"], fact["via"] = unit, "group"
+    model = _rollup(month, report, org, facts, rows, index, mode, currency, bool(prices and index is not None),
+                    label_key, labels)
+    model["summary"]["quotaBasis"] = basis
+    model["summary"]["orgModel"]["groups"] = len(getattr(org, "groups", None) or {})
+    return model
 
 
 def _rollup(month, report, org, facts, rows, index, mode, currency, seat_pricing, label_key, labels):

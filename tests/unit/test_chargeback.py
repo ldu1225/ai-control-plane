@@ -180,10 +180,13 @@ class BuildTest(unittest.TestCase):
         totals = s["totals"]
         self.assertEqual(totals["users"], 3)  # the service account is not a person
         self.assertEqual(totals["unknownUsers"], 1)
+        # Regular quota billing off (default: bill all usage): the whole cost is charged, no credit is deducted.
+        self.assertEqual(model["summary"]["quotaBasis"], {"mode": "bill_all", "source": "settings"})
+        self.assertEqual(model["summary"]["allocationMode"], "bill_all")
         self.assertEqual(totals["cost"], 15.35)       # 12.35 + 3.00
-        self.assertEqual(totals["chargeable"], 10.85)  # 9.85 + 1.00
-        self.assertEqual(totals["credit"], 4.50)
-        self.assertEqual(totals["total"], 10.85)
+        self.assertEqual(totals["chargeable"], 15.35)
+        self.assertEqual(totals["credit"], 0.0)
+        self.assertEqual(totals["total"], 15.35)
         users = {u["person"]: u for u in model["users"]}
         self.assertEqual(round(sum(u["total"] or 0 for u in users.values()), 2), totals["total"])
         roots = [u for u in s["units"] if u["parent"] is None]
@@ -196,11 +199,11 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(users[WF]["kind"], "workforce")
         self.assertIsNone(users[WF]["total"])
         unassigned = next(u for u in s["units"] if u["id"] == org_model.UNASSIGNED)
-        self.assertEqual(unassigned["rollup"]["total"], 0.5)
+        self.assertEqual(unassigned["rollup"]["total"], 1.5)
         self.assertEqual(totals["unassignedUsers"], 2)  # bob (proj-b) and the workforce user
         self.assertEqual(s["units"][-1]["id"], org_model.UNASSIGNED)
         company = next(u for u in s["units"] if u["id"] == "u_company")
-        self.assertEqual(company["rollup"]["total"], 10.35)  # Sales 9.85 + R&D 0.50
+        self.assertEqual(company["rollup"]["total"], 13.85)  # Sales 12.35 + R&D 1.50
         self.assertEqual(company["users"], 2)
 
     def test_random_reports_keep_the_invariant(self):
@@ -251,7 +254,7 @@ class BuildTest(unittest.TestCase):
         s = model["summary"]
         self.assertTrue(s["seatPricing"])
         self.assertEqual(s["totals"]["seat"], 51.0)
-        self.assertEqual(s["totals"]["total"], 61.85)
+        self.assertEqual(s["totals"]["total"], 66.35)
         users = {u["person"]: u for u in model["users"]}
         self.assertEqual((users["carol@example.com"]["seat"], users["carol@example.com"]["unitId"]), (21.0, "u_rnd"))
         self.assertEqual(users["carol@example.com"]["tier"], "SUBSCRIPTION_TIER_ENTERPRISE")
@@ -309,7 +312,7 @@ class CloseTest(unittest.TestCase):
             view = make_ctx(params={"month": "2026-10"})
             view.app = ctx.app
             summary = cb.summary(view)
-            self.assertEqual((summary["status"], summary["totals"]["total"]), ("closed", 10.85))
+            self.assertEqual((summary["status"], summary["totals"]["total"]), ("closed", 15.35))
             self.assertEqual(summary["close"]["closeId"], "c_202610_1")
             self.assertEqual(summary["closes"][0]["month"], "2026-10")
             report = make_ctx(params={"month": "2026-10", "level": "user"})
@@ -362,7 +365,7 @@ class CloseTest(unittest.TestCase):
         self.assertEqual(inserted[0]["insertId"], "c_202610_1-0")
         self.assertTrue(all(r["json"]["close_id"] == "c_202610_1" for r in inserted))
         money = [r["json"]["total"] for r in inserted if r["json"]["total"] is not None]
-        self.assertEqual(sum(int(v.replace(".", "")) for v in money), 1085)
+        self.assertEqual(sum(int(v.replace(".", "")) for v in money), 1535)
 
 
 class OrgModelIntegrationTest(unittest.TestCase):
@@ -384,11 +387,11 @@ class OrgModelIntegrationTest(unittest.TestCase):
             people.app = ctx.app
             users = {u["person"]: u for u in cb.report(people)["rows"]}
         units = {u["path"]: u for u in summary["units"]}
-        self.assertEqual(units["Company/Sales"]["rollup"]["total"], 9.85)
+        self.assertEqual(units["Company/Sales"]["rollup"]["total"], 12.35)
         self.assertEqual(units["Company/Sales"]["costCenter"], "CC-1")
-        self.assertEqual(units["Company/R&D"]["rollup"]["total"], 0.5)
-        self.assertEqual(units["Company"]["rollup"]["total"], 10.35)
-        self.assertEqual(units["Unassigned"]["rollup"]["total"], 0.5)
+        self.assertEqual(units["Company/R&D"]["rollup"]["total"], 1.5)
+        self.assertEqual(units["Company"]["rollup"]["total"], 13.85)
+        self.assertEqual(units["Unassigned"]["rollup"]["total"], 1.5)
         self.assertEqual((users[WF]["unitPath"], users[WF]["via"]), ("Company/R&D", "member"))
         self.assertEqual(summary["orgModel"]["version"], 1)
         self.assertFalse(summary["orgModel"]["empty"])

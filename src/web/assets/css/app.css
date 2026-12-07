@@ -3996,3 +3996,23 @@ dialog.modal { border-radius: 18px; border: 1px solid var(--border); box-shadow:
   .page .kpi-grid:has(> :nth-child(5):last-child) > * { grid-column: span 2; }
   .page .kpi-grid:has(> :nth-child(5):last-child) > :nth-child(n+4) { grid-column: span 3; }
 }
+
+/* Chargeback: basis label and the click-based organization editor (flat, slate neutrals). */
+.cb-basis { gap: 10px; }
+.cb-org-grid { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 860px) { .cb-org-grid { grid-template-columns: minmax(0, 1fr); } }
+.cb-org-list { display: flex; flex-direction: column; gap: 2px; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); max-height: 460px; overflow: auto; }
+.cb-org-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 32px; padding: 6px 10px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-2); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.cb-org-item:hover { background: var(--hover); color: var(--text); }
+.cb-org-item.active { background: var(--selected); color: var(--text); font-weight: 600; }
+.cb-org-count { flex: none; min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-3); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: center; }
+.cb-org-detail { display: grid; gap: 16px; min-width: 0; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.cb-org-detail .field { min-width: 220px; flex: 1 1 220px; }
+.cb-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 320px; }
+.cb-chip-x { border: 0; background: transparent; color: var(--text-3); font-size: 15px; line-height: 1; padding: 0 2px; cursor: pointer; }
+.cb-chip-x:hover { color: var(--danger); }
+.cb-pick-list { display: flex; flex-direction: column; max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+.cb-pick-row { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); cursor: pointer; min-width: 0; }
+.cb-pick-row:last-child { border-bottom: 0; }
+.cb-pick-row:hover { background: var(--hover); }
+.cb-pick-list > p { padding: 10px 12px; margin: 0; }

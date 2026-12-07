@@ -1,11 +1,12 @@
 /**
- * Chargeback: computed AI usage cost allocated to organization units, people and projects, with a month close that
- * freezes the figures of a finished month. The organization structure (principal,unit_path,cost_center) is imported
- * from a CSV: the server checks every row first (dry run) and the administrator applies the checked file.
- * The Monthly budgets view (#/chargeback?view=budgets) shows spending against the budgets of organization units and
- * projects for the running month; administrators edit the budgets there (POST /api/v1/budgets). Project budgets set
- * to Hard cap also get a Google Cloud spend cap; the Google spend caps card shows their state, previews and applies
- * them and lifts a paused cap (/api/v1/budgets/spend-caps).
+ * Chargeback: AI usage cost charged to organization units, people and projects, with a month close that freezes the
+ * figures of a finished month. The flow is: (a) organization units (departments / cost centers) built by clicking and
+ * picking people, groups and projects the control plane already knows (POST /api/v1/org/save; a CSV import stays as
+ * an optional advanced action), (b) the monthly cost table by unit, person and project. What is charged follows the
+ * existing Regular quota billing setting (regular quota included, or billable overage only); there is no separate
+ * credit. The Monthly budgets view (#/chargeback?view=budgets) shows spending against the budgets of organization
+ * units and projects; project budgets set to Hard cap also get a Google Cloud spend cap
+ * (/api/v1/budgets/spend-caps).
  */
 import { h, mount, frag, downloadText, toCsv } from '../core/dom.js';
 import { t, getLocale } from '../core/i18n.js';
@@ -15,7 +16,7 @@ import { isAdmin, today, monthRange, store } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, badge, button, banner, chip, segmented, selectInput, dropdownSelect, stat, kv, listCell, userCell,
   principalCell, emptyState, load, warningsNotice, confirmDialog, toast, setBusy, requireAdmin,
-  tabs, progress, textInput, errorState, skeleton, openModal, infoTip,
+  tabs, progress, textInput, errorState, skeleton, openModal, infoTip, searchBox, field,
 } from '../core/components.js';
 import { errorText, noticeText, serverText } from '../core/messages.js';
 import { pageFlow, openUserDrawer, modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota } from './_shared.js';
@@ -37,6 +38,9 @@ const TEMPLATE_ROWS = [
   { principal: 'project:example-analytics-prod', unit_path: 'Example/Engineering/Platform', cost_center: 'CC-2100' },
 ];
 const DIFF_KEYS = ['unitsAdded', 'unitsRemoved', 'membersAdded', 'membersRemoved', 'membersMoved', 'projectsChanged'];
+const EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
+/** Candidates shown at once in a picker; the search narrows longer lists. */
+const PICKER_LIMIT = 200;
 
 /** Breakdown view chosen by the user; kept while switching months. */
 let lastView = null;
@@ -46,7 +50,7 @@ export default async function render(ctx) {
   const actionSlot = h('div', { class: 'row wrap' });
   const header = pageHeader({
     title: t('Chargeback'),
-    desc: t('AI usage cost allocated to organization units, people and projects. A month close freezes the figures of a finished month.'),
+    desc: t('Monthly AI usage cost by department, person and project.'),
     actions: actionSlot,
   });
   const requested = ctx.query ? ctx.query.get('month') : null;
@@ -58,7 +62,7 @@ export default async function render(ctx) {
   if (view === 'budgets') return budgetsPage(ctx, top);
   return pageFlow(ctx, {
     header: top,
-    kpiCount: 6,
+    kpiCount: 3,
     blocks: 2,
     fetcher: () => api.get('/api/v1/chargeback/summary', params, { signal: ctx.signal }),
     render: (body, d) => renderPage(ctx, body, d || {}, actionSlot),
@@ -73,46 +77,21 @@ function renderPage(ctx, body, d, actionSlot) {
 
   mount(actionSlot, monthSelect(ctx, d), statusChip(d), admin ? closeButton(ctx, d) : null);
 
-  body.append(basisBanner(d));
+  body.append(basisLine(ctx, d));
   if (hasUnknownAmounts(d)) {
-    const affected = isNum(totals.unknownUsers) && totals.unknownUsers > 0 ? t('People affected: {n}', { n: fmt.int(totals.unknownUsers) }) : null;
     body.append(banner({
       tone: 'warning',
       title: t('Some amounts are unknown'),
-      text: [t('A model used in this month has no unit price. Amounts that need it are shown as a dash and left out of the totals. Add the price or a model alias in Settings > Data collection and cost.'), affected].filter(Boolean).join(' '),
+      text: t('A model used in this month has no unit price; those amounts are left out of the totals.'),
       actions: admin ? button({ label: t('Pricing settings'), size: 'sm', onClick: () => ctx.navigate('#/settings/data-collection') }) : null,
     }));
   }
-  let emptyBanner = null;
-  const org = orgCard(ctx, d, (tree) => { if (tree.empty === false && emptyBanner) emptyBanner.remove(); });
-  if (orgEmpty) {
-    emptyBanner = banner({
-      tone: 'info',
-      title: t('No organization structure yet'),
-      text: admin
-        ? t('Import a CSV that maps people and projects to organization units to see costs by unit. Until then, costs are shown by project and person.')
-        : t('Costs are shown by project and person until an administrator imports the organization structure.'),
-      actions: admin ? button({ label: t('Import organization CSV'), icon: 'upload', size: 'sm', variant: 'primary', onClick: () => org.focusImport() }) : null,
-    });
-    body.append(emptyBanner);
-  }
-
+  // (a) organization units, built by clicking; (b) the monthly cost table.
   const breakdown = breakdownCard(ctx, d, orgEmpty);
+  body.append(orgSection(ctx, d));
   const unassignedUsers = isNum(totals.unassignedUsers) ? totals.unassignedUsers : 0;
   body.append(h('div', { class: 'kpi-grid' },
-    kpi({ label: t('Total charged back'), value: moneyKpi(totals.total, ccy), tip: t('Charged usage plus seat cost for the month.') }),
-    kpi({ label: t('Usage cost'), value: moneyKpi(totals.cost, ccy), tip: t('List cost: logged tokens x the unit price of each model.') }),
-    kpi({
-      label: t('Included credit applied'),
-      value: moneyKpi(totals.credit, ccy),
-      meta: d.allocationMode === 'list' ? h('span', null, t('Not applied in list mode')) : null,
-      tip: t('Included credit deducted from the usage cost before it is charged back.'),
-    }),
-    kpi({
-      label: t('Seat cost'),
-      value: d.seatPricing ? moneyKpi(totals.seat, ccy) : t('Off'),
-      tip: d.seatPricing ? t('Monthly price of each assigned license seat, by edition.') : t('Seat pricing is off, so license seats are not charged back.'),
-    }),
+    kpi({ label: t('Total charged back'), value: moneyKpi(totals.total, ccy) }),
     kpi({
       label: t('People'),
       value: fmt.int(totals.users),
@@ -122,10 +101,10 @@ function renderPage(ctx, body, d, actionSlot) {
       label: t('Unassigned'),
       value: moneyKpi(totals.unassignedTotal, ccy),
       meta: h('span', null, t('People without a unit: {n}', { n: fmt.int(totals.unassignedUsers) })),
-      tip: t('Charges of people and projects that no organization unit covers.'),
       onClick: unassignedUsers > 0 ? () => breakdown.showUnassigned() : null,
-    })));
-  body.append(breakdown.el, org.el, historyCard(ctx, d));
+    }),
+    d.seatPricing ? kpi({ label: t('Seat cost'), value: moneyKpi(totals.seat, ccy) }) : null));
+  body.append(breakdown.el, historyCard(ctx, d));
   return null;
 }
 
@@ -915,29 +894,22 @@ async function closeMonth(ctx, d, btn) {
   }
 }
 
-function basisBanner(d) {
+/** The single basis label: what is charged follows the Regular quota billing setting (Settings > Governance policy). */
+function basisLine(ctx, d) {
+  const qb = d.quotaBasis;
   const closed = d.status === 'closed';
+  let label = t('Basis: as calculated at the month close');
+  if (qb && qb.mode === 'overage_only') label = t('Basis: billable overage only');
+  else if (qb && qb.mode === 'bill_all') label = t('Basis: regular quota included');
   const c = d.close || {};
-  const parts = [
-    t('Amounts are computed from logged tokens x the unit price of each model; they are not invoice lines.'),
-    d.allocationMode === 'list'
-      ? t('List mode: the list cost is charged back without included credit.')
-      : t('Included credit is applied per person (the monthly credit / 4 each week); the rest is charged back.'),
-    d.seatPricing ? t('Seat cost adds the monthly price of each assigned license seat.') : null,
-  ];
-  if (closed) {
-    parts.push(t('These are the frozen figures of the month close on {time} by {user}.', { time: fmt.dateTime(c.closedAt), user: c.closedBy || DASH }));
-  } else if (d.current) {
-    parts.push(t('The month is still running, so the figures change until it ends.'));
-  } else if (d.complete === false) {
-    parts.push(t('Usage data for this month may still be incomplete.'));
-  }
-  return banner({
-    tone: closed ? 'success' : 'info',
-    iconName: closed ? 'lock' : 'info',
-    title: closed ? t('Month-close snapshot') : t('How the amounts are calculated'),
-    text: parts.filter(Boolean).join(' '),
-  });
+  let note = null;
+  if (closed) note = t('Frozen at the month close on {time}.', { time: fmt.dateTime(c.closedAt) });
+  else if (d.current) note = t('The month is still running.');
+  else if (d.complete === false) note = t('Usage data for this month may still be incomplete.');
+  return h('div', { class: 'row wrap cb-basis' },
+    badge(label, 'neutral', { title: t('Set by Regular quota billing in Settings > Governance policy.') }),
+    qb && isAdmin() ? button({ label: t('Change'), variant: 'ghost', size: 'sm', onClick: () => ctx.navigate('#/settings/governance') }) : null,
+    note ? h('span', { class: 'muted' }, note) : null);
 }
 
 /** People whose usage needs a model without a unit price: their usage money is null and left out of every sum. */
@@ -983,22 +955,26 @@ function moneyCol(key, label, pick, ccy, { strong = false, title = null, cellTit
   };
 }
 
-/** Usage cost, credit, charged usage, seat and total read from `src(row)`. */
-function amountColumns(d, ccy, src, { totalTitle = null, creditTitle = null } = {}) {
+/** The charge (and, with seat pricing, usage + seat) read from `src(row)`. A month closed before the change to the
+ * quota basis still shows the credit it was closed with. */
+function amountColumns(d, ccy, src, { totalTitle = null } = {}) {
   const pick = (k) => (r) => {
     const o = src(r);
     return o ? o[k] : undefined;
   };
-  return [
-    moneyCol('cost', t('Usage cost'), pick('cost'), ccy, { title: t('List cost at unit prices') }),
-    moneyCol('credit', t('Credit'), pick('credit'), ccy, {
-      title: d.allocationMode === 'list' ? t('List mode: no included credit is applied') : t('Included credit applied'),
-      cellTitle: creditTitle,
-    }),
-    moneyCol('chargeable', t('Charged usage'), pick('chargeable'), ccy, { title: t('Usage cost minus included credit') }),
-    moneyCol('seat', t('Seat'), pick('seat'), ccy, { title: d.seatPricing ? t('License seat cost for the month') : t('Seat pricing is off') }),
-    moneyCol('total', t('Total'), pick('total'), ccy, { strong: true, title: totalTitle || t('Charged usage plus seat cost') }),
-  ];
+  const tt = d.totals || {};
+  const legacyCredit = !d.quotaBasis && isNum(tt.credit) && tt.credit > 0;
+  const cols = [];
+  if (legacyCredit) {
+    cols.push(moneyCol('cost', t('Usage cost'), pick('cost'), ccy));
+    cols.push(moneyCol('credit', t('Credit'), pick('credit'), ccy));
+  }
+  if (legacyCredit || d.seatPricing) {
+    cols.push(moneyCol('chargeable', t('Usage charge'), pick('chargeable'), ccy));
+    if (d.seatPricing) cols.push(moneyCol('seat', t('Seat'), pick('seat'), ccy));
+  }
+  cols.push(moneyCol('total', t('Charge'), pick('total'), ccy, { strong: true, title: totalTitle }));
+  return cols;
 }
 
 function monoOrDash(v) {
@@ -1064,6 +1040,7 @@ function viaLabel(via) {
   switch (via) {
     case 'member': return t('Member mapping');
     case 'project': return t('Project mapping');
+    case 'group': return t('Group mapping');
     case 'label': return t('Project label');
     case 'unassigned': return t('Unassigned');
     case 'mixed': return t('Mixed');
@@ -1087,15 +1064,6 @@ function tierLabel(tier) {
     case 'SUBSCRIPTION_TIER_ENTERPRISE_EMERGING': return t('Standard edition (emerging markets)');
     case 'SUBSCRIPTION_TIER_CONSUMPTION_ONLY': return t('Pay-as-you-go');
     default: return tier ? String(tier) : null;
-  }
-}
-
-function creditSourceLabel(source) {
-  switch (source) {
-    case 'license': return t('Credit set by the license edition');
-    case 'fixed': return t('Fixed credit per person');
-    case 'rule': return t('Credit set by an individual rule');
-    default: return null;
   }
 }
 
@@ -1129,8 +1097,7 @@ function unitColumns(d, ccy, base) {
     },
     { key: 'costCenter', label: t('Cost center'), render: (u) => monoOrDash(u.costCenter) },
     { key: 'users', label: t('People'), align: 'num', format: fmt.int },
-    ...amountColumns(d, ccy, (u) => u.rollup, { totalTitle: t('Charged usage plus seat cost, including all sub-units') }),
-    moneyCol('ownTotal', t('Own total'), (u) => (u.own ? u.own.total : undefined), ccy, { title: t('Charges of the unit itself, without sub-units') }),
+    ...amountColumns(d, ccy, (u) => u.rollup, { totalTitle: t('Including all sub-units') }),
   ];
 }
 
@@ -1162,9 +1129,8 @@ function peopleColumns(d, ccy) {
     },
     { key: 'requests', label: t('Requests'), align: 'num', format: fmt.int },
     { key: 'tokens', label: t('Tokens'), align: 'num', format: fmt.compact },
-    ...amountColumns(d, ccy, (r) => r, { creditTitle: (r) => creditSourceLabel(r.creditSource) }),
-    { key: 'tier', label: t('Edition'), render: (r) => tierLabel(r.tier) || DASH, value: (r) => tierLabel(r.tier), csv: (r) => tierLabel(r.tier) },
-  ];
+    ...amountColumns(d, ccy, (r) => r),
+  ].concat(d.seatPricing ? [{ key: 'tier', label: t('Edition'), render: (r) => tierLabel(r.tier) || DASH, value: (r) => tierLabel(r.tier), csv: (r) => tierLabel(r.tier) }] : []);
 }
 
 function projectColumns(d, ccy) {
@@ -1380,7 +1346,7 @@ function breakdownCard(ctx, d, orgEmpty) {
   };
 }
 
-/* ------------------------------------------------------------------ organization structure and CSV import */
+/* ------------------------------------------------------------------ organization units: click-based editor and optional CSV import */
 
 /** Text of the chosen file. Excel on Korean Windows saves "CSV (comma delimited)" in code page 949, not UTF-8. */
 async function readCsvFile(file) {
@@ -1434,53 +1400,327 @@ function importErrors(errors, total) {
     }) : null);
 }
 
-function orgCard(ctx, d, onTree) {
+/** Organization units: a short summary, the click-based editor (administrators) and the optional CSV import. */
+function orgSection(ctx, d) {
   const admin = isAdmin();
   const om = d.orgModel || {};
-  const infoHost = h('div');
+  const empty = Boolean(om.empty);
+  const summaryHost = h('div');
+  const editorHost = h('div', { class: 'cb-org-editor', hidden: true });
+  const advanced = admin ? h('details', { class: 'src-more' },
+    h('summary', null, t('Import from CSV (optional)')),
+    csvImport(ctx)) : null;
 
-  const renderInfo = (tree) => {
-    const src = (tree && tree.source) || {};
-    const counts = (tree && tree.counts) || {};
-    const pick = (k) => (tree && tree[k] !== undefined && tree[k] !== null ? tree[k] : om[k]);
-    const count = (k) => countOf(counts[k] !== undefined ? counts[k] : om[k]);
-    const version = pick('version');
-    const updatedAt = pick('updatedAt');
-    const labelKey = pick('labelKey');
-    const updated = updatedAt ? [fmt.dateTime(updatedAt), tree && tree.updatedBy].filter(Boolean).join(' \u00b7 ') : t('Never');
-    const imported = src.importedAt || isNum(src.rows)
-      ? [isNum(src.rows) ? t('{n} rows', { n: fmt.int(src.rows) }) : null, src.importedAt ? fmt.dateTime(src.importedAt) : null, src.importedBy || null].filter(Boolean).join(' \u00b7 ')
-      : null;
-    mount(infoHost, kv([
-      [t('Version'), isNum(version) ? fmt.int(version) : DASH],
-      [t('Last updated'), updated],
-      [t('Units'), fmt.int(count('units'))],
-      [t('Members'), fmt.int(count('members'))],
-      [t('Projects'), fmt.int(count('projects'))],
-      [t('Project label key'), labelKey ? h('span', { class: 'cell-mono' }, String(labelKey)) : t('Not used')],
-      imported ? [t('Last import'), imported] : null,
-      src.sha256 ? [t('File SHA-256'), h('span', { class: 'cell-mono', title: String(src.sha256) }, `${String(src.sha256).slice(0, 16)}\u2026`)] : null,
-    ]));
+  const closeEditor = () => {
+    editorHost.hidden = true;
+    mount(editorHost);
+    summaryHost.hidden = false;
+    if (editBtn) editBtn.disabled = false;
   };
-  renderInfo(null);
-  // The tree is the current structure (a closed month's summary carries the structure of its close) and adds who
-  // updated it and which file was imported.
-  api.get('/api/v1/org/tree', null, { signal: ctx.signal })
-    .then((res) => {
-      if (ctx.signal.aborted || !res.data) return;
-      renderInfo(res.data);
-      if (onTree) onTree(res.data);
-    })
-    .catch(() => { /* keep the values from the summary */ });
+  const openEditor = () => {
+    if (!requireAdmin(t('Edit organization'))) return;
+    summaryHost.hidden = true;
+    editorHost.hidden = false;
+    if (editBtn) editBtn.disabled = true;
+    load(editorHost, () => api.get('/api/v1/org/editor', null, { signal: ctx.signal }), (res) => {
+      mount(editorHost, orgEditor(ctx, res.data || {}, { onSaved: () => ctx.rerender(), onCancel: closeEditor }));
+    }, { skeletonKind: 'block', height: 240, signal: ctx.signal });
+  };
+  const editBtn = admin ? button({
+    label: empty ? t('Create organization units') : t('Edit organization'),
+    icon: empty ? 'plus' : 'edit',
+    variant: empty ? 'primary' : 'secondary',
+    size: 'sm',
+    onClick: openEditor,
+  }) : null;
 
-  const help = h('div', { class: 'stack-sm' },
-    h('p', { class: 'muted' }, t('CSV columns: principal,unit_path,cost_center, with this header row. One row per person or project; a row with an empty principal only defines a unit.')),
-    h('p', { class: 'muted' }, t('principal: an e-mail address, user:EMAIL, a workforce identity principal URI or project:PROJECT_ID. unit_path: unit names separated by /, for example Company/Division/Team (up to 10 levels). cost_center is optional.')),
-    h('p', { class: 'muted' }, t('Save the file as CSV UTF-8, up to 5 MB. Every file is checked first, and applying it replaces the whole structure. Closed months keep the figures they were closed with.')));
+  if (empty) {
+    mount(summaryHost, emptyState({
+      icon: 'users',
+      compact: true,
+      title: t('No organization units yet'),
+      body: admin
+        ? t('Create departments or cost centers and pick their people, groups or projects. Until then, costs are shown by person and project.')
+        : t('Costs are shown by person and project until an administrator sets up organization units.'),
+    }));
+  } else {
+    const n = (k) => fmt.int(countOf(om[k]) || 0);
+    mount(summaryHost, h('div', { class: 'stat-row' },
+      stat(t('Units'), n('units')),
+      stat(t('People'), n('members')),
+      stat(t('Groups'), n('groups')),
+      stat(t('Projects'), n('projects')),
+      om.updatedAt ? stat(t('Last updated'), fmt.dateTime(om.updatedAt)) : null));
+  }
+  return card({
+    title: t('Organization units'),
+    subtitle: t('Departments or cost centers that the usage is charged to.'),
+    actions: editBtn,
+    body: h('div', { class: 'stack' }, summaryHost, editorHost, advanced),
+  });
+}
+
+/** Click-based editor of the whole model: units on the left, the selected unit's people, groups and projects on the
+ * right. Saving posts the model as JSON (POST /api/v1/org/save); nothing changes until then. */
+function orgEditor(ctx, data, { onSaved, onCancel }) {
+  const cands = data.candidates || {};
+  const groupInfo = new Map((Array.isArray(cands.groups) ? cands.groups : []).filter((g) => g && g.id).map((g) => [g.id, g]));
+  const projectInfo = new Map((Array.isArray(cands.projects) ? cands.projects : []).filter((p) => p && p.id).map((p) => [p.id, p]));
+  const units = (Array.isArray(data.units) ? data.units : []).filter((u) => u && u.id)
+    .map((u) => ({ key: u.id, name: String(u.name || ''), parent: u.parent || null, costCenter: String(u.costCenter || '') }));
+  const maps = {
+    members: new Map(Object.entries(data.members || {})),
+    groups: new Map(Object.entries(data.groups || {})),
+    projects: new Map(Object.entries(data.projects || {})),
+  };
+  let seq = 0;
+  const newKey = () => `n${Date.now().toString(36)}${(seq += 1).toString(36)}`;
+  let selected = units.length ? units[0].key : null;
+  const listHost = h('div', { class: 'cb-org-list', role: 'list' });
+  const detailHost = h('div', { class: 'cb-org-detail' });
+  const err = h('div', { class: 'field-error', role: 'alert' });
+
+  const byKey = () => new Map(units.map((u) => [u.key, u]));
+  const ordered = () => {
+    const kids = new Map();
+    units.forEach((u) => {
+      const p = u.parent && units.some((x) => x.key === u.parent) ? u.parent : null;
+      if (!kids.has(p)) kids.set(p, []);
+      kids.get(p).push(u);
+    });
+    kids.forEach((list) => list.sort((a, b) => a.name.localeCompare(b.name)));
+    const out = [];
+    const walk = (p, depth) => (kids.get(p) || []).forEach((u) => { out.push({ u, depth }); walk(u.key, depth + 1); });
+    walk(null, 0);
+    return out;
+  };
+  const pathOf = (key) => {
+    const idx = byKey();
+    const parts = [];
+    let cur = idx.get(key);
+    for (let guard = 0; cur && guard < 12; guard += 1) {
+      parts.unshift(cur.name || t('(no name)'));
+      cur = cur.parent ? idx.get(cur.parent) : null;
+    }
+    return parts.join(' / ');
+  };
+  const countFor = (key) => ['members', 'groups', 'projects'].reduce((n, k) => n + [...maps[k].values()].filter((v) => v === key).length, 0);
+
+  const addUnit = (parent) => {
+    const u = { key: newKey(), name: '', parent: parent || null, costCenter: '' };
+    units.push(u);
+    selected = u.key;
+    render();
+    const input = detailHost.querySelector('input');
+    if (input) input.focus();
+  };
+  const removeUnit = async (key) => {
+    const doomed = new Set([key]);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      units.forEach((u) => { if (u.parent && doomed.has(u.parent) && !doomed.has(u.key)) { doomed.add(u.key); grew = true; } });
+    }
+    const assigned = [...doomed].reduce((n, k) => n + countFor(k), 0);
+    if (doomed.size > 1 || assigned > 0) {
+      const ok = await confirmDialog({
+        title: t('Delete {name}', { name: pathOf(key) }),
+        message: t('Sub-units: {units}, assignments: {n}. People, groups and projects of these units become unassigned when you save.', { units: fmt.int(doomed.size - 1), n: fmt.int(assigned) }),
+        confirmLabel: t('Delete'),
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    for (let i = units.length - 1; i >= 0; i -= 1) if (doomed.has(units[i].key)) units.splice(i, 1);
+    Object.values(maps).forEach((m) => [...m.entries()].forEach(([k, v]) => { if (doomed.has(v)) m.delete(k); }));
+    selected = units.length ? ordered()[0].u.key : null;
+    render();
+  };
+
+  const renderList = () => {
+    mount(listHost,
+      ordered().map(({ u, depth }) => h('button', {
+        type: 'button',
+        role: 'listitem',
+        class: ['cb-org-item', u.key === selected ? 'active' : ''],
+        style: { paddingLeft: `${10 + depth * 16}px` },
+        onclick: () => { selected = u.key; render(); },
+      },
+      h('span', { class: 'truncate' }, u.name || t('(no name)')),
+      countFor(u.key) ? h('span', { class: 'cb-org-count' }, fmt.int(countFor(u.key))) : null)),
+      button({ label: t('Add unit'), icon: 'plus', size: 'sm', variant: 'ghost', onClick: () => addUnit(null) }));
+  };
+
+  const assignedChips = (kind) => {
+    const keys = [...maps[kind].entries()].filter(([, v]) => v === selected).map(([k]) => k).sort();
+    if (!keys.length) return h('span', { class: 'muted' }, t('None'));
+    return h('div', { class: 'chips' }, keys.map((k) => {
+      let text = k;
+      if (kind === 'groups') text = (groupInfo.get(k) && groupInfo.get(k).name) || k;
+      return h('span', { class: 'chip cb-chip', title: k },
+        h('span', { class: 'truncate' }, text),
+        h('button', { type: 'button', class: 'cb-chip-x', 'aria-label': t('Remove {name}', { name: text }), onclick: () => { maps[kind].delete(k); render(); } }, '\u00d7'));
+    }));
+  };
+
+  const section = (kind, title, emptyHint) => h('div', { class: 'stack-sm' },
+    h('div', { class: 'row between' },
+      h('span', { class: 'fw-600' }, title),
+      button({ label: t('Add'), icon: 'plus', size: 'sm', onClick: () => openPicker(kind) })),
+    assignedChips(kind),
+    emptyHint ? h('span', { class: 'field-help' }, emptyHint) : null);
+
+  const renderDetail = () => {
+    const u = byKey().get(selected);
+    if (!u) {
+      mount(detailHost, emptyState({ icon: 'folder', compact: true, title: t('Add the first unit'), body: t('For example a department or a cost center.'), action: button({ label: t('Add unit'), icon: 'plus', variant: 'primary', onClick: () => addUnit(null) }) }));
+      return;
+    }
+    const name = textInput({ value: u.name, attrs: { maxlength: 120, placeholder: t('Department or cost center name'), 'aria-label': t('Unit name') } });
+    name.addEventListener('input', () => { u.name = name.value; renderList(); });
+    const center = textInput({ value: u.costCenter, mono: true, attrs: { maxlength: 60, placeholder: 'CC-1000', 'aria-label': t('Cost center') } });
+    center.addEventListener('input', () => { u.costCenter = center.value; });
+    mount(detailHost,
+      h('div', { class: 'row wrap' },
+        field({ label: t('Unit name'), control: name }),
+        field({ label: t('Cost center (optional)'), control: center })),
+      h('div', { class: 'row wrap' },
+        button({ label: t('Add sub-unit'), icon: 'plus', size: 'sm', onClick: () => addUnit(u.key) }),
+        button({ label: t('Delete unit'), icon: 'trash', size: 'sm', variant: 'ghost', onClick: () => removeUnit(u.key) })),
+      section('members', t('People')),
+      section('groups', t('Groups'), data.groupsAvailable === false ? t('Groups appear here when the Caps API is connected.') : null),
+      section('projects', t('Projects'), t('Usage in a project goes to its unit unless the person is assigned to a unit.')));
+  };
+
+  const render = () => { renderList(); renderDetail(); };
+
+  /** Picker of known entities; an entity of another unit moves to this one. */
+  const openPicker = (kind) => {
+    const target = selected;
+    if (!target) return;
+    const unitName = pathOf(target);
+    let items = [];
+    if (kind === 'members') items = (Array.isArray(cands.users) ? cands.users : []).map((e) => ({ id: e, label: e }));
+    if (kind === 'groups') items = [...groupInfo.values()].map((g) => ({ id: g.id, label: g.name || g.id, sub: t('{n} members', { n: fmt.int(g.members || 0) }) }));
+    if (kind === 'projects') items = [...projectInfo.values()].map((p) => ({ id: p.id, label: p.id, sub: p.name || null }));
+    const picked = new Set();
+    let query = '';
+    const listEl = h('div', { class: 'cb-pick-list' });
+    const countEl = h('span', { class: 'muted' });
+    const where = (id) => {
+      const cur = maps[kind].get(id);
+      if (!cur) return null;
+      return cur === target ? t('Already in this unit') : t('Now in {unit}', { unit: pathOf(cur) });
+    };
+    const draw = () => {
+      const q = query.trim().toLowerCase();
+      const hits = items.filter((it) => !q || it.label.toLowerCase().includes(q) || it.id.toLowerCase().includes(q) || (it.sub && String(it.sub).toLowerCase().includes(q)));
+      const shown = hits.slice(0, PICKER_LIMIT);
+      mount(listEl, shown.length ? shown.map((it) => {
+        const already = maps[kind].get(it.id) === target;
+        const box = h('input', { type: 'checkbox', checked: already || picked.has(it.id), disabled: already || null });
+        box.addEventListener('change', () => { if (box.checked) picked.add(it.id); else picked.delete(it.id); countEl.textContent = t('{n} selected', { n: fmt.int(picked.size) }); });
+        const note = where(it.id);
+        return h('label', { class: 'cb-pick-row' }, box,
+          h('span', { class: 'cell-stack' },
+            h('span', { class: kind === 'members' ? 'truncate' : 'cell-mono truncate' }, it.label),
+            it.sub || note ? h('span', { class: 'cell-sub' }, [it.sub, note].filter(Boolean).join(' \u00b7 ')) : null));
+      }) : h('p', { class: 'muted' }, items.length ? t('No match.') : t('Nothing to pick from yet.')),
+      hits.length > shown.length ? h('p', { class: 'muted' }, t('Showing {n} of {total}. Search to narrow the list.', { n: fmt.int(shown.length), total: fmt.int(hits.length) })) : null);
+    };
+    const manual = kind === 'members' ? textInput({ attrs: { placeholder: t('Add by e-mail: name@example.com'), 'aria-label': t('E-mail address'), autocomplete: 'off', spellcheck: 'false', maxlength: 254 } }) : null;
+    const manualErr = h('span', { class: 'field-error' });
+    let title = t('Add projects to {unit}', { unit: unitName });
+    if (kind === 'members') title = t('Add people to {unit}', { unit: unitName });
+    else if (kind === 'groups') title = t('Add groups to {unit}', { unit: unitName });
+    const addBtn = button({ label: t('Add selected'), variant: 'primary' });
+    const cancelBtn = button({ label: t('Cancel') });
+    const m = openModal({
+      title,
+      wide: true,
+      body: (el) => {
+        el.append(h('div', { class: 'stack' },
+          searchBox({ placeholder: t('Search'), onInput: (v) => { query = v; draw(); } }),
+          listEl,
+          manual ? field({ label: t('Not in the list?'), control: manual }) : null,
+          manual ? manualErr : null));
+        draw();
+      },
+      footer: (el) => el.append(countEl, cancelBtn, addBtn),
+    });
+    cancelBtn.addEventListener('click', () => m.close());
+    addBtn.addEventListener('click', () => {
+      if (manual && manual.value.trim()) {
+        const extra = manual.value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+        const badOne = extra.find((x) => !EMAIL_RE.test(x) || /gserviceaccount\.com$/.test(x));
+        if (badOne) {
+          manualErr.textContent = t('Not a person e-mail address: {v}', { v: badOne });
+          manual.focus();
+          return;
+        }
+        extra.forEach((x) => picked.add(x));
+      }
+      picked.forEach((id) => maps[kind].set(id, target));
+      m.close();
+      render();
+    });
+  };
+
+  const saveBtn = button({ label: t('Save'), icon: 'check', variant: 'primary' });
+  const cancelBtn = button({ label: t('Cancel'), onClick: () => onCancel() });
+  saveBtn.addEventListener('click', async () => {
+    if (!requireAdmin(t('Edit organization'))) return;
+    err.textContent = '';
+    const blank = units.find((u) => !u.name.trim());
+    if (blank) {
+      selected = blank.key;
+      render();
+      err.textContent = t('Every unit needs a name.');
+      return;
+    }
+    const payload = {
+      units: units.map((u) => ({ key: u.key, name: u.name.trim(), parent: u.parent, costCenter: u.costCenter.trim() })),
+      members: Object.fromEntries(maps.members),
+      groups: Object.fromEntries(maps.groups),
+      projects: Object.fromEntries(maps.projects),
+      expectVersion: isNum(data.version) ? data.version : undefined,
+    };
+    setBusy(saveBtn, true, t('Saving'));
+    cancelBtn.disabled = true;
+    try {
+      const res = await api.post('/api/v1/org/save', payload);
+      const r = res.data || {};
+      toast({
+        title: t('Organization saved'),
+        text: t('Units: {units}, people: {members}, groups: {groups}, projects: {projects}.', {
+          units: fmt.int(r.units), members: fmt.int(r.members), groups: fmt.int(r.groups), projects: fmt.int(r.projects),
+        }),
+        tone: 'success',
+      });
+      onSaved();
+    } catch (e) {
+      setBusy(saveBtn, false);
+      cancelBtn.disabled = false;
+      err.textContent = errorText(e);
+    }
+  });
+
+  render();
+  return h('div', { class: 'stack' },
+    h('div', { class: 'cb-org-grid' }, listHost, detailHost),
+    err,
+    h('div', { class: 'row' }, saveBtn, cancelBtn,
+      h('span', { class: 'muted' }, t('Changes apply when you save. Closed months keep their figures.'))));
+}
+
+/** Optional CSV import (principal,unit_path,cost_center): every file is checked first, then applied as a whole. */
+function csvImport(ctx) {
+  const help = h('p', { class: 'muted' }, t('Columns: principal,unit_path,cost_center. Applying a file replaces the whole structure.'));
   const templateBtn = button({
     label: t('Download template'),
     icon: 'download',
     size: 'sm',
+    variant: 'ghost',
     onClick: () => downloadText('organization-structure-template.csv', toCsv(TEMPLATE_COLUMNS, TEMPLATE_ROWS)),
   });
 
@@ -1491,7 +1731,7 @@ function orgCard(ctx, d, onTree) {
   const chooseBtn = button({
     label: t('Import organization CSV'),
     icon: 'upload',
-    variant: 'primary',
+    size: 'sm',
     onClick: () => { if (requireAdmin(t('Import organization CSV'))) fileInput.click(); },
   });
 
@@ -1617,25 +1857,10 @@ function orgCard(ctx, d, onTree) {
     if (file) check(file).finally(() => { fileInput.value = ''; });
   });
 
-  const el = card({
-    title: t('Organization structure'),
-    subtitle: t('People and projects mapped to organization units and cost centers.'),
-    actions: templateBtn,
-    body: h('div', { class: 'stack' },
-      infoHost,
-      help,
-      admin
-        ? h('div', { class: 'row wrap' }, fileInput, chooseBtn, fileName)
-        : h('p', { class: 'muted' }, t('Only administrators can import the organization structure.')),
-      admin ? resultHost : null),
-  });
-  return {
-    el,
-    focusImport: () => {
-      el.scrollIntoView({ block: 'start' });
-      if (admin) chooseBtn.focus({ preventScroll: true });
-    },
-  };
+  return h('div', { class: 'stack' },
+    help,
+    h('div', { class: 'row wrap' }, fileInput, chooseBtn, templateBtn, fileName),
+    resultHost);
 }
 
 /* ------------------------------------------------------------------ month-close history */

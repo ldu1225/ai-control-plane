@@ -27,10 +27,18 @@ CSV file (UTF-8, optional byte order mark, at most 5 MB and 200,000 rows), heade
 - cost_center: optional, for the unit at unit_path.
 Rows are numbered by the line where the record starts (the header is normally row 1).
 
-Attribution (OrgModel.unit_for): the person's unit > the project's unit > the unit whose cost center (or id) is the
-value of the project label chargeback.project_unit_label > UNASSIGNED.
+Attribution (OrgModel.unit_for): the person's unit > the unit of a group the person belongs to (chargeback.py, from
+the Caps groups) > the project's unit > the unit whose cost center (or id) is the value of the project label
+chargeback.project_unit_label > UNASSIGNED.
+
+The model can also be built by clicking in the Chargeback page (no CSV): the editor saves the whole model as JSON
+(source kind "manual"), picking people, Caps groups and workspace projects the control plane already knows. Groups are
+stored as {"groups": {group id: unit id}} with a snapshot of their members at save time ("groupMembers"); chargeback
+resolves the live members from the Caps API and falls back to the snapshot.
 
 POST /api/v1/org/import {"csv", "dryRun" (default true), "expectSha256"}  check or apply a CSV file (administrators)
+POST /api/v1/org/save   {"units": [...], "members", "groups", "projects", "expectVersion"}  save the editor model
+GET  /api/v1/org/editor the editable model and the people, groups and projects to pick from (administrators)
 GET  /api/v1/org/tree  the unit tree with member counts and project ids (never member e-mails)
 """
 
@@ -68,6 +76,11 @@ HEADERS = (("principal", "unit_path"), ("principal", "unit_path", "cost_center")
 # Used with fullmatch.
 COST_CENTER_RE = re.compile(r"[A-Za-z0-9_.\-]+")
 UNIT_ID_RE = re.compile(r"u_[0-9a-f]{10}")
+# Caps group ids (caps_groups.GROUP_ID_RE) and inherited Cloud Identity group ids (e-mail like); used with fullmatch.
+GROUP_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,199}")
+MAX_GROUPS = 2000
+MAX_GROUP_SNAPSHOT = 5000      # members kept per group in the save-time snapshot
+MAX_MEMBERS = MAX_ROWS
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # Control characters (C0, DEL, C1) and invisible formatting characters that make different names look the same
 # (line and paragraph separators, bidirectional embeddings, overrides and isolates, the byte order mark).
@@ -443,7 +456,42 @@ def _read_source(raw):
     return _ReadOnly(kind=_text(raw.get("kind"), 20),
                      sha256=digest if isinstance(digest, str) and SHA256_RE.fullmatch(digest) else None,
                      rows=_count(raw.get("rows")), importedAt=_text(raw.get("importedAt"), 40),
-                     importedBy=_text(raw.get("importedBy"), 254))
+                     importedBy=_text(raw.get("importedBy"), 254), savedAt=_text(raw.get("savedAt"), 40),
+                     savedBy=_text(raw.get("savedBy"), 254))
+
+
+def valid_group_id(value):
+    return isinstance(value, str) and bool(GROUP_ID_RE.fullmatch(value))
+
+
+def _read_groups(raw, units):
+    out = {}
+    for gid, uid in (raw.items() if isinstance(raw, dict) else ()):
+        if valid_group_id(gid) and isinstance(uid, str) and uid in units:
+            out[gid] = uid
+    return out
+
+
+def _read_group_members(raw, groups):
+    out = {}
+    for gid, people in (raw.items() if isinstance(raw, dict) else ()):
+        if gid not in groups or not isinstance(people, (list, tuple)):
+            continue
+        out[gid] = tuple(sorted({p for p in people[:MAX_GROUP_SNAPSHOT] if isinstance(p, str) and
+                                 len(p) <= MAX_PRINCIPAL and identity.is_person_key(p)}))
+    return out
+
+
+def group_units(groups, members_by_group):
+    """{person key: unit id} of the people in mapped groups; a person in several mapped groups gets the unit of the
+    first group id in sorted order (deterministic)."""
+    out = {}
+    for gid in sorted(groups):
+        for person in members_by_group.get(gid) or ():
+            key = identity.person_key(person) if isinstance(person, str) and len(person) <= MAX_PRINCIPAL else None
+            if key and key not in out:
+                out[key] = groups[gid]
+    return out
 
 
 def _read_units(raw):
@@ -538,6 +586,8 @@ class OrgModel:
         self.units = _ReadOnly(units)
         self.members = _ReadOnly(_read_members(doc.get("members"), units))
         self.projects = _ReadOnly(_read_projects(doc.get("projects"), units))
+        self.groups = _ReadOnly(_read_groups(doc.get("groups"), units))
+        self.group_members = _ReadOnly(_read_group_members(doc.get("groupMembers"), self.groups))
         self.empty = not units
         # Project label values name a cost center case-insensitively; several units with the same cost center
         # resolve to the highest one, then to the first path.
@@ -652,6 +702,9 @@ def tree(ctx):
     projects = {}
     for pid, uid in model.projects.items():
         projects.setdefault(uid, []).append(pid)
+    groups = {}
+    for gid, uid in model.groups.items():
+        groups.setdefault(uid, []).append(gid)
     settings = getattr(ctx, "settings", None)
     chargeback = settings.get("chargeback") if isinstance(settings, dict) else None
     label_key = chargeback.get("project_unit_label") if isinstance(chargeback, dict) else ""
@@ -660,9 +713,330 @@ def tree(ctx):
         unit = model.units[uid]
         units.append({"id": uid, "name": unit["name"], "parent": unit["parent"], "path": unit["path"],
                       "costCenter": unit["costCenter"], "depth": unit["depth"], "members": direct.get(uid, 0),
-                      "membersTotal": total.get(uid, 0), "projects": sorted(projects.get(uid, ()))})
+                      "membersTotal": total.get(uid, 0), "projects": sorted(projects.get(uid, ())),
+                      "groups": sorted(groups.get(uid, ()))})
     return {"version": model.version, "updatedAt": model.updated_at, "updatedBy": model.updated_by,
             "source": dict(model.source), "empty": model.empty,
             "labelKey": label_key if isinstance(label_key, str) else "",
-            "counts": {"units": len(model.units), "members": len(model.members), "projects": len(model.projects)},
+            "counts": {"units": len(model.units), "members": len(model.members), "projects": len(model.projects),
+                       "groups": len(model.groups)},
             "units": units}
+
+
+# ---------------------------------------------------------------------------
+# Click-based editor: GET /api/v1/org/editor, POST /api/v1/org/save
+# ---------------------------------------------------------------------------
+
+KEY_RE = re.compile(r"[A-Za-z0-9_\-]{1,64}")   # client unit keys (an existing unit id or a temporary key)
+MAX_CANDIDATES = 5000
+
+
+def _people_of(raw):
+    """Person keys of a Caps group record (effective members, else members + synced - excluded)."""
+    def keys(values):
+        out = set()
+        for value in values or ():
+            if isinstance(value, str) and len(value) <= MAX_PRINCIPAL:
+                key = identity.person_key(value.strip())
+                if key:
+                    out.add(key)
+        return out
+    eff = raw.get("effective_members")
+    if isinstance(eff, list):
+        return sorted(keys(eff))
+    return sorted((keys(raw.get("members")) | keys(raw.get("synced_members"))) - keys(raw.get("excluded")))
+
+
+def group_directory(ctx):
+    """{group id: {"name", "members": [person keys]}} of the groups the control plane already manages (Caps API
+    GET /v1/groups, or the local group store when the Caps API has no groups), or None when they cannot be read.
+    Never raises."""
+    from .. import caps_client
+    from ..caps_client import CapsApiError
+    from . import caps_groups
+    client = caps_client.client_for(ctx)
+    if client is None:
+        return None
+    try:
+        try:
+            reply = client.get_all(caps_groups.GROUPS_PATH, {"limit": caps_groups.GROUPS_PAGE},
+                                   max_pages=caps_groups.GROUPS_MAX_PAGES)
+            items = [g for g in ((reply.data or {}).get("data") or []) if isinstance(g, dict)]
+        except CapsApiError as err:
+            if err.status != 404:
+                LOG.warning("groups unavailable for the organization model: status=%s", err.status)
+                return None
+            local = caps_groups._local_load(ctx).get("groups") or {}  # pylint: disable=protected-access
+            items = [dict(g, id=g.get("id") or gid) for gid, g in local.items() if isinstance(g, dict)]
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("groups unavailable for the organization model: %s", type(err).__name__)
+        return None
+    out = {}
+    for g in items:
+        gid = str(g.get("id") or "")
+        if valid_group_id(gid):
+            name = g.get("name") if isinstance(g.get("name"), str) and g.get("name").strip() else gid
+            out[gid] = {"name": HIDDEN_RE.sub("", name)[:200], "members": _people_of(g)}
+    return out
+
+
+def live_group_units(ctx, model):
+    """{person key: unit id} through the mapped groups: live Caps members, else the snapshot saved with the model."""
+    groups = getattr(model, "groups", None) or {}
+    if not groups:
+        return {}
+    directory = group_directory(ctx)
+    snapshot = getattr(model, "group_members", None) or {}
+    members = {}
+    for gid in groups:
+        live = (directory or {}).get(gid)
+        members[gid] = live["members"] if live is not None else snapshot.get(gid, ())
+    return group_units(groups, members)
+
+
+def _known_people(ctx):
+    from .. import caps_client
+    if caps_client.client_for(ctx) is None:
+        return []
+    from . import caps_governance
+    try:
+        return [k for k in caps_governance.caps_rows(ctx) if isinstance(k, str)]
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("people unavailable for the organization model: %s", type(err).__name__)
+        return []
+
+
+def _known_projects(ctx):
+    try:
+        details = list(getattr(ctx, "project_details", None) or ())
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("projects unavailable for the organization model: %s", type(err).__name__)
+        details = []
+    out = {}
+    for item in details:
+        pid = item.get("id") if isinstance(item, dict) else item
+        if isinstance(pid, str) and config.valid_project(pid):
+            name = item.get("displayName") or item.get("name") if isinstance(item, dict) else None
+            out[pid] = name if isinstance(name, str) and name and name != pid else ""
+    return out
+
+
+def editor(ctx):
+    """GET /api/v1/org/editor (administrators): the editable model with member e-mails, and the people, groups and
+    projects the control plane already knows, to pick from."""
+    _require_admin(ctx)
+    model = load(ctx)
+    directory = group_directory(ctx)
+    people = set()
+    for key in _known_people(ctx):
+        person = identity.person_key(key) if len(key) <= MAX_PRINCIPAL else None
+        if person:
+            people.add(person)
+    people |= set(model.members)
+    for item in (directory or {}).values():
+        people.update(item["members"])
+    projects = _known_projects(ctx)
+    for pid in model.projects:
+        projects.setdefault(pid, "")
+    groups = [{"id": gid, "name": item["name"], "members": len(item["members"])}
+              for gid, item in sorted((directory or {}).items())]
+    for gid in sorted(model.groups):
+        if directory is None or gid not in directory:
+            groups.append({"id": gid, "name": gid, "members": len(model.group_members.get(gid, ())),
+                           "missing": directory is not None})
+    units = [{"id": uid, "name": model.units[uid]["name"], "parent": model.units[uid]["parent"],
+              "path": model.units[uid]["path"], "depth": model.units[uid]["depth"],
+              "costCenter": model.units[uid]["costCenter"]} for uid in model.dfs_order()]
+    return {"version": model.version, "updatedAt": model.updated_at, "updatedBy": model.updated_by,
+            "source": dict(model.source), "units": units, "members": dict(model.members),
+            "groups": dict(model.groups), "projects": dict(model.projects),
+            "candidates": {"users": sorted(people)[:MAX_CANDIDATES], "groups": groups[:MAX_GROUPS],
+                           "projects": [{"id": pid, "name": name} for pid, name in sorted(projects.items())]
+                           [:MAX_CANDIDATES]},
+            "groupsAvailable": directory is not None}
+
+
+def _bad(message):
+    return ApiError("bad_request", message)
+
+
+def _editor_units(raw, current):
+    """(units by id in document form, {client key: unit id}) of the editor's unit list; ApiError for a bad list."""
+    if not isinstance(raw, list):
+        raise _bad("Field 'units' must be a list.")
+    if len(raw) > MAX_UNITS:
+        raise _bad("At most %d units are allowed." % MAX_UNITS)
+    items = {}
+    for n, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise _bad("Unit %d is not an object." % n)
+        key = item.get("key") if item.get("key") is not None else item.get("id")
+        if not isinstance(key, str) or not KEY_RE.fullmatch(key):
+            raise _bad("Unit %d has an invalid key." % n)
+        if key in items:
+            raise _bad("Unit %d repeats the key of another unit." % n)
+        name = item.get("name")
+        if not isinstance(name, str) or HIDDEN_RE.search(name) or "/" in name:
+            raise _bad("Unit %d: the name must be text without '/' or control characters." % n)
+        name = " ".join(name.split())
+        if not name or len(name) > MAX_SEGMENT:
+            raise _bad("Unit %d: the name must have 1 to %d characters." % (n, MAX_SEGMENT))
+        center = item.get("costCenter") or ""
+        if not isinstance(center, str):
+            raise _bad("Unit %d: invalid cost center." % n)
+        center = center.strip()
+        if center and (len(center) > MAX_COST_CENTER or not COST_CENTER_RE.fullmatch(center)):
+            raise _bad("Unit %d: the cost center can have at most %d letters, digits, '_', '.' or '-'."
+                       % (n, MAX_COST_CENTER))
+        parent = item.get("parent")
+        if parent is not None and (not isinstance(parent, str) or not KEY_RE.fullmatch(parent)):
+            raise _bad("Unit %d has an invalid parent." % n)
+        items[key] = {"n": n, "name": name, "parent": parent or None, "costCenter": center}
+    # Paths (parents must exist, no cycles, at most MAX_DEPTH levels) and unique names among siblings.
+    paths = {}
+
+    def path_of(start):
+        chain, seen, base, key = [], set(), [], start
+        while key is not None:
+            if key in paths:
+                base = paths[key]
+                break
+            if key not in items:
+                raise _bad("Unit %d has an unknown parent." % items[chain[-1]]["n"])
+            if key in seen:
+                raise _bad("Unit %d is inside a parent cycle." % items[start]["n"])
+            seen.add(key)
+            chain.append(key)
+            key = items[key]["parent"]
+        for k in reversed(chain):
+            base = base + [items[k]["name"]]
+            if len(base) > MAX_DEPTH:
+                raise _bad("Unit %d is deeper than %d levels." % (items[k]["n"], MAX_DEPTH))
+            paths[k] = base
+
+    siblings = set()
+    for key in items:
+        path_of(key)
+        sib = (items[key]["parent"], items[key]["name"].casefold())
+        if sib in siblings:
+            raise _bad("Unit %d: another unit with the same name has the same parent." % items[key]["n"])
+        siblings.add(sib)
+    # Ids: existing units keep their id (budgets and closes refer to it); new units get the id of their path.
+    ids, used = {}, set()
+    for key in items:
+        if UNIT_ID_RE.fullmatch(key) and key in current.units:
+            ids[key] = key
+            used.add(key)
+    for key in items:
+        if key in ids:
+            continue
+        lowered = "/".join(paths[key]).lower()
+        uid, salt = _hash_id(lowered), 0
+        while uid in used:
+            salt += 1
+            uid = _hash_id("%s#%d" % (lowered, salt))
+        ids[key] = uid
+        used.add(uid)
+    units = {ids[k]: {"name": v["name"], "parent": ids[v["parent"]] if v["parent"] else None,
+                      "path": "/".join(paths[k]), "costCenter": v["costCenter"]} for k, v in items.items()}
+    return units, ids
+
+
+def _editor_map(raw, field_name, ids, limit, clean):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise _bad("Field '%s' must be an object." % field_name)
+    if len(raw) > limit:
+        raise _bad("Field '%s' has more than %d entries." % (field_name, limit))
+    out = {}
+    for name, unit_key in raw.items():
+        key = clean(name)
+        if key is None:
+            raise _bad("Field '%s' has an invalid entry: %s" % (field_name, _shown(name)))
+        if not isinstance(unit_key, str) or unit_key not in ids:
+            raise _bad("Field '%s' maps %s to an unknown unit." % (field_name, _shown(name)))
+        out[key] = ids[unit_key]
+    return out
+
+
+def _clean_person(raw):
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_PRINCIPAL or HIDDEN_RE.search(raw):
+        return None
+    found = identity.parse(raw.strip())
+    if found is None or not found.is_person or (found.kind == identity.GOOGLE_USER and len(found.key) > MAX_EMAIL):
+        return None
+    return found.key
+
+
+def _clean_project(raw):
+    if not isinstance(raw, str):
+        return None
+    pid = raw.strip().lower()
+    return pid if config.valid_project(pid) and not HIDDEN_RE.search(pid) else None
+
+
+def _clean_group(raw):
+    return raw if valid_group_id(raw) else None
+
+
+def save_model(ctx):
+    """POST /api/v1/org/save {"units": [{"key", "name", "parent" (key or null), "costCenter"}], "members": {person:
+    unit key}, "groups": {group id: unit key}, "projects": {project id: unit key}, "expectVersion": n}: replaces the
+    model with the editor's (version + 1, source kind "manual"). Keys of existing units are their ids; new units get a
+    temporary key and the id of their path. expectVersion refuses a save over a model changed meanwhile."""
+    _require_admin(ctx)
+    body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
+    expect = body.get("expectVersion")
+    if expect is not None and (isinstance(expect, bool) or not isinstance(expect, int) or expect < 0):
+        raise _bad("Field 'expectVersion' must be a whole number.")
+    current = load(ctx)
+    units, ids = _editor_units(body.get("units"), current)
+    members = _editor_map(body.get("members"), "members", ids, MAX_MEMBERS, _clean_person)
+    groups = _editor_map(body.get("groups"), "groups", ids, MAX_GROUPS, _clean_group)
+    projects = _editor_map(body.get("projects"), "projects", ids, MAX_MEMBERS, _clean_project)
+    snapshot = {}
+    if groups:
+        directory = group_directory(ctx) or {}
+        for gid in groups:
+            if gid in directory:
+                snapshot[gid] = list(directory[gid]["members"][:MAX_GROUP_SNAPSHOT])
+            elif gid in current.group_members:
+                snapshot[gid] = list(current.group_members[gid])
+    now = now_iso()
+    actor = str(getattr(ctx.identity, "email", "") or "")[:254]
+
+    def apply(doc):
+        version = _count(doc.get("version"))
+        if expect is not None and expect != version:
+            raise ApiError("conflict", "The organization structure was changed meanwhile. Reload and try again.")
+        doc.clear()
+        doc.update({"version": version + 1, "updatedAt": now, "updatedBy": actor,
+                    "source": {"kind": "manual", "savedAt": now, "savedBy": actor},
+                    "units": units, "members": members, "projects": projects, "groups": groups,
+                    "groupMembers": snapshot})
+        return version + 1
+    store = aux_docs(getattr(ctx, "app", None))
+    try:
+        version = store.mutate(DOC, apply)
+    except StoreConflict:
+        raise ApiError("conflict", "The organization structure was changed meanwhile. Reload and try again.")
+    except (StoreError, OSError) as err:
+        LOG.error("organization model could not be saved: %s", type(err).__name__)
+        raise ApiError("upstream_error", "The organization model could not be saved. Try again.")
+    finally:
+        _forget(store)
+    counts = {"units": len(units), "members": len(members), "groups": len(groups), "projects": len(projects)}
+    LOG.info("organization model saved version=%d units=%d members=%d groups=%d projects=%d", version,
+             counts["units"], counts["members"], counts["groups"], counts["projects"])
+    from . import governance  # imported here to avoid an import cycle
+    try:
+        audit_logged = bool(governance.write_audit(ctx, "org_save", dict(counts, version=version)))
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("organization model audit entry failed: %s", type(err).__name__)
+        audit_logged = False
+    invalidate = getattr(getattr(ctx, "app", None), "invalidate_governance", None)
+    if callable(invalidate):
+        invalidate()
+    return dict(counts, version=version, saved=True, auditLogged=audit_logged,
+                ids={k: v for k, v in ids.items() if k != v})
