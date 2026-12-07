@@ -377,7 +377,7 @@ def inventory(ctx):
     otherEngines: engines that are not Gemini Enterprise apps (search-only apps); complete: every list was read."""
     _maybe_clear_disabled(ctx)
     locations = discovery_locations(ctx)
-    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_INVENTORY_REST_CALLS // max(1, len(locations))))
+    proj_limit = _base.rest_fanout_limit(MAX_INVENTORY_REST_CALLS, len(locations))
     projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
     if truncated_projects:
         _base.warn_rest_truncated(ctx, SOURCE, len(projects), total_projects, "Gemini Enterprise app inventory")
@@ -968,7 +968,7 @@ def dev_tools_inventory(ctx):
     (project, location)."""
     _maybe_clear_disabled(ctx)
     locations = _dev_tools_locations(ctx)
-    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_DEV_TOOLS_REST_CALLS // max(1, len(locations))))
+    proj_limit = _base.rest_fanout_limit(MAX_DEV_TOOLS_REST_CALLS, len(locations))
     projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
     if truncated_projects:
         _base.warn_rest_truncated(ctx, DEV_TOOLS_SOURCE, len(projects), total_projects,

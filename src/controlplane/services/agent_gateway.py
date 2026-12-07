@@ -444,7 +444,7 @@ def _ge_apps(ctx):
     every location of the primary project was read (a project without the Discovery Engine API has no apps)."""
     from . import ge_features
     locations = discovery_locations(ctx)
-    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_GE_APP_REST_CALLS // max(1, len(locations))))
+    proj_limit = _base.rest_fanout_limit(MAX_GE_APP_REST_CALLS, len(locations))
     projects, _total, _trunc = _base.rest_fanout_projects(ctx, limit=proj_limit, projects=_projects(ctx))
     tasks = {}
     for project in projects:

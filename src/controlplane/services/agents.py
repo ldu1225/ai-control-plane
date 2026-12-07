@@ -64,7 +64,7 @@ def _agent_type_de(agent):
 
 def reasoning_engines(ctx):
     regions = [r for r in (ctx.ws.get("agent_engine_regions") or []) if config.LOCATION_RE.match(r or "")]
-    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_REASONING_REST_CALLS // max(1, len(regions))))
+    proj_limit = _base.rest_fanout_limit(MAX_REASONING_REST_CALLS, len(regions))
     projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
     if truncated_projects:
         _base.warn_rest_truncated(ctx, "api:aiplatform.reasoningEngines", len(projects), total_projects,
@@ -152,7 +152,7 @@ def _engine_agents(ctx, location, engine_name, warn=True):
 def discovery_agents(ctx):
     from . import ge_features
     locations = [l for l in (ctx.ws.get("discovery_engine_locations") or []) if config.LOCATION_RE.match(l or "")]
-    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_DISCOVERY_REST_CALLS // max(1, len(locations))))
+    proj_limit = _base.rest_fanout_limit(MAX_DISCOVERY_REST_CALLS, len(locations))
     projects, total_projects, truncated_projects = _base.rest_fanout_projects(ctx, limit=proj_limit)
     if truncated_projects:
         _base.warn_rest_truncated(ctx, "api:discoveryengine.engines", len(projects), total_projects,

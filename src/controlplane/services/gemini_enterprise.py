@@ -420,7 +420,7 @@ TWO_STAGE_PROJECT_THRESHOLD = 5
 
 def _license_fanout_projects(ctx, locations, projects=None):
     """Prioritized bounded project list for Discovery Engine license scans (never truncates single-project view)."""
-    proj_limit = min(_base.DEFAULT_REST_FANOUT_LIMIT, max(5, MAX_LICENSE_REST_CALLS // max(1, len(locations))))
+    proj_limit = _base.rest_fanout_limit(MAX_LICENSE_REST_CALLS, len(locations))
     return _base.rest_fanout_projects(ctx, limit=proj_limit, projects=projects)
 
 

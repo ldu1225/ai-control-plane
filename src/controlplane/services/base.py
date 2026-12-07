@@ -19,6 +19,9 @@ from ..httpkit import ApiError
 LOG = logging.getLogger("controlplane.services")
 
 DEFAULT_REST_FANOUT_LIMIT = 25
+# Workspaces with at most this many projects are always scanned in full (no truncation notice): even with 3
+# Discovery Engine locations that is <= 36 lightweight list calls. Larger workspaces keep the bounded fan-out.
+SMALL_WORKSPACE_FULL_SCAN = 12
 ACTIVE_PROJECTS_TTL = 1800
 MAX_ACTIVE_PROJECTS_RECORDED = 100
 NEGATIVE_DISABLED_TTL = 600
@@ -248,6 +251,13 @@ def _cached_active_projects(ctx):
     return ()
 
 
+def rest_fanout_limit(max_calls, n_locations):
+    """Per-project cap for a REST fan-out over n_locations: max_calls // n_locations, clamped to
+    [5, DEFAULT_REST_FANOUT_LIMIT]. rest_fanout_projects lifts it for workspaces of <= SMALL_WORKSPACE_FULL_SCAN projects."""
+    per_loc = int(max_calls or 0) // max(1, int(n_locations or 1))
+    return min(DEFAULT_REST_FANOUT_LIMIT, max(5, per_loc))
+
+
 def rest_fanout_projects(ctx, limit=DEFAULT_REST_FANOUT_LIMIT, projects=None):
     """Prioritized bounded project slice for heavy per-project REST fan-outs.
 
@@ -271,6 +281,8 @@ def rest_fanout_projects(ctx, limit=DEFAULT_REST_FANOUT_LIMIT, projects=None):
             candidates.append(p)
     total = len(candidates)
     cap = max(1, int(limit or DEFAULT_REST_FANOUT_LIMIT))
+    if projects is None and total <= SMALL_WORKSPACE_FULL_SCAN:
+        cap = max(cap, total)
     if total <= 1:
         return candidates, total, False
     cand_set = set(candidates)
@@ -730,6 +742,8 @@ class Ctx:
                 candidates.append(p)
         total = len(candidates)
         cap = max(1, int(limit or DEFAULT_REST_FANOUT_LIMIT))
+        if projects is None and len(self.all_projects) <= SMALL_WORKSPACE_FULL_SCAN:
+            cap = max(cap, total)
         if total <= 1:
             return candidates, total, False
         cand_set = set(candidates)
