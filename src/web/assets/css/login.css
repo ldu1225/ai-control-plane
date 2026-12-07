@@ -137,3 +137,10 @@ a.login-btn:hover { text-decoration: none; }
 @media (prefers-reduced-motion: reduce) {
   .gsi-button, .login-btn { transition: none; }
 }
+
+/* ---------- Polish: Hangul never letter-spaced, calmer depth in both themes, visible keyboard focus ---------- */
+html:lang(ko) .login-divider { letter-spacing: 0; text-transform: none; }
+.login-card { box-shadow: var(--shadow-sm); }
+.login-label { font-size: 12.5px; }
+.login-input::placeholder { color: var(--text-4); }
+.login-btn:focus-visible, .login-lang button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }

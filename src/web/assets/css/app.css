@@ -4016,3 +4016,209 @@ dialog.modal { border-radius: 18px; border: 1px solid var(--border); box-shadow:
 .cb-pick-row:last-child { border-bottom: 0; }
 .cb-pick-row:hover { background: var(--hover); }
 .cb-pick-list > p { padding: 10px 12px; margin: 0; }
+
+/* ==========================================================================
+   Design System v5 — "Calm & Dense"
+   Readability and perceived-speed pass on top of v4: one card level everywhere (no card-in-card), KPI labels on a
+   single line, skeletons with the final geometry, explanations as tooltips, tables that never cut a row in half and
+   show when they scroll sideways, and laptop widths (1280/1024) that keep two- and three-column rows.
+   ========================================================================== */
+
+/* ---------- Type & numbers ---------- */
+.page-title, .ov-hero-title { font-size: 24px; letter-spacing: -.024em; }
+.page-desc, .ov-hero-desc { font-size: 13.5px; line-height: 1.5; max-width: 72ch; color: var(--text-3); }
+.card-title { font-size: 14.5px; }
+.card-title .info-tip { margin-left: 4px; vertical-align: -1px; }
+.card-subtitle { font-size: 12.5px; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.table td.num, .table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.table td { font-variant-numeric: tabular-nums; }
+html:lang(ko) .card-title, html:lang(ko) .kpi-label, html:lang(ko) .page-desc, html:lang(ko) .card-subtitle,
+html:lang(ko) .empty-body, html:lang(ko) .banner-text { word-break: keep-all; overflow-wrap: anywhere; }
+
+/* ---------- KPI: label on one line, figure + sparkline on one row ---------- */
+.kpi { gap: 8px; }
+.kpi-head { min-height: 28px; }
+.kpi-label { flex: 1 1 auto; min-width: 0; white-space: nowrap; }
+.kpi-label > .kpi-label-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kpi-label > .kpi-ico { flex: none; }
+.kpi-value-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; min-width: 0; min-height: 34px; }
+.kpi-value-row > .kpi-value { min-width: 0; flex: 0 0 auto; max-width: 100%; }
+.kpi-value-row > .kpi-spark { width: 76px; height: 26px; flex: 0 1 76px; min-width: 0; margin-bottom: 4px; }
+@container (max-width: 210px) { .kpi-value-row > .kpi-spark { display: none; } }
+.kpi-meta { min-height: 20px; flex-wrap: nowrap; overflow: hidden; }
+.kpi-meta > span:not(.delta) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kpi-meta > .delta { flex: none; }
+.kpi-meta .progress { min-width: 60px; }
+/* Skeleton KPI: same rows and heights as the rendered card. */
+.kpi-skel .kpi-skel-label { width: 46%; height: 14px; border-radius: 6px; }
+.kpi-skel .kpi-skel-value { width: 42%; height: 28px; border-radius: 7px; margin-bottom: 3px; }
+.kpi-skel .kpi-skel-meta { width: 34%; height: 14px; border-radius: 6px; }
+.skel-title { display: inline-block; width: 140px; margin: 0; }
+
+/* Overview KPI rows: 4 per row down to laptop widths, 2 on tablets. */
+.ov-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 1100px) { .ov-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .ov-kpis { grid-template-columns: minmax(0, 1fr); } }
+
+/* Two/three-column rows survive at 1280px; stacking starts at 1100px. */
+@media (min-width: 1101px) and (max-width: 1280px) {
+  .span-4 { grid-column: span 4 !important; }
+  .span-5 { grid-column: span 5 !important; }
+  .span-6 { grid-column: span 6 !important; }
+  .span-7 { grid-column: span 7 !important; }
+  .span-8 { grid-column: span 8 !important; }
+}
+
+/* ---------- Cards: one level only ---------- */
+/* Stat rows inside a card become one hairline-divided strip instead of a row of small boxed cards. */
+.card .stat-row { gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; }
+.card .stat-row > .stat { border: 0; border-radius: 0; background: var(--surface); padding: 12px 16px; }
+.card .stat-row > .stat .stat-value { font-size: 19px; font-weight: 700; letter-spacing: -.02em; }
+/* A flush table directly under a header gets breathing room and a divider. */
+.card-header + .card-body.flush > .data-table > .table-wrap:first-child,
+.card-header + .card-body.flush > .table-wrap:first-child { margin-top: 14px; border-top: 1px solid var(--border); }
+.card-header + .card-body.flush > .data-table > .table-toolbar:first-child { padding-top: 12px; }
+/* Empty chart: calm, compact. */
+.chart-empty { max-height: 180px; border: 0; background: var(--surface-2); border-radius: var(--radius-md); font-size: 12.5px; }
+.empty { padding: 32px 20px; }
+.empty-icon { width: 36px; height: 36px; border-radius: 10px; margin-bottom: 4px; }
+.empty.compact { padding: 20px 16px; }
+
+/* ---------- Tables ---------- */
+.table-wrap.auto-h { max-height: none; }
+.data-table.can-scroll-right .table-wrap { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent); }
+.data-table.can-scroll-left .table-wrap { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 48px), transparent); mask-image: linear-gradient(to left, #000 calc(100% - 48px), transparent); }
+.data-table.can-scroll-left.can-scroll-right .table-wrap { -webkit-mask-image: linear-gradient(to right, transparent, #000 48px, #000 calc(100% - 48px), transparent); mask-image: linear-gradient(to right, transparent, #000 48px, #000 calc(100% - 48px), transparent); }
+.table tbody td { padding-top: 12px; padding-bottom: 12px; }
+.table tbody td.wrap { min-width: 180px; }
+.table-pager { min-height: 44px; }
+.table-empty { padding: 28px 16px !important; color: var(--text-3); text-align: center; }
+
+/* ---------- Overview: budget & cap governance as ONE flat card ---------- */
+.gv { gap: 20px; padding: 22px 24px; border-radius: var(--radius-lg); box-shadow: var(--shadow-xs), var(--card-sheen); }
+.gv-emblem { width: 36px; height: 36px; border-radius: 10px; }
+.gv-title { font-size: 17px; }
+.gv-status-dot { animation: none; }
+.gv-chip { height: 26px; padding: 0 10px; background: var(--surface-2); }
+.gv-top { gap: 0; border-top: 1px solid var(--border); padding-top: 18px; }
+.gv-panel { padding: 0; border: 0; border-radius: 0; background: transparent; gap: 14px; }
+.gv-top > .gv-panel + .gv-panel { padding-left: 24px; margin-left: 24px; border-left: 1px solid var(--border); }
+@media (max-width: 1180px) {
+  .gv-top > .gv-panel + .gv-panel { padding-left: 0; margin-left: 0; border-left: 0; padding-top: 18px; margin-top: 18px; border-top: 1px solid var(--border); }
+}
+.gv-panel-title { font-size: 13.5px; }
+.gv-panel-hint { font-size: 12px; color: var(--text-3); }
+.gv-gauge-row { gap: 0; }
+.gv-gauge { padding: 4px 8px; border: 0; border-radius: 0; background: transparent; gap: 6px; }
+.gv-gauge + .gv-gauge { border-left: 1px solid var(--border); }
+.gv-gauge:hover { transform: none; box-shadow: none; }
+.gv-gauge.tone-danger { background: transparent; border-color: var(--border); }
+.gv-gauge-head { justify-content: center; }
+.gv-ring, .gv-ring-svg { width: 132px; height: 132px; }
+.gv-ring-value { font-size: 24px; }
+.gv-ring-fill { filter: none; }
+.gv-ring.is-over .gv-ring-fill { animation: none; }
+.gv-gauge-k { text-transform: none; letter-spacing: 0; font-size: 12px; }
+.gv-gauge-v { font-size: 20px; }
+.gv-shield-badge { width: 40px; height: 40px; border-radius: 12px; animation: none !important; }
+.gv-shield-num { font-size: 28px; }
+.gv-wall { padding: 4px 0; border: 0; border-radius: 0; background: transparent; min-height: 0; }
+.gv-u.is-near .gv-u-ring { animation: none; }
+.gv-enf-row { gap: 0; border-top: 1px solid var(--border); padding-top: 12px; }
+.gv-enf { padding: 0 12px; border: 0; border-radius: 0; background: transparent; }
+.gv-enf:first-child { padding-left: 0; }
+.gv-enf + .gv-enf { border-left: 1px solid var(--border); }
+.gv-enf-ico { width: 26px; height: 26px; border-radius: 8px; }
+.gv-strip { border-radius: 0; border: 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: transparent; }
+.gv-stat { padding: 14px 18px; }
+.gv-stat:first-child { padding-left: 0; }
+.gv-stat.is-main { background: transparent; }
+.gv-stat-v.is-main { font-size: 24px; }
+.gv-explorer { padding: 0; border: 0; border-radius: 0; background: transparent; }
+.gv-rank-row { animation: none; background: transparent; border-radius: 10px; }
+.gv-rank-row:hover { background: var(--hover); transform: none; }
+.gv-rank-fill { animation: none; }
+.gv-attention { border-radius: var(--radius-md); }
+@media (max-width: 640px) {
+  .gv-enf + .gv-enf { border-left: 0; padding-left: 0; padding-top: 8px; }
+  .gv-gauge + .gv-gauge { border-left: 0; border-top: 1px solid var(--border); padding-top: 14px; }
+}
+
+/* Overview data source health: summary first, details on demand. */
+.health-summary { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: var(--radius-md); font-size: 13px; font-weight: 600; }
+.health-summary.all-ok { background: var(--success-bg); color: var(--success); }
+.health-summary.has-issues { background: var(--warning-bg); color: var(--warning); margin-bottom: 6px; }
+.health-more { margin-top: 10px; }
+.health-more > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text-3); list-style-position: inside; padding: 4px 0; }
+.health-more > summary:hover { color: var(--text); }
+.health-more[open] > summary { margin-bottom: 4px; }
+.check-item { padding: 7px 0; border-top: 1px solid var(--border); align-items: flex-start; }
+.checklist > .check-item:first-child { border-top: 0; }
+.check-item .badge { margin-top: 1px; flex: none; }
+
+/* ---------- Telemetry Extensions: compact catalog ---------- */
+.tx-steps.is-compact { display: flex; flex-wrap: wrap; gap: 8px; }
+.tx-steps.is-compact .tx-step { flex: 0 1 auto; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; border-radius: 999px; background: var(--surface-2); box-shadow: none; cursor: help; }
+.tx-steps.is-compact .tx-step-icon { width: 24px; height: 24px; background: var(--surface); }
+.tx-steps.is-compact .tx-step-title { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.src-card { gap: 10px; padding: 16px; }
+.src-what.is-clamped { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 12.5px; color: var(--text-2); }
+.src-shows { margin: 0; font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.src-shows-k { font-weight: 600; color: var(--text-3); }
+.src-shows-k::after { content: ":"; }
+.src-activity { font-size: 12px; color: var(--text-3); }
+.src-activity .kpi-spark { width: 64px; height: 20px; }
+.src-note { padding: 0; border: 0; background: transparent; }
+.src-note-pill { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; color: var(--warning); background: var(--warning-bg); border: 1px solid var(--warning-border); cursor: help; }
+.src-note-pill svg { color: currentColor; margin: 0; }
+.src-footer-wrap { gap: 10px; padding-top: 2px; }
+.src-card .src-code { font-size: 11.5px; padding: 4px 8px; color: var(--text-3); }
+.src-show-more { align-self: center; }
+
+/* ---------- Focus, motion ---------- */
+.kpi.clickable:focus-visible, .row-click:focus-visible, .gv-u:focus-visible, .src-note-pill:focus-visible, .tx-step:focus-visible {
+  outline: 2px solid var(--focus); outline-offset: 2px;
+}
+.table tbody tr.row-click:focus-visible td { background: var(--selected); }
+@media (prefers-reduced-motion: reduce) {
+  .skeleton::after { animation: none !important; }
+  #app .content > * > .page-header, #app .content > * > .stack-lg > * { animation: none !important; }
+}
+
+/* ---------- 1024px: no horizontal page scroll ---------- */
+@media (max-width: 1100px) {
+  .content { padding: 24px 22px 64px; }
+  .banner-region { padding: 0 22px; }
+  .page-actions { margin-left: 0; }
+  .gv { padding: 18px; }
+  .gv-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .gv-stat:nth-child(4) { padding-left: 0; }
+}
+
+/* FinOps pricing monitor: reference detail collapses to one line. */
+.ref-details > summary { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text-2); padding: 2px 0; }
+.ref-details > summary:hover { color: var(--text); }
+.ref-details-body { margin-top: 10px; padding: 12px 14px; border-radius: var(--radius-md); background: var(--surface-2); font-size: 12.5px; }
+.ref-note { font-size: 12.5px; margin: 0; }
+
+/* Tables inside a padded card body bleed to the card edges (one surface, no framed table inside the card). */
+.card > .card-body:not(.flush) :is(.data-table.bleed, .bleed-slot > .data-table) { margin-left: -22px; margin-right: -22px; }
+.card > .card-body:not(.flush) > .data-table,
+.card > .card-body:not(.flush) > .stack > .data-table,
+.card > .card-body:not(.flush) > .stack > .bleed-slot > .data-table { margin-left: -22px; margin-right: -22px; }
+.card > .card-body:not(.flush) > .data-table:last-child,
+.card > .card-body:not(.flush) > .stack > .data-table:last-child,
+.card > .card-body:not(.flush) > .stack > .bleed-slot:last-child > .data-table:last-child { margin-bottom: -22px; }
+:is(.card > .card-body:not(.flush) > .data-table, .card > .card-body:not(.flush) > .stack > .data-table, .card > .card-body:not(.flush) > .stack > .bleed-slot > .data-table) .table-toolbar,
+:is(.card > .card-body:not(.flush) > .data-table, .card > .card-body:not(.flush) > .stack > .data-table, .card > .card-body:not(.flush) > .stack > .bleed-slot > .data-table) .table-pager { padding-left: 22px; padding-right: 22px; }
+:is(.card > .card-body:not(.flush) > .data-table, .card > .card-body:not(.flush) > .stack > .data-table, .card > .card-body:not(.flush) > .stack > .bleed-slot > .data-table) .table :is(th, td):first-child { padding-left: 22px; }
+:is(.card > .card-body:not(.flush) > .data-table, .card > .card-body:not(.flush) > .stack > .data-table, .card > .card-body:not(.flush) > .stack > .bleed-slot > .data-table) .table :is(th, td):last-child { padding-right: 22px; }
+:is(.card > .card-body:not(.flush) > .stack > .data-table, .card > .card-body:not(.flush) > .stack > .bleed-slot > .data-table) .table-wrap { border-top: 1px solid var(--border); }
+/* Long identifiers in table cells truncate (full value on hover) instead of pushing the table wider than the card. */
+.table td > span.cell-mono { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.table td .content-preview { --truncate-w: 240px; }
+.analyst-how { padding: 0 4px; }
+.suggestion { font-size: 13px; line-height: 1.45; }
+.table td .cell-stack > .cell-sub.cell-mono { display: block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Tertiary text meets WCAG AA (4.5:1) on cards in both themes. */
+:root { --text-4: light-dark(#6B7789, #7B889C); }

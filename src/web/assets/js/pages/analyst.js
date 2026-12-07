@@ -50,13 +50,13 @@ export default async function render(ctx) {
       title: t('Suggested questions'),
       body: h('div', { class: 'suggestion-list' }, STARTERS.map((q) => h('button', { type: 'button', class: 'suggestion', onclick: () => ask(t(q)) }, t(q)))),
     }),
-    card({
-      title: t('How it works'),
-      body: h('div', { class: 'stack-sm muted' },
+    // Reference detail on demand: one collapsed line instead of a paragraph card.
+    h('details', { class: ['ref-details', 'analyst-how'] },
+      h('summary', null, icon('info', { size: 14 }), h('span', null, t('How it works'))),
+      h('div', { class: 'stack-sm muted ref-details-body' },
         h('p', null, t('1. The selected Gemini model writes BigQuery SQL using the live schema of your audit, billing and connector tables.')),
         h('p', null, t('2. The query is validated: single read-only statement, allowlisted datasets only, byte-billing cap enforced.')),
-        h('p', null, t('3. Results are summarized from the returned rows only. Inspect the SQL under every answer.'))),
-    }));
+        h('p', null, t('3. Results are summarized from the returned rows only. Inspect the SQL under every answer.')))));
 
   mount(ctx.root, header, h('div', { class: 'analyst' }, main, side));
 

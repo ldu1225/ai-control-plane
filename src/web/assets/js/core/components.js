@@ -48,17 +48,37 @@ export function infoTip(text, { size = 13 } = {}) {
   return h('span', { class: 'info-tip', 'data-tip': text, tabindex: 0, role: 'img', 'aria-label': text }, icon('info', { size }));
 }
 
+/**
+ * Card subtitles stay one short line (period, scope). Explanatory sentences move into the (i) tooltip next to the
+ * title so cards read as figures first, not paragraphs. Returns [shortLine, tooltipText].
+ */
+export function splitSubtitle(subtitle) {
+  if (typeof subtitle !== 'string' || !subtitle) return [subtitle || null, null];
+  const parts = subtitle.split(' \u00b7 ');
+  // Sentences (explanations) move to the tooltip; dates, counts and scope labels stay visible.
+  const isLong = (s) => {
+    const x = s.trim();
+    const sentence = /[.!?\u3002]$/.test(x) || /[.!?]\s+\S/.test(x) || /(니다|세요|습니다)$/.test(x);
+    return (sentence && x.length > 24) || x.length > 72;
+  };
+  const keep = parts.filter((p) => !isLong(p));
+  const tip = parts.filter((p) => isLong(p));
+  return [keep.length ? keep.join(' \u00b7 ') : null, tip.length ? tip.join(' ') : null];
+}
+
 export function card({ title, subtitle, actions, body, footer, source, cls, flush, bordered, id }) {
   const bodyEl = h('div', { class: ['card-body', flush ? 'flush' : ''] });
   if (body) append(bodyEl, [body]);
   const hasHeader = Boolean(title || actions);
-  // The data source is reference detail: an (i) tooltip next to the title instead of a footer line.
+  const [subLine, subTip] = title ? splitSubtitle(subtitle) : [subtitle, null];
+  const tipText = [subTip, source ? `${t('Data source')}: ${source}` : null].filter(Boolean).join('\n');
+  // Explanations and the data source are reference detail: one (i) tooltip next to the title.
   const header = hasHeader ? h('div', { class: ['card-header', bordered ? 'bordered' : ''] },
     h('div', { class: 'card-heading' },
       title ? h('h3', { class: 'card-title' },
         h('span', { title: typeof title === 'string' ? title : null }, title),
-        source ? infoTip(`${t('Data source')}: ${source}`, { size: 12 }) : null) : null,
-      subtitle ? h('p', { class: 'card-subtitle', title: typeof subtitle === 'string' ? subtitle : null }, subtitle) : null),
+        tipText ? infoTip(tipText, { size: 12 }) : null) : null,
+      subLine ? h('p', { class: 'card-subtitle', title: typeof subLine === 'string' ? subLine : null }, subLine) : null),
     actions ? h('div', { class: 'card-actions' }, actions) : null) : null;
   const footSource = source && !title ? sourceNote(source) : null;
   const foot = (footer || footSource) ? h('div', { class: 'card-footer' },
@@ -157,9 +177,21 @@ const KPI_ICON_RULES = [
   [/모델|model/i, 'cpu', 'sky'],
   [/프로젝트|project/i, 'folder', 'emerald'],
   [/그룹|group/i, 'users', 'indigo'],
-  [/사용자|user|people|seat|좌석|계정|account|라이선스|license/i, 'users', 'blue'],
+  [/사용자|user|people|사람|seat|좌석|계정|account|라이선스|license/i, 'users', 'blue'],
+  [/미할당|unassigned|unallocated/i, 'alert-circle', 'amber'],
   [/요청|request|호출|call|invocation|프롬프트|prompt|변경|change/i, 'activity', 'indigo'],
   [/비율|share|rate|coverage|커버리지|%/i, 'pie', 'sky'],
+  [/게이트웨이|gateway|경로|route/i, 'share', 'indigo'],
+  [/한도|cap\b|caps|limit|quota|쿼터/i, 'gauge', 'amber'],
+  [/워크로드|workload|런타임|runtime|배포|deploy|리전|region/i, 'server', 'sky'],
+  [/조치|action|필요|attention/i, 'alert-circle', 'amber'],
+  [/정책|policy|보호|protected/i, 'shield-check', 'emerald'],
+  [/활성|active|사용 중|in use/i, 'activity', 'emerald'],
+  [/휴면|idle|폐기|deprecat|inactive|미사용/i, 'clock', 'amber'],
+  [/생성|created|신규|new/i, 'plus', 'blue'],
+  [/파일|file|업로드|upload|노트북|notebook/i, 'file-text', 'sky'],
+  [/검사|scan|sanitize|operation|작업/i, 'shield-check', 'indigo'],
+  [/시간|time|업데이트|updated|마감|close/i, 'clock', 'sky'],
 ];
 
 function kpiIconFor(label) {
@@ -264,14 +296,16 @@ export function deltaBadge(ratio, goodWhen = 'up') {
 export function kpi({ label, value, unit, delta, goodWhen = 'up', meta, spark, sparkColor, tip, onClick, disabled, icon: iconName, tone }) {
   if (!iconName) [iconName, tone] = [kpiIconFor(label)[0], tone || kpiIconFor(label)[1]];
   const valueEl = h('span', { class: 'kpi-num' }, disabled ? t('Module disabled') : value);
+  // The label row keeps the full width (no wrapping next to a sparkline); the sparkline sits beside the figure.
   const el = h('div', { class: ['kpi', disabled ? 'disabled' : '', onClick ? 'clickable' : '', tone ? `tone-${tone}` : ''], tabindex: onClick ? 0 : null, role: onClick ? 'link' : null },
     h('div', { class: 'kpi-head' },
       h('div', { class: 'kpi-label' },
         iconName ? h('span', { class: 'kpi-ico', 'aria-hidden': 'true' }, icon(iconName, { size: 14 })) : null,
-        h('span', { title: typeof label === 'string' ? label : null }, label),
-        tip ? h('span', { class: 'info', 'data-tip': tip, tabindex: 0, 'aria-label': tip }, icon('info', { size: 13 })) : null),
+        h('span', { class: 'kpi-label-text', title: typeof label === 'string' ? label : null }, label),
+        tip ? h('span', { class: 'info', 'data-tip': tip, tabindex: 0, 'aria-label': tip }, icon('info', { size: 13 })) : null)),
+    h('div', { class: ['kpi-value-row', spark && !disabled ? 'has-spark' : ''] },
+      h('div', { class: 'kpi-value', title: typeof value === 'string' ? value : null }, valueEl, unit && !disabled ? h('span', { class: 'unit' }, unit) : null),
       spark && !disabled ? sparkline(spark, sparkColor) : null),
-    h('div', { class: 'kpi-value', title: typeof value === 'string' ? value : null }, valueEl, unit && !disabled ? h('span', { class: 'unit' }, unit) : null),
     h('div', { class: 'kpi-meta' }, disabled ? null : deltaBadge(delta, goodWhen), disabled ? null : meta));
   if (!disabled && typeof value === 'string') countUpText(valueEl, value);
   if (onClick) {
@@ -282,10 +316,11 @@ export function kpi({ label, value, unit, delta, goodWhen = 'up', meta, spark, s
 }
 
 export function kpiSkeleton() {
-  return h('div', { class: 'kpi' },
-    h('div', { class: ['skeleton', 'skeleton-line'] }),
-    h('div', { class: ['skeleton', 'skeleton-kpi'] }),
-    h('div', { class: ['skeleton', 'skeleton-line'] }));
+  // Same three rows (label, figure, meta) and heights as a rendered KPI, so values land without a layout shift.
+  return h('div', { class: ['kpi', 'kpi-skel'], 'aria-hidden': 'true' },
+    h('div', { class: 'kpi-head' }, h('div', { class: ['skeleton', 'kpi-skel-label'] })),
+    h('div', { class: 'kpi-value-row' }, h('div', { class: ['skeleton', 'kpi-skel-value'] })),
+    h('div', { class: 'kpi-meta' }, h('div', { class: ['skeleton', 'kpi-skel-meta'] })));
 }
 
 /* ------------------------------------------------------------------ inputs */
@@ -654,6 +689,16 @@ export function dataTable(opts) {
   const pager = h('div', { class: 'table-pager' });
   const wrap = h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, thead, tbody));
   if (maxHeight) wrap.style.setProperty('--table-max-h', `${maxHeight}px`);
+  // Paginated tables show the whole page (no second, nested scrollbar that cuts a row in half).
+  else if (pageSize && pageSize <= 25) wrap.classList.add('auto-h');
+  // Wide tables scroll inside the card; an edge fade shows there is more to the right or left.
+  const syncEdges = () => {
+    const max = wrap.scrollWidth - wrap.clientWidth;
+    root.classList.toggle('can-scroll-right', max > 2 && wrap.scrollLeft < max - 2);
+    root.classList.toggle('can-scroll-left', max > 2 && wrap.scrollLeft > 2);
+  };
+  wrap.addEventListener('scroll', syncEdges, { passive: true });
+  if (typeof ResizeObserver === 'function') new ResizeObserver(syncEdges).observe(wrap);
 
   const valueOf = (row, col) => (col.value ? col.value(row) : row[col.key]);
   const textOf = (row) => {

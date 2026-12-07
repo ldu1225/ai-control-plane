@@ -122,7 +122,7 @@ function renderPage(ctx, body, d) {
       columns: [
         { key: 'time', label: t('Time'), render: (r) => fmt.dateTime(r.time, true), value: (r) => r.time },
         { key: 'email', label: t('Caused by'), render: (r) => originCell(r), value: (r) => originText(r), csv: (r) => originText(r) },
-        { key: 'app', label: t('Application'), render: (r) => h('span', { class: 'cell-mono' }, r.app || DASH) },
+        { key: 'app', label: t('Application'), render: (r) => h('span', { class: 'cell-mono', title: r.app || null }, r.app || DASH) },
         { key: 'operation', label: t('Operation'), render: (r) => t(OP_LABELS[r.operation] || r.operation || 'Other') },
         { key: 'verdict', label: t('Verdict'), render: (r) => statusBadge(r.verdict, { size: 'sm' }) },
         { key: 'filters', label: t('Filters'), sortable: false, render: (r) => listCell((r.filters || []).map((f) => filterName(f))), csv: (r) => (r.filters || []).join('|') },

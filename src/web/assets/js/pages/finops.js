@@ -530,7 +530,17 @@ function renderPricingMonitor(ctx, host, p, activeCcy) {
       compact: true,
     });
 
-  let unitSection = null;
+  // Feed status, other exchange rates and routing list prices are reference detail: one summary line that expands.
+  const okSources = sources.filter((s) => s.status === 'ok').length;
+  const refDetails = (sourceList || fxChips || storageLine) ? h('details', { class: 'ref-details' },
+    h('summary', null,
+      statusBadge(okSources === sources.length ? 'ok' : 'warning', { size: 'sm' }),
+      h('span', null, sources.length
+        ? t('Price sources {ok}/{n} healthy', { ok: fmt.int(okSources), n: fmt.int(sources.length) })
+        : t('Price sources and exchange rates'))),
+    h('div', { class: 'stack-sm ref-details-body' }, sourceList, fxChips, storageLine)) : null;
+
+  let unitTable = null;
   if (unitPrices.length) {
     const unitCols = [
       { key: 'category', label: t('Category'), render: (u) => badge(t(u.category || ''), 'neutral', { size: 'sm' }), value: (u) => u.category || '' },
@@ -554,20 +564,26 @@ function renderPricingMonitor(ctx, host, p, activeCcy) {
         render: (u) => (isNum(u.localPrice) ? fmt.currency(u.localPrice, dispCcy, { precise: true }) : DASH),
       });
     }
-    unitSection = h('div', { class: 'stack' },
-      h('div', { class: 'stack-xs' },
-        h('strong', null, t('Official media & speech unit prices (non-token SKUs)')),
-        h('div', { class: 'muted' }, t('Synced from Cloud Billing Catalog API for video, music, image, Text-to-Speech character and Speech-to-Text minute SKUs. Actual billed quantities require BigQuery Billing Export.'))),
-      dataTable({
-        columns: unitCols,
-        rows: unitPrices,
-        pageSize: 8,
-        exportName: 'official-unit-pricing',
-        initialSort: { key: 'category', dir: 'asc' },
-      }));
+    unitTable = dataTable({
+      columns: unitCols,
+      rows: unitPrices,
+      pageSize: 8,
+      exportName: 'official-unit-pricing',
+      initialSort: { key: 'category', dir: 'asc' },
+    });
   }
 
-  append(host, [h('div', { class: 'stack' }, statsRow, fxChips, storageLine, sourceList, table, unitSection)]);
+  // Token and media/speech price lists share one slot behind a segmented switch instead of stacking two tables.
+  const listHost = h('div', { class: 'bleed-slot' });
+  const unitNote = h('p', { class: 'muted ref-note' }, t('Synced from Cloud Billing Catalog API for video, music, image, Text-to-Speech character and Speech-to-Text minute SKUs. Actual billed quantities require BigQuery Billing Export.'));
+  const showList = (v) => mount(listHost, ...(v === 'units' && unitTable ? [unitNote, unitTable] : [table]));
+  showList('tokens');
+  const switcher = unitTable ? segmented([
+    { value: 'tokens', label: t('Tracked model rates') },
+    { value: 'units', label: t('Media & speech unit rates') },
+  ], 'tokens', showList, { label: t('Price list') }) : null;
+
+  append(host, [h('div', { class: 'stack' }, statsRow, refDetails, switcher ? h('div', { class: 'row' }, switcher) : null, listHost)]);
 }
 
 function spikeBlock(sp, ccy) {
