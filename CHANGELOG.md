@@ -2,6 +2,19 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.6.0 — 2026-12-07
+
+Full design, readability and latency pass over every page (Design System v5) and durable cold-start snapshots for every slow first-paint page. No installer, IAM or Terraform changes.
+
+### Changed
+
+- **Design System v5 (all 15 pages + sign-in)**: flat overview "AI budget & cap governance" card (no cards inside cards), progressive overview rendering with shape-matched skeletons (no layout shift), one-line KPI labels with sparklines beside the value, tabular numbers and Korean keep-all, WCAG AA secondary text in both themes, sentence-style card subtitles moved into (i) tooltips, shorter Korean page copy, stat strips instead of nested boxes, tables without inner vertical scroll and with horizontal scroll cues, focus rings and reduced-motion support, 2–3 column layouts kept at 1280 px and no horizontal overflow at 1024 px.
+- **Telemetry Extensions** page height 13,424 px → ~5,200 px (three cards per group with "show n more"); **FinOps** pricing monitor collapsed to a one-line summary with a token / media switch (3,880 px → ~2,000 px); **AI Analyst** "how it works" collapsed.
+
+### Added
+
+- **Cold-start snapshots for slow pages**: overview, users, FinOps, model catalog and usage, Gemini Enterprise (summary, licenses, features, file uploads, dev tools), NotebookLM, Model Armor, agent deployments, gateways and traffic, enforcement, agent activity and available months answer a cold Cloud Run instance from the last good result at once (e.g. Users 13 s → ~2 s) and refresh in the background. Snapshots are per route (`aux/rs_<hash>.json`), only answer the first request of a cold process, and are invalidated for every instance by a shared generation bump on every caps write or settings change.
+
 ## 2.5.0 — 2026-12-07
 
 Design System v4, a minimal sign-in page, instant AI budget & cap governance on cold instances, and a much simpler Chargeback tab (click-built organization, no credit allocation). No installer, IAM or Terraform changes; recommended with Caps API v1.5.1+.
