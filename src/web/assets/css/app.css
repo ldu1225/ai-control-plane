@@ -4079,7 +4079,7 @@ html:lang(ko) .empty-body, html:lang(ko) .banner-text { word-break: keep-all; ov
 .card-header + .card-body.flush > .table-wrap:first-child { margin-top: 14px; border-top: 1px solid var(--border); }
 .card-header + .card-body.flush > .data-table > .table-toolbar:first-child { padding-top: 12px; }
 /* Empty chart: calm, compact. */
-.chart-empty { max-height: 180px; border: 0; background: var(--surface-2); border-radius: var(--radius-md); font-size: 12.5px; }
+.chart-empty { border: 0; background: var(--surface-2); border-radius: var(--radius-md); font-size: 12.5px; }
 .empty { padding: 32px 20px; }
 .empty-icon { width: 36px; height: 36px; border-radius: 10px; margin-bottom: 4px; }
 .empty.compact { padding: 20px 16px; }
@@ -4282,3 +4282,32 @@ html:lang(ko) .empty-body, html:lang(ko) .banner-text { word-break: keep-all; ov
 .table th.sortable:not([aria-sort]) .sort-ind { opacity: 0; }
 .table th.sortable:not([aria-sort]):is(:hover, :focus-visible) .sort-ind { opacity: .55; }
 .table th[aria-sort] { color: var(--text-2); }
+
+/* Empty chart: icon + one line + next step, at the chart's own height (set inline), so nothing shifts. */
+.chart-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; padding: 16px; }
+.chart-empty-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border); color: var(--text-3); }
+.chart-empty.unavailable .chart-empty-icon { color: var(--warning); background: var(--warning-bg); border-color: var(--warning-border); }
+.chart-empty-title { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.chart-empty-hint { font-size: 12px; color: var(--text-3); }
+
+/* Dialog exit motion (modal 160 ms, drawer 180 ms, palette 140 ms). */
+@keyframes cp-pop-out { to { opacity: 0; transform: translateY(6px) scale(.985); } }
+@keyframes cp-slide-out { to { opacity: 0; transform: translateX(32px); } }
+dialog.modal.is-closing, dialog.palette.is-closing { animation: cp-pop-out .16s var(--ease) forwards; }
+dialog.palette.is-closing { animation-duration: .14s; }
+dialog.drawer.is-closing { animation: cp-slide-out .18s var(--ease) forwards; }
+dialog.is-closing::backdrop { opacity: 0; transition: opacity .16s var(--ease); }
+
+/* Page-level sticky table header (moved by JS with the page scroll). */
+.table thead.is-stuck { position: relative; z-index: 3; }
+.table thead.is-stuck th { box-shadow: 0 1px 0 var(--border), 0 6px 10px -8px rgba(15, 23, 42, .28); }
+
+/* Pinned identity column: an elevation edge once rows have scrolled under it; columns snap to its edge. */
+.data-table.is-wide .table-wrap { scroll-snap-type: x mandatory; }
+.data-table.is-wide .table thead th { scroll-snap-align: start; }
+.data-table.is-wide.can-scroll-left .table :is(th, td):first-child { box-shadow: inset -1px 0 0 var(--border), 8px 0 10px -8px rgba(15, 23, 42, .35); }
+.data-table.is-wide .table :is(th, td):nth-child(2) { padding-left: 16px; }
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.is-closing, dialog.is-closing::backdrop { animation: none !important; transition: none !important; }
+}

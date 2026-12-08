@@ -5,6 +5,19 @@
 import { h, s, mount } from './dom.js';
 import { fmt, isNum, addDays, DASH } from './format.js';
 import { t } from './i18n.js';
+import { icon } from './icons.js';
+
+/**
+ * Empty chart placeholder: icon, one short line and a next step, at exactly the chart's height (no layout shift).
+ */
+export function chartEmpty(text, { unavailable = false, height = 200 } = {}) {
+  const el = h('div', { class: ['chart-empty', unavailable ? 'unavailable' : ''], role: 'status' },
+    h('span', { class: 'chart-empty-icon', 'aria-hidden': 'true' }, icon(unavailable ? 'database' : 'bar-chart', { size: 16 })),
+    h('span', { class: 'chart-empty-title' }, text || (unavailable ? t('Data source unavailable') : t('No data in this period'))),
+    h('span', { class: 'chart-empty-hint' }, unavailable ? t('Check data source health in the top bar') : t('Try a longer date range')));
+  el.style.setProperty('height', `${height}px`);
+  return el;
+}
 
 export const PALETTE = ['#1A73E8', '#12B5CB', '#E8A100', '#9334E6', '#E52592', '#1E8E3E', '#F2711C', '#4F5BD5', '#D93025', '#7CB342', '#2B95D6', '#5F6B7A'];
 export const TONES = {
@@ -167,10 +180,7 @@ class BaseChart {
   }
 
   emptyState(height) {
-    const text = this.opts.emptyText || (this.opts.unavailable ? t('Data source unavailable') : t('No data in this period'));
-    const el = h('div', { class: ['chart-empty', this.opts.unavailable ? 'unavailable' : ''] }, text);
-    el.style.setProperty('height', `${height}px`);
-    mount(this.svgHost, el);
+    mount(this.svgHost, chartEmpty(this.opts.emptyText, { unavailable: Boolean(this.opts.unavailable), height }));
     this.legend.replaceChildren();
   }
 }
@@ -468,9 +478,7 @@ export function donutChart(container, opts) {
   const vFmt = opts.format || fmt.int;
   if (!total) {
     const unknown = allUnknown(opts.items);
-    const el = h('div', { class: ['chart-empty', unknown ? 'unavailable' : ''] }, opts.emptyText || (unknown ? t('Data source unavailable') : t('No data in this period')));
-    el.style.setProperty('height', `${size}px`);
-    mount(container, el);
+    mount(container, chartEmpty(opts.emptyText, { unavailable: unknown, height: size }));
     return;
   }
   const r = size / 2;

@@ -5400,6 +5400,8 @@ const KO = {
   "Keyboard shortcuts": "키보드 단축키",
   "Skip to content": "본문으로 건너뛰기",
   "Go to": "페이지 이동",
+  "Check data source health in the top bar": "상단바에서 데이터 소스 상태를 확인하세요",
+  "Try a longer date range": "기간을 넓혀 보세요",
 };
 
 export default KO;

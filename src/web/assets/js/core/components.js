@@ -10,7 +10,7 @@ import {
   session, isAdmin, store, PRESETS, PRESET_LABELS, MAX_RANGE_DAYS, computeRange, availableMonthsFor, monthRange, today,
 } from './state.js';
 import { sparkline } from './charts.js';
-import { countUpText } from './motion.js';
+import { countUpText, REDUCED_MOTION } from './motion.js';
 import { noticeText, serverText } from './messages.js';
 
 /* ------------------------------------------------------------------ layout */
@@ -697,6 +697,11 @@ export function dataTable(opts) {
     root.classList.toggle('can-scroll-right', max > 2 && wrap.scrollLeft < max - 2);
     root.classList.toggle('can-scroll-left', max > 2 && wrap.scrollLeft > 2);
     root.classList.toggle('is-wide', max > 2);
+    // Sideways scrolling snaps to column starts right after the pinned identity column, so no cell is left half
+    // hidden behind it.
+    const first = wrap.querySelector('thead th');
+    if (max > 2 && first) wrap.style.setProperty('scroll-padding-left', `${first.offsetWidth}px`);
+    else wrap.style.removeProperty('scroll-padding-left');
   };
   wrap.addEventListener('scroll', syncEdges, { passive: true });
   if (typeof ResizeObserver === 'function') new ResizeObserver(syncEdges).observe(wrap);
@@ -824,7 +829,61 @@ export function dataTable(opts) {
   return root;
 }
 
+/**
+ * Page-level sticky table headers: each auto-height table's header follows the top bar while its rows scroll by
+ * (the table wrapper scrolls sideways, so CSS sticky alone cannot pin it to the page).
+ */
+let stickyWindowBound = false;
+let stickyWindowHook = null;
+
+export function initStickyTableHeads(scroller, getTop) {
+  let raf = 0;
+  const update = () => {
+    raf = 0;
+    const top = getTop();
+    document.querySelectorAll('.table-wrap.auto-h').forEach((wrap) => {
+      const thead = wrap.querySelector('thead');
+      if (!thead) return;
+      const r = wrap.getBoundingClientRect();
+      const off = Math.round(Math.max(0, Math.min(top - r.top, r.height - thead.offsetHeight - 48)));
+      const next = off > 0 ? `translateY(${off}px)` : '';
+      if (thead.style.transform === next) return;
+      if (next) thead.style.setProperty('transform', next); else thead.style.removeProperty('transform');
+      thead.classList.toggle('is-stuck', off > 0);
+    });
+  };
+  const schedule = () => { if (!raf) raf = requestAnimationFrame(update); };
+  if (scroller) scroller.addEventListener('scroll', schedule, { passive: true });
+  stickyWindowHook = schedule;
+  if (!stickyWindowBound) {
+    stickyWindowBound = true;
+    const onWin = () => { if (stickyWindowHook) stickyWindowHook(); };
+    window.addEventListener('scroll', onWin, { passive: true });
+    window.addEventListener('resize', onWin);
+  }
+  return schedule;
+}
+
 /* ------------------------------------------------------------------ overlays */
+
+/**
+ * Exit motion for dialogs (modal 160 ms, drawer 180 ms): close() plays the leave animation first, then closes.
+ * Esc and light dismiss go through the same path; reduced motion closes at once.
+ */
+export function withExitMotion(dialog, ms = 160) {
+  const nativeClose = HTMLDialogElement.prototype.close.bind(dialog);
+  dialog.close = (value) => {
+    if (REDUCED_MOTION || !dialog.open || dialog.classList.contains('is-closing')) { nativeClose(value); return; }
+    dialog.classList.add('is-closing');
+    setTimeout(() => nativeClose(value), ms);
+  };
+  dialog.addEventListener('cancel', (e) => {
+    if (REDUCED_MOTION || dialog.classList.contains('is-closing')) return;
+    e.preventDefault();
+    dialog.close();
+  });
+  return dialog;
+}
 
 function attachLightDismiss(dialog) {
   if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -847,6 +906,7 @@ export function openDrawer({ title, subtitle, lead, width, content, actions }) {
       h('div', { class: 'row' }, actions || null, iconButton('x', { title: t('Close'), onClick: () => dialog.close() }))),
     body);
   if (width) dialog.style.setProperty('--drawer-w', `${width}px`);
+  withExitMotion(dialog, 180);
   attachLightDismiss(dialog);
   dialog.addEventListener('close', () => dialog.remove());
   document.body.append(dialog);
@@ -864,6 +924,7 @@ export function openModal({ title, subtitle, body, footer, wide, onClose, dismis
       h('div', null, h('h2', { class: 'modal-title' }, title), subtitle ? h('p', { class: 'modal-subtitle' }, subtitle) : null),
       iconButton('x', { title: t('Close'), onClick: () => dialog.close() })),
     bodyEl, footerEl);
+  withExitMotion(dialog, 160);
   if (dismissible) attachLightDismiss(dialog);
   dialog.addEventListener('close', () => { dialog.remove(); if (onClose) onClose(dialog.returnValue); });
   document.body.append(dialog);

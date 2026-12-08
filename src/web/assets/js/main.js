@@ -11,7 +11,7 @@ import {
 } from './core/state.js';
 import {
   button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, toast, initTooltips, statusBadge, errorState,
-  alertPermissionRequired, requireAdmin, dateRangeControl, openModal,
+  alertPermissionRequired, requireAdmin, dateRangeControl, openModal, withExitMotion, initStickyTableHeads,
 } from './core/components.js';
 import { errorText, serverText } from './core/messages.js';
 import { applyAccent, brandMark as brandMarkFor, accountAvatar } from './core/brand.js';
@@ -240,6 +240,7 @@ function buildShell() {
   const scrim = h('div', { class: 'nav-scrim', 'aria-hidden': 'true', onclick: () => app.classList.remove('mobile-nav-open') });
   const skip = h('a', { class: 'skip-link', href: '#main', onclick: (e) => { e.preventDefault(); shell.content.focus(); } }, t('Skip to content'));
   mount(app, skip, shell.sidebar, scrim, shell.main);
+  initStickyTableHeads(shell.main, () => Math.max(0, shell.topbar.getBoundingClientRect().bottom));
   if (!shell.navKeyBound) {
     shell.navKeyBound = true;
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') app.classList.remove('mobile-nav-open'); });
@@ -765,6 +766,7 @@ function openPalette() {
     h('div', { class: 'palette-input' }, icon('search', { size: 16 }), input, h('kbd', null, 'Esc')),
     list,
     h('div', { class: 'palette-footer' }, h('span', null, h('kbd', null, '\u2191'), ' ', h('kbd', null, '\u2193'), ' ', t('to navigate')), h('span', null, h('kbd', null, 'Enter'), ' ', t('to select'))));
+  withExitMotion(dialog, 140);
   const render = () => {
     mount(list, filtered.length ? filtered.map((it, i) => {
       const row = h('div', { class: 'palette-item', role: 'option', 'aria-selected': i === sel ? 'true' : 'false', onclick: () => { dialog.close(); it.run(); } },

@@ -12,7 +12,7 @@ import {
   confirmDialog, toast, button, setBusy, codeBlock, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, dropdownSelect, dateRangeControl, chip, progress, requireAdmin,
 } from '../core/components.js';
 import { errorText, serverText } from '../core/messages.js';
-import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES } from '../core/charts.js';
+import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES, chartEmpty } from '../core/charts.js';
 
 export function rangeText(range = null) {
   const r = range && range.start && range.end ? range : store.range;
@@ -76,9 +76,7 @@ export function chartCard({ title, subtitle, source, actions, height = 240, buil
   c.build = () => {
     build(host);
     if (!host.firstChild) {
-      const el = h('div', { class: ['chart-empty', 'unavailable'] }, t('Data source unavailable'));
-      el.style.setProperty('height', `${height}px`);
-      mount(host, el);
+      mount(host, chartEmpty(null, { unavailable: true, height }));
     }
   };
   return c;
