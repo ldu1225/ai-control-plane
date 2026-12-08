@@ -696,6 +696,7 @@ export function dataTable(opts) {
     const max = wrap.scrollWidth - wrap.clientWidth;
     root.classList.toggle('can-scroll-right', max > 2 && wrap.scrollLeft < max - 2);
     root.classList.toggle('can-scroll-left', max > 2 && wrap.scrollLeft > 2);
+    root.classList.toggle('is-wide', max > 2);
   };
   wrap.addEventListener('scroll', syncEdges, { passive: true });
   if (typeof ResizeObserver === 'function') new ResizeObserver(syncEdges).observe(wrap);
@@ -1276,7 +1277,7 @@ export function dateRangeControl({
 
 let toastRegion = null;
 
-export function toast({ title, text, tone = 'info', timeout = 4800 }) {
+export function toast({ title, text, tone = 'info', timeout = 4800, action = null }) {
   if (!toastRegion) {
     toastRegion = h('div', { class: 'toast-region', 'aria-live': 'polite' });
     document.body.append(toastRegion);
@@ -1288,10 +1289,27 @@ export function toast({ title, text, tone = 'info', timeout = 4800 }) {
   const icons = { success: 'check-circle', danger: 'alert-circle', warning: 'alert-triangle', info: 'info' };
   const el = h('div', { class: ['toast', `toast-${tone}`], role: tone === 'danger' ? 'alert' : 'status' },
     h('span', { class: 'toast-icon' }, icon(icons[tone] || 'info', { size: 16 })),
-    h('div', { class: 'toast-body' }, h('div', { class: 'toast-title' }, title), text ? h('div', { class: 'toast-text' }, text) : null),
-    iconButton('x', { title: t('Dismiss'), size: 14, onClick: () => el.remove() }));
+    h('div', { class: 'toast-body' }, h('div', { class: 'toast-title' }, title), text ? h('div', { class: 'toast-text' }, text) : null,
+      action && action.label ? h('button', { type: 'button', class: 'toast-action', onclick: () => { dismiss(); if (action.onClick) action.onClick(); } }, action.label) : null),
+    iconButton('x', { title: t('Dismiss'), size: 14, onClick: () => dismiss() }));
+  // Exit animation, pause while hovered, and at most three toasts on screen (oldest leaves first).
+  let left = timeout;
+  let started = Date.now();
+  let timer = 0;
+  function dismiss() {
+    clearTimeout(timer);
+    if (el.classList.contains('is-leaving')) return;
+    el.classList.add('is-leaving');
+    setTimeout(() => el.remove(), 180);
+  }
+  const arm = () => { started = Date.now(); timer = setTimeout(dismiss, left); };
+  el.addEventListener('mouseenter', () => { clearTimeout(timer); left = Math.max(1200, left - (Date.now() - started)); });
+  el.addEventListener('mouseleave', arm);
   toastRegion.append(el);
-  setTimeout(() => el.remove(), timeout);
+  const live = [...toastRegion.querySelectorAll('.toast:not(.is-leaving)')];
+  live.slice(0, Math.max(0, live.length - 3)).forEach((x) => x.dispatchEvent(new CustomEvent('toast-dismiss')));
+  el.addEventListener('toast-dismiss', dismiss);
+  arm();
 }
 
 /* ------------------------------------------------------------------ tooltips */
@@ -1316,11 +1334,22 @@ export function initTooltips() {
     tipEl.style.setProperty('left', `${left}px`);
     tipEl.style.setProperty('top', `${top}px`);
   };
-  const hide = () => { if (tipEl) tipEl.classList.remove('show'); };
-  document.addEventListener('mouseover', (e) => { const tg = e.target.closest && e.target.closest('[data-tip]'); if (tg) show(tg); });
+  // Hover opens after a short delay (no flicker while the pointer crosses icons); moving between tips while one is
+  // open switches instantly. Keyboard focus opens at once. Escape closes.
+  let timer = 0;
+  let lastHide = 0;
+  const hide = () => { clearTimeout(timer); if (tipEl && tipEl.classList.contains('show')) { tipEl.classList.remove('show'); lastHide = Date.now(); } };
+  document.addEventListener('mouseover', (e) => {
+    const tg = e.target.closest && e.target.closest('[data-tip]');
+    if (!tg) return;
+    clearTimeout(timer);
+    const warm = (tipEl && tipEl.classList.contains('show')) || Date.now() - lastHide < 400;
+    if (warm) show(tg); else timer = setTimeout(() => show(tg), 350);
+  });
   document.addEventListener('mouseout', (e) => { const tg = e.target.closest && e.target.closest('[data-tip]'); if (tg) hide(); });
   document.addEventListener('focusin', (e) => { const tg = e.target.closest && e.target.closest('[data-tip]'); if (tg) show(tg); });
   document.addEventListener('focusout', hide);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); });
   window.addEventListener('scroll', hide, true);
 }
 

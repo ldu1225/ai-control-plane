@@ -5397,6 +5397,9 @@ const KO = {
   "Price list": "단가 목록",
   "Price sources {ok}/{n} healthy": "단가 소스 {ok}/{n} 정상",
   "Price sources and exchange rates": "단가 소스 및 환율",
+  "Keyboard shortcuts": "키보드 단축키",
+  "Skip to content": "본문으로 건너뛰기",
+  "Go to": "페이지 이동",
 };
 
 export default KO;

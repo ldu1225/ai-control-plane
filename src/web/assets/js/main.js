@@ -11,7 +11,7 @@ import {
 } from './core/state.js';
 import {
   button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, toast, initTooltips, statusBadge, errorState,
-  alertPermissionRequired, requireAdmin, dateRangeControl,
+  alertPermissionRequired, requireAdmin, dateRangeControl, openModal,
 } from './core/components.js';
 import { errorText, serverText } from './core/messages.js';
 import { applyAccent, brandMark as brandMarkFor, accountAvatar } from './core/brand.js';
@@ -233,9 +233,13 @@ function buildShell() {
         accountAvatar(displaySession()))));
   shell.banners = h('div', { class: 'banner-region' });
   shell.content = h('main', { class: 'content', id: 'main', tabindex: '-1' });
+  // Thin indeterminate bar under the top bar while a page loads or refreshes (Vercel / GitHub style).
+  shell.progress = h('div', { class: 'route-progress', 'aria-hidden': 'true' }, h('span'));
+  shell.topbar.append(shell.progress);
   shell.main = h('div', { class: 'main' }, shell.topbar, shell.banners, shell.content);
   const scrim = h('div', { class: 'nav-scrim', 'aria-hidden': 'true', onclick: () => app.classList.remove('mobile-nav-open') });
-  mount(app, shell.sidebar, scrim, shell.main);
+  const skip = h('a', { class: 'skip-link', href: '#main', onclick: (e) => { e.preventDefault(); shell.content.focus(); } }, t('Skip to content'));
+  mount(app, skip, shell.sidebar, scrim, shell.main);
   if (!shell.navKeyBound) {
     shell.navKeyBound = true;
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') app.classList.remove('mobile-nav-open'); });
@@ -613,6 +617,7 @@ function openUserMenu(anchor) {
     menuItem({ label: t('Add account'), iconName: 'plus', onClick: () => { close(); if (!requireAdmin(t('Add account / Manage access control'))) return; openAccessDrawer({ onChanged: () => { if (current.route && (current.route.path === 'users' || current.route.path === 'settings')) renderPage(); } }); } }),
     menuItem({ label: t('Access control'), iconName: 'lock', onClick: () => { close(); window.location.hash = '#/settings/access'; } }),
     menuItem({ label: t('Settings'), iconName: 'settings', onClick: () => { close(); window.location.hash = '#/settings'; } }),
+    menuItem({ label: t('Keyboard shortcuts'), iconName: 'command', onClick: () => { close(); openShortcuts(); } }),
     guest
       ? menuItem({ label: t('Sign in'), iconName: 'arrow-right', onClick: () => { close(); goToSignIn(null); } })
       : (s.authMode === 'iap' || s.authMode === 'google'
@@ -794,11 +799,57 @@ function openPalette() {
   input.focus();
 }
 
+/* Keyboard shortcuts (Linear / GitHub style): Ctrl/Cmd+K or / opens search, ? lists shortcuts, G then a letter
+   jumps to a page. Ignored while typing in a field or when a dialog is open. */
+const GO_KEYS = { o: 'overview', e: 'gemini-enterprise', n: 'notebooklm', w: 'gateway', r: 'registry', d: 'deployments', a: 'model-armor', m: 'models', f: 'finops', c: 'chargeback', u: 'users', g: 'antigravity', x: 'extensions', i: 'analyst', s: 'settings' };
+let goPending = 0;
+
+function isTypingTarget(el) {
+  if (!el) return false;
+  const tag = (el.tagName || '').toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+}
+
 function onGlobalKey(e) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openPalette();
+    return;
   }
+  if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target) || document.querySelector('dialog[open]')) return;
+  if (e.key === '/') { e.preventDefault(); openPalette(); return; }
+  if (e.key === '?') { e.preventDefault(); openShortcuts(); return; }
+  const key = e.key.toLowerCase();
+  if (goPending && Date.now() - goPending < 1200 && GO_KEYS[key]) {
+    goPending = 0;
+    const r = ROUTES.find((x) => x.path === GO_KEYS[key]);
+    if (r && (!r.module || isModuleEnabled(r.module))) { e.preventDefault(); window.location.hash = `#/${r.path}`; }
+    return;
+  }
+  goPending = key === 'g' ? Date.now() : 0;
+}
+
+function openShortcuts() {
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
+  const keys = (...ks) => h('span', { class: 'kbd-row' }, ks.map((k) => h('kbd', null, k)));
+  const row = (label, ...ks) => h('div', { class: 'shortcut-row' }, h('span', null, label), keys(...ks));
+  const goRows = Object.entries(GO_KEYS)
+    .map(([k, path]) => ROUTES.find((x) => x.path === path))
+    .filter((r) => r && (!r.module || isModuleEnabled(r.module)))
+    .map((r) => row(t(r.label), 'G', Object.keys(GO_KEYS).find((k) => GO_KEYS[k] === r.path).toUpperCase()));
+  openModal({
+    title: t('Keyboard shortcuts'),
+    body: h('div', { class: 'shortcut-sheet' },
+      h('div', { class: 'shortcut-group' },
+        h('div', { class: 'shortcut-title' }, t('General')),
+        row(t('Search and commands'), mac ? '\u2318' : 'Ctrl', 'K'),
+        row(t('Search and commands'), '/'),
+        row(t('Keyboard shortcuts'), '?'),
+        row(t('Close'), 'Esc')),
+      h('div', { class: 'shortcut-group' },
+        h('div', { class: 'shortcut-title' }, t('Go to')),
+        ...goRows)),
+  });
 }
 
 /* ------------------------------------------------------------------ router */
@@ -851,6 +902,8 @@ async function renderPage(force = false) {
   const widgetsHost = h('div', { class: 'page-widgets' });
   mount(shell.content, h('div', { class: 'page-wrap' }, container, widgetsHost));
   setUpdated(`${t('Loading')}\u2026`);
+  setLoading(true);
+  const done = () => { if (current.controller === controller) setLoading(false); };
   try {
     const mod = await r.load();
     if (controller.signal.aborted) return;
@@ -873,8 +926,10 @@ async function renderPage(force = false) {
     }
     store.lastUpdated = new Date();
     setUpdated(t('Updated {time}', { time: fmt.time(store.lastUpdated.toISOString()) }));
+    done();
   } catch (err) {
     if (isAbort(err)) return;
+    done();
     if (err && err.code === 'password_change_required') return goToPasswordChange();
     setUpdated('');
     mount(container, errorState(err, { onRetry: () => renderPage() }));
@@ -882,6 +937,16 @@ async function renderPage(force = false) {
 }
 
 /** The last refresh time lives in the refresh button tooltip (the top bar stays text-free). */
+/** Loading feedback: the progress bar runs and the refresh icon spins until the page has rendered. */
+function setLoading(on) {
+  if (!shell.topbar) return;
+  shell.topbar.classList.toggle('is-loading', on);
+  if (shell.refreshBtn) {
+    shell.refreshBtn.classList.toggle('is-spinning', on);
+    shell.refreshBtn.setAttribute('aria-busy', on ? 'true' : 'false');
+  }
+}
+
 function setUpdated(text) {
   if (!shell.refreshBtn) return;
   shell.refreshBtn.title = text ? `${t('Refresh data')} \u00b7 ${text}` : t('Refresh data');
