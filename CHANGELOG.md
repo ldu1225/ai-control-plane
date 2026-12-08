@@ -2,6 +2,22 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.6.1 — 2026-12-08
+
+Commercial-grade console polish benchmarked against Linear, Vercel, Stripe, Datadog, Grafana, Wiz, Snowsight and Supabase. Frontend only; no installer, IAM or API changes.
+
+### Changed
+
+- **Loading feedback**: a 2 px top progress bar and a spinning refresh icon while a page loads or refreshes (stale responses of a page you left never clear it).
+- **Tooltips**: 350 ms hover delay (instant on keyboard focus, Esc closes), no flicker when moving across info icons.
+- **Wide tables**: the identifying first column stays pinned with a scroll shadow and column snapping (Users, Model Armor, deployments); header rows follow the page when scrolling long tables.
+- **Keyboard**: `/` search, `?` shortcut sheet, `G` + key page navigation, also listed in the account menu.
+- **Toasts**: exit motion, pause on hover, at most three, optional action button.
+- **Tables**: sort arrows only on the sorted column (others on hover/focus).
+- **Modals, drawers and the command palette** close with a short exit motion (instant with reduced motion).
+- **Empty charts**: icon, one line and a next step, at the chart's own height (no layout shift).
+- **Accessibility**: skip link, brand selection colour, press feedback on icon buttons, reduced-motion honoured by every new animation.
+
 ## 2.6.0 — 2026-12-07
 
 Full design, readability and latency pass over every page (Design System v5) and durable cold-start snapshots for every slow first-paint page. No installer, IAM or Terraform changes.
