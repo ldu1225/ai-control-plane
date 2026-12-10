@@ -2,6 +2,17 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- **Install report + administrator hand-off guide**: every `install.sh` / `deploy.sh` run ends with `install-report-YYYYMMDD-HHMM.md` (Korean by default; `--lang en`, `--report-format json`) in the starting directory and a terminal summary: status (완료 / 완료(경고 n) / 중단(조치 필요 n)), what was handled automatically, each blocker classified into one catalog (resource locations, CMEK, internal-only ingress, VPC egress, denied APIs, Cloud Build pool, VPC-SC perimeter with identity/service/method, missing caller roles, Caps API health/key, billing, quota, disabled APIs, permission denied, Cloud Build failure with log URL, unknown with the last 40 log lines) with cause, impact, owner, exact remediation and verification, request mail drafts grouped by owner, the re-run command (secrets masked) and how far the run got (`scripts/teardown.sh`).
+- **`--preflight-only`** for `install.sh` and `deploy.sh`: every pre-install check read-only, the same report, exit 0 ready / 1 warnings / 2 blocked.
+
+### Changed
+
+- The pre-install checks of `deploy.sh` (Caps API health, caller roles, billing, organization policies, VPC Service Controls) collect every blocker and stop once, so one run lists all of them. Exit codes, flags (`--skip-preflight-blockers`, `--dry-run`) and environment variables are unchanged.
+
 ## 2.6.1 — 2026-12-08
 
 Commercial-grade console polish benchmarked against Linear, Vercel, Stripe, Datadog, Grafana, Wiz, Snowsight and Supabase. Frontend only; no installer, IAM or API changes.
