@@ -808,9 +808,9 @@ def project_caps(ctx):
     """GET /api/v1/governance/antigravity/project-caps — returns per-project caps plus hierarchical
     (topModels, groups, users) drill-down for the current calendar month or optional ?start=YYYY-MM-DD&end=YYYY-MM-DD."""
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
-    fresh = caps_governance._fresh(client)  # pylint: disable=protected-access
-
     params = getattr(ctx, "params", None) or {}
+    req_fresh = any(str(params.get(k) or "").strip().lower() in ("1", "true", "yes") for k in ("fresh", "refresh"))
+    fresh = bool(req_fresh or caps_governance._fresh(client))  # pylint: disable=protected-access
     anchors = governance.period_anchor(ctx.settings)
     tz_name = anchors["tz"]
     zone = timeutil.get_zone(tz_name)
@@ -1010,12 +1010,19 @@ def project_caps(ctx):
     }
     summary.update(currency_summary)
 
+    metered_services = (
+        [caps_governance.SURFACE]
+        if not policy_data.get("service_account_caps")
+        else caps_governance._metered(policy_data)  # pylint: disable=protected-access
+    )
+
     return {
         "currency": currency,
         "hubProject": hub_project,
         "accountChoice": caps_identity.PROJECT_ACCOUNTS in (caps_identity.health_capabilities(health_data) or ()),
         # False: the Caps API does not track service accounts, so a list of them would be incomplete, not empty.
         "accountsTracked": health_data.get("service_account_subjects") is not False,
+        "meteredServices": metered_services,
         "range": {
             "start": start_date.isoformat(),
             "end": end_date.isoformat(),

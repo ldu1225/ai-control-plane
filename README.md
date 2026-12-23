@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.3-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.4-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -1115,7 +1115,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
 
-**안정성·보안 강화 (v2.11.3, Caps API 1.10.3 권장)**: 거버넌스 내비게이션을 **AI 한도 및 차단**(`#/antigravity`)과 최상위 **프로젝트별 한도**(`#/project-caps`, Gemini Platform·Antigravity·GE 차단 및 SA 예외 배지)로 직관화하고 콜드 `/v1/usage/users` 타임아웃을 `35`초로 보강했습니다. Cloud Run 호출자 IAM(`run.managed.requireInvokerIam`) 환경의 런타임 `CapsClient` ID 토큰(`X-Serverless-Authorization`) 자동 전달, 전체 리소스 CMEK(`--kms-key auto`), 격리된 빌드 버킷, AI Analyst·뷰어 RBAC·키 기반 HMAC 익명화 강화, IAM 묘비 없는 안전 제거(`teardown.sh`)를 포함하며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.10.3`으로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
+**안정성·보안 강화 (v2.11.4, Caps API 1.10.3 권장)**: 거버넌스 내비게이션을 **AI 한도 및 차단**(`#/antigravity`)과 최상위 **프로젝트별 한도**(`#/project-caps`, Gemini Platform·Antigravity·GE 차단, SA 예외 배지, KRW/통화·드릴다운 정합성, 모바일·태블릿·768p 반응형 레이아웃 보강)로 직관화하고 콜드 `/v1/usage/users` 타임아웃을 `35`초로 보강했습니다. Cloud Run 호출자 IAM(`run.managed.requireInvokerIam`) 환경의 런타임 `CapsClient` ID 토큰(`X-Serverless-Authorization`) 자동 전달, 전체 리소스 CMEK(`--kms-key auto`), 격리된 빌드 버킷, AI Analyst·뷰어 RBAC·키 기반 HMAC 익명화 강화, IAM 묘비 없는 안전 제거(`teardown.sh`)를 포함하며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.10.3`으로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
 
 ---
 
@@ -1224,7 +1224,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.3 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.4 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform

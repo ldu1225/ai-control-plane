@@ -79,7 +79,7 @@ class V2111FrontendContractsTest(unittest.TestCase):
 
     def test_f_p1_01_project_drilldown_and_pills_use_spent_currency(self):
         agy = self._read("pages/antigravity.js")
-        self.assertIn("openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject, pSpentCcy)", agy)
+        self.assertIn("openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject, pSpentCcy, meteredServices)", agy)
         self.assertIn("compactModelPills(drill.topModels, pBreakdownCcy, 3)", agy)
         fn = agy.split("function openProjectDrilldownModal(", 1)[1].split("\nfunction projectCapActionChip(", 1)[0]
         self.assertIn("fmt.currency(shownSpent, shownSpentCur)", fn)

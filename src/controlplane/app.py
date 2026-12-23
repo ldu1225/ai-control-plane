@@ -258,8 +258,8 @@ _route("POST", "/api/v1/governance/antigravity/bulk-action", _CAPS(caps_groups.b
        admin=True, rate="governance")
 # Project spend caps and model access / user model rules (Caps API v1.5+).
 _route("GET", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.project_caps), module="antigravity",
-       mask={"nulls": ("budget", "etag")}, cache=True, ttl=30, viewer_view=caps_control.project_caps_viewer_view,
-       snapshot=True)
+       mask={"nulls": ("budget", "etag")}, cache=True, ttl=30, refreshable=True,
+       viewer_view=caps_control.project_caps_viewer_view, snapshot=True)
 _route("POST", "/api/v1/governance/antigravity/project-caps", _CAPS(caps_control.save_project_cap),
        module="antigravity", admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/project-caps/delete", _CAPS(caps_control.delete_project_cap),

@@ -377,7 +377,8 @@ button.nav-item:hover { background: var(--hover); }
 .banner-region:empty { display: none; }
 
 /* ---------- Page ---------- */
-.page { display: grid; gap: 24px; }
+.page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; min-width: 0; }
+.page > * { min-width: 0; }
 .page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .page-heading { display: grid; gap: 4px; min-width: 0; }
 .page-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
@@ -609,7 +610,7 @@ button.nav-item:hover { background: var(--hover); }
 }
 
 /* ---------- Tabs ---------- */
-.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); overflow-x: auto; }
+.tabs { display: flex; gap: 4px; max-width: 100%; border-bottom: 1px solid var(--border); overflow-x: auto; }
 .tab {
   position: relative; min-height: 40px; padding: 0 10px;
   background: transparent; border: 0; color: var(--text-3);
@@ -1461,7 +1462,8 @@ a.chip-link:hover { border-color: var(--border-strong); background: var(--hover)
 }
 
 /* ---------- Personal widget boards (Overview and other pages) ---------- */
-.page-wrap { display: grid; gap: 20px; }
+.page-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; min-width: 0; }
+.page-wrap > * { min-width: 0; }
 .page-widgets:empty { display: none; }
 .wb { display: grid; gap: 12px; min-width: 0; }
 .wb-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -2378,7 +2380,7 @@ input:user-invalid {
 
 /* ---------- Policy strip (redesigned executive control bar) ---------- */
 .ag-ctrl-bar {
-  position: relative; isolation: isolate; overflow: hidden;
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
   display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap;
   padding: 12px 14px;
   border-radius: var(--radius-xl);
@@ -2458,7 +2460,7 @@ input:user-invalid {
   --cc-a: var(--ag-a);
   --cc-b: var(--ag-b);
   --cc-c: var(--ag-c);
-  position: relative; isolation: isolate; overflow: hidden;
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
   display: grid; gap: 16px;
   padding: 18px 20px 16px;
   border-radius: var(--radius-xl);
@@ -2626,7 +2628,7 @@ button.ag-cc-chip:hover { transform: translateY(-1px); border-color: color-mix(i
 
 /* ---------- "How it works" banner ---------- */
 .ag-how {
-  position: relative; isolation: isolate; overflow: hidden;
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
   display: grid; gap: 14px; padding: 16px 18px;
   border-radius: var(--radius-xl);
   border: 1px solid color-mix(in srgb, var(--ag-a) 22%, var(--border));
@@ -2674,7 +2676,7 @@ button.ag-cc-chip:hover { transform: translateY(-1px); border-color: color-mix(i
 .ag-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .ag-kpi {
   --tc: var(--ag-a);
-  position: relative; isolation: isolate; overflow: hidden;
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
   display: flex; align-items: center; gap: 14px; min-width: 0;
   padding: 16px 18px; border-radius: var(--radius-xl);
   background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-xs);
@@ -2710,14 +2712,14 @@ button.ag-cc-chip:hover { transform: translateY(-1px); border-color: color-mix(i
 .ag-pcard-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
 .ag-pcard {
   --tc: var(--ag-a);
-  position: relative; isolation: isolate; overflow: hidden;
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
   display: flex; flex-direction: column; gap: 14px; min-width: 0;
   padding: 18px; border-radius: var(--radius-xl);
   background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-xs);
   transition: transform .22s var(--ease), box-shadow .22s, border-color .22s;
   animation: ag-rise .5s var(--ease) backwards; animation-delay: calc(var(--i, 0) * 60ms);
 }
-.ag-pcard::after { content: ""; position: absolute; z-index: -1; right: -60px; top: -70px; width: 200px; height: 200px; border-radius: 50%; background: color-mix(in srgb, var(--tc) 11%, transparent); filter: blur(40px); pointer-events: none; }
+.ag-pcard::after { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: radial-gradient(220px circle at 100% 0%, color-mix(in srgb, var(--tc) 14%, transparent), transparent 68%); pointer-events: none; }
 .ag-pcard:hover { transform: translateY(-3px); box-shadow: var(--shadow-md), 0 18px 40px -26px color-mix(in srgb, var(--tc) 65%, transparent); border-color: color-mix(in srgb, var(--tc) 35%, var(--border)); }
 .ag-pcard-beam { position: absolute; left: 0; right: 0; top: 0; height: 3px; background: linear-gradient(90deg, transparent, var(--tc), transparent); }
 .ag-pcard.tone-neutral .ag-pcard-beam, .ag-pcard.tone-neutral::after { opacity: .3; }
@@ -2725,6 +2727,7 @@ button.ag-cc-chip:hover { transform: translateY(-1px); border-color: color-mix(i
 .ag-pcard-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .ag-pcard-avatar { flex: none; width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; color: var(--tc); background: color-mix(in srgb, var(--tc) 13%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 22%, transparent); }
 .ag-pcard-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ag-pcard-title > .row { min-height: 22px; align-items: center; }
 .ag-pcard-id { font-family: var(--mono); font-size: var(--text-sm); font-weight: 650; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ag-role-chip { align-self: flex-start; padding: 1px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 800; letter-spacing: .1em; color: var(--text-3); background: var(--neutral-bg); border: 1px solid var(--neutral-border); }
 .ag-role-chip.hub { color: var(--ag-a-text); background: color-mix(in srgb, var(--ag-a) 12%, transparent); border-color: color-mix(in srgb, var(--ag-a) 30%, transparent); }
@@ -2869,7 +2872,7 @@ button.ag-cc-chip:hover { transform: translateY(-1px); border-color: color-mix(i
 .ag-axis-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .ag-axis-tile {
   --tc: var(--ag-a);
-  position: relative; isolation: isolate; overflow: hidden;
+  position: relative; isolation: isolate; overflow: hidden; overflow: clip;
   display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0;
   padding: 16px; border-radius: var(--radius-xl); text-align: left; cursor: pointer;
   font: inherit; color: var(--text);
@@ -2877,7 +2880,7 @@ button.ag-cc-chip:hover { transform: translateY(-1px); border-color: color-mix(i
   transition: transform .22s var(--ease), box-shadow .22s, border-color .22s;
   animation: ag-rise .5s var(--ease) backwards; animation-delay: calc(var(--i, 0) * 70ms);
 }
-.ag-axis-tile::after { content: ""; position: absolute; z-index: -1; right: -50px; top: -50px; width: 150px; height: 150px; border-radius: 50%; background: color-mix(in srgb, var(--tc) 14%, transparent); filter: blur(32px); pointer-events: none; transition: opacity .22s; opacity: .7; }
+.ag-axis-tile::after { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: radial-gradient(170px circle at 100% 0%, color-mix(in srgb, var(--tc) 14%, transparent), transparent 68%); pointer-events: none; transition: opacity .22s; opacity: .7; }
 .ag-axis-tile:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--tc) 40%, var(--border)); box-shadow: var(--shadow-md), 0 16px 34px -22px color-mix(in srgb, var(--tc) 70%, transparent); }
 .ag-axis-tile:hover::after { opacity: 1; }
 .ag-axis-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -3689,7 +3692,7 @@ dialog.modal { border-radius: 20px; }
 .agy-user-cell { min-width: 230px; grid-template-columns: minmax(0, 1fr); }
 .table td .user-cell.compact .cell-stack { min-width: 150px; }
 .ag-axis-tile, .ag-axis-tile-desc, .ag-axis-tile-title { white-space: normal; overflow-wrap: anywhere; }
-.ag-axis-tile { overflow: visible; height: auto; min-height: 0; }
+.ag-axis-tile { overflow: hidden; overflow: clip; height: auto; min-height: 0; }
 .ag-drill-stat-val { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .table tbody td { overflow-wrap: normal; }
 
@@ -4355,7 +4358,16 @@ html:lang(ko) .tz-explain { word-break: keep-all; }
 .ag-scope-bar-label { font-size: var(--text-xs); font-weight: 600; color: var(--text-3); margin-right: 2px; }
 .ag-scope-bar-sep { width: 1px; height: 18px; background: var(--border); flex-shrink: 0; }
 .ag-scope-bar-cta { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
-@media (max-width: 760px) {
+@media (max-width: 1240px) {
   .ag-scope-bar-sep { display: none; }
+}
+@media (max-width: 760px) {
   .ag-scope-bar-cta { margin-left: 0; }
+  .page-actions { margin-left: 0; justify-content: flex-start; max-width: 100%; }
+  .tabs { scrollbar-width: none; }
+}
+@media (max-height: 820px) and (min-width: 901px) {
+  .nav-group { margin-top: 10px; }
+  .nav-group-label { padding-bottom: 4px; }
+  .nav-item { min-height: 30px; }
 }

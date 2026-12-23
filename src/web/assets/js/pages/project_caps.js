@@ -5,7 +5,6 @@
  */
 import { h, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
-import { store } from '../core/state.js';
 import { pageHeader, button } from '../core/components.js';
 import { projectCapsTabSection } from './antigravity.js';
 
@@ -22,9 +21,7 @@ export default async function render(ctx) {
   });
   // Mount projectCapsTabSection directly so /project-caps loads in a single request without
   // serially blocking on the heavier /governance/antigravity/status endpoint or double-flashing skeletons.
-  const bootCcy = store.boot && store.boot.currency;
-  const fallbackStatus = bootCcy ? { policy: { currency: bootCcy } } : null;
-  const body = h('div', { class: 'stack-lg' }, projectCapsTabSection(ctx, fallbackStatus));
+  const body = h('div', { class: 'stack-lg' }, projectCapsTabSection(ctx, null));
   mount(ctx.root, header, body);
   return null;
 }

@@ -128,7 +128,7 @@ export default async function render(ctx) {
   mount(body, pageSkeleton(4, 2));
 
   try {
-    const freshParams = nextStatusFresh ? { refresh: '1', fresh: '1' } : null;
+    const freshParams = (nextStatusFresh || ctx.refresh) ? { refresh: '1', fresh: '1' } : null;
     nextStatusFresh = false;
     const res = await api.get('/api/v1/governance/antigravity/status', freshParams, { signal: ctx.signal });
     status = res.data;
@@ -346,11 +346,16 @@ function scheduleAbortable(signal, ms, fn) {
   return id;
 }
 
+function isCapsGovernanceHash() {
+  const hash = window.location.hash || '';
+  return hash.startsWith('#/antigravity') || hash.startsWith('#/project-caps');
+}
+
 function scheduleJobRefresh(ctx, run) {
   if (!run || !run.started || run.via !== 'job') return;
   [30000, 75000].forEach((ms) => {
     scheduleAbortable(ctx && ctx.signal, ms, () => {
-      if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) ctx.rerender();
+      if (isCapsGovernanceHash() && !document.querySelector('dialog[open]')) ctx.rerender();
     });
   });
 }
@@ -782,7 +787,7 @@ function usageUnavailableBanner(ctx, reason) {
   if (reason === 'caps_api_timeout' || reason === 'caps_api_unavailable') {
     const timer = setTimeout(() => {
       if (ctx.signal && ctx.signal.aborted) return;
-      if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) ctx.rerender();
+      if (isCapsGovernanceHash() && !document.querySelector('dialog[open]')) ctx.rerender();
     }, CAPS_RETRY_MS);
     if (ctx.signal) ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     return banner({
@@ -1039,25 +1044,28 @@ function renderStatus(ctx, body, s, hooks) {
   const blockedSvcs = Array.isArray(policy.defaultBlockServices) && policy.defaultBlockServices.length
     ? policy.defaultBlockServices
     : capped;
-  const saPolicyMode = policy.serviceAccountCaps || 'explicit_only';
+  const activeServices = ['gemini_platform', 'antigravity', 'gemini_enterprise']
+    .filter((svc) => capped.includes(svc) || blockedSvcs.includes(svc));
+  const saPolicyMode = policy.serviceAccountCaps === 'inherit' || policy.serviceAccountCaps === 'explicit_only'
+    ? policy.serviceAccountCaps
+    : null;
   const notifyOnly = (enforcement.backend || policy.enforcementBackend) === 'notify_only';
   const modeLabel = notifyOnly ? t('Notify only') : (mode === 'auto' ? t('Auto enforcement') : t('Manual review'));
   const modeTone = notifyOnly ? 'info' : (mode === 'auto' ? 'accent' : 'neutral');
   const scopeBar = h('div', { class: 'ag-scope-bar', role: 'region', 'aria-label': t('Active governance scope') },
     h('div', { class: 'ag-scope-bar-group' },
       h('span', { class: 'ag-scope-bar-label' }, t('Protected AI services')),
-      ...['gemini_platform', 'antigravity', 'gemini_enterprise'].map((svc) => {
-        const active = capped.includes(svc) || blockedSvcs.includes(svc);
-        return badge(shortServiceName(svc), active ? 'info' : 'neutral', { size: 'sm' });
-      })),
+      ...(activeServices.length
+        ? activeServices.map((svc) => badge(shortServiceName(svc), 'info', { size: 'sm' }))
+        : [badge(t('Not configured'), 'neutral', { size: 'sm' })])),
     h('span', { class: 'ag-scope-bar-sep', 'aria-hidden': 'true' }),
     h('div', { class: 'ag-scope-bar-group' },
       badge(modeLabel, modeTone, { size: 'sm' }),
-      badge(
+      saPolicyMode ? badge(
         saPolicyMode === 'inherit' ? t('SA inherits default caps') : t('SA protected (explicit only)'),
         saPolicyMode === 'inherit' ? 'warning' : 'success',
         { size: 'sm', title: saPolicyMode === 'inherit' ? t('Service accounts follow the default cap policy.') : t('Default caps only alert on service accounts unless an explicit SA rule or project cap stops them.') },
-      )),
+      ) : null),
     h('div', { class: 'ag-scope-bar-cta' },
       button({
         label: t('Project Spend Caps'),
@@ -3064,7 +3072,7 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
     if (queued.length) {
       [30000, 90000, 150000].forEach((ms) => {
         scheduleAbortable(ctx && ctx.signal, ms, () => {
-          if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) rerenderFresh(ctx);
+          if (isCapsGovernanceHash() && !document.querySelector('dialog[open]')) rerenderFresh(ctx);
         });
       });
     }
@@ -6907,7 +6915,7 @@ function projectAccountsNote(p, ccy, users) {
 }
 
 /** Hierarchical Project Drill-Down Modal: By model, By group (expandable to members), By user. */
-function openProjectDrilldownModal(ctx, p, capCcy, s, activeRange = null, singleProject = false, spentCcy = null) {
+function openProjectDrilldownModal(ctx, p, capCcy, s, activeRange = null, singleProject = false, spentCcy = null, meteredServices = null) {
   const capCur = String(capCcy || 'USD').toUpperCase();
   const spentCur = String(spentCcy || (p && p.spentCurrency) || capCur).toUpperCase();
   const breakdownCur = String((p && p.breakdownCurrency) || spentCur).toUpperCase();
@@ -6945,7 +6953,7 @@ function openProjectDrilldownModal(ctx, p, capCcy, s, activeRange = null, single
       h('div', { class: 'ag-drill-stat' },
         h('span', { class: 'ag-drill-stat-label' }, t('Breakdown')),
         h('span', { class: 'ag-drill-stat-val' }, t('{m}M · {g}G · {u}U', { m: fmt.int(topModels.length), g: fmt.int(groups.length), u: fmt.int(users.length) })))),
-    h('div', { class: 'ag-drill-hero-badges' }, projectCapStatusPill(p), projectCapActionChip(p), rangePill));
+    h('div', { class: 'ag-drill-hero-badges' }, projectCapStatusPill(p), projectCapActionChip(p), projectCapServiceAccountChip(p), rangePill));
 
   const subHost = h('div', { class: 'ag-drill-body' });
   let subTab = 'models';
@@ -7079,7 +7087,8 @@ function openProjectDrilldownModal(ctx, p, capCcy, s, activeRange = null, single
     body: (el) => append(el, [
       summaryHero,
       h('p', { class: 'cell-sub' }, t('The project cap counts all usage of {services} in this project this month. A personal cap counts one identity over its own period, and only the services of the cap policy ({personal}). The two amounts can differ.', {
-        services: p.services.length ? p.services.map(shortServiceName).join(', ') : t('every AI service'), personal: serviceNames(((s && s.policy) || {}).meteredServices || ['antigravity']),
+        services: p.services.length ? p.services.map(shortServiceName).join(', ') : t('every AI service'),
+        personal: serviceNames((Array.isArray(meteredServices) && meteredServices.length) ? meteredServices : (((s && s.policy) || {}).meteredServices || ['antigravity'])),
       })),
       projectAccountsNote(p, spentCur, users), drillTabs, subHost]),
     footer: (el) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => m.close() })]),
@@ -7195,16 +7204,17 @@ export function projectCapsTabSection(ctx, s) {
     icon: 'refresh',
     size: 'sm',
     variant: 'ghost',
-    onClick: () => fetchProjects(),
+    onClick: () => fetchProjects({ force: true }),
   });
+  let currentCcy = fallbackCcy || 'USD';
+  let capOptions = {};
   const addCapBtn = admin ? button({
     label: t('Set project cap'),
     icon: 'plus',
     size: 'sm',
     variant: 'primary',
-    onClick: () => openProjectCapModal(ctx, null, fallbackCcy, () => fetchProjects(), capOptions),
+    onClick: () => openProjectCapModal(ctx, null, currentCcy, () => fetchProjects({ force: true }), capOptions),
   }) : null;
-  let capOptions = {};
 
   const rangeToolbar = h('div', { class: 'ag-proj-toolbar' },
     h('div', { class: 'row wrap' }, projRangeSeg, projDateBar),
@@ -7237,6 +7247,8 @@ export function projectCapsTabSection(ctx, s) {
   const renderData = (res) => {
     const d = (res && res.data) || {};
     const ccy = d.currency || fallbackCcy || 'USD';
+    currentCcy = ccy;
+    const meteredServices = Array.isArray(d.meteredServices) && d.meteredServices.length ? d.meteredServices : null;
     const notice = warningsNotice(res && res.meta && res.meta.warnings);
     const items = (Array.isArray(d.projects) ? d.projects : []).map((x) => normalizeProjectCapItem(x, ccy)).filter((x) => x.projectId);
     capOptions = { accountChoice: Boolean(d.accountChoice), accountsTracked: d.accountsTracked !== false, projects: items };
@@ -7330,7 +7342,7 @@ export function projectCapsTabSection(ctx, s) {
         h('span', { class: 'ag-empty-sub' }, t('Connect projects to the Caps API or set a monthly project hard cap directly using the button above.')),
         admin ? button({
           label: t('Set project cap'), icon: 'plus', size: 'sm', variant: 'primary',
-          onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects(), capOptions),
+          onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects({ force: true }), capOptions),
         }) : null);
     } else {
       const singleProject = items.length === 1;
@@ -7347,7 +7359,7 @@ export function projectCapsTabSection(ctx, s) {
         const spentInCapCcy = pCcy === pSpentCcy ? p.spent : (isNum(p.spentInCapCurrency) ? p.spentInCapCurrency : null);
         const remaining = p.hasCap && isNum(p.amount) && isNum(spentInCapCcy) ? Math.max(0, p.amount - spentInCapCcy) : null;
         const drill = resolveProjectDrilldown(p, s, singleProject);
-        const openDetails = () => openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject, pSpentCcy);
+        const openDetails = () => openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject, pSpentCcy, meteredServices);
 
         const fill = h('span', { class: ['ag-bar-fill', `tone-${tone}`, isProv ? 'is-prov' : ''] });
         fill.style.setProperty('--w', `${isProv ? 100 : (isNum(pct) ? Math.max(0, Math.min(100, pct)) : 0)}%`);
@@ -7365,18 +7377,18 @@ export function projectCapsTabSection(ctx, s) {
           if (isPaused) {
             actions.push(button({
               label: t('Lift block'), icon: 'unlock', size: 'xs', variant: 'primary',
-              onClick: () => confirmLiftProjectCap(p, () => fetchProjects()),
+              onClick: () => confirmLiftProjectCap(p, () => fetchProjects({ force: true })),
             }));
           }
           actions.push(button({
             label: p.hasCap ? t('Edit cap') : t('Set cap'), icon: p.hasCap ? 'edit' : 'plus', size: 'xs',
             variant: p.hasCap || isPaused ? 'ghost' : 'primary',
-            onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects(), capOptions),
+            onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects({ force: true }), capOptions),
           }));
           if (p.hasCap) {
             actions.push(button({
               label: t('Delete cap'), icon: 'trash', size: 'xs', variant: 'ghost',
-              onClick: () => confirmDeleteProjectCap(p, () => fetchProjects()),
+              onClick: () => confirmDeleteProjectCap(p, () => fetchProjects({ force: true })),
             }));
           }
         }
@@ -7394,9 +7406,11 @@ export function projectCapsTabSection(ctx, s) {
           h('div', { class: 'row wrap' },
             h('span', { class: ['ag-role-chip', p.role] }, p.role === 'hub' ? t('Hub') : t('Spoke')),
             projectCapActionChip(p),
-            projectCapServiceAccountChip(p),
-            (drill.topModels.length || drill.users.length) ? h('span', { class: 'ag-pcard-counts' },
-              t('{m} models · {u} users', { m: fmt.int(drill.topModels.length), u: fmt.int(drill.users.length) })) : null)),
+            projectCapServiceAccountChip(p)),
+          h('span', { class: 'ag-pcard-counts' },
+            (drill.topModels.length || drill.users.length)
+              ? t('{m} models · {u} users', { m: fmt.int(drill.topModels.length), u: fmt.int(drill.users.length) })
+              : '\u00a0')),
         projectCapStatusPill(p));
         headEl.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetails(); }
@@ -7449,17 +7463,20 @@ export function projectCapsTabSection(ctx, s) {
   };
 
   const nextSignal = createScopedReloadSignal(ctx.signal);
-  const fetchProjects = () => {
+  const fetchProjects = ({ force = false } = {}) => {
     const rng = activeRangeObj();
-    const params = rng ? { start: rng.start, end: rng.end } : null;
+    const params = {
+      ...(rng ? { start: rng.start, end: rng.end } : {}),
+      ...(force ? { refresh: '1', fresh: '1' } : {}),
+    };
     const signal = nextSignal();
-    load(contentHost, () => api.get('/api/v1/governance/antigravity/project-caps', params, { signal }), renderData, {
+    load(contentHost, () => api.get('/api/v1/governance/antigravity/project-caps', Object.keys(params).length ? params : null, { signal }), renderData, {
       skeletonKind: 'cards',
       signal,
     });
   };
 
-  fetchProjects();
+  fetchProjects({ force: Boolean(ctx.refresh) });
   return root;
 }
 

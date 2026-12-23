@@ -399,6 +399,10 @@ function renderNav() {
   mount(shell.nav, groups.map((g) => h('div', { class: 'nav-group' },
     g.name ? h('div', { class: 'nav-group-label' }, t(g.name)) : null,
     g.items.map(link))));
+  const activeNav = shell.nav && shell.nav.querySelector('.nav-item.active');
+  if (activeNav && typeof activeNav.scrollIntoView === 'function') {
+    activeNav.scrollIntoView({ block: 'nearest' });
+  }
   mount(shell.navFooter,
     ROUTES.filter((r) => r.footer).map(link),
     h('button', {
@@ -520,7 +524,7 @@ function rangeMonthScope() {
   const path = (current.route && current.route.path) || '';
   if (path === 'models') return 'models';
   if (path === 'users') return 'users';
-  if (path === 'antigravity' || path === 'chargeback') return 'antigravity';
+  if (path === 'antigravity' || path === 'project-caps' || path === 'chargeback') return 'antigravity';
   return 'all';
 }
 

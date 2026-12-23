@@ -2,6 +2,16 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.11.4 — 2026-12-23
+
+Adversarial Chrome 159 QA & responsive layout polish release for `#/project-caps`, `#/antigravity`, and `#/users`. Targets Caps API 1.10.3.
+
+### Fixed & Polished
+
+- **Zero mobile/tablet/desktop horizontal overflow & pixel-aligned cards**: Fixed `.page` and `.page-wrap` CSS Grid tracks (`grid-template-columns: minmax(0, 1fr); min-width: 0;`) and mobile `.page-actions`/`.tabs` wrapping so `#/antigravity` action buttons no longer overflow off `390px` mobile screens; replaced `.ag-pcard::after` negative-offset glow with an inset `radial-gradient` (eliminating `60px` card `scrollWidth` inflation); stacked `.ag-pcard-counts` below badge chips with `min-height: 22px` so ring gauges align identically across capped and uncapped project cards; hid `.ag-scope-bar-sep` below `1240px` to prevent orphan separators; added `activeNav.scrollIntoView({ block: 'nearest' })` and compact `@media (max-height: 820px)` sidebar spacing so `Project Spend Caps` never clips on `1024x768` laptops.
+- **`#/project-caps` currency, drilldown, refresh & SA badge accuracy**: Updated `+ Set project cap` hero button to use the live loaded workspace currency (`d.currency`, e.g. `KRW`) instead of falling back to `USD`; returned `meteredServices` from `GET /api/v1/governance/antigravity/project-caps` (reusing already-fetched policy with zero extra RPCs, redacted in `project_caps_viewer_view`) so the Project Drilldown modal displays accurate personal-cap metered services and includes the `SA exempt` / `SA also stopped` badge in its hero header; enabled `refreshable=True` on `/api/v1/governance/antigravity/project-caps` and wired `ctx.refresh` / Refresh button clicks on both `#/antigravity` and `#/project-caps` to bypass stale route/Caps caches (`?refresh=1&fresh=1`); included `project-caps` in `rangeMonthScope()` and background job refresh hash checks (`isCapsGovernanceHash()`).
+- **`.ag-scope-bar` security & service accuracy**: Omitted the SA protection badge when connected to legacy Caps API deployments lacking `service_account_caps` (no false green badge), and rendered only actively protected services beside `Protected AI services` so uncapped services are never misread as protected.
+
 ## 2.11.3 — 2026-12-23
 
 Governance navigation & Project Spend Caps UX overhaul and cold Caps API read-timeout fix. Targets Caps API 1.10.3.
