@@ -6,7 +6,7 @@ The control plane is a backend-for-frontend here: the browser never talks to the
   another host). http is accepted only for a loopback host outside Cloud Run (local tests).
 - The API key comes only from the environment (CAPS_API_KEY, mounted from Secret Manager on Cloud Run). It is never
   logged, never put in an error message and never stored in the settings.
-- Reads: 15 s timeout (never retried after a timeout), at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504
+- Reads: 35 s timeout (never retried after a timeout), at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504
   and connection errors, with backoff that honours Retry-After. Writes: 180 s timeout, never retried, and they fail closed (CapsApiError, which
   callers turn into HTTP 503). After a successful write the read cache is invalidated.
 - One in-process cache per client (shared by every request of the process): identical GETs within 60 s are served from
@@ -42,7 +42,7 @@ from .cache import is_revalidating
 
 LOG = logging.getLogger("controlplane.caps_client")
 
-READ_TIMEOUT = 15    # a cold read gives up quickly: the last good answer (STALE_TTL) is shown instead of a minute's wait
+READ_TIMEOUT = 35    # covers cold multi-surface BigQuery reads across regions without false timeouts; stale cache still backs outages
 WRITE_TIMEOUT = 180   # a write that enforces reads deny policies first, which Google Cloud limits per minute
 MAX_RETRIES = 2
 CACHE_TTL = 60

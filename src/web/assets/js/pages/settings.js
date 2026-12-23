@@ -43,7 +43,7 @@ const MODULES = [
   ['agent_deployments', 'Deployments', 'Agent Engine runtimes, identities and per-identity model usage.'],
   ['model_armor', 'Model Armor', 'Screening verdicts, filter matches and blocked content.'],
   ['users', 'Users & Access', 'Per-user activity across surfaces with IAM enforcement state.'],
-  ['antigravity', 'Antigravity Controls', 'Usage caps enforced through IAM with safety gates.'],
+  ['antigravity', 'AI Usage & Spend Caps', 'Usage caps enforced through IAM with safety gates across Gemini Platform, Antigravity and Gemini Enterprise.'],
   ['finops', 'Cost & FinOps', 'Spend, credits, SKUs and AI-assisted spike analysis.'],
   ['chargeback', 'Chargeback', 'Usage cost by person, project and organization unit, with month close.'],
   ['telemetry', 'Telemetry Extensions', 'Auto-discovered telemetry sources and custom connectors.'],

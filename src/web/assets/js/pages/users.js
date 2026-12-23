@@ -4,9 +4,9 @@
 import { h, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
-import { store, on, isAdmin, setRange } from '../core/state.js';
+import { store, on, isAdmin, isModuleEnabled, setRange } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, chip, badge, banner, selectInput, segmented,
+  pageHeader, kpi, card, dataTable, chip, badge, banner, button, selectInput, segmented,
   progress, emptyState, dateRangeControl,
 } from '../core/components.js';
 import { proportionBar } from '../core/charts.js';
@@ -68,10 +68,14 @@ function userProjectsOf(u) {
 }
 
 export default async function render(ctx) {
-  // Administrators add accounts from the Accounts card below (its "Add account" button); viewers cannot add any.
+  // Administrators manage dashboard accounts below AI activity, and can jump straight to AI/Project caps from the header.
   const header = pageHeader({
     title: t('Users & Access'),
     desc: t('One view of every person using Gemini Enterprise, Gemini Notebook, Antigravity and Gemini Platform, with their models, costs and access enforcement state.'),
+    actions: isModuleEnabled('antigravity') ? [
+      button({ label: t('AI Usage & Spend Caps'), icon: 'sliders', onClick: () => ctx.navigate('#/antigravity') }),
+      button({ label: t('Project Spend Caps'), icon: 'shield', onClick: () => ctx.navigate('#/project-caps') }),
+    ] : null,
   });
   await pageFlow(ctx, {
     header,
@@ -176,10 +180,6 @@ function renderPage(ctx, body, d) {
     }),
     kpi({ label: t('Over cap'), value: fmt.int(k.overCap), meta: h('span', null, t('Against the active cap policy')), onClick: () => ctx.navigate('#/antigravity') }),
     kpi({ label: t('Enforceable coverage'), value: fmt.pct(k.enforceableCoverage), meta: isNum(k.enforceableCoverage) ? progress(k.enforceableCoverage, k.enforceableCoverage >= 0.8 ? 'success' : 'warning') : null, tip: t('Share of users whose access can be safely controlled through individual project bindings.') })));
-
-  if (isAdmin()) {
-    body.append(accessMembers({ signal: ctx.signal, rerender: ctx.rerender, hideMethods: true }, true));
-  }
 
   if (d.iamAvailable === false) {
     body.append(banner({ tone: 'warning', title: t('IAM state unavailable'), text: t('The project IAM policy could not be read, so enforcement states are shown as Unknown. Grant the control plane identity resourcemanager.projects.getIamPolicy.') }));
@@ -400,5 +400,8 @@ function renderPage(ctx, body, d) {
     body: h('div', null, chipsBar, tableHost),
     source: t('Audit logs, Gemini Enterprise logs, Antigravity inference logs, project IAM policy'),
   }));
+  if (isAdmin()) {
+    body.append(accessMembers({ signal: ctx.signal, rerender: ctx.rerender, hideMethods: true }, true));
+  }
   return null;
 }

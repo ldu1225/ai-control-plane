@@ -32,7 +32,8 @@ export const ROUTES = [
   { path: 'finops', label: 'Cost & FinOps', icon: 'card', module: 'finops', group: 'Models & Cost', range: true, load: () => import('./pages/finops.js') },
   { path: 'chargeback', label: 'Chargeback', icon: 'pie', module: 'chargeback', group: 'Models & Cost', range: true, load: () => import('./pages/chargeback.js') },
   { path: 'users', label: 'Users & Access', icon: 'users', module: 'users', group: 'Governance', range: true, load: () => import('./pages/users.js') },
-  { path: 'antigravity', label: 'Antigravity Controls', icon: 'sliders', module: 'antigravity', group: 'Governance', range: false, load: () => import('./pages/antigravity.js') },
+  { path: 'antigravity', label: 'AI Usage & Spend Caps', icon: 'sliders', module: 'antigravity', group: 'Governance', range: false, load: () => import('./pages/antigravity.js') },
+  { path: 'project-caps', label: 'Project Spend Caps', icon: 'shield', module: 'antigravity', group: 'Governance', range: false, load: () => import('./pages/project_caps.js') },
   { path: 'wtu', label: 'WTU Pools & Quota', icon: 'gauge', module: 'antigravity', group: 'Governance', range: false, load: () => import('./pages/wtu.js') },
   { path: 'extensions', label: 'Telemetry Extensions', icon: 'plug', module: 'telemetry', group: 'Extend', range: true, load: () => import('./pages/telemetry.js') },
   { path: 'analyst', label: 'AI Analyst', icon: 'spark', module: 'analyst', group: 'Extend', range: false, load: () => import('./pages/analyst.js') },
@@ -924,8 +925,10 @@ const PALETTE_KEYWORDS = {
   finops: ['cost', 'costs', 'spend', 'billing', 'price', 'pricing', 'credit', 'finops', '비용', '지출', '청구', '단가', '가격', '크레딧', '환율'],
   chargeback: ['chargeback', 'allocation', 'invoice', 'budget', 'budgets', 'org unit', '정산', '배분', '청구', '예산', '부서'],
   users: ['user', 'users', 'people', 'access', 'member', '사용자', '사람', '구성원', '액세스', '권한'],
-  antigravity: ['antigravity', 'cap', 'caps', 'limit', 'limits', 'quota', 'block', 'suspend', 'budget', 'group', 'groups', 'hard cap',
-    '안티그래비티', '한도', '상한', '캡', '차단', '중지', '정지', '예산', '그룹', '하드캡', '통제'],
+  antigravity: ['antigravity', 'gemini platform', 'vertex', 'cap', 'caps', 'limit', 'limits', 'quota', 'block', 'suspend', 'budget', 'group', 'groups', 'service account', 'sa', 'hard cap',
+    '안티그래비티', '제미나이', '한도', '상한', '캡', '차단', '중지', '정지', '예산', '그룹', '서비스 계정', '하드캡', '통제'],
+  'project-caps': ['project', 'project cap', 'project caps', 'hard cap', 'project budget', 'gemini platform', 'vertex', 'service account', 'sa', 'exempt', 'block',
+    '프로젝트', '프로젝트 한도', '프로젝트별 한도', '프로젝트 하드캡', '프로젝트 예산', '하드캡', '서비스 계정', '예외', '차단', '한도', '예산'],
   wtu: ['wtu', 'pool', 'quota', 'refill', 'reset', 'gemini enterprise quota', '풀', '쿼터', '리필', '리셋', '주간 쿼터'],
   extensions: ['telemetry', 'log', 'logs', 'connector', 'bigquery', 'sink', '텔레메트리', '로그', '커넥터', '라우팅'],
   analyst: ['ai', 'analyst', 'ask', 'question', 'chat', '분석', '질문', '애널리스트'],
@@ -934,9 +937,8 @@ const PALETTE_KEYWORDS = {
 
 /* Views and tabs that have their own address (pages read ?tab= / ?view= / sub-paths), with their own search terms. */
 const PALETTE_SUBPAGES = [
-  { route: 'antigravity', hash: '#/antigravity?tab=usage', label: 'Users & model costs', keywords: ['user cost', 'model cost', 'spend', 'usage', '사용자 비용', '모델 비용', '사용량', '지출'] },
+  { route: 'antigravity', hash: '#/antigravity?tab=usage', label: 'Users & SA caps', keywords: ['user cost', 'model cost', 'spend', 'usage', 'sa', 'service account', '사용자 비용', '모델 비용', '사용량', '지출', '서비스 계정'] },
   { route: 'antigravity', hash: '#/antigravity?tab=groups', label: 'Groups', keywords: ['group', 'groups', 'group cap', 'team', '그룹', '그룹 한도', '팀'] },
-  { route: 'antigravity', hash: '#/antigravity?tab=projects', label: 'Project caps', keywords: ['project cap', 'project caps', 'hard cap', 'project budget', 'cap', 'caps', 'limit', '프로젝트 한도', '프로젝트 하드캡', '하드캡', '프로젝트 예산', '한도', '예산'] },
   { route: 'antigravity', hash: '#/antigravity?tab=review', label: 'Review & access', keywords: ['block', 'blocked', 'suspend', 'suspended', 'exception', 'review', 'restore', '차단', '중지', '정지', '예외', '검토', '복구'] },
   { route: 'antigravity', hash: '#/antigravity?tab=report', label: 'Monthly report', keywords: ['report', 'monthly', '리포트', '보고서', '월간'] },
   { route: 'antigravity', hash: '#/antigravity?tab=operations', label: 'Policy & operations', keywords: ['policy', 'operations', 'gate', 'audit', 'audit log', 'iam', 'deny', '정책', '운영', '게이트', '감사', '감사 로그'] },
@@ -1049,7 +1051,7 @@ function openPalette() {
 
 /* Keyboard shortcuts (Linear / GitHub style): Ctrl/Cmd+K or / opens search, ? lists shortcuts, G then a letter
    jumps to a page. Ignored while typing in a field or when a dialog is open. */
-const GO_KEYS = { o: 'overview', e: 'gemini-enterprise', n: 'notebooklm', w: 'gateway', r: 'registry', d: 'deployments', a: 'model-armor', m: 'models', f: 'finops', c: 'chargeback', u: 'users', g: 'antigravity', q: 'wtu', x: 'extensions', i: 'analyst', s: 'settings' };
+const GO_KEYS = { o: 'overview', e: 'gemini-enterprise', n: 'notebooklm', w: 'gateway', r: 'registry', d: 'deployments', a: 'model-armor', m: 'models', f: 'finops', c: 'chargeback', u: 'users', g: 'antigravity', p: 'project-caps', q: 'wtu', x: 'extensions', i: 'analyst', s: 'settings' };
 let goPending = 0;
 
 function isTypingTarget(el) {

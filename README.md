@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.2-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.3-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -1115,7 +1115,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
 
-**안정성·보안 강화 (v2.11.2, Caps API 1.10.2 권장)**: Cloud Run 호출자 IAM(`run.managed.requireInvokerIam`) 환경의 런타임 `CapsClient` ID 토큰(`X-Serverless-Authorization`) 자동 전달, 전체 리소스 CMEK(`--kms-key auto`), 격리된 빌드 버킷, AI Analyst·뷰어 RBAC·키 기반 HMAC 익명화 강화, IAM 묘비 없는 안전 제거(`teardown.sh`)를 반영했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.10.2`로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
+**안정성·보안 강화 (v2.11.3, Caps API 1.10.3 권장)**: 거버넌스 내비게이션을 **AI 한도 및 차단**(`#/antigravity`)과 최상위 **프로젝트별 한도**(`#/project-caps`, Gemini Platform·Antigravity·GE 차단 및 SA 예외 배지)로 직관화하고 콜드 `/v1/usage/users` 타임아웃을 `35`초로 보강했습니다. Cloud Run 호출자 IAM(`run.managed.requireInvokerIam`) 환경의 런타임 `CapsClient` ID 토큰(`X-Serverless-Authorization`) 자동 전달, 전체 리소스 CMEK(`--kms-key auto`), 격리된 빌드 버킷, AI Analyst·뷰어 RBAC·키 기반 HMAC 익명화 강화, IAM 묘비 없는 안전 제거(`teardown.sh`)를 포함하며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.10.3`으로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
 
 ---
 
@@ -1156,7 +1156,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 | `governance.antigravity` | `cap_model`(`period` 기본 / `credit_budget`). 기간 방식: `period`(`daily` / `weekly` / `monthly` 기본 / `custom` / `all`=최근 90일), `window`(`calendar` 기본 / `rolling`), `reset_day`(기본 `1`), `reset_weekday`(기본 `0`=월요일), `reset_time`(기본 `00:00`), `reset_timezone`(비우면 작업 공간 시간대), `cycle_days`, `cycle_start`, `cost_cap`·`token_cap`·`request_cap`(`0`=끔), `currency`. 크레딧 방식: `credit_per_user_month`, `credit_source`(`license` 기본)·`credit_by_tier`, `paid_budget_month`(-1 제한 없음, 0 크레딧만), `org_paid_budget_month`, `credit_model_prefixes`. 공통: `enforcement_mode`(`manual` 기본 / `auto`), `webhook_url`, 집행 방식 `enforcement_backend`(`iam_deny` 기본 / `notify_only`)·차단할 서비스 `deny_antigravity`(기본 켜짐)·`deny_ge_app`·`deny_agent_platform`·`block_batch_prediction`(`on` / `off`, 비우면 Caps API 값)·`service_account_caps`(`explicit_only` 알림만 / `inherit` 사람과 같이 차단, 비우면 Caps API 값, [8.8](#88-서비스-계정-차단할-서비스-저장-전-미리-보기-v2100-caps-api-190-이상))·`surge_guard_min`·`surge_guard_ratio`, `spend_caps`(프로젝트 하드 캡 허용, [8.3](#83-화면별-동작)), 배포 설정 `scheduler_invokers`. 한도와 정산 기간 값은 저장할 때 Caps API 정책과 동기화되고, 화면은 Caps API 정책을 보여 줍니다([8.2](#82-시작하기)) | Antigravity 한도 정책 |
 | `chargeback` | `allocation_mode`(`credit_share` 기본 / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | 비용 정산([7.12](#712-비용-정산-사람프로젝트조직)) |
 | `telemetry` | `discovery.*`, `ai.*`(`model` 기본 `gemini-4-argon`), `inference.*`, `routing.*`(데이터셋 `telemetry_routed`, 샘플링, 최소 심각도, 보존 기간, 일일 GiB 한도) | 텔레메트리 확장 |
-| `caps_api` | `base_url`(`CAPS_API_BASE_URL`), `read_timeout_seconds`(15), `write_timeout_seconds`(180), `max_retries`(2, 멱등 GET만·타임아웃은 재시도 안 함), `cache_ttl_seconds`(60), `stale_ttl_seconds`(3600), `swr_ttl_seconds`(600) | Caps API 연결. 키는 설정에 두지 않고 환경 변수 `CAPS_API_KEY`(Secret Manager 마운트)로만 읽습니다. 화면에서 바꿀 수 없습니다. |
+| `caps_api` | `base_url`(`CAPS_API_BASE_URL`), `read_timeout_seconds`(35), `write_timeout_seconds`(180), `max_retries`(2, 멱등 GET만·타임아웃은 재시도 안 함), `cache_ttl_seconds`(60), `stale_ttl_seconds`(3600), `swr_ttl_seconds`(600) | Caps API 연결. 키는 설정에 두지 않고 환경 변수 `CAPS_API_KEY`(Secret Manager 마운트)로만 읽습니다. 화면에서 바꿀 수 없습니다. |
 | `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI 애널리스트 쿼리 상한(기본 10 GB, 500행), 뷰어 사용 허용 여부(기본 `false`) |
 
 ### 9.3 환경 변수
@@ -1224,7 +1224,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.2 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.3 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform

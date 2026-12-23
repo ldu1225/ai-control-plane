@@ -119,8 +119,8 @@ export default async function render(ctx) {
     onClick: () => ctx.navigate('#/gemini-enterprise/dev-tools'),
   });
   const header = pageHeader({
-    title: t('Antigravity Controls'),
-    desc: t('Per-user model usage, estimated costs, spending caps and access control.'),
+    title: t('AI Usage & Spend Caps'),
+    desc: t('Unified usage caps, IAM Deny v2 blocking, and service account protection across Gemini Platform, Antigravity and Gemini Enterprise.'),
     actions: [devToolsBtn, policyBtn, dryBtn, runBtn],
   });
   const body = h('div', { class: 'stack-lg' });
@@ -1036,7 +1036,38 @@ function renderStatus(ctx, body, s, hooks) {
     })
     : windowText(policy);
 
-  body.append(h('div', { class: 'kpi-grid' },
+  const blockedSvcs = Array.isArray(policy.defaultBlockServices) && policy.defaultBlockServices.length
+    ? policy.defaultBlockServices
+    : capped;
+  const saPolicyMode = policy.serviceAccountCaps || 'explicit_only';
+  const notifyOnly = (enforcement.backend || policy.enforcementBackend) === 'notify_only';
+  const modeLabel = notifyOnly ? t('Notify only') : (mode === 'auto' ? t('Auto enforcement') : t('Manual review'));
+  const modeTone = notifyOnly ? 'info' : (mode === 'auto' ? 'accent' : 'neutral');
+  const scopeBar = h('div', { class: 'ag-scope-bar', role: 'region', 'aria-label': t('Active governance scope') },
+    h('div', { class: 'ag-scope-bar-group' },
+      h('span', { class: 'ag-scope-bar-label' }, t('Protected AI services')),
+      ...['gemini_platform', 'antigravity', 'gemini_enterprise'].map((svc) => {
+        const active = capped.includes(svc) || blockedSvcs.includes(svc);
+        return badge(shortServiceName(svc), active ? 'info' : 'neutral', { size: 'sm' });
+      })),
+    h('span', { class: 'ag-scope-bar-sep', 'aria-hidden': 'true' }),
+    h('div', { class: 'ag-scope-bar-group' },
+      badge(modeLabel, modeTone, { size: 'sm' }),
+      badge(
+        saPolicyMode === 'inherit' ? t('SA inherits default caps') : t('SA protected (explicit only)'),
+        saPolicyMode === 'inherit' ? 'warning' : 'success',
+        { size: 'sm', title: saPolicyMode === 'inherit' ? t('Service accounts follow the default cap policy.') : t('Default caps only alert on service accounts unless an explicit SA rule or project cap stops them.') },
+      )),
+    h('div', { class: 'ag-scope-bar-cta' },
+      button({
+        label: t('Project Spend Caps'),
+        icon: 'shield',
+        size: 'xs',
+        variant: 'secondary',
+        onClick: () => ctx.navigate('#/project-caps'),
+      })));
+
+  body.append(scopeBar, h('div', { class: 'kpi-grid' },
     kpi({
       label: credit ? t('People this month') : t('Eligible & active users'),
       value: usageUnavailable ? DASH : fmt.int(pop.total),
@@ -1869,7 +1900,7 @@ function renderStatus(ctx, body, s, hooks) {
   const opsIssues = gateIssues + (missingMetaLocs.length ? 1 : 0) + (uncoveredCount > 0 ? 1 : 0);
   tabBar = tabs([
     {
-      id: 'usage', tabId: 'agy-tab-usage', controls: 'agy-panel-usage', label: t('Users & model costs'),
+      id: 'usage', tabId: 'agy-tab-usage', controls: 'agy-panel-usage', label: t('Users & SA caps'),
       count: usersList.length,
       title: accountsList.length ? t('{p} people and {s} service accounts', { p: fmt.int(usersList.length), s: fmt.int(accountsList.length) }) : null,
     },
@@ -7061,6 +7092,24 @@ function projectCapActionChip(p) {
   return badge(t('Notify only'), 'info', { size: 'sm', title: t('This cap sends alerts only; the project is not paused when it is reached.') });
 }
 
+/** Shows at a glance whether a project hard cap keeps service accounts running (exempt) or stops them too. */
+function projectCapServiceAccountChip(p) {
+  if (!p || !p.hasCap || p.action === 'notify' || !p.serviceAccounts) return null;
+  if (p.serviceAccounts === 'exempt') {
+    return badge(t('SA exempt'), 'success', {
+      size: 'sm',
+      title: t('Only people stop when this cap is reached; service accounts and agents keep running.'),
+    });
+  }
+  if (p.serviceAccounts === 'block') {
+    return badge(t('SA also stopped'), 'warning', {
+      size: 'sm',
+      title: t('Both people and service accounts stop when this cap is reached.'),
+    });
+  }
+  return null;
+}
+
 function projectCapStatusPill(p) {
   if (p.releasing) {
     return h('span', { class: ['ag-status-pill', 'provisioning'], title: t('The cap is lifted for this period; access resumes within about a minute.') },
@@ -7101,7 +7150,7 @@ function projectCapServiceTooltip(svc) {
   return meta ? `${meta.label} (${meta.api})` : String(svc || '');
 }
 
-function projectCapsTabSection(ctx, s) {
+export function projectCapsTabSection(ctx, s) {
   const admin = isAdmin();
   const fallbackCcy = ccyOf(s && s.policy);
   const root = h('div', { class: 'stack-lg' });
@@ -7345,6 +7394,7 @@ function projectCapsTabSection(ctx, s) {
           h('div', { class: 'row wrap' },
             h('span', { class: ['ag-role-chip', p.role] }, p.role === 'hub' ? t('Hub') : t('Spoke')),
             projectCapActionChip(p),
+            projectCapServiceAccountChip(p),
             (drill.topModels.length || drill.users.length) ? h('span', { class: 'ag-pcard-counts' },
               t('{m} models · {u} users', { m: fmt.int(drill.topModels.length), u: fmt.int(drill.users.length) })) : null)),
         projectCapStatusPill(p));

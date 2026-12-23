@@ -556,7 +556,7 @@ function governanceCenter(ctx, nav) {
           unlimitedText: pcKnown
             ? t('{n} projects without a monthly hard cap', { n: fmt.int(projTotal) })
             : t('Data source unavailable'),
-          cta: h('button', { type: 'button', class: 'gv-link', onclick: nav('#/antigravity') }, `${t('Set a project cap')} \u2192`),
+          cta: h('button', { type: 'button', class: 'gv-link', onclick: nav('#/project-caps') }, `${t('Set a project cap')} \u2192`),
         })));
 
     // ---- Panel B: access shield (user wall)
@@ -660,7 +660,7 @@ function governanceCenter(ctx, nav) {
     if (attentionUsers.length || attentionProjects.length || projPaused) {
       const chips = [];
       attentionProjects.slice(0, 3).forEach((p) => {
-        chips.push(h('button', { type: 'button', class: ['gv-alert-chip', p.paused ? 'danger' : 'warning'], onclick: nav('#/antigravity') },
+        chips.push(h('button', { type: 'button', class: ['gv-alert-chip', p.paused ? 'danger' : 'warning'], onclick: nav('#/project-caps') },
           icon(p.paused ? 'lock' : 'alert-triangle', { size: 12 }),
           h('span', { class: 'truncate' }, p.projectId),
           h('b', { class: 'tabular' }, p.paused ? t('Paused') : pctText(p.utilizationPct || 0))));

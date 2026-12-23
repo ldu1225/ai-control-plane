@@ -49,7 +49,7 @@ const PAGES = {
   'model-armor': ['Model Armor', 'model_armor'],
   models: ['Models & Tokens', 'model_usage'],
   users: ['Users & Access', 'users'],
-  antigravity: ['Antigravity Controls', 'antigravity'],
+  antigravity: ['AI Usage & Spend Caps', 'antigravity'],
 };
 
 const LOG_FILTER_RE = /^\s*logName\s*=\s*"projects\/[^/"]+\/logs\/([^"]+)"\s*$/;

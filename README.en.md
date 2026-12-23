@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.2-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.3-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -1110,7 +1110,7 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
 
-**Enterprise security & landing-zone hardening (v2.11.2, Caps API 1.10.2 recommended)**: runtime `CapsClient` automatically passes Google OIDC ID tokens (`X-Serverless-Authorization`) under `run.managed.requireInvokerIam`, adds full CMEK (`--kms-key auto`), isolated Cloud Build staging bucket, deployment-keyed HMAC anonymization and strict viewer/Analyst RBAC, zero-tombstone `teardown.sh`, and pins automatic hub upgrades in `scripts/deploy.sh` to `Caps API 1.10.2`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
+**Enterprise security, governance UX & landing-zone hardening (v2.11.3, Caps API 1.10.3 recommended)**: streamlined Governance navigation with **`AI Usage & Spend Caps`** (`#/antigravity`) and a dedicated top-level **`Project Spend Caps`** page (`#/project-caps`, covering Gemini Platform / Antigravity / GE hard caps and visible SA exempt badges), raised default `CapsClient` read timeout to `35`s to eliminate cold `/v1/usage/users` timeouts, and includes runtime `CapsClient` `X-Serverless-Authorization` ID tokens under `run.managed.requireInvokerIam`, full CMEK (`--kms-key auto`), isolated Cloud Build staging bucket, deployment-keyed HMAC anonymization and strict viewer/Analyst RBAC, zero-tombstone `teardown.sh`, and `scripts/deploy.sh` auto-upgrade pinned to `Caps API 1.10.3`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
 
 ---
 
@@ -1151,7 +1151,7 @@ Items changed in the UI are marked "Customized", and you can use **Reset to defa
 | `governance.antigravity` | `cap_model` (`period` default / `credit_budget`). Period caps: `period` (`daily` / `weekly` / `monthly` default / `custom` / `all` = last 90 days), `window` (`calendar` default / `rolling`), `reset_day` (default `1`), `reset_weekday` (default `0` = Monday), `reset_time` (default `00:00`), `reset_timezone` (empty = workspace time zone), `cycle_days`, `cycle_start`, `cost_cap`, `token_cap`, `request_cap` (`0` = off), `currency`. Credit caps: `credit_per_user_month`, `credit_source` (`license` default), `credit_by_tier`, `paid_budget_month` (-1 no limit, 0 credits only), `org_paid_budget_month`, `credit_model_prefixes`. Common: `enforcement_mode` (`manual` default / `auto`), `webhook_url`, the enforcement method `enforcement_backend` (`iam_deny` default / `notify_only`), services to deny `deny_antigravity` (on by default), `deny_ge_app`, `deny_agent_platform`, `block_batch_prediction` (`on` / `off`, empty = as set in the Caps API), `service_account_caps` (`explicit_only` alert only / `inherit` block like people, empty = as set in the Caps API, [8.8](#88-service-accounts-services-to-deny-and-the-preview-before-saving-v2100-caps-api-190-or-newer)), `surge_guard_min`, `surge_guard_ratio`, `spend_caps` (allows project hard caps, [8.3](#83-what-each-screen-does)), deployment setting `scheduler_invokers`. Cap and settlement period values are synced to the Caps API policy on save, and the page shows the Caps API policy ([8.2](#82-getting-started)) | Antigravity cap policy |
 | `chargeback` | `allocation_mode` (`credit_share` default / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | Chargeback ([7.12](#712-chargeback-people-projects-organization)) |
 | `telemetry` | `discovery.*`, `ai.*` (`model` default `gemini-4-argon`), `inference.*`, `routing.*` (dataset `telemetry_routed`, sampling, minimum severity, retention, daily GiB caps) | Telemetry Extensions |
-| `caps_api` | `base_url` (`CAPS_API_BASE_URL`), `read_timeout_seconds` (15), `write_timeout_seconds` (180), `max_retries` (2, idempotent GETs only; timeouts are not retried), `cache_ttl_seconds` (60), `stale_ttl_seconds` (3600), `swr_ttl_seconds` (600) | Caps API connection. The key is never in the settings; it is read only from the `CAPS_API_KEY` environment variable (Secret Manager mount). Not editable in the UI. |
+| `caps_api` | `base_url` (`CAPS_API_BASE_URL`), `read_timeout_seconds` (35), `write_timeout_seconds` (180), `max_retries` (2, idempotent GETs only; timeouts are not retried), `cache_ttl_seconds` (60), `stale_ttl_seconds` (3600), `swr_ttl_seconds` (600) | Caps API connection. The key is never in the settings; it is read only from the `CAPS_API_KEY` environment variable (Secret Manager mount). Not editable in the UI. |
 | `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI Analyst query limits (default 10 GB, 500 rows), and whether viewers may use it (default `false`) |
 
 ### 9.3 Environment variables
@@ -1219,7 +1219,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.2 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.3 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform

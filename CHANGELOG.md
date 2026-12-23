@@ -2,6 +2,19 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.11.3 — 2026-12-23
+
+Governance navigation & Project Spend Caps UX overhaul and cold Caps API read-timeout fix. Targets Caps API 1.10.3.
+
+### Fixed & Improved
+
+- **Zero false Caps API timeouts on cold `/v1/usage/users` reads**: Raised default `CapsClient` `READ_TIMEOUT` (`caps_api.read_timeout_seconds`) from `15`s to `35`s in `caps_client.py`, `config.py`, and `config.yaml` so cold multi-surface BigQuery reads across regions (7–16s) complete cleanly instead of throwing `caps_api_timeout` and blanking out `#/users`.
+- **Intuitive Governance sidebar & dedicated Project Spend Caps page (`#/project-caps`)**:
+  - Renamed the misleading `Antigravity Controls` (`Antigravity 통제`) sidebar label and page header to **`AI Usage & Spend Caps`** (`AI 한도 및 차단`), adding a 1-row Governance Scope Summary Bar showing active AI surfaces (`Gemini Platform`, `Antigravity`, `Gemini Enterprise`), enforcement mode, service account protection mode, and a direct jump to Project Spend Caps.
+  - Promoted **`Project Spend Caps`** (`프로젝트별 한도`, `#/project-caps`, shortcut `G` then `P`) to a first-class top-level sidebar route under Governance with dedicated page header and instant access to per-project monthly USD hard caps across `Gemini Platform` / `Antigravity` / `Gemini Enterprise` and per-project service account exemption (`SA exempt` vs `SA also stopped`).
+  - Added unmistakable **`SA exempt`** (`SA 예외 (유지)`) / **`SA also stopped`** (`SA 포함 차단`) status badges directly onto every capped project card, fixed Overview's `"Set a project cap"` CTA to jump directly to `#/project-caps`, and reordered `#/users` so AI users, costs, and enforcement states appear above the fold ahead of dashboard login accounts (with header shortcuts to `#/antigravity` and `#/project-caps`).
+- **Caps API pin updated to `v1.10.3`**: Updated `scripts/deploy.sh` `CAPS_UPGRADE_TAG`/`CAPS_UPGRADE_COMMIT` and OpenAPI contract fixture to `v1.10.3` (`4af6a2a`).
+
 ## 2.11.2 — 2026-12-23
 
 Enterprise landing-zone CISO/AppSec security, Cloud Run Invoker IAM (`run.managed.requireInvokerIam`), full CMEK (`--kms-key auto`), isolated build bucket, and zero-tombstone teardown hardening. Targets Caps API 1.10.2.

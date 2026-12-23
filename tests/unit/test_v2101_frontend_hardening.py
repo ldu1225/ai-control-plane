@@ -322,7 +322,7 @@ class FrontendDefectRegressionTest(unittest.TestCase):
         recent_block = agy.split("No usage in the current cap period yet", 1)[1][:600]
         self.assertIn("actions: h('div'", recent_block)
         self.assertNotIn("\n        action: h('div'", recent_block)
-        svc_block = agy.split("Protected AI services", 1)[1][:200]
+        svc_block = agy.split("label: t('Protected AI services')", 1)[1][:200]
         self.assertIn("help: t(", svc_block)
         self.assertNotIn("hint: t(", svc_block)
         # DEF-F-16: currency mismatch guard and non-default currency option

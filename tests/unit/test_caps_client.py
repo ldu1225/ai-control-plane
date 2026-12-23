@@ -96,7 +96,7 @@ class SettingsTest(unittest.TestCase):
         settings = config.deep_merge(config.DEFAULTS, layer)
         client = caps_client.from_settings(settings, env)
         self.assertTrue(client.configured)
-        self.assertEqual(client.read_timeout, 15)
+        self.assertEqual(client.read_timeout, 35)
         self.assertEqual(client.write_timeout, 180)
         self.assertEqual(client.cache_ttl, 60)
         self.assertEqual(client.stale_ttl, 3600)
