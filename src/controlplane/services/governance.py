@@ -1163,10 +1163,8 @@ def _unit_budgets(ctx, credit, ledgers, month_usage, pricing, people):
                 fact["unit"], fact["via"] = org.unit_for(fact["person"], fact["project"],
                                                          labels.get(fact["project"]) or {}, label_key)
         else:
-            facts, currency = budgets._facts(ctx, chargeback.current_month(ctx))  # pylint: disable=protected-access
-            if currency != "USD":
-                ctx.warn(budgets.SOURCE, "currency_mismatch", "Budgets are in USD, so they are not measured against "
-                                                              "a chargeback report in %s." % currency)
+            facts, _currency = budgets.facts_in_usd(ctx, chargeback.current_month(ctx))
+            if facts is None:
                 return {}, None
         status = budgets.evaluate(tree, org, facts)
         # Project labels are set by project owners, not administrators, so spend attributed through a label counts for

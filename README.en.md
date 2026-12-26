@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.4-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.5-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -1110,7 +1110,7 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
 
-**Enterprise security, governance UX & landing-zone hardening (v2.11.4, Caps API 1.10.3 recommended)**: streamlined Governance navigation with **`AI Usage & Spend Caps`** (`#/antigravity`) and a dedicated top-level **`Project Spend Caps`** page (`#/project-caps`, covering Gemini Platform / Antigravity / GE hard caps, visible SA exempt badges, live workspace currency & drilldown accuracy, and responsive mobile/tablet/768p layout hardening), raised default `CapsClient` read timeout to `35`s to eliminate cold `/v1/usage/users` timeouts, and includes runtime `CapsClient` `X-Serverless-Authorization` ID tokens under `run.managed.requireInvokerIam`, full CMEK (`--kms-key auto`), isolated Cloud Build staging bucket, deployment-keyed HMAC anonymization and strict viewer/Analyst RBAC, zero-tombstone `teardown.sh`, and `scripts/deploy.sh` auto-upgrade pinned to `Caps API 1.10.3`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
+**Enterprise security, notifications & compound parity hardening (v2.11.5, Caps API 1.10.4 recommended)**: hardens Direct Cloud Run IAP and dual-header `SIGNATURE_REMOVED_BY_GOOGLE` verification, completes Viewer/Guest RBAC redaction across 10 GET endpoints (including `bootstrap` and `scope/projects` org parent IDs, workload/agent identities, and `meta.warnings`), guards all JSON state loaders and `?refresh=1` admin cache eviction, fixes `budget_alerts` >20 batching and non-USD (`KRW`/`JPY`/`EUR`) FX conversion, adds durable `telemetry_routing` webhook retry, real `scheduler.stale` detection, and Settings webhook test buttons, aligns mixed-currency trend scaling and SA/priority parity with Caps API, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.10.4`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
 
 ---
 
@@ -1219,7 +1219,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.4 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.5 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform

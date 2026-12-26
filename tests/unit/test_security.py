@@ -161,13 +161,15 @@ class HeadersTest(unittest.TestCase):
         self.assertNotIn("nonce-", https_headers["Content-Security-Policy"])
 
     def test_https_detection(self):
-        # X-Forwarded-Proto is trusted only behind Cloud Run (K_SERVICE set); rightmost value is set by the proxy.
+        # X-Forwarded-Proto is trusted only behind Cloud Run (K_SERVICE set) or TRUST_PROXY_HTTPS;
+        # on Cloud Run without X-Forwarded-Proto, TLS is terminated at the Cloud Run edge -> True.
         self.assertFalse(httpkit.request_is_https({"X-Forwarded-Proto": "https"}, {}))
+        self.assertFalse(httpkit.request_is_https({"X-Forwarded-Proto": "https"}, {"PUBLIC_BASE_URL": "https://dash.example.com"}))
         self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "https"}, {"K_SERVICE": "svc"}))
         self.assertFalse(httpkit.request_is_https({"X-Forwarded-Proto": "https, http"}, {"K_SERVICE": "svc"}))
         self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "http, https"}, {"K_SERVICE": "svc"}))
         self.assertTrue(httpkit.request_is_https({}, {}, is_tls=True))
-        self.assertFalse(httpkit.request_is_https({}, {"K_SERVICE": "svc"}))
+        self.assertTrue(httpkit.request_is_https({}, {"K_SERVICE": "svc"}))
 
 
 class RateLimitTest(unittest.TestCase):

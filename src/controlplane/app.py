@@ -19,8 +19,8 @@ from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, Sta
     now_iso, parse_json_object, parse_query, read_cookie
 from .schema import SchemaRegistry
 from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, LoginThrottle, RateLimiter, \
-    anonymous_key, authenticate, guest_scrub, is_loopback_host, mask_billing_ids, mask_for_viewer, resolve_auth_mode, \
-    scheduler_identity, set_uid_secret
+    anonymous_key, authenticate, guest_scrub, is_loopback_host, mask_billing_ids, mask_for_viewer, \
+    redact_gcp_resource_ids, resolve_auth_mode, scheduler_identity, set_uid_secret
 from .settings_store import AuxDocStore, SettingsManager, UserDocStore, make_store
 from .services import base as svc_base
 from .services import route_snapshots
@@ -49,18 +49,16 @@ _DEFAULT_CACHE_PARAMS = frozenset(("project",))
 # durable route snapshots (aux/rs_*.json).
 ROUTE_CACHE_PARAMS = {
     "/api/v1/models/detail": frozenset(("project", "model")),
-    "/api/v1/agent-platform/gateway": frozenset(("project", "limit")),
     "/api/v1/agent-platform/gateways/traffic": frozenset(("project", "gateway")),
     "/api/v1/agent-platform/agent": frozenset(("project", "region", "engine")),
     "/api/v1/agent-platform/agent/telemetry": frozenset(("project", "region", "engine")),
     "/api/v1/agent-platform/agent/models": frozenset(("project", "region", "engine")),
     "/api/v1/agent-platform/agent/revisions": frozenset(("project", "region", "engine")),
-    "/api/v1/agent-platform/agent/traces": frozenset(("project", "region", "engine", "limit", "filter", "pageToken", "cursor")),
+    "/api/v1/agent-platform/agent/traces": frozenset(("project", "region", "engine")),
     "/api/v1/agent-platform/agent/trace": frozenset(("project", "region", "engine", "trace")),
     "/api/v1/agent-platform/agent/topology": frozenset(("project", "region", "engine")),
     "/api/v1/agent-platform/agent/evaluation": frozenset(("project", "region", "engine")),
-    "/api/v1/model-armor/events": frozenset(("project", "verdict", "filter", "limit", "email")),
-    "/api/v1/gemini-enterprise/file-uploads": frozenset(("project", "limit")),
+    "/api/v1/model-armor/events": frozenset(("project", "verdict", "filter", "limit")),
     "/api/v1/users/detail": frozenset(("project", "uid", "part")),
     "/api/v1/governance/antigravity/usage": frozenset(("project", "start", "end", "month", "days")),
     "/api/v1/governance/antigravity/billing-report": frozenset(("project", "month")),
@@ -70,7 +68,7 @@ ROUTE_CACHE_PARAMS = {
     "/api/v1/governance/audit-log": frozenset(("project", "limit")),
     "/api/v1/finops/pricing": frozenset(("project", "currency")),
     "/api/v1/chargeback/summary": frozenset(("project", "month")),
-    "/api/v1/chargeback/report": frozenset(("project", "month", "level", "unitId")),
+    "/api/v1/chargeback/report": frozenset(("project", "month", "level")),
     "/api/v1/telemetry/connectors/data": frozenset(("project", "id", "limit")),
 }
 # Slow first-paint pages (5-13 s cold): a cold instance answers them from the durable last-good snapshot at once and
@@ -125,6 +123,7 @@ _route("GET", "/api/v1/system/available-months", system.available_months, cache=
 _route("GET", "/api/v1/settings", system.settings_get, mask=False, viewer_view=system.settings_viewer_view)
 _route("POST", "/api/v1/settings", system.settings_post, admin=True, mask=False)
 _route("POST", "/api/v1/settings/reset", system.settings_reset, admin=True, mask=False)
+_route("POST", "/api/v1/settings/webhook-test", system.webhook_test, admin=True, rate="governance", mask=False)
 _route("GET", "/api/v1/ai/models", system.ai_models)
 _route("POST", "/api/v1/ai/test", system.ai_test, admin=True, rate="ai")
 # Personal widget layouts (any signed-in person, own layout only; never cached across users)
@@ -142,7 +141,7 @@ _route("GET", "/api/v1/gemini-enterprise/file-uploads", gemini_enterprise.file_u
 # of every Gemini Enterprise app in one matrix, applied to many apps at once (engines.patch, one audit entry per apply),
 # plus project/location-level AI developer tools & Antigravity authorized models (DevToolsConfig v1alpha, read-only).
 _route("GET", "/api/v1/gemini-enterprise/features", ge_features.inventory, module="gemini_enterprise", cache=True,
-       ttl=60, refreshable=True)
+       ttl=60, refreshable=True, viewer_view=ge_features.features_viewer_view)
 _route("POST", "/api/v1/gemini-enterprise/features/apply", ge_features.apply, module="gemini_enterprise", admin=True,
        rate="governance", mask=False)
 _route("GET", "/api/v1/gemini-enterprise/dev-tools", ge_features.dev_tools_inventory, module="gemini_enterprise",
@@ -175,7 +174,8 @@ _route("GET", "/api/v1/agent-platform/deployments", agents.deployments, module="
        cache=True)
 # One Agent Engine deployment: telemetry, models and tools, revisions, traces, topology, evaluation. Each route
 # resolves project, region and engine against the engines the workspace lists (agent_detail.target).
-_route("GET", "/api/v1/agent-platform/agent", agent_detail.overview, module="agent_deployments", cache=True, ttl=60)
+_route("GET", "/api/v1/agent-platform/agent", agent_detail.overview, module="agent_deployments", cache=True, ttl=60,
+       viewer_view=agent_detail.overview_viewer_view)
 _route("GET", "/api/v1/agent-platform/agent/telemetry", agent_detail.telemetry, module="agent_deployments",
        range=True, cache=True)
 _route("GET", "/api/v1/agent-platform/agent/models", agent_detail.models_tools, module="agent_deployments",
@@ -197,7 +197,8 @@ _route("POST", "/api/v1/agent-platform/agent/playground", agent_detail.playgroun
 _route("GET", "/api/v1/model-armor/summary", model_armor.summary, module="model_armor", range=True, cache=True)
 _route("GET", "/api/v1/model-armor/events", model_armor.events, module="model_armor", range=True, cache=True,
        mask={"restrict": ("text",)})
-_route("GET", "/api/v1/users", users.list_users, module="users", range=True, cache=True)
+_route("GET", "/api/v1/users", users.list_users, module="users", range=True, cache=True,
+       viewer_view=users.users_viewer_view)
 # Viewers get no access action flags (viewer_view, after the role-blind cache): they cannot act, and the flags tell
 # who is an administrator.
 _route("GET", "/api/v1/users/detail", users.detail, module="users", range=True, cache=True,
@@ -213,7 +214,7 @@ _route("GET", "/api/v1/governance/antigravity/status", _CAPS(caps_governance.sta
 _route("GET", "/api/v1/governance/antigravity/usage", _CAPS(caps_governance.historical_usage), module="antigravity",
        cache=True, ttl=120, viewer_view=caps_governance.usage_viewer_view)
 _route("GET", "/api/v1/governance/antigravity/billing-report", _CAPS(caps_chargeback.governance_billing_report),
-       module="antigravity", cache=True, ttl=300)
+       module="antigravity", cache=True, ttl=300, viewer_view=caps_chargeback.billing_report_viewer_view)
 # Retired with the local enforcement engine (410 Gone): the ad hoc cap run and the marker role setup (D2).
 _route("POST", "/api/v1/governance/antigravity/cap", caps_governance.gone(caps_governance.GONE_CAP),
        module="antigravity", admin=True, rate="governance")
@@ -282,7 +283,7 @@ _route("POST", "/api/v1/governance/antigravity/policy-preview", _CAPS(system.pol
        rate="governance", mask=False)
 # Current and next cap periods for period settings being edited (computation only, no data).
 _route("GET", "/api/v1/governance/antigravity/period-preview", caps_governance.period_preview, module="antigravity",
-       mask=False)
+       mask=False, viewer_view=caps_governance.period_preview_viewer_view)
 # Retired Pub/Sub push endpoint of the local real-time enforcement: a push subscription left by an older deployment
 # gets 410 Gone (its own rate bucket, as before) until scripts/acp_freeze_enforcement.sh --delete removes it.
 _route("POST", caps_governance.USAGE_EVENT_ROUTE, caps_governance.usage_event, module="antigravity", admin=True,
@@ -320,7 +321,8 @@ _route("POST", "/api/v1/finops/pricing/ack", pricing_sync.acknowledge_alerts, mo
 # guest=True: one of the few POST routes a guest may call (read-only AI analysis, rate limited).
 _route("POST", "/api/v1/finops/spikes/analyze", finops.analyze_spike, module="finops", rate="ai", guest=True)
 # Workspace scope: projects under the configured folder or organization (or the listed projects).
-_route("GET", "/api/v1/scope/projects", scope.scope_projects, cache=True, ttl=300, mask={"restrict": ("labels",)})
+_route("GET", "/api/v1/scope/projects", scope.scope_projects, cache=True, ttl=300, mask={"restrict": ("labels",)},
+       viewer_view=scope.scope_projects_viewer_view)
 _route("POST", "/api/v1/scope/projects/exclude", scope.exclude_projects, admin=True, mask=False)
 # Organization chargeback: the organization tree from an HR CSV (dry run, then apply), usage cost by person, project
 # and organization unit, and the month close. The CSV import is the only route with a body above 64 KB.
@@ -418,7 +420,9 @@ class App:
             self.bridge = SignInBridge(base, self.environ)
         uid_secret = (self.environ.get("UID_SECRET") or self.environ.get("SESSION_SECRET") or "").strip()
         if not uid_secret and self.environ.get("K_SERVICE"):
-            uid_secret = (self.environ.get("CAPS_API_KEY") or "").strip() or secrets.token_hex(32)
+            uid_secret = secrets.token_hex(32)
+            LOG.warning("UID_SECRET and SESSION_SECRET are unset on Cloud Run; using an ephemeral per-instance "
+                        "UID key (set UID_SECRET for deterministic user UIDs across autoscaled instances)")
         self._uid_secret = uid_secret or None
         set_uid_secret(self._uid_secret)
 
@@ -571,14 +575,16 @@ class ControlPlaneHandler(BaseHandler):
                 wants_refresh = any(str(params.get(p) or "").lower() in ("1", "true", "yes") for p in REFRESH_PARAMS)
                 refresh_requested = False
                 if opts.get("refreshable") and wants_refresh:
-                    if not identity.is_admin:
+                    if identity.is_admin:
+                        app.limiter.check(identity.rate_key, "refresh")
+                        refresh_requested = True
+                        app.cache.delete(key)
+                    else:
                         app.limiter.check(identity.rate_key, "refresh")
                         if guest:
                             app.limiter.check("guest:all", "refresh")
-                    else:
-                        app.limiter.check(identity.rate_key, "refresh")
-                    refresh_requested = True
-                    app.cache.delete(key)
+                        for rp in REFRESH_PARAMS:
+                            ctx.params.pop(rp, None)
 
                 def compute():
                     value = fn(ctx)
@@ -626,16 +632,17 @@ class ControlPlaneHandler(BaseHandler):
             # The billing account ID is an administrator detail (bootstrap, settings view). The standard billing export
             # table is named after it, and that name is part of the source labels and warnings of every cost answer.
             # Also redact legacy IAM deny policy IDs from cached enforcement warnings.
-            sources = [mask_billing_ids(s) for s in sources]
+            sources = [redact_gcp_resource_ids(mask_billing_ids(s)) for s in sources]
             redacted_warnings = []
             for w in warnings:
                 if isinstance(w, dict):
-                    item = {k: mask_billing_ids(v) for k, v in w.items()}
+                    item = {k: redact_gcp_resource_ids(mask_billing_ids(v)) if isinstance(v, str) else v
+                            for k, v in w.items()}
                     if item.get("source") == caps_governance.LEGACY_DENY_SOURCE:
                         item["message"] = caps_governance.redact_legacy_deny_warning(item.get("message"))
                     redacted_warnings.append(item)
                 else:
-                    redacted_warnings.append(w)
+                    redacted_warnings.append(redact_gcp_resource_ids(mask_billing_ids(w)) if isinstance(w, str) else w)
             warnings = redacted_warnings
         mask = opts.get("mask")
         if mask is not False and not identity.can_write:

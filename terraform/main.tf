@@ -200,7 +200,7 @@ locals {
     CAPS_API_BASE_URL = trimsuffix(var.caps_api_base_url, "/")
 
     CAPS_API_INVOKER_IAM  = "auto"
-    CLOUD_RUN_INVOKER_IAM = var.no_invoker_iam_check ? "false" : "true"
+    CLOUD_RUN_INVOKER_IAM = (!var.enable_iap && !var.no_invoker_iam_check) ? "true" : "false"
     # Scheduled calls are accepted only with a token for this URL (security.public_base_url).
     PUBLIC_BASE_URL = var.public_base_url != "" ? local.public_base_url : ""
   }

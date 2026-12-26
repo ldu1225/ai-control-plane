@@ -856,18 +856,129 @@ def detail(ctx):
     return out
 
 
-def detail_viewer_view(data):
-    """GET /api/v1/users/detail for viewers and guests (the route's viewer_view, applied after the cache, which does not
-    know the caller): the access actions and isAdminTarget flag are dropped. Only administrators can act on them,
-    and they would tell who is an administrator (blockAll is never offered for one)."""
-    iam = data.get("iam") if isinstance(data, dict) else None
-    if not isinstance(iam, dict) or ("actions" not in iam and "isAdminTarget" not in iam):
-        return data
+def _redact_user_iam(iam, *, null_blocks=False):
+    """Redacts admin-only IAM fields from a user or service-account row without mutating the cached dict."""
+    if not isinstance(iam, dict):
+        return iam
+    from . import caps_governance
     cleaned = dict(iam)
     if "actions" in cleaned:
         cleaned["actions"] = None
     cleaned.pop("isAdminTarget", None)
-    return dict(data, iam=cleaned)
+    for key in ("projects", "assignedProjects", "heldProjects"):
+        if key in cleaned:
+            cleaned[key] = []
+    if "protectedReason" in cleaned:
+        cleaned["protectedReason"] = None
+    if "exception" in cleaned:
+        cleaned["exception"] = None if null_blocks else caps_governance._redact_exception(cleaned["exception"])  # pylint: disable=protected-access
+    if "aiBlocked" in cleaned:
+        if null_blocks:
+            cleaned["aiBlocked"] = None
+        elif isinstance(cleaned["aiBlocked"], dict):
+            blk = dict(cleaned["aiBlocked"])
+            for bkey in ("by", "note"):
+                if bkey in blk:
+                    blk[bkey] = None
+            for bkey in ("removedRoles", "restoreRoles"):
+                if bkey in blk:
+                    blk[bkey] = []
+            cleaned["aiBlocked"] = blk
+    return cleaned
+
+
+def users_viewer_view(data):
+    """GET /api/v1/users for viewers and guests: masks raw service account / agent identity principals and strips
+    protectedReason, heldProjects, projects, assignedProjects, exception.{note,createdBy}, and aiBlocked details
+    without mutating cache."""
+    if not isinstance(data, dict):
+        return data
+    from . import caps_governance
+    out = dict(data)
+    if isinstance(data.get("users"), list):
+        redacted_users = []
+        for u in data["users"]:
+            if not isinstance(u, dict):
+                redacted_users.append(u)
+                continue
+            item = dict(u)
+            if isinstance(item.get("email"), str) and caps_governance._is_workload_principal(item["email"]):  # pylint: disable=protected-access
+                item["email"] = caps_governance._mask_sa_email(item["email"])  # pylint: disable=protected-access
+            for key in ("projects", "assignedProjects", "heldProjects"):
+                if key in item:
+                    item[key] = []
+            if "protectedReason" in item:
+                item["protectedReason"] = None
+            if "exception" in item:
+                item["exception"] = caps_governance._redact_exception(item["exception"])  # pylint: disable=protected-access
+            if "iam" in item:
+                item["iam"] = _redact_user_iam(item["iam"])
+            redacted_users.append(item)
+        out["users"] = redacted_users
+    if isinstance(data.get("serviceAccounts"), list):
+        redacted_sas = []
+        for sa in data["serviceAccounts"]:
+            if not isinstance(sa, dict):
+                redacted_sas.append(sa)
+                continue
+            item = dict(sa)
+            if isinstance(item.get("email"), str):
+                item["email"] = caps_governance._mask_sa_email(item["email"])  # pylint: disable=protected-access
+            for key in ("projects", "assignedProjects", "heldProjects"):
+                if key in item:
+                    item[key] = []
+            if "protectedReason" in item:
+                item["protectedReason"] = None
+            if "exception" in item:
+                item["exception"] = caps_governance._redact_exception(item["exception"])  # pylint: disable=protected-access
+            if isinstance(item.get("byModel"), list):
+                item["byModel"] = [
+                    dict(m, email=caps_governance._mask_sa_email(m["email"]))  # pylint: disable=protected-access
+                    if isinstance(m, dict) and isinstance(m.get("email"), str)
+                    and caps_governance._is_workload_principal(m["email"]) else m  # pylint: disable=protected-access
+                    for m in item["byModel"]
+                ]
+            if "iam" in item:
+                item["iam"] = _redact_user_iam(item["iam"])
+            redacted_sas.append(item)
+        out["serviceAccounts"] = redacted_sas
+    if isinstance(data.get("userModels"), list):
+        out["userModels"] = [
+            dict(m, email=caps_governance._mask_sa_email(m["email"]))  # pylint: disable=protected-access
+            if isinstance(m, dict) and isinstance(m.get("email"), str)
+            and caps_governance._is_workload_principal(m["email"]) else m  # pylint: disable=protected-access
+            for m in data["userModels"]
+        ]
+    return out
+
+
+def detail_viewer_view(data):
+    """GET /api/v1/users/detail for viewers and guests (applied after the role-blind cache): masks service account
+    and agent identity emails (including on part=activity), and strips actions, isAdminTarget, projectsBreakdown,
+    groupsInfo, and sensitive IAM project/exception/block internals."""
+    if not isinstance(data, dict):
+        return data
+    from . import caps_governance
+    user = data.get("user")
+    user_email = user.get("email") if isinstance(user, dict) else None
+    needs_user_mask = isinstance(user_email, str) and caps_governance._is_workload_principal(user_email)  # pylint: disable=protected-access
+    iam = data.get("iam")
+    sensitive_iam_keys = ("actions", "isAdminTarget", "projects", "assignedProjects",
+                          "protectedReason", "heldProjects", "exception", "aiBlocked")
+    has_iam_sensitive = isinstance(iam, dict) and any(k in iam for k in sensitive_iam_keys)
+    has_top_sensitive = bool(data.get("projectsBreakdown")) or bool(data.get("groupsInfo"))
+    if not needs_user_mask and not has_iam_sensitive and not has_top_sensitive:
+        return data
+    out = dict(data)
+    if needs_user_mask:
+        out["user"] = dict(user, email=caps_governance._mask_sa_email(user_email))  # pylint: disable=protected-access
+    if "projectsBreakdown" in out:
+        out["projectsBreakdown"] = None
+    if "groupsInfo" in out:
+        out["groupsInfo"] = None
+    if has_iam_sensitive:
+        out["iam"] = _redact_user_iam(iam, null_blocks=True)
+    return out
 
 
 def _service_account_iam(ctx, iam_out, iam_state, readable):

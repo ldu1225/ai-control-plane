@@ -419,6 +419,20 @@ def governance_billing_report(ctx):
             "users": report["users"], "totals": totals}
 
 
+def billing_report_viewer_view(data):
+    """GET /api/v1/governance/antigravity/billing-report for viewers and guests: strips per-project breakdown
+    (`users[*].byProject`) without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if isinstance(data.get("users"), list):
+        out["users"] = [
+            dict(u, byProject=[]) if isinstance(u, dict) and "byProject" in u else u
+            for u in data["users"]
+        ]
+    return out
+
+
 def _tier_credit(ag):
     """The single non-zero monthly license credit of governance.antigravity.credit_by_tier ("TIER=USD" items), or
     None when there is none or the tiers differ (a per-person tier is not known here)."""

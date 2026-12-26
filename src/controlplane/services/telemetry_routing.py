@@ -33,7 +33,7 @@ import urllib.request
 from .. import config, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
-from ..settings_store import aux_docs
+from ..settings_store import aux_docs, dict_field, list_field
 from .base import iso, parse_rfc3339, require_identity_admin, to_float, to_int
 from . import route_snapshots, telemetry_profile as profile
 
@@ -131,16 +131,20 @@ def _exclusions(filters):
 # ---------------------------------------------------------------------------
 
 def load_state(ctx):
+    from ..settings_store import list_field
     doc, _ = aux_docs(getattr(ctx, "app", None)).load(STATE_DOC)
-    doc.setdefault("routes", [])
-    doc.setdefault("events", [])
+    doc = dict(doc) if isinstance(doc, dict) else {}
+    doc["routes"] = [r for r in list_field(doc, "routes", "telemetry_routing") if isinstance(r, dict)]
+    doc["events"] = [e for e in list_field(doc, "events", "telemetry_routing") if isinstance(e, dict)]
     return doc
 
 
 def _mutate(ctx, fn):
+    from ..settings_store import list_field
+
     def apply(doc):
-        doc.setdefault("routes", [])
-        doc.setdefault("events", [])
+        doc["routes"] = [r for r in list_field(doc, "routes", "telemetry_routing") if isinstance(r, dict)]
+        doc["events"] = [e for e in list_field(doc, "events", "telemetry_routing") if isinstance(e, dict)]
         result = fn(doc)
         doc["events"] = doc["events"][-MAX_EVENTS:]
         return result
@@ -417,19 +421,26 @@ def apply_retention(ctx, route, pol, errors=None):
 
 
 def notify(pol, text):
+    """Posts {"text": sanitized text} via DNS-pinned HTTPS restricted to config.WEBHOOK_HOSTS. Returns True on 2xx."""
     url = pol.get("webhook") or ""
     if not url or not config.valid_webhook(url):
-        return
+        return False
     safe_text = str(text).replace("<", "\u2039").replace(">", "\u203a")
     try:
         from . import base as _base
         body = json.dumps({"text": safe_text}).encode("utf-8")
         with _base.open_pinned_https(url, method="POST", body=body,
                                      headers={"Content-Type": "application/json"},
-                                     timeout=5, allow_redirects=False) as resp:
+                                     timeout=5, allowed_hosts=config.WEBHOOK_HOSTS,
+                                     allow_redirects=False, check_status=False) as resp:
             resp.read(256)
+            ok = 200 <= resp.status < 300
+            if not ok:
+                LOG.warning("routing webhook returned status=%s", resp.status)
+            return ok
     except Exception as err:  # pylint: disable=broad-except
-        LOG.info("routing webhook failed: %s", type(err).__name__)
+        LOG.warning("routing webhook failed: %s", type(err).__name__)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -749,6 +760,8 @@ def run_enforcement(ctx, trigger="manual", follow=False):
     total = sum(bytes_today.get((r.get("project"), r["sink"]), 0) for r in routes)
     summary["gbToday"] = _gb(total)
     total_over = bool(pol["dailyBudgetGb"] and total > pol["dailyBudgetGb"] * GIB)
+    has_webhook = bool((pol.get("webhook") or "") and config.valid_webhook(pol.get("webhook") or ""))
+    pending_notices = {}  # route_id -> {"kind", "title", "sink", "detail", "day"}
     for route in routes:
         rp = route_policy(route, pol)
         used = bytes_today.get((route.get("project"), route["sink"]), 0)
@@ -766,7 +779,13 @@ def run_enforcement(ctx, trigger="manual", follow=False):
                 try:
                     set_disabled(ctx, route, False)
                     changes[route["id"]] = {"status": "active", "pausedAt": None, "pausedReason": None}
-                    events.append(_event("resumed", route, "budget period reset", code="budget_period_reset"))
+                    ev = _event("resumed", route, "budget period reset", code="budget_period_reset")
+                    events.append(ev)
+                    notice = {"kind": "resumed", "title": route.get("title"), "sink": route.get("sink"),
+                              "detail": ev.get("detail"), "day": today.isoformat()}
+                    if has_webhook:
+                        changes[route["id"]]["pendingNotify"] = notice
+                    pending_notices[route["id"]] = notice
                     summary["resumed"] += 1
                     status = "active"
                 except GcpError as err:
@@ -782,17 +801,39 @@ def run_enforcement(ctx, trigger="manual", follow=False):
                 try:
                     set_disabled(ctx, route, True)
                     changes[route["id"]] = {"status": "paused_budget", "pausedAt": now_iso(), "pausedReason": reason}
-                    events.append(_event("paused", route, "over %s" % reason, code="over_budget",
-                                         params=over_params, bytes=used))
+                    ev = _event("paused", route, "over %s" % reason, code="over_budget",
+                                params=over_params, bytes=used)
+                    events.append(ev)
+                    notice = {"kind": "paused", "title": route.get("title"), "sink": route.get("sink"),
+                              "detail": ev.get("detail"), "day": today.isoformat()}
+                    if has_webhook:
+                        changes[route["id"]]["pendingNotify"] = notice
+                    pending_notices[route["id"]] = notice
                     summary["paused"] += 1
                 except GcpError as err:
                     summary["errors"] += 1
                     events.append(_event("error", route, "pause failed (%s)" % err.kind, code="pause_failed",
                                          params={"error": err.kind}))
             elif route.get("lastAlertDay") != today.isoformat():
-                changes.setdefault(route["id"], {})["lastAlertDay"] = today.isoformat()
-                events.append(_event("over_budget", route, "over %s" % reason, code="over_budget", params=over_params,
-                                     bytes=used))
+                prev_pending = route.get("pendingNotify") if isinstance(route.get("pendingNotify"), dict) else {}
+                already_queued_today = (
+                    prev_pending.get("kind") == "over_budget" and prev_pending.get("day") == today.isoformat()
+                )
+                if not already_queued_today:
+                    ev = _event("over_budget", route, "over %s" % reason, code="over_budget", params=over_params,
+                                bytes=used)
+                    events.append(ev)
+                    notice = {"kind": "over_budget", "title": route.get("title"), "sink": route.get("sink"),
+                              "detail": ev.get("detail"), "day": today.isoformat()}
+                    if has_webhook:
+                        changes.setdefault(route["id"], {})["pendingNotify"] = notice
+                    else:
+                        changes.setdefault(route["id"], {})["lastAlertDay"] = today.isoformat()
+                    pending_notices[route["id"]] = notice
+        if has_webhook and route["id"] not in pending_notices and isinstance(route.get("pendingNotify"), dict):
+            prev_n = route["pendingNotify"]
+            if prev_n.get("kind") in ("paused", "resumed", "over_budget"):
+                pending_notices[route["id"]] = prev_n
         changes.setdefault(route["id"], {})["lastCheck"] = {"at": now_iso(), "bytesToday": used}
     retention_attempted = False
     retention_ok = True
@@ -822,10 +863,28 @@ def run_enforcement(ctx, trigger="manual", follow=False):
         if retention_attempted and retention_ok:
             doc["lastRetentionDay"] = today.isoformat()
     _mutate(ctx, mutate)
-    for ev in events:
-        if ev["kind"] in ("paused", "resumed", "over_budget"):
-            notify(pol, "[AI Control Plane] Telemetry route %s (%s): %s %s" % (ev.get("title"), ev.get("sink"),
-                                                                             ev["kind"], ev.get("detail")))
+    if pending_notices:
+        lines = [
+            "[AI Control Plane] Telemetry route %s (%s): %s %s" % (
+                n.get("title"), n.get("sink"), n.get("kind"), n.get("detail")
+            )
+            for n in pending_notices.values()
+        ]
+        if notify(pol, "\n".join(lines)):
+            notified_at = now_iso()
+
+            def _mark_notified(doc):
+                for r in doc["routes"]:
+                    rid = r.get("id")
+                    if rid not in pending_notices:
+                        continue
+                    sent_n = pending_notices[rid]
+                    r.pop("pendingNotify", None)
+                    if sent_n.get("kind") == "over_budget":
+                        r["lastAlertDay"] = sent_n.get("day") or today.isoformat()
+                    elif sent_n.get("kind") == "paused":
+                        r["notifiedPausedAt"] = notified_at
+            _mutate(ctx, _mark_notified)
     return summary
 
 
@@ -905,6 +964,7 @@ def alert_summary(app):
         doc, _ = aux_docs(app).load(STATE_DOC)
     except Exception:  # pylint: disable=broad-except
         return {"paused": 0, "routes": 0}
-    routes = doc.get("routes") or []
+    routes = [r for r in list_field(doc, "routes", "telemetry_routing") if isinstance(r, dict)]
+    last_enf = dict_field(doc, "lastEnforcement", "telemetry_routing")
     return {"routes": len(routes), "paused": sum(1 for r in routes if r.get("status") == "paused_budget"),
-            "lastEnforcement": (doc.get("lastEnforcement") or {}).get("at")}
+            "lastEnforcement": last_enf.get("at")}

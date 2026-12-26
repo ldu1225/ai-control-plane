@@ -528,8 +528,8 @@ remove_bindings() {  # remove_bindings PROJECT MEMBER
     mark_binding_failed "$member" "could not read IAM policy of project ${project}"
     return 0
   fi
-  err_file="$(mktemp)"
-  all_err="$(mktemp)"
+  err_file="$(umask 077; mktemp)"
+  all_err="$(umask 077; mktemp)"
   for role in $roles; do
     if _remove_iam_binding_with_retry "$err_file" gcloud projects remove-iam-policy-binding "$project" \
         --member "$member" --role "$role" --condition=None --quiet; then
@@ -560,7 +560,7 @@ remove_bindings "$PROJECT_ID" "serviceAccount:${BRIDGE_SA}"
 [[ "$ENFORCER_FOUND" == "1" ]] && remove_bindings "$PROJECT_ID" "serviceAccount:${ENFORCER_SA}"
 
 # Clean AR repo binding, legacy BUILD_SA bindings on SETTINGS_BUCKET, and dedicated build staging bucket before SA delete.
-_td_err="$(mktemp)"
+_td_err="$(umask 077; mktemp)"
 if ! gcloud artifacts repositories remove-iam-policy-binding "$AR_REPOSITORY" \
     --location "$REGION" --project "$PROJECT_ID" \
     --member "serviceAccount:${BUILD_SA}" --role roles/artifactregistry.writer --quiet >/dev/null 2>"$_td_err"; then
@@ -617,7 +617,7 @@ done
 remove_dataset_access() {
   local project="$1" dataset="$2" file
   shift 2
-  file="$(mktemp)"
+  file="$(umask 077; mktemp)"
   if bq --project_id "$project" show --format=prettyjson "${project}:${dataset}" >"$file" 2>/dev/null \
       && python3 - "$file" "$@" <<'PYCODE'
 import json, sys
@@ -670,7 +670,7 @@ remove_resource_bindings() {  # remove_resource_bindings KIND (folders|organizat
   fi
   if roles="$("${cmd_prefix[@]}" get-iam-policy "$rid" --flatten='bindings[].members' \
       --filter="bindings.members:${member}" --format='value(bindings.role)' 2>/dev/null | sort -u)"; then
-    err_file="$(mktemp)"
+    err_file="$(umask 077; mktemp)"
     for role in $roles; do
       if _remove_iam_binding_with_retry "$err_file" "${cmd_prefix[@]}" remove-iam-policy-binding "$rid" \
           --member="$member" --role="$role" --all --quiet; then
@@ -706,7 +706,7 @@ if [[ -n "$ORG_ID" && "$ORG_ID" =~ ^[0-9]+$ \
   if _org_sa_roles="$(gcloud organizations get-iam-policy "$ORG_ID" --flatten='bindings[].members' \
       --filter="bindings.members:serviceAccount:${SA_EMAIL}" --format='value(bindings.role)' 2>/dev/null)"; then
     if printf '%s\n' "$_org_sa_roles" | grep -qx 'roles/iam.securityReviewer'; then
-      _org_err="$(mktemp)"
+      _org_err="$(umask 077; mktemp)"
       if _remove_iam_binding_with_retry "$_org_err" gcloud organizations remove-iam-policy-binding "$ORG_ID" \
           --member="serviceAccount:${SA_EMAIL}" --role="roles/iam.securityReviewer" --all --quiet; then
         info "removed roles/iam.securityReviewer from serviceAccount:${SA_EMAIL} on organization ${ORG_ID}"
@@ -724,7 +724,7 @@ if [[ "$ENFORCER_FOUND" == "1" ]]; then
   # Organization roles of deny-policy enforcement, removed while the accounts still exist (bindings of a deleted
   # account remain as deleted:serviceAccount:... entries, which grant nothing).
   log "Organization roles"
-  _org_err="$(mktemp)"
+  _org_err="$(umask 077; mktemp)"
   for pair in "serviceAccount:${ENFORCER_SA}|roles/iam.denyAdmin" "serviceAccount:${SA_EMAIL}|roles/iam.denyReviewer"; do
     member="${pair%%|*}"
     role="${pair#*|}"

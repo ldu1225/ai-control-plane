@@ -395,7 +395,10 @@ DEFAULTS = {
 # ---------------------------------------------------------------------------
 
 PROJECT_RE = re.compile(r"^[a-z][a-z0-9\-]{4,61}[a-z0-9]\Z")
-DOMAIN_PROJECT_RE = re.compile(r"^[a-z0-9\-\.:]+\Z")
+DOMAIN_PROJECT_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+:"
+    r"[a-z][a-z0-9\-]{4,28}[a-z0-9]\Z"
+)
 DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}\Z")
 TABLE_RE = re.compile(r"^[A-Za-z0-9_\-]{1,1024}\Z")
 COLUMN_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -1157,7 +1160,8 @@ for _module in MODULE_IDS:
 UI_LOCKED_KEYS = {"security.auth_mode", "security.iap_audience", "security.google_client_id",
                   "security.public_base_url", "security.sign_in_bridge_url", "security.bridge_return_url",
                   "security.guest_access", "security.guest_redact_terms",
-                  "governance.antigravity.scheduler_invokers", "governance.antigravity.deny_policy_id"}
+                  "governance.antigravity.scheduler_invokers", "governance.antigravity.deny_policy_id",
+                  "caps_api.base_url"}
 INTERNAL_KEYS = {"model_catalog.known_models", "telemetry.connectors"}
 
 EDITABLE_SECTIONS = ("product", "branding", "workspace", "security", "modules", "model_catalog",

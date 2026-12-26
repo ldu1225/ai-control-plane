@@ -42,6 +42,9 @@ WORKFORCE_RE = re.compile(
 WORKFORCE_IN_TEXT_RE = re.compile(
     r"(principal://iam\.googleapis\.com/locations/global/workforcePools/[A-Za-z0-9\-]{2,63}/subject/)"
     r"([^\s\"'<>]{1,512})", re.IGNORECASE)
+# Agent identities inside free text (masking): hides org ID, project ID, location and engine ID.
+AGENT_IDENTITY_IN_TEXT_RE = re.compile(
+    r"(principal://agents\.)([^\s\"'<>]{1,512})", re.IGNORECASE)
 _USER_PREFIX_RE = re.compile(r"^user:", re.IGNORECASE)
 _SA_PREFIX_RE = re.compile(r"^serviceaccount:", re.IGNORECASE)
 
@@ -158,10 +161,11 @@ def mask(key):
 
 
 def mask_workforce_in_text(text):
-    """Masks the subject of every workforce principal URI in `text` (viewer and guest responses)."""
+    """Masks workforce subjects and agent-identity resource URIs in `text` (viewer and guest responses)."""
     if not isinstance(text, str) or "principal://" not in text.lower():
         return text
-    return WORKFORCE_IN_TEXT_RE.sub(lambda m: m.group(1) + _mask_part(m.group(2)), text)
+    text = WORKFORCE_IN_TEXT_RE.sub(lambda m: m.group(1) + _mask_part(m.group(2)), text)
+    return AGENT_IDENTITY_IN_TEXT_RE.sub(lambda m: m.group(1) + "***", text)
 
 
 def sql_person_key(user_expr):

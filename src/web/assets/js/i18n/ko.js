@@ -6023,6 +6023,13 @@ const KO = {
   "SA also stopped": "SA 포함 차단",
   "Both people and service accounts stop when this cap is reached.": "한도 도달 시 사람과 서비스 계정이 모두 차단됩니다.",
   "Usage caps enforced through IAM with safety gates across Gemini Platform, Antigravity and Gemini Enterprise.": "Gemini Platform · Antigravity · Gemini Enterprise 전반의 사용량 한도와 안전 게이트 기반 IAM 차단을 제어합니다.",
+  "Allowed hosts: hooks.slack.com, chat.googleapis.com.": "허용 호스트: hooks.slack.com, chat.googleapis.com",
+  "Enter an https URL on hooks.slack.com or chat.googleapis.com, or leave it empty.": "hooks.slack.com 또는 chat.googleapis.com의 https 주소를 입력하거나 비워 두세요.",
+  "Send test webhook": "테스트 웹훅 전송",
+  "Test webhook sent": "테스트 웹훅 전송 완료",
+  "Test webhook delivered successfully.": "테스트 웹훅이 정상적으로 전달되었습니다.",
+  "Webhook test failed": "테스트 웹훅 전송 실패",
+  "Enter a webhook URL first.": "먼저 웹훅 URL을 입력하세요.",
 };
 
 export default KO;

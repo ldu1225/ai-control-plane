@@ -64,6 +64,30 @@ DENY_ATTACHMENT_RE = re.compile(r"^cloudresourcemanager\.googleapis\.com/(?:orga
                                 r"|folders/[0-9]{1,30}|projects/[a-z0-9][a-z0-9.:\-]{4,99})$")
 
 
+def dict_field(doc, key, context=""):
+    """Type-safe dict extraction for persisted JSON state documents (logs warning and returns {} on wrong type)."""
+    if not isinstance(doc, dict):
+        return {}
+    val = doc.get(key)
+    if isinstance(val, dict):
+        return val
+    if val is not None:
+        LOG.warning("ignoring malformed %s.%s (expected dict, got %s)", context or "doc", key, type(val).__name__)
+    return {}
+
+
+def list_field(doc, key, context=""):
+    """Type-safe list extraction for persisted JSON state documents (logs warning and returns [] on wrong type)."""
+    if not isinstance(doc, dict):
+        return []
+    val = doc.get(key)
+    if isinstance(val, list):
+        return val
+    if val is not None:
+        LOG.warning("ignoring malformed %s.%s (expected list, got %s)", context or "doc", key, type(val).__name__)
+    return []
+
+
 def _valid_account_key(key):
     return isinstance(key, str) and bool(config.EMAIL_RE.match(key) or ACCOUNT_ID_RE.match(key))
 
@@ -84,7 +108,7 @@ def sanitize_auth(auth):
     auth = auth if isinstance(auth, dict) else {}
     requests = []
     seen = set()
-    for item in auth.get("requests") or []:
+    for item in list_field(auth, "requests", "auth"):
         if not isinstance(item, dict):
             continue
         email = str(item.get("email") or "").strip().lower()
@@ -95,7 +119,7 @@ def sanitize_auth(auth):
                          "requestedAt": str(item.get("requestedAt") or "")[:40]})
     requests = requests[-MAX_ACCESS_REQUESTS:]
     last_login_items = []
-    for email, when in (auth.get("lastLogin") or {}).items():
+    for email, when in dict_field(auth, "lastLogin", "auth").items():
         if _valid_account_key(email) and isinstance(when, str):
             last_login_items.append((email, when[:40]))
     last_login_items.sort(key=lambda kv: (kv[1], kv[0]))
@@ -103,14 +127,14 @@ def sanitize_auth(auth):
 
     revoked_items = []
     floor = int(time.time() * 1000) - REVOCATION_RETENTION_MS
-    for email, epoch in (auth.get("revoked") or {}).items():
+    for email, epoch in dict_field(auth, "revoked", "auth").items():
         if _valid_account_key(email) and isinstance(epoch, int) and not isinstance(epoch, bool) and epoch > floor:
             revoked_items.append((email, epoch))
     revoked_items.sort(key=lambda kv: (kv[1], kv[0]))
     revoked = dict(revoked_items[-MAX_AUTH_ENTRIES:])
 
     account_items = {}
-    for acct, meta in (auth.get("accounts") or {}).items():
+    for acct, meta in dict_field(auth, "accounts", "auth").items():
         key = str(acct or "").strip().lower()
         if not _valid_account_key(key) or not isinstance(meta, dict):
             continue
@@ -130,7 +154,7 @@ def sanitize_auth(auth):
         accounts = account_items
 
     blocked_items = {}
-    for email, meta in (auth.get("blocked") or {}).items():
+    for email, meta in dict_field(auth, "blocked", "auth").items():
         key = str(email or "").strip().lower()
         if not _valid_account_key(key) or not isinstance(meta, dict):
             continue
@@ -191,7 +215,7 @@ def _deny_record(raw):
     if not isinstance(raw, dict):
         return None
     points = []
-    for item in raw.get("attachments") or []:
+    for item in list_field(raw, "attachments", "governance.deny"):
         if isinstance(item, str) and DENY_ATTACHMENT_RE.fullmatch(item) and item not in points:
             points.append(item)
     policy_id = raw.get("policyId")
@@ -218,7 +242,7 @@ def sanitize_governance(state):
     state = state if isinstance(state, dict) else {}
     exceptions = []
     seen = set()
-    for item in state.get("exceptions") or []:
+    for item in list_field(state, "exceptions", "governance"):
         if not isinstance(item, dict):
             continue
         email = _person(item.get("email"))
@@ -237,7 +261,7 @@ def sanitize_governance(state):
             "createdAt": _opt_str(item.get("createdAt"))})
     suspensions = []
     seen = set()
-    for item in state.get("suspensions") or []:
+    for item in list_field(state, "suspensions", "governance"):
         if not isinstance(item, dict):
             continue
         email = _person(item.get("email"))
@@ -248,7 +272,7 @@ def sanitize_governance(state):
         record = {
             "email": email, "since": _opt_str(item.get("since")), "until": _opt_str(item.get("until")),
             "trigger": trigger, "by": str(item.get("by") or "")[:200],
-            "reasons": [r for r in item.get("reasons") or [] if r in CAP_REASONS][:7],
+            "reasons": [r for r in list_field(item, "reasons", "governance.suspension") if r in CAP_REASONS][:7],
             "tokens": _opt_num(item.get("tokens"), 0, 10 ** 15, integer=True),
             "requests": _opt_num(item.get("requests"), 0, 10 ** 12, integer=True),
             "cost": _opt_num(item.get("cost"), 0, 1e12)}
@@ -257,7 +281,7 @@ def sanitize_governance(state):
                 record[flag] = True
         suspensions.append(record)
     notified = {}
-    for email, when in list((state.get("notified") or {}).items())[-MAX_GOVERNANCE_ENTRIES:]:
+    for email, when in list(dict_field(state, "notified", "governance").items())[-MAX_GOVERNANCE_ENTRIES:]:
         key = _person(email)
         if key and isinstance(when, str):
             notified[key] = when[:40]
@@ -339,7 +363,7 @@ def sanitize_pricing(state):
     """Bounded, type-checked copy of synced official token prices, exchange rates, storage prices and alerts."""
     state = state if isinstance(state, dict) else {}
     models = {}
-    for key, item in list((state.get("models") or {}).items())[:400]:
+    for key, item in list(dict_field(state, "models", "pricing").items())[:400]:
         if not isinstance(key, str) or not key or len(key) > 80 or not isinstance(item, dict):
             continue
         if item.get("source") == "baseline":
@@ -357,7 +381,7 @@ def sanitize_pricing(state):
             "label": _opt_str(item.get("label"), 120) or key,
         }
     sources = []
-    for s in (state.get("sources") or [])[:20]:
+    for s in list_field(state, "sources", "pricing")[:20]:
         if not isinstance(s, dict):
             continue
         sources.append({
@@ -370,7 +394,7 @@ def sanitize_pricing(state):
         })
     alerts = []
     seen_ids = set()
-    for a in (state.get("alerts") or [])[-100:]:
+    for a in list_field(state, "alerts", "pricing")[-100:]:
         if not isinstance(a, dict):
             continue
         aid = _opt_str(a.get("id"), 60)
@@ -392,9 +416,10 @@ def sanitize_pricing(state):
             "source": _opt_str(a.get("source"), 80) or "",
             "acknowledgedAt": _opt_str(a.get("acknowledgedAt"), 40),
             "acknowledgedBy": _opt_str(a.get("acknowledgedBy"), 200),
+            "webhookNotifiedAt": _opt_str(a.get("webhookNotifiedAt"), 40),
         })
     services = []
-    for svc in (state.get("catalogServices") or [])[:60]:
+    for svc in list_field(state, "catalogServices", "pricing")[:60]:
         if isinstance(svc, dict) and _opt_str(svc.get("id"), 40) and _opt_str(svc.get("name"), 120):
             services.append({"id": svc["id"][:40], "name": svc["name"][:120]})
     storage = None
@@ -405,7 +430,7 @@ def sanitize_pricing(state):
                    "storagePerGiBMonth": _opt_num(raw_storage.get("storagePerGiBMonth"), 0.0, 1e6),
                    "source": _opt_str(raw_storage.get("source"), 60), "updatedAt": _opt_str(raw_storage.get("updatedAt"), 40)}
     unit_prices = []
-    for u in (state.get("unitPrices") or [])[:200]:
+    for u in list_field(state, "unitPrices", "pricing")[:200]:
         if not isinstance(u, dict):
             continue
         ukey = _opt_str(u.get("key"), 120)
@@ -828,7 +853,7 @@ class SettingsManager:
         # UI-locked keys are never honored from the store.
         for dotted in config.UI_LOCKED_KEYS:
             config.del_path(clean, dotted)
-        connectors = [c for c in (doc.get("connectors") or []) if isinstance(c, dict)][:200]
+        connectors = [c for c in list_field(doc, "connectors", "settings") if isinstance(c, dict)][:200]
         return {"version": 1, "overrides": clean, "connectors": connectors,
                 "updatedAt": doc.get("updatedAt"), "updatedBy": doc.get("updatedBy"),
                 "auth": sanitize_auth(doc.get("auth")), "governance": sanitize_governance(doc.get("governance")),

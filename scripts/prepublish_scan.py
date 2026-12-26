@@ -69,6 +69,10 @@ SECRETS = [
     (r"hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{12,}", "Slack webhook"),
     (r"chat\.googleapis\.com/v1/spaces/[A-Za-z0-9_\-]+/messages\?key=[A-Za-z0-9_\-]{20,}", "Chat webhook key"),
     (r"gcpai_[A-Za-z0-9_\-]{12,}", "Caps API key"),
+    (r"whsec_[0-9A-Fa-f]{32,}", "webhook signing secret"),
+    (r"acp-init-[A-Za-z0-9_\-]{10,}", "initial admin password"),
+    (r"Bearer\s+eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+", "JWT bearer token"),
+    (r"sk-(?:ant|proj)-[A-Za-z0-9_\-]{20,}", "model provider API key"),
 ]
 EMAIL_RE = re.compile(r"(?<![A-Za-z0-9:/])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 OK_EMAIL_DOMAINS = ("example.com", "example.net", "example.org", "localhost",

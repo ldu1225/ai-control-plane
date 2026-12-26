@@ -544,8 +544,8 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.10.3"
-readonly CAPS_UPGRADE_COMMIT="4af6a2ae4c2c1bbce32becf1373d2fe65b836f10"
+readonly CAPS_UPGRADE_TAG="v1.10.4"
+readonly CAPS_UPGRADE_COMMIT="4ca2c52c7830bcef4fe19977240647763cc3a58d"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -870,7 +870,7 @@ guide_ctx project_number "$PROJECT_NUMBER"
 # Validate OAuth client JSON upfront (including in --preflight-only and --dry-run) without ever printing client_secret.
 OAUTH_CLIENT_ID=""
 if [[ "$ACCESS_MODE" == "google_oauth" && -n "$OAUTH_CLIENT_JSON" && -f "$OAUTH_CLIENT_JSON" ]]; then
-  _oauth_val_err="$(mktemp)"
+  _oauth_val_err="$(umask 077; mktemp)"
   _oauth_rc=0
   OAUTH_CLIENT_ID="$(validate_oauth_client_json "$OAUTH_CLIENT_JSON" "${BASE_URL}/auth/google/callback" google_oauth 2>"$_oauth_val_err")" || _oauth_rc=$?
   _oauth_err_msg=""
@@ -893,7 +893,7 @@ if [[ -n "$GOOGLE_OAUTH_CLIENT_ID" && ! "$GOOGLE_OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9
   die "invalid GOOGLE_OAUTH_CLIENT_ID: must end with .apps.googleusercontent.com and contain only [A-Za-z0-9._-]"
 fi
 if [[ -n "$IAP_OAUTH_CLIENT_JSON" ]]; then
-  _iap_val_err="$(mktemp)"
+  _iap_val_err="$(umask 077; mktemp)"
   _iap_rc=0
   _iap_cid="$(validate_oauth_client_json "$IAP_OAUTH_CLIENT_JSON" "" iap 2>"$_iap_val_err")" || _iap_rc=$?
   _iap_err_msg=""
@@ -3012,7 +3012,8 @@ PYAU
 # 1) Tries --no-invoker-iam-check (succeeds under Domain Restricted Sharing without allUsers).
 # 2) Falls back to --allow-unauthenticated and verifies allUsers was actually bound (not dropped by DRS).
 # 3) If enterprise org policies block BOTH (--no-invoker-iam-check AND allUsers), switches the dashboard itself to
-#    Direct Cloud Run IAP (setting CLOUD_RUN_INVOKER_IAM=true because invoker IAM is enforced with no allUsers).
+#    Direct Cloud Run IAP (setting CLOUD_RUN_INVOKER_IAM=false because IAP handles edge authentication and
+#    edge-stripped invoker OIDC tokens must never be trusted under IAP).
 deploy_main_resilient() {
   local public_env="$1" deploy_log=""
   local unauth_env="${public_env}##CLOUD_RUN_INVOKER_IAM=false"
@@ -3050,7 +3051,7 @@ deploy_main_resilient() {
   fi
   rm -f "$deploy_log"
   warn "organization policy blocks unauthenticated Cloud Run entry; automatically switching ${SERVICE_NAME} to Direct Cloud Run IAP..."
-  local iap_env="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}##CLOUD_RUN_INVOKER_IAM=true"
+  local iap_env="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}##CLOUD_RUN_INVOKER_IAM=false"
   local iap_attempt iap_ok=0
   deploy_log="$(mktemp)"
   for iap_attempt in 1 2 3 4 5 6; do
@@ -3167,7 +3168,7 @@ case "$ACCESS_MODE" in
     deploy_main_resilient "${ENV_VARS}##AUTH_MODE=google##GOOGLE_OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID}##PUBLIC_BASE_URL=${BASE_URL}"
     ;;
   iap)
-    IAP_ENV="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}##CLOUD_RUN_INVOKER_IAM=true"
+    IAP_ENV="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}##CLOUD_RUN_INVOKER_IAM=false"
     if [[ "$DRY_RUN" == "1" ]]; then
       run retry gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
         --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \

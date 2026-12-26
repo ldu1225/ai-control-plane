@@ -19,8 +19,9 @@ from ..httpkit import ApiError
 LOG = logging.getLogger("controlplane.budget_alerts")
 
 MAX_LINES = 20
+MAX_BATCHES = 5
 MAX_AUDIT_ALERTS = 50
-PREFIX = "AI Control Plane budgets: "
+PREFIX = "AI Control Plane budgets:\n"
 
 
 def webhook_text(text):
@@ -58,9 +59,10 @@ def send_webhook(ctx, text):
 
 
 def run(ctx):
-    """One pass: announces the thresholds crossed this month and not announced yet. Returns a summary
-    {"sent", "pending", "month"} or {"skipped": reason, "note"}; {"error": code, ...} when the delivery or the record
-    failed (the maintenance tick then retries)."""
+    """One pass: announces the thresholds crossed this month and not announced yet. Batches into messages of
+    MAX_LINES (up to MAX_BATCHES per tick) and records ONLY alerts in actually delivered batches so no alert is
+    silently dropped or permanently silenced. Returns {"sent", "recorded", "pending", "month"} or
+    {"skipped": reason, "note"}; {"error": code, ...} when delivery or persistence failed."""
     from . import budgets, chargeback, governance, org_model
     if caps_client.client_for(ctx) is None:
         return {"skipped": "caps_api_not_configured",
@@ -72,25 +74,43 @@ def run(ctx):
         return {"skipped": "no_budgets", "note": "No organization unit or project budget is set."}
     _flags, status = governance._unit_budgets(ctx, False, {}, None, None, [])   # pylint: disable=protected-access
     if status is None:
-        codes = sorted({w["code"] for w in getattr(ctx, "warnings", []) or []})
+        warnings = [w for w in (getattr(ctx, "warnings", []) or []) if isinstance(w, dict)]
+        codes = sorted({w["code"] for w in warnings if w.get("code")})
+        budget_codes = {w["code"] for w in warnings if w.get("source") == budgets.SOURCE and w.get("code")}
+        if budget_codes == {"currency_mismatch"} or (not budget_codes and "currency_mismatch" in codes):
+            return {"skipped": "currency_mismatch",
+                    "note": "Chargeback currency is not USD and no FX rate is available to convert budgets to USD.",
+                    "warnings": codes}
         return {"error": "status_unavailable", "warnings": codes}
     month = chargeback.current_month(ctx)
     pending = budgets.new_alerts(status, month, budgets.load_alerts(ctx))
     if not pending:
         return {"sent": 0, "pending": 0, "month": month}
     org = org_model.load(ctx)
-    lines = [budgets.alert_text(node, threshold, status, org) for node, threshold in pending[:MAX_LINES]]
-    if len(pending) > MAX_LINES:
-        lines.append("%d more budget alert(s)." % (len(pending) - MAX_LINES))
-    if not send_webhook(ctx, PREFIX + " ".join(lines)):
+    delivered = []
+    failed = False
+    max_per_tick = MAX_LINES * MAX_BATCHES
+    for offset in range(0, min(len(pending), max_per_tick), MAX_LINES):
+        batch = pending[offset:offset + MAX_LINES]
+        lines = [budgets.alert_text(node, threshold, status, org) for node, threshold in batch]
+        if not send_webhook(ctx, PREFIX + "\n".join(lines)):
+            failed = True
+            break
+        delivered.extend(batch)
+    remaining = len(pending) - len(delivered)
+    if not delivered:
         # Nothing is recorded: the same thresholds are announced on the next tick.
         return {"error": "webhook_failed", "sent": 0, "pending": len(pending), "month": month}
     try:
-        recorded = budgets.record_alerts(ctx, month, pending)
+        recorded = budgets.record_alerts(ctx, month, delivered)
     except (ApiError, ValueError) as err:
         LOG.warning("budget alerts sent but not recorded: %s", getattr(err, "code", type(err).__name__))
-        return {"error": "record_failed", "sent": len(pending), "pending": len(pending), "month": month}
+        return {"error": "record_failed", "sent": len(delivered), "pending": len(pending), "month": month}
     governance.write_audit(ctx, "budget_alert", {
-        "result": "success", "target": "%d thresholds" % len(pending), "month": month,
-        "alerts": [{"budget": node["id"], "threshold": threshold} for node, threshold in pending[:MAX_AUDIT_ALERTS]]})
-    return {"sent": len(pending), "recorded": len(recorded), "pending": 0, "month": month}
+        "result": "success" if not failed else "partial",
+        "target": "%d thresholds" % len(delivered), "month": month,
+        "alerts": [{"budget": node["id"], "threshold": threshold} for node, threshold in delivered[:MAX_AUDIT_ALERTS]]})
+    out = {"sent": len(delivered), "recorded": len(recorded), "pending": remaining, "month": month}
+    if failed:
+        out["error"] = "webhook_failed"
+    return out

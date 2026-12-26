@@ -579,6 +579,26 @@ def scope_projects(ctx):
     }
 
 
+def scope_projects_viewer_view(data):
+    """Strip GCP organization/folder parent IDs and org/folder scopeIds for viewers and guests."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if "scopeIds" in out:
+        out["scopeIds"] = []
+    if isinstance(out.get("projects"), list):
+        out["projects"] = [
+            {k: v for k, v in p.items() if k != "parent"} if isinstance(p, dict) else p
+            for p in out["projects"]
+        ]
+    if isinstance(out.get("excludedProjects"), list):
+        out["excludedProjects"] = [
+            {k: v for k, v in p.items() if k != "parent"} if isinstance(p, dict) else p
+            for p in out["excludedProjects"]
+        ]
+    return out
+
+
 def exclude_projects(ctx):
     """POST /api/v1/scope/projects/exclude — adds or removes non-hub projects from workspace.excluded_projects."""
     from ..security import admin_guard

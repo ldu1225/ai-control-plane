@@ -107,7 +107,8 @@ def pools_viewer_view(data):
     if isinstance(summary, dict):
         out["summary"] = {
             k: v for k, v in summary.items()
-            if k not in ("users", "projects", "by_project", "byProject", "anchor_project", "anchorProject")
+            if k not in ("users", "projects", "by_project", "byProject", "anchor_project", "anchorProject",
+                         "unreadable_projects", "unreadableProjects")
         }
     policy = data.get("policy")
     if isinstance(policy, dict):

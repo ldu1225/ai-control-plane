@@ -978,6 +978,8 @@ def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
         bump = bool((not all_failed) and (changed or added_alerts or not prev_state.get("syncedAt")))
         settings_mgr.mutate_pricing(update, actor, bump_cache=bump)
         saved = settings_mgr.pricing_state()
+        if added_alerts:
+            _dispatch_pricing_alerts_webhook(app, settings, version, settings_mgr, actor, saved)
         if bump and hasattr(app, "on_settings_changed"):
             app.on_settings_changed()
     else:
@@ -986,6 +988,54 @@ def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
                  "unitPrices": unit_prices, "sources": sources, "alerts": added_alerts, "lastError": last_error,
                  "catalogServices": catalog_services, "storage": storage}
     return format_pricing_response(saved, settings, new_alerts_count=len(added_alerts))
+
+
+def _format_alert_line(alert):
+    kind = alert.get("kind")
+    label = alert.get("label") or alert.get("target") or "pricing"
+    if kind == "fx":
+        return "%s rate changed: %s -> %s (%+.2f%%)" % (
+            label, alert.get("before"), alert.get("after"), float(alert.get("pctChange") or 0.0))
+    if kind == "new_model":
+        return "New priced model detected: %s (input USD %s / 1M)" % (label, alert.get("after"))
+    return "%s (%s) changed: USD %s -> USD %s / 1M (%+.2f%%)" % (
+        label, alert.get("field") or "price", alert.get("before"), alert.get("after"),
+        float(alert.get("pctChange") or 0.0))
+
+
+def _dispatch_pricing_alerts_webhook(app, settings, version, settings_mgr, actor, saved_state):
+    """Best-effort outbound webhook dispatch for newly detected pricing/FX alerts, deduplicated by alert id.
+    Never raises or blocks sync_pricing."""
+    try:
+        from . import budget_alerts
+        ctx = _system_ctx(app, settings, version)
+        if not budget_alerts.webhook_url(ctx):
+            return False
+        pending = [a for a in (saved_state.get("alerts") or ())
+                   if isinstance(a, dict) and a.get("id") and not a.get("webhookNotifiedAt")
+                   and not a.get("acknowledgedAt")]
+        if not pending:
+            return False
+        batch = pending[:20]
+        lines = [_format_alert_line(a) for a in batch]
+        if len(pending) > len(batch):
+            lines.append("%d more pricing/FX alert(s)." % (len(pending) - len(batch)))
+        text = "AI Control Plane pricing updates:\n" + "\n".join(lines)
+        if not budget_alerts.send_webhook(ctx, text):
+            return False
+        sent_ids = {a["id"] for a in batch}
+        notified_at = now_iso()
+
+        def _mark(state):
+            for a in state.get("alerts") or ():
+                if isinstance(a, dict) and a.get("id") in sent_ids:
+                    a["webhookNotifiedAt"] = notified_at
+            return state
+        settings_mgr.mutate_pricing(_mark, actor, bump_cache=False)
+        return True
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("pricing alert webhook dispatch failed: %s", type(err).__name__)
+        return False
 
 
 # ---------------------------------------------------------------------------

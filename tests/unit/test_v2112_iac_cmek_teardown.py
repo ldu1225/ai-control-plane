@@ -197,7 +197,7 @@ class InvokerIamAndOidcAudienceTest(unittest.TestCase):
         self.assertEqual(len(main_deploys), 1, main_deploys)
         self.assertIn("--iap", main_deploys[0])
         self.assertIn("CAPS_API_INVOKER_IAM=true", main_deploys[0])
-        self.assertIn("CLOUD_RUN_INVOKER_IAM=true", main_deploys[0])
+        self.assertIn("CLOUD_RUN_INVOKER_IAM=false", main_deploys[0])
 
     def test_allow_unauthenticated_verifies_allusers_and_falls_back_to_iap_when_dropped(self):
         test_scripts.FAKE_CAPS.reset(health=200)
@@ -225,7 +225,7 @@ class InvokerIamAndOidcAudienceTest(unittest.TestCase):
         self.assertIn("--allow-unauthenticated", main_deploys[1])
         self.assertIn("CLOUD_RUN_INVOKER_IAM=false", main_deploys[1])
         self.assertIn("--iap", main_deploys[2])
-        self.assertIn("CLOUD_RUN_INVOKER_IAM=true", main_deploys[2])
+        self.assertIn("CLOUD_RUN_INVOKER_IAM=false", main_deploys[2])
         self.assertIn("allUsers was NOT bound", res.stderr)
 
     def test_allow_unauthenticated_succeeds_when_allusers_bound(self):

@@ -241,6 +241,22 @@ def overview(ctx):
     return {"agent": _summary(target(ctx))}
 
 
+def overview_viewer_view(data):
+    """GET /api/v1/agent-platform/agent for viewers and guests: redacts runtime SA identity and full resourceName
+    without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    agent = data.get("agent")
+    if not isinstance(agent, dict):
+        return data
+    cleaned = dict(agent)
+    if "identity" in cleaned:
+        cleaned["identity"] = None
+    if "resourceName" in cleaned:
+        cleaned["resourceName"] = None
+    return dict(data, agent=cleaned)
+
+
 # ---------------------------------------------------------------------------
 # GET /api/v1/agent-platform/agent/telemetry
 # ---------------------------------------------------------------------------

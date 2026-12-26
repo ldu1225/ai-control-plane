@@ -28,7 +28,7 @@ from .. import config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..security import uid_for
-from ..settings_store import aux_docs
+from ..settings_store import aux_docs, list_field
 from . import governance, org_model
 from .base import iso
 
@@ -497,8 +497,9 @@ def _model(ctx, month):
 # ---------------------------------------------------------------------------
 
 def _closes(ctx):
+    from ..settings_store import list_field
     doc, _ = aux_docs(getattr(ctx, "app", None)).load(CLOSES_DOC)
-    return [c for c in (doc.get("closes") or []) if isinstance(c, dict) and c.get("month") and c.get("doc")]
+    return [c for c in list_field(doc, "closes", "chargeback") if isinstance(c, dict) and c.get("month") and c.get("doc")]
 
 
 def _public_close(item):
@@ -584,7 +585,7 @@ def close(ctx):
         raise ApiError("conflict", "Another month close was saved at the same time. Reload and try again.")
 
     def append(doc):
-        closes = [c for c in doc.get("closes") or [] if isinstance(c, dict)]
+        closes = [c for c in list_field(doc, "closes", "chargeback") if isinstance(c, dict)]
         if any(c.get("closeId") == close_id for c in closes):
             return True
         if len([c for c in closes if c.get("month") == month]) != base_count:

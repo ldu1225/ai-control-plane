@@ -301,8 +301,8 @@ class CloudRunInvokerOidcTest(unittest.TestCase):
         claims.update(overrides)
         return _jwt({"alg": "RS256"}, claims, security.STRIPPED_SIGNATURE_SENTINEL)
 
-    def _settings(self):
-        s = support.make_settings(security={"public_base_url": self.BASE})
+    def _settings(self, auth_mode="google"):
+        s = support.make_settings(security={"auth_mode": auth_mode, "public_base_url": self.BASE})
         s["governance"]["antigravity"]["scheduler_invokers"] = [self.SA]
         return s
 
@@ -815,13 +815,13 @@ class ViewerRbacAndHardeningTest(unittest.TestCase):
             "203.0.113.55",
         )
 
-        # Duplicate X-Forwarded-Proto headers coalesced + TRUST_PROXY_HTTPS & PUBLIC_BASE_URL=https://.
+        # Duplicate X-Forwarded-Proto headers coalesced + TRUST_PROXY_HTTPS (never PUBLIC_BASE_URL alone).
         pmsg = email.message.Message()
         pmsg["X-Forwarded-Proto"] = "http"
         pmsg["X-Forwarded-Proto"] = "https"
         self.assertFalse(httpkit.request_is_https(pmsg, {}))
         self.assertTrue(httpkit.request_is_https(pmsg, {"TRUST_PROXY_HTTPS": "true"}))
-        self.assertTrue(httpkit.request_is_https(pmsg, {"PUBLIC_BASE_URL": "https://dash.example.com"}))
+        self.assertFalse(httpkit.request_is_https(pmsg, {"PUBLIC_BASE_URL": "https://dash.example.com"}))
         self.assertTrue(httpkit.request_is_https({}, {"TRUST_PROXY_HTTPS": "true"}))
         self.assertFalse(httpkit.request_is_https({"X-Forwarded-Proto": "http"}, {"TRUST_PROXY_HTTPS": "true"}))
 

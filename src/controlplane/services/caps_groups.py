@@ -1169,22 +1169,74 @@ def list_groups(ctx):
     }
 
 
+_VIEWER_BLOCK_KEYS = ("active", "services", "until")
+
+
 def groups_viewer_view(data):
-    """GET /api/v1/governance/antigravity/groups for viewers and guests: strips IAM project/role details and SA."""
+    """GET /api/v1/governance/antigravity/groups for viewers and guests: strips IAM groups/projects/roles, SA and
+    agent-identity principals across all member arrays, googleGroup (and raw googleGroup fallback names),
+    overProjects, syncError, updatedBy, block internals, capRule project lists/notes, and protectedReason."""
     if not isinstance(data, dict):
         return data
     out = dict(data)
     out["capsServiceAccount"] = None
+    if "iamGroups" in out:
+        out["iamGroups"] = []
     groups = data.get("groups")
     if isinstance(groups, list):
         redacted = []
         for g in groups:
             if isinstance(g, dict):
                 item = dict(g)
+                raw_gg = str(g.get("googleGroup") or "").strip().lower()
+                raw_name = str(item.get("name") or "").strip()
+                if raw_gg and raw_gg in raw_name.lower():
+                    item["name"] = item.get("id") or "group"
+                elif caps_governance._is_workload_principal(raw_name):  # pylint: disable=protected-access
+                    item["name"] = caps_governance._mask_sa_email(raw_name)  # pylint: disable=protected-access
                 if "iamProjects" in item:
                     item["iamProjects"] = []
                 if "iamRoles" in item:
                     item["iamRoles"] = []
+                if "googleGroup" in item:
+                    item["googleGroup"] = None
+                if "overProjects" in item:
+                    item["overProjects"] = []
+                if "syncError" in item:
+                    item["syncError"] = None
+                if "updatedBy" in item:
+                    item["updatedBy"] = None
+                if isinstance(item.get("capRule"), dict):
+                    rule_clean = {
+                        rk: rv for rk, rv in item["capRule"].items()
+                        if rk not in ("projectCaps", "projects", "note",
+                                      "confirmedServiceAccounts", "confirmed_service_accounts")
+                    }
+                    item["capRule"] = rule_clean or None
+                if isinstance(item.get("block"), dict):
+                    block_clean = {bk: item["block"][bk] for bk in _VIEWER_BLOCK_KEYS if bk in item["block"]}
+                    item["block"] = block_clean or None
+                for detail_field in ("memberUsage", "memberDetails"):
+                    if isinstance(item.get(detail_field), list):
+                        red_rows = []
+                        for row in item[detail_field]:
+                            if isinstance(row, dict):
+                                m_item = dict(row)
+                                if "protectedReason" in m_item:
+                                    m_item["protectedReason"] = None
+                                if isinstance(m_item.get("email"), str) and caps_governance._is_workload_principal(m_item["email"]):  # pylint: disable=protected-access
+                                    m_item["email"] = caps_governance._mask_sa_email(m_item["email"])  # pylint: disable=protected-access
+                                red_rows.append(m_item)
+                            else:
+                                red_rows.append(row)
+                        item[detail_field] = red_rows
+                for mfield in ("members", "syncedMembers", "excluded", "effectiveMembers"):
+                    if isinstance(item.get(mfield), list):
+                        item[mfield] = [
+                            caps_governance._mask_sa_email(m)  # pylint: disable=protected-access
+                            if isinstance(m, str) and caps_governance._is_workload_principal(m) else m  # pylint: disable=protected-access
+                            for m in item[mfield]
+                        ]
                 redacted.append(item)
             else:
                 redacted.append(g)
@@ -2121,7 +2173,8 @@ def _over_without_rule(email, row, fallback):
         return first.get("type") == "block"
     tokens, requests, cost, _source = caps_governance._effective_group_caps(
         member_groups.get(email), groups_by_id, to_int(policy.get("token_cap")), to_int(policy.get("request_cap")),
-        float(policy.get("cost_cap") or 0.0), False, policy.get("group_resolution"))
+        float(policy.get("cost_cap") or 0.0), False, policy.get("group_resolution"),
+        is_sa=caps_governance.is_service_account(email))
     caps = [{"tokenCap": tokens, "requestCap": requests, "costCap": cost}]
     for entry in (policy.get("project_defaults") or {}).values():
         if isinstance(entry, dict):

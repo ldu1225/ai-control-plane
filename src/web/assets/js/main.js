@@ -464,12 +464,12 @@ function renderBanners() {
       title: t('Official token prices or exchange rates changed ({n})', { n: pa.unacknowledgedCount }),
       text: items.join(' \u00b7 '),
       actions: h('div', { class: 'row' },
-        button({ label: t('Cost & FinOps'), size: 'sm', variant: 'primary', onClick: () => { window.location.hash = '#/finops'; } }),
+        isModuleEnabled('finops') ? button({ label: t('Cost & FinOps'), size: 'sm', variant: 'primary', onClick: () => { window.location.hash = '#/finops'; } }) : null,
         ackBtn),
     }));
   }
   const tr = store.boot.telemetryRouting;
-  if (tr && tr.paused > 0 && isModuleEnabled('telemetry')) {
+  if (tr && tr.paused > 0 && isModuleEnabled('telemetry') && isAdmin()) {
     list.push(banner({
       tone: 'warning',
       title: t('{n} telemetry BigQuery routes paused by budget control', { n: tr.paused }),

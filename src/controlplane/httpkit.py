@@ -230,13 +230,13 @@ def request_is_https(headers, environ=None, is_tls=False):
     if is_tls:
         return True
     environ = os.environ if environ is None else environ
+    on_cloud_run = bool(environ.get("K_SERVICE"))
     trust_https = str(environ.get("TRUST_PROXY_HTTPS") or "").strip().lower() in ("1", "true", "yes", "on")
-    public_https = str(environ.get("PUBLIC_BASE_URL") or "").strip().lower().startswith("https://")
-    if not (environ.get("K_SERVICE") or trust_https or public_https):
+    if not (on_cloud_run or trust_https):
         return False
     raw = coalesce_header(headers, "X-Forwarded-Proto")
     if not raw:
-        return bool(trust_https and not environ.get("K_SERVICE"))
+        return True
     proto = raw.split(",")[-1].strip().lower()
     return proto == "https"
 
@@ -311,11 +311,15 @@ def parse_query(query):
     return out
 
 
+def _reject_json_constant(token):
+    raise ValueError("non-standard JSON constant: %s" % token)
+
+
 def parse_json_object(raw):
     if not raw:
         return {}
     try:
-        obj = json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, ValueError):
         raise ApiError("bad_request", "Request body must be valid JSON.")
     except RecursionError:

@@ -26,7 +26,7 @@ import threading
 import time
 
 from ..httpkit import now_iso
-from ..settings_store import aux_docs
+from ..settings_store import aux_docs, dict_field
 from . import caps_identity, route_snapshots
 from .base import parse_rfc3339, require_identity_admin
 
@@ -79,8 +79,10 @@ def cloud_run_scheduler_managed(app, environ=None):
 def _claim(app, task, due):
     """Marks `task` as running when due(record) says so and no other run is in progress. True when claimed."""
     def apply(doc):
-        runs = doc.setdefault("runs", {})
-        rec = dict(runs.get(task) or {})
+        runs = dict_field(doc, "runs", "maintenance")
+        doc["runs"] = runs
+        raw_rec = runs.get(task)
+        rec = dict(raw_rec) if isinstance(raw_rec, dict) else {}
         if not due(rec):
             return False
         started = parse_rfc3339(rec.get("startedAt"))
@@ -98,12 +100,15 @@ def _claim(app, task, due):
 
 def _finish(app, task, ok, summary=None, error=None):
     def apply(doc):
-        rec = dict((doc.setdefault("runs", {})).get(task) or {})
+        runs = dict_field(doc, "runs", "maintenance")
+        doc["runs"] = runs
+        raw_rec = runs.get(task)
+        rec = dict(raw_rec) if isinstance(raw_rec, dict) else {}
         rec.update({"status": "ok" if ok else "error", "finishedAt": now_iso(), "summary": summary,
                     "error": (str(error)[:200] if error else None)})
         if ok:
             rec["lastSuccess"] = rec["finishedAt"]
-        doc["runs"][task] = rec
+        runs[task] = rec
         return True
     try:
         aux_docs(app).mutate(DOC, apply)
@@ -113,7 +118,7 @@ def _finish(app, task, ok, summary=None, error=None):
 
 def status(app):
     doc, _ = aux_docs(app).load(DOC)
-    return doc.get("runs") or {}
+    return dict_field(doc, "runs", "maintenance")
 
 
 def _system_ctx(app, actor):

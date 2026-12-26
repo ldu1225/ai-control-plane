@@ -443,6 +443,19 @@ def inventory(ctx):
     }
 
 
+def features_viewer_view(data):
+    """GET /api/v1/gemini-enterprise/features for viewers and guests: strips unreadableProjects and raw projects
+    list (matching dev_tools_viewer_view) without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if "unreadableProjects" in out:
+        out["unreadableProjects"] = []
+    if "projects" in out:
+        out["projects"] = []
+    return out
+
+
 # ---------------------------------------------------------------------------
 # POST /api/v1/gemini-enterprise/features/apply
 # ---------------------------------------------------------------------------

@@ -574,6 +574,38 @@ def _facts(ctx, month):
     return value["facts"], value["currency"]
 
 
+_FACT_MONEY_KEYS = ("cost", "chargeable", "credit", "seatCost")
+
+
+def facts_in_usd(ctx, month):
+    """Returns (facts_in_usd, source_currency) for `month`, converting non-USD chargeback facts to USD using the
+    synced FX rate when available; returns (None, source_currency) with a currency_mismatch warning when no FX rate
+    is available."""
+    from . import pricing_sync
+    facts, currency = _facts(ctx, month)
+    ccy = str(currency or "USD").strip().upper()
+    if ccy == "USD":
+        return facts, "USD"
+    fx = pricing_sync.fx_rate(ctx, ccy)
+    rate = float(fx["rate"]) if isinstance(fx, dict) and isinstance(fx.get("rate"), (int, float)) \
+        and not isinstance(fx.get("rate"), bool) and fx["rate"] > 0 else None
+    if rate is None:
+        ctx.warn(SOURCE, "currency_mismatch",
+                 "Budgets are in USD, so they are not measured against a chargeback report in %s." % ccy)
+        return None, ccy
+    converted = []
+    for fact in facts or ():
+        if not isinstance(fact, dict):
+            continue
+        item = dict(fact)
+        for key in _FACT_MONEY_KEYS:
+            val = item.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                item[key] = int(round(val / rate))
+        converted.append(item)
+    return converted, ccy
+
+
 def _status(ctx, tree, month):
     """BudgetStatus.public() of `month`, or None with a warning. The status is optional: the budgets stay readable and
     editable when it fails, and unexpected errors are logged with their traceback."""
@@ -581,10 +613,8 @@ def _status(ctx, tree, month):
         return {"units": [], "projects": []}
     try:
         org = org_model.load(ctx)
-        facts, currency = _facts(ctx, month)
-        if currency != "USD":
-            ctx.warn(SOURCE, "currency_mismatch",
-                     "Budgets are in USD, so they are not measured against a chargeback report in %s." % currency)
+        facts, _currency = facts_in_usd(ctx, month)
+        if facts is None:
             return None
         return evaluate(tree, org, facts).public()
     except GcpError as err:

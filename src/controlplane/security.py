@@ -156,11 +156,27 @@ class _CachingRequest:
         return self._inner(url, method=method, body=body, headers=headers, timeout=timeout, **kwargs)
 
 
+def _reject_json_constant(token):
+    raise ValueError("invalid JSON constant: %s" % token)
+
+
+def _has_header(headers, name):
+    """Case-insensitive check for a non-empty header value across dict and http.client.HTTPMessage."""
+    if headers is None:
+        return False
+    val = coalesce_header(headers, name)
+    return bool(val and val.strip())
+
+
 def _unverified_header(token):
     try:
         segment = token.split(".")[0]
         segment += "=" * (-len(segment) % 4)
-        return json.loads(base64.urlsafe_b64decode(segment.encode("ascii")))
+        obj = json.loads(
+            base64.urlsafe_b64decode(segment.encode("ascii")).decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+        return obj if isinstance(obj, dict) else {}
     except Exception:  # pylint: disable=broad-except
         return {}
 
@@ -169,7 +185,10 @@ def _unverified_payload(token):
     try:
         segment = token.split(".")[1]
         segment += "=" * (-len(segment) % 4)
-        obj = json.loads(base64.urlsafe_b64decode(segment.encode("ascii")).decode("utf-8"))
+        obj = json.loads(
+            base64.urlsafe_b64decode(segment.encode("ascii")).decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
         return obj if isinstance(obj, dict) else {}
     except Exception:  # pylint: disable=broad-except
         return {}
@@ -185,14 +204,14 @@ def cloud_run_invoker_iam_enabled(environ=None):
 
 
 def _root_service_urls(audiences):
-    """Exact root service URLs (no path beyond '/') allowed as `aud` for Cloud Run edge-verified OIDC tokens."""
+    """Exact HTTPS root service URLs (no path beyond '/') allowed as `aud` for Cloud Run edge-verified OIDC tokens."""
     out = set()
     for aud in audiences or ():
         raw = str(aud or "").strip()
         if not raw:
             continue
         parts = urllib.parse.urlsplit(raw)
-        if parts.scheme in ("https", "http") and parts.netloc and parts.path in ("", "/") and not parts.query \
+        if parts.scheme == "https" and parts.netloc and parts.path in ("", "/") and not parts.query \
                 and not parts.fragment:
             root = "%s://%s" % (parts.scheme, parts.netloc)
             out.add(root)
@@ -233,13 +252,16 @@ class IapVerifier:
             raise ValueError("missing email claim")
         return email
 
-    def verify_google_oidc(self, token, audiences, *, environ=None, root_audiences=None, now=None):
+    def verify_google_oidc(self, token, audiences, *, environ=None, root_audiences=None, now=None,
+                           headers=None, auth_mode=None):
         """Verifies a Google-signed OIDC ID token (for example from Cloud Scheduler) for one of the
         expected audiences. Returns the verified, lower-cased email claim or raises ValueError.
 
-        When BOTH K_SERVICE is set AND CLOUD_RUN_INVOKER_IAM=true, accepts Cloud Run edge-verified tokens
-        whose signature segment was replaced with SIGNATURE_REMOVED_BY_GOOGLE after strict validation of
-        iss, exact root service URL aud, exp > now, sane iat, email_verified=True, and email."""
+        When BOTH K_SERVICE is set AND CLOUD_RUN_INVOKER_IAM=true (and neither IAP mode nor IAP /
+        X-Serverless-Authorization headers are active), accepts Cloud Run edge-verified tokens whose
+        signature segment was replaced with SIGNATURE_REMOVED_BY_GOOGLE after strict validation of
+        iss, exact HTTPS root service URL aud, finite exp > now, mandatory bounded iat, finite nbf,
+        email_verified=True, and email."""
         audiences = [a for a in audiences or [] if a]
         if not audiences:
             raise ValueError("no audience configured")
@@ -251,6 +273,18 @@ class IapVerifier:
         if sig == STRIPPED_SIGNATURE_SENTINEL:
             if not cloud_run_invoker_iam_enabled(environ):
                 raise ValueError("stripped OIDC token rejected without Cloud Run Invoker IAM")
+            env_map = os.environ if environ is None else environ
+            raw_mode = auth_mode if auth_mode is not None else env_map.get("AUTH_MODE")
+            eff_mode = ""
+            if isinstance(raw_mode, str) and raw_mode.strip():
+                try:
+                    eff_mode = resolve_auth_mode(raw_mode, env_map)
+                except ValueError:
+                    eff_mode = raw_mode.strip().lower()
+            if eff_mode == "iap":
+                raise ValueError("stripped OIDC token rejected in IAP auth mode")
+            if _has_header(headers, IAP_HEADER) or _has_header(headers, "X-Serverless-Authorization"):
+                raise ValueError("stripped OIDC token rejected when IAP or X-Serverless-Authorization is present")
             claims = _unverified_payload(token)
             if not claims:
                 raise ValueError("malformed token payload")
@@ -262,16 +296,21 @@ class IapVerifier:
                 raise ValueError("unexpected audience")
             cur_time = time.time() if now is None else float(now)
             exp = claims.get("exp")
-            if isinstance(exp, bool) or not isinstance(exp, (int, float)) or float(exp) <= cur_time:
+            if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(float(exp)) \
+                    or float(exp) <= cur_time:
                 raise ValueError("token expired")
             iat = claims.get("iat")
-            if iat is not None:
-                if isinstance(iat, bool) or not isinstance(iat, (int, float)) or float(iat) > cur_time + 60 \
-                        or float(iat) > float(exp):
-                    raise ValueError("invalid iat claim")
+            if iat is None or isinstance(iat, bool) or not isinstance(iat, (int, float)) \
+                    or not math.isfinite(float(iat)):
+                raise ValueError("missing or invalid iat claim")
+            iat_f, exp_f = float(iat), float(exp)
+            if iat_f <= 0 or iat_f > cur_time + 60 or iat_f > exp_f \
+                    or (exp_f - iat_f) > 86400 or (cur_time - iat_f) > 86400:
+                raise ValueError("invalid iat claim")
             nbf = claims.get("nbf")
             if nbf is not None:
-                if isinstance(nbf, bool) or not isinstance(nbf, (int, float)) or float(nbf) > cur_time + 10:
+                if isinstance(nbf, bool) or not isinstance(nbf, (int, float)) \
+                        or not math.isfinite(float(nbf)) or float(nbf) > cur_time + 10:
                     raise ValueError("token not yet valid")
             if claims.get("email_verified") is not True:
                 raise ValueError("email not verified")
@@ -348,9 +387,19 @@ def scheduler_identity(headers, settings, verifier, path, environ=None):
     auth = headers.get("Authorization") or ""
     token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
     try:
+        auth_mode = resolve_auth_mode((settings.get("security") or {}).get("auth_mode"), environ)
+    except ValueError:
+        auth_mode = ""
+    if token.count(".") == 2 and token.split(".")[2] == STRIPPED_SIGNATURE_SENTINEL:
+        if auth_mode == "iap" or _has_header(headers, IAP_HEADER) \
+                or _has_header(headers, "X-Serverless-Authorization"):
+            LOG.warning("scheduler stripped token rejected under IAP or dual-header trust boundary")
+            raise ApiError("unauthenticated", "Authentication is required.")
+    try:
         try:
             email = verifier.verify_google_oidc(token, [base + path, base, base + "/"],
-                                                environ=environ, root_audiences=[base, base + "/"])
+                                                environ=environ, root_audiences=[base, base + "/"],
+                                                headers=headers, auth_mode=auth_mode)
         except TypeError:
             email = verifier.verify_google_oidc(token, [base + path, base, base + "/"])
     except Exception as err:  # pylint: disable=broad-except
@@ -777,6 +826,12 @@ def _term_pattern(terms):
     return compiled
 
 
+_GCP_RESOURCE_ID_RE = re.compile(
+    r"\b(organizations|folders)/\d+\b|\bprojects/[a-z0-9][a-z0-9\-.:]{2,99}\b",
+    re.IGNORECASE,
+)
+
+
 def mask_billing_ids(text):
     """`text` with billing account IDs (XXXXXX-XXXXXX-XXXXXX, or with underscores as in the name of a billing export
     table) replaced by X. The billing account ID is an administrator detail; the standard export table name
@@ -784,6 +839,19 @@ def mask_billing_ids(text):
     if not isinstance(text, str) or len(text) < 20:
         return text
     return _BILLING_ID_RE.sub(lambda m: "XXXXXX{0}XXXXXX{0}XXXXXX".format(m.group(1)), text)
+
+
+def redact_gcp_resource_ids(text):
+    """Redacts GCP organization, folder and project resource identifiers from warning text for non-admin callers."""
+    if not isinstance(text, str) or not text:
+        return text
+
+    def _repl(match):
+        raw = match.group(0)
+        prefix, _, _ = raw.partition("/")
+        return "%s/***" % prefix
+
+    return _GCP_RESOURCE_ID_RE.sub(_repl, text)
 
 
 def guest_scrub_text(text, terms=()):

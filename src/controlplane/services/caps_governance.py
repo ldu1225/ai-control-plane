@@ -236,7 +236,6 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
                 "enforcerServiceAccount": _str_or_none(data.get("enforcer_service_account")),
                 "auditProject": ap,
                 "auditDataset": _str_or_none(data.get("audit_dataset")),
-                "usageSource": usrc,
                 "denyAttachment": _str_or_none((data.get("enforcement") or {}).get("deny_attachment")
                                                if isinstance(data.get("enforcement"), dict) else None),
                 "denyPolicyId": _str_or_none((data.get("enforcement") or {}).get("deny_policy_id")
@@ -245,7 +244,7 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
                 "serviceAccountSubjects": data.get("service_account_subjects")
                 if isinstance(data.get("service_account_subjects"), bool) else None,
                 "enforcer": _enforcer_view(data.get("enforcer")),
-                "usageSource": data.get("usage_source") if data.get("usage_source") in USAGE_SOURCES else None,
+                "usageSource": usrc if usrc in USAGE_SOURCES else None,
                 "batchPredictionBlock": {k: data["batch_prediction_block"].get(k) for k in ("setting", "complete")}
                 if isinstance(data.get("batch_prediction_block"), dict) else None,
                 "_timezone": _str_or_none(data.get("workspace_timezone") or data.get("timezone")),
@@ -1979,22 +1978,53 @@ def _pick_num(cast, *values, default):
     return default
 
 
-def _strictest_group_caps(member_groups, groups_by_id, base, credit):
+def _group_sa_action(obj):
+    if not isinstance(obj, dict):
+        return ""
+    raw = obj.get("serviceAccountAction")
+    if raw is None:
+        raw = obj.get("service_account_action")
+    return str(raw or "").strip().lower()
+
+
+def _strictest_group_caps(member_groups, groups_by_id, base, credit, *, is_sa=False):
     """_effective_group_caps with group_resolution=strictest: a block of any group wins; else each limit is the lowest
     positive one of all groups, and the default where no group sets one. An allow rule counts only when no other group
-    sets a limit."""
+    sets a limit. For service accounts (is_sa=True), groups with serviceAccountAction == 'skip' are ignored, while
+    group blocks and type='block' rules apply only when serviceAccountAction == 'block' (matching Caps API record_for,
+    where 'notify' or unset still applies type='limit' rules in alert-only mode)."""
+    def _group_blocks_target(g):
+        blk = g.get("block")
+        if blk:
+            if is_sa and _group_sa_action(blk if isinstance(blk, dict) else g) != "block":
+                return False
+            return True
+        rule = g.get("capRule")
+        if isinstance(rule, dict) and rule.get("pool") != "shared" and rule.get("type") == "block":
+            if is_sa and _group_sa_action(rule) != "block":
+                return False
+            return True
+        return False
+
+    def _rule_applies_target(r):
+        if not isinstance(r, dict) or r.get("pool") == "shared":
+            return False
+        if is_sa:
+            sa_act = _group_sa_action(r)
+            if sa_act == "skip":
+                return False
+            if r.get("type") == "block" and sa_act != "block":
+                return False
+        return True
+
     blocked = next((
         mg["id"] for mg in member_groups or ()
-        if isinstance(groups_by_id.get(mg["id"]), dict)
-        and (bool(groups_by_id[mg["id"]].get("block"))
-             or (isinstance(groups_by_id[mg["id"]].get("capRule"), dict)
-                 and groups_by_id[mg["id"]]["capRule"].get("pool") != "shared"
-                 and groups_by_id[mg["id"]]["capRule"].get("type") == "block"))
+        if isinstance(groups_by_id.get(mg["id"]), dict) and _group_blocks_target(groups_by_id[mg["id"]])
     ), None)
     if blocked:
         return base + ("group:%s" % blocked,)
     rules = [(mg["id"], (groups_by_id.get(mg["id"]) or {}).get("capRule")) for mg in member_groups or ()]
-    rules = [(gid, r) for gid, r in rules if isinstance(r, dict) and r.get("pool") != "shared"]
+    rules = [(gid, r) for gid, r in rules if _rule_applies_target(r)]
     out, used = [], set()
     for name, default in zip(("tokenCap", "requestCap", "costCap"), base):
         values = [] if (credit and name == "costCap") else [
@@ -2009,19 +2039,31 @@ def _strictest_group_caps(member_groups, groups_by_id, base, credit):
     return base + ("group:%s" % allowed if allowed else "policy",)
 
 
-def _effective_group_caps(member_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit, resolution=None):
+def _effective_group_caps(member_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit, resolution=None,
+                          *, is_sa=False):
     """Resolves the highest-priority group cap rule (lowest priority integer, then id) for a user without a Caps cap row."""
     if resolution == "strictest":
-        return _strictest_group_caps(member_groups, groups_by_id, (base_tcap, base_rcap, base_ccap), credit)
+        return _strictest_group_caps(member_groups, groups_by_id, (base_tcap, base_rcap, base_ccap), credit,
+                                     is_sa=is_sa)
     for mg in member_groups or ():
         g = groups_by_id.get(mg["id"])
         if not isinstance(g, dict):
             continue
-        if g.get("block"):
-            return base_tcap, base_rcap, base_ccap, "group:%s" % mg["id"]
+        blk = g.get("block")
+        if blk:
+            if is_sa and _group_sa_action(blk if isinstance(blk, dict) else g) != "block":
+                pass
+            else:
+                return base_tcap, base_rcap, base_ccap, "group:%s" % mg["id"]
         rule = g.get("capRule")
         if not isinstance(rule, dict):
             continue
+        if is_sa:
+            sa_act = _group_sa_action(rule)
+            if sa_act == "skip":
+                continue
+            if rule.get("type") == "block" and sa_act != "block":
+                continue
         if rule.get("type") == "limit" and rule.get("pool") != "shared":
             tcap = to_int(rule["tokenCap"]) if rule.get("tokenCap") is not None else base_tcap
             rcap = to_int(rule["requestCap"]) if rule.get("requestCap") is not None else base_rcap
@@ -2351,7 +2393,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
             rule_source = str(row.get("rule_source") or "").strip() or ("user" if exc else "policy")
         else:
             tcap, rcap, ccap, rule_source = _effective_group_caps(
-                u_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit, p.get("group_resolution")
+                u_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit, p.get("group_resolution"),
+                is_sa=is_service_account(email),
             )
             if exc:
                 rule_source = "user"
@@ -2376,7 +2419,16 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
 
         block_source = (row or {}).get("block_source")
         if row is None and not (exc and exc.get("type") == "allow"):
-            blocked_grp = next((g for g in u_groups if g.get("blocked") or g.get("ruleType") == "block"), None)
+            if p.get("group_resolution") == "strictest":
+                blocked_grp = next((g for g in u_groups if g.get("blocked") or g.get("ruleType") == "block"), None)
+            else:
+                blocked_grp = None
+                for g in u_groups:
+                    if g.get("blocked") or g.get("ruleType") == "block":
+                        blocked_grp = g
+                        break
+                    if g.get("ruleType") == "allow" and g.get("pool") != "shared":
+                        break
             if blocked_grp:
                 state = BLOCKED
                 block_source = "group:%s" % blocked_grp["id"]
@@ -2683,6 +2735,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                    "googleGroup": g.get("googleGroup")} for g in grp_list],
     }
     all_iam_groups = sorted(set(elig.get("iamGroups") or ()) | set(groups_snap.get("iamEmails") or ()))
+    scheduler_info = _caps_scheduler_status(ctx, sched_run, last_run, now)
     payload = {
         "policy": policy_out, "usageSource": SOURCE if usage_ok else "unavailable",
         "usageUnavailableReason": None if usage_ok else (usage_reason or "caps_api_error"), "gates": gates,
@@ -2703,7 +2756,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         "iamGroups": all_iam_groups,
         "projectCoverage": coverage,
         "enforcement": {"mode": mode, "backend": backend, "lastRun": last_run, "source": SOURCE,
-                        "scheduler": {"configured": True, "lastRun": sched_run, "stale": False, "job": None},
+                        "scheduler": scheduler_info,
                         "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None,
                                      "lastTriggerVia": None, "triggers": 0},
                         # Every reader gets this answer, so it counts the attachment points; GET .../enforcement names
@@ -4441,10 +4494,21 @@ def redact_legacy_deny_warning(message):
     return _LEGACY_POLICY_WARN_RE.sub("A legacy deny policy that", message)
 
 
+def _is_workload_principal(value):
+    """True for service accounts and agent identities whose raw identifiers embed org/project IDs."""
+    return isinstance(value, str) and (is_service_account(value) or principal_type(value) == "agent_identity")
+
+
 def _mask_sa_email(value):
-    if not isinstance(value, str) or "@" not in value:
+    if not isinstance(value, str):
+        return None
+    if principal_type(value) == "agent_identity":
+        return "principal://agents.***"
+    if "@" not in value:
         return None
     local, _, domain = value.rpartition("@")
+    if local.lower().startswith("serviceaccount:"):
+        local = local.split(":", 1)[1]
     keep = local[:2] if len(local) > 2 else local[:1]
     if domain.lower().endswith(".iam.gserviceaccount.com"):
         return "%s***@***.iam.gserviceaccount.com" % keep
@@ -4459,7 +4523,8 @@ def _redact_exception(exc):
         out["note"] = None
     if "createdBy" in out:
         out["createdBy"] = None
-    if out.get("principalType") == "service_account" and out.get("email"):
+    if out.get("email") and (out.get("principalType") in ("service_account", "agent_identity")
+                             or _is_workload_principal(out["email"])):
         out["email"] = _mask_sa_email(out["email"])
     return out
 
@@ -4495,10 +4560,19 @@ def status_viewer_view(data):
     if isinstance(data.get("groupsSummary"), dict):
         gs = dict(data["groupsSummary"])
         if isinstance(gs.get("items"), list):
-            gs["items"] = [
-                dict(it, googleGroup=None) if isinstance(it, dict) else it
-                for it in gs["items"]
-            ]
+            clean_items = []
+            for it in gs["items"]:
+                if isinstance(it, dict):
+                    row = dict(it)
+                    raw_gg = str(it.get("googleGroup") or "").strip().lower()
+                    raw_name = str(row.get("name") or "").strip()
+                    if raw_gg and raw_gg in raw_name.lower():
+                        row["name"] = row.get("id") or "group"
+                    row["googleGroup"] = None
+                    clean_items.append(row)
+                else:
+                    clean_items.append(it)
+            gs["items"] = clean_items
         out["groupsSummary"] = gs
     if "iamGroups" in data:
         out["iamGroups"] = []
@@ -4521,6 +4595,8 @@ def status_viewer_view(data):
                 redacted_users.append(u)
                 continue
             item = dict(u)
+            if isinstance(item.get("email"), str) and _is_workload_principal(item["email"]):
+                item["email"] = _mask_sa_email(item["email"])
             if "byProject" in item:
                 item["byProject"] = []
             if "projects" in item:
@@ -4837,6 +4913,57 @@ def period_preview(ctx):
         return caps_wtu.cycle_preview(ctx, settings)
     view = types.SimpleNamespace(params=ctx.params, settings=settings)
     return governance.period_preview(view)
+
+
+def period_preview_viewer_view(data):
+    """GET .../period-preview for viewers and guests: nulls anchorProject without mutating the payload."""
+    if not isinstance(data, dict) or "anchorProject" not in data:
+        return data
+    return dict(data, anchorProject=None)
+
+
+SCHEDULER_STALE_SECONDS = 2 * 3600
+_UNCONFIGURED_ENFORCER_REASONS = frozenset({"not_configured", "disabled", "no_schedule", "unconfigured"})
+
+
+def _caps_scheduler_status(ctx, sched_run, last_run, now):
+    """Computes enforcement.scheduler {configured, lastRun, stale, job} from Caps API enforcer health and audit runs."""
+    health_st = caps_api_status(ctx, probe=False)
+    enforcer = health_st.get("enforcer") if isinstance(health_st, dict) else None
+    enforcer_last_at = enforcer.get("lastRunAt") if isinstance(enforcer, dict) else None
+    reason = str((enforcer or {}).get("reason") or "").strip().lower() if isinstance(enforcer, dict) else ""
+
+    effective_last = sched_run
+    if effective_last is None and enforcer_last_at:
+        effective_last = {"at": enforcer_last_at, "trigger": "scheduler"}
+
+    if isinstance(enforcer, dict) and reason in _UNCONFIGURED_ENFORCER_REASONS:
+        configured = False
+    else:
+        configured = True
+
+    stale = False
+    if configured:
+        if isinstance(enforcer, dict) and enforcer.get("ready") is False:
+            stale = True
+        else:
+            sched_candidates = [
+                t for t in (
+                    parse_rfc3339(enforcer_last_at),
+                    parse_rfc3339((sched_run or {}).get("at") if isinstance(sched_run, dict) else None),
+                )
+                if t is not None
+            ]
+            if sched_candidates:
+                latest = max(sched_candidates)
+            elif enforcer_last_at is None and sched_run is None:
+                latest = parse_rfc3339((last_run or {}).get("at") if isinstance(last_run, dict) else None)
+            else:
+                latest = None
+            if latest is not None and (now - latest).total_seconds() > SCHEDULER_STALE_SECONDS:
+                stale = True
+
+    return {"configured": configured, "lastRun": effective_last, "stale": stale, "job": None}
 
 
 def check_backend(values):

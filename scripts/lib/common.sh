@@ -61,7 +61,7 @@ run() {
   local err rc=0 attempt=1 wait_s sd_retries=0 kms_retries=0
   local -a waits=(10 20 30)
   local -a kms_waits=(10 15 20 30)
-  err="$(mktemp 2>/dev/null || true)"
+  err="$(umask 077; mktemp 2>/dev/null || true)"
   if [[ -z "$err" ]]; then
     "$@"
     return $?
@@ -103,7 +103,7 @@ run() {
 retry() {
   local n=0 err rc=0 saw_sd=0 wait_s
   local -a sd_waits=(10 20 30 30 30)
-  err="$(mktemp 2>/dev/null || true)"
+  err="$(umask 077; mktemp 2>/dev/null || true)"
   while :; do
     if [[ -n "$err" ]]; then
       if "$@" 2>"$err"; then
@@ -149,7 +149,7 @@ retry() {
 retry_quiet() {
   local n=0 err rc=0 saw_sd=0 wait_s
   local -a sd_waits=(10 20 30 30 30)
-  err="$(mktemp 2>/dev/null || true)"
+  err="$(umask 077; mktemp 2>/dev/null || true)"
   while :; do
     if [[ -n "$err" ]]; then
       if "$@" 2>"$err"; then
@@ -746,7 +746,7 @@ PYSCRUB
 configure_iap_custom_oauth() {
   local project="$1" region="$2" service="$3" json_file="$4"
   local cid="" err="" val_err="" set_rc=0 detail=""
-  val_err="$(mktemp)"
+  val_err="$(umask 077; mktemp)"
   cid="$(validate_oauth_client_json "$json_file" "" iap 2>"$val_err" || true)"
   if [[ -f "$val_err" ]]; then
     while IFS= read -r _vline; do
@@ -1862,7 +1862,7 @@ except Exception:
         | awk -F'\t' 'NF { printf "    %s  %s\n", $1, $2 }' || true)"
     fi
 
-    link_err="$(mktemp)"
+    link_err="$(umask 077; mktemp)"
     for cand in ${candidates[@]+"${candidates[@]}"}; do
       info "linking billing account ${cand} to ${project}..." >&2
       if gcloud billing projects link "$project" --billing-account="$cand" --quiet >/dev/null 2>"$link_err"; then
@@ -1879,7 +1879,7 @@ except Exception:
     # under MSP/reseller billing or restricted quota projects, `billing projects describe` may report false
     # even when the project already has active billing attached.
     if [[ "$enabled" == "false" ]]; then
-      probe_err="$(mktemp)"
+      probe_err="$(umask 077; mktemp)"
       if gcloud services enable run.googleapis.com --project "$project" --quiet >/dev/null 2>"$probe_err"; then
         enabled="true"
       else
@@ -2300,7 +2300,7 @@ preflight_caller_permissions() {
     # succeeds through the client certificate. Probe getIamPolicy via gcloud so deploy still fails fast for callers
     # without Project IAM read/admin access.
     if [[ "$mode" == "deploy" && "$reason" == "http_401" ]]; then
-      iam_probe_err="$(mktemp)"
+      iam_probe_err="$(umask 077; mktemp)"
       if ! gcloud projects get-iam-policy "$project" --format='value(etag)' >/dev/null 2>"$iam_probe_err"; then
         if grep -Eiq 'PERMISSION_DENIED|does not have permission' "$iam_probe_err"; then
           guide_block caller_missing_roles "cannot read the IAM policy of ${project}" "project=${project}" \
@@ -3633,7 +3633,7 @@ _acp_grant_cmek_key() {
     info "KMS key ${key} already grants ${ACP_CMEK_ROLE} to ${member}"
     return 0
   fi
-  err="$(mktemp)"
+  err="$(umask 077; mktemp)"
   for attempt in 1 2 3 4; do
     if gcloud kms keys add-iam-policy-binding "$kid" --keyring="$ring" --location="$loc" \
         --project="$kproj" --member="$member" --role="$ACP_CMEK_ROLE" --condition=None --quiet >/dev/null 2>"$err" </dev/null; then
@@ -3811,9 +3811,9 @@ ensure_secret_created() {
   fi
   local sm_err sm_attempt repl_file=""
   local -a repl_args=()
-  sm_err="$(mktemp)"
+  sm_err="$(umask 077; mktemp)"
   if [[ -n "${REGION_KMS_KEY:-}" ]]; then
-    repl_file="$(mktemp)"
+    repl_file="$(umask 077; mktemp)"
     printf '{"userManaged":{"replicas":[{"location":"%s","customerManagedEncryption":{"kmsKeyName":"%s"}}]}}' \
       "$region" "$REGION_KMS_KEY" >"$repl_file"
     repl_args=(--replication-policy-file="$repl_file")
@@ -3863,7 +3863,7 @@ ensure_secret_created() {
 # such as PERMISSION_DENIED return immediately without sleeping.
 _bind_project_role_retry() {
   local project="$1" member="$2" role="$3" err_file attempt
-  err_file="$(mktemp)"
+  err_file="$(umask 077; mktemp)"
   for attempt in 1 2 3 4; do
     if gcloud projects add-iam-policy-binding "$project" --member "$member" --role "$role" \
         --condition=None --quiet >/dev/null 2>"$err_file"; then
@@ -3907,7 +3907,7 @@ PYLOC
 # Returns non-zero when the dataset cannot be read or updated.
 grant_dataset_role() {
   local file rc=0
-  file="$(mktemp)"
+  file="$(umask 077; mktemp)"
   if ! bq --project_id "$1" show --format=prettyjson "${1}:${2}" >"$file" 2>/dev/null; then
     rm -f "$file"
     return 1
@@ -4350,7 +4350,7 @@ ensure_ai_log_sink() {
     local mk_err mk_try mk_ok=0
     local -a bq_kms_args=()
     [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && bq_kms_args=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
-    mk_err="$(mktemp)"
+    mk_err="$(umask 077; mktemp)"
     if [[ "${DRY_RUN:-0}" == "1" ]]; then
       run bq --project_id "$project" --location "$location" mk --dataset ${bq_kms_args[@]+"${bq_kms_args[@]}"} \
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}"
@@ -4504,8 +4504,8 @@ prepare_linked_project_telemetry() {
 enable_data_access_logs() {
   local project="$1" file err_file changed attempt skip_csv="" bad_svc
   for attempt in 1 2 3 5; do
-    file="$(mktemp)"
-    err_file="$(mktemp)"
+    file="$(umask 077; mktemp)"
+    err_file="$(umask 077; mktemp)"
     if ! gcloud projects get-iam-policy "$project" --format=json >"$file" 2>/dev/null; then
       rm -f "$file" "$err_file"
       warn "cannot read IAM policy of ${project} to update Data Access audit logs; continuing"

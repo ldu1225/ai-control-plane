@@ -52,6 +52,8 @@ def bootstrap(ctx, handler):
         if not isinstance(d, dict):
             continue
         item = dict(d)
+        if not ctx.identity.is_admin:
+            item.pop("parent", None)
         pid = item.get("id")
         if "displayName" not in item:
             item["displayName"] = item.get("name") or pid
@@ -88,7 +90,8 @@ def bootstrap(ctx, handler):
                       "today": timeutil.today_in(ws["timezone"]).isoformat()},
         "pricingAlerts": dict(pricing_sync.pricing_alert_summary(ctx.app.settings),
                               schedule=pricing_sync.schedule_info(s)),
-        "telemetryRouting": telemetry_routing.alert_summary(ctx.app) if s["modules"].get("telemetry") else None,
+        "telemetryRouting": telemetry_routing.alert_summary(ctx.app)
+        if (s["modules"].get("telemetry") and ctx.identity.is_admin) else None,
         # AI Analyst is shown to viewers only when they may use it (analyst.available_to).
         "modules": [{"id": m, "enabled": bool(s["modules"].get(m, False)) and
                      (m != "analyst" or analyst.available_to(ctx.identity, s))} for m in config.MODULE_IDS],
@@ -798,3 +801,62 @@ def ai_test(ctx):
     except GcpError as err:
         _code, message = describe_error(err, "The model %s" % model)
         return {"model": model, "ok": False, "latencyMs": None, "message": message}
+
+
+def webhook_test(ctx):
+    """POST /api/v1/settings/webhook-test: sends a test message to an allowlisted Slack or Google Chat webhook
+    (admin-only, CSRF-protected, DNS-pinned HTTPS, no redirects)."""
+    import json
+    from . import base as _base, budget_alerts
+    body = ctx.body if isinstance(ctx.body, dict) else {}
+    target = str(body.get("target") or "governance").strip().lower()
+    if target not in ("governance", "telemetry"):
+        raise ApiError("bad_request", "Field 'target' must be 'governance' or 'telemetry'.")
+    raw_url = body.get("url")
+    if raw_url is not None and not isinstance(raw_url, str):
+        raise ApiError("bad_request", "Field 'url' must be a string.")
+    url = str(raw_url or "").strip()
+    if not url:
+        if target == "telemetry":
+            url = (((ctx.settings.get("telemetry") or {}).get("routing") or {}).get("notify_webhook_url") or "").strip()
+        else:
+            url = (((ctx.settings.get("governance") or {}).get("antigravity") or {}).get("webhook_url") or "").strip()
+    if not url:
+        raise ApiError("bad_request", "Enter a webhook URL before sending a test message.")
+    if not config.valid_webhook(url):
+        raise ApiError(
+            "bad_request",
+            "Webhook URL must be an https address on an allowed host (%s)." % ", ".join(config.WEBHOOK_HOSTS),
+        )
+    product = ((ctx.settings.get("product") or {}).get("name") or "AI Control Plane").strip()
+    label = "BigQuery routing" if target == "telemetry" else "Governance budgets"
+    payload = json.dumps({
+        "text": budget_alerts.webhook_text("[%s] Test webhook message (%s)." % (product, label))
+    }).encode("utf-8")
+    t0 = time.monotonic()
+    try:
+        with _base.open_pinned_https(
+            url, method="POST", body=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=5, allowed_hosts=config.WEBHOOK_HOSTS,
+            allow_redirects=False, check_status=False,
+        ) as resp:
+            resp.read(256)
+            status = int(resp.status)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            ok = 200 <= status < 300
+            return {
+                "ok": ok,
+                "status": status,
+                "latencyMs": latency_ms,
+                "message": "Test webhook delivered successfully." if ok
+                else "Webhook endpoint returned HTTP %d." % status,
+            }
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("webhook test failed target=%s err=%s", target, type(err).__name__)
+        return {
+            "ok": False,
+            "status": None,
+            "latencyMs": int((time.monotonic() - t0) * 1000),
+            "message": "Webhook delivery failed (%s)." % type(err).__name__,
+        }

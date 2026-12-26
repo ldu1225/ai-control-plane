@@ -651,7 +651,8 @@ def _fact_day(item, zone, *, granularity="hour"):
     return ts.astimezone(zone).date()
 
 
-def _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=None, *, granularity="hour"):
+def _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=None, *,
+                             granularity="hour", cost_scale=1.0, currency=None):
     """Builds dense daily time-series grouped simultaneously by project, user and model from already-fetched
     /v1/usage/facts rows (0 extra upstream RPCs)."""
     days = []
@@ -662,6 +663,8 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
     buckets = [d.isoformat() for d in days]
     idx_by_day = {d: i for i, d in enumerate(days)}
     n = len(buckets)
+    scale = float(cost_scale) if isinstance(cost_scale, (int, float)) and not isinstance(cost_scale, bool) \
+        and cost_scale > 0 else 1.0
 
     def _empty_bucket():
         return {
@@ -687,7 +690,7 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
         bi = idx_by_day[day]
         reqs = to_int(item.get("requests"))
         toks = to_int(item.get("total_tokens"))
-        cost = caps_usage.fact_cost(item)
+        cost = caps_usage.fact_cost(item) * scale
         if reqs == 0 and toks == 0 and cost == 0.0:
             continue
         total_cost += cost
@@ -763,7 +766,7 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
             })
         return out
 
-    return {
+    out = {
         "buckets": buckets,
         "granularity": "day",
         "totals": {
@@ -780,6 +783,9 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
         "byUser": _finalize(dims["user"]),
         "byModel": _finalize(dims["model"]),
     }
+    if currency:
+        out["currency"] = currency
+    return out
 
 
 def project_caps_viewer_view(data):
@@ -999,8 +1005,18 @@ def project_caps(ctx):
     currency, currency_summary = _summarize_project_currencies(
         ctx, projects, by_pid, projects_data, policy_data, has_custom, facts_currency=facts_resp_ccy,
     )
+    facts_src_ccy = str(facts_resp_ccy or policy_data.get("currency") or "USD").strip().upper()
+    trend_scale = 1.0
+    trend_ccy = currency
+    if facts_src_ccy != currency:
+        trend_rates = {c: _fx_rate_from_usd(ctx, c) for c in (facts_src_ccy, currency)}
+        factor = _convert_currency(1.0, facts_src_ccy, currency, trend_rates)
+        if factor is not None:
+            trend_scale = factor
+        else:
+            trend_ccy = facts_src_ccy
     trends = _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=projects,
-                                      granularity=facts_gran)
+                                      granularity=facts_gran, cost_scale=trend_scale, currency=trend_ccy)
 
     summary = {
         "total": len(projects),

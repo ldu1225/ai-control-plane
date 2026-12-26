@@ -85,6 +85,8 @@ const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 /** Cloud Logging LogSeverity values, lowest first. */
 const SEVERITIES = ['DEFAULT', 'DEBUG', 'INFO', 'NOTICE', 'WARNING', 'ERROR', 'CRITICAL', 'ALERT', 'EMERGENCY'];
 
+const WEBHOOK_HOSTS = ['hooks.slack.com', 'chat.googleapis.com'];
+
 function isHttpsUrl(v) {
   try {
     const u = new URL(String(v));
@@ -92,6 +94,51 @@ function isHttpsUrl(v) {
   } catch (e) {
     return false;
   }
+}
+
+function isAllowedWebhookUrl(v) {
+  try {
+    const u = new URL(String(v).trim());
+    const portOk = !u.port || u.port === '443';
+    return u.protocol === 'https:' && WEBHOOK_HOSTS.includes(u.hostname.toLowerCase()) && !u.username && !u.password && portOk;
+  } catch (e) {
+    return false;
+  }
+}
+
+function webhookTestButton(target, getUrl, editable) {
+  if (!editable) return null;
+  const btn = button({
+    label: t('Send test webhook'),
+    variant: 'ghost',
+    icon: 'send',
+    onClick: async () => {
+      const url = String(getUrl() || '').trim();
+      if (!url) {
+        toast({ title: t('Webhook test failed'), text: t('Enter a webhook URL first.'), tone: 'warning' });
+        return;
+      }
+      if (!isAllowedWebhookUrl(url)) {
+        toast({ title: t('Webhook test failed'), text: t('Enter an https URL on hooks.slack.com or chat.googleapis.com, or leave it empty.'), tone: 'warning' });
+        return;
+      }
+      setBusy(btn, true, t('Testing'));
+      try {
+        const res = await api.post('/api/v1/settings/webhook-test', { target, url });
+        const d = res && res.data ? res.data : {};
+        if (d.ok) {
+          toast({ title: t('Test webhook sent'), text: serverText(d.message) || t('Test webhook delivered successfully.'), tone: 'success' });
+        } else {
+          toast({ title: t('Webhook test failed'), text: serverText(d.message) || '', tone: 'danger' });
+        }
+      } catch (err) {
+        toast({ title: t('Webhook test failed'), text: errorText(err), tone: 'danger' });
+      } finally {
+        setBusy(btn, false);
+      }
+    },
+  });
+  return btn;
 }
 
 function isGoogleDocUrl(v) {
@@ -1571,10 +1618,16 @@ function governance(ctx, panel, data, editable) {
     { path: ['cycle_start'], label: t('Custom cycle start date'), type: 'date', tip: t('Anchor date (YYYY-MM-DD) for custom cycles.') },
     { path: ['reset_time'], label: t('Reset time'), mono: true, placeholder: '00:00', help: t('HH:MM in the reset time zone'), check: (v) => (!v || /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? '' : t('Enter the reset time as HH:MM, for example 09:00.')) },
     { path: ['usage_source'], label: t('FinOps token readings'), type: 'select', options: [{ value: 'auto', label: t('Automatic') }, { value: 'bigquery', label: t('BigQuery log sink') }, { value: 'logging', label: t('Cloud Logging API') }] },
-    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, tip: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), placeholder: 'https://chat.googleapis.com/...', check: (v) => (!v || isHttpsUrl(v) ? '' : t('Enter an https address or leave it empty.')) },
+    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, tip: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), help: t('Allowed hosts: hooks.slack.com, chat.googleapis.com.'), placeholder: 'https://chat.googleapis.com/...', check: (v) => (!v || isAllowedWebhookUrl(v) ? '' : t('Enter an https URL on hooks.slack.com or chat.googleapis.com, or leave it empty.')) },
   ];
-  panel.append(sectionForm(ctx, {
+  let govCard = null;
+  const govWebhookTest = webhookTestButton('governance', () => {
+    const inp = govCard ? govCard.querySelector('input[placeholder="https://chat.googleapis.com/..."]') : null;
+    return inp ? inp.value : getPath(data.effective, ['governance', 'antigravity', 'webhook_url']);
+  }, editable);
+  govCard = sectionForm(ctx, {
     title: t('AI usage cap policy'), subtitle: t('Synced to the Caps API policy on save; the Caps API evaluates and enforces the caps.'), section: 'governance', data, editable,
+    extraActions: govWebhookTest,
     intro: isLegacyCredit ? banner({
       tone: 'info',
       title: t('Legacy credit-budget cap model'),
@@ -1584,7 +1637,8 @@ function governance(ctx, panel, data, editable) {
     // never the credit or enforcement settings below.
     resetKeys: capFields.map((f) => f.path.join('.')).concat(['model_prices', 'credit_model_prefixes', 'legacy_marker_roles', 'inference_log', 'audit_log_name']),
     fields: capFields,
-  }));
+  });
+  panel.append(govCard);
   if (isLegacyCredit) panel.append(creditForm(ctx, data, editable));
   panel.append(enforcementForm(ctx, data, editable));
   panel.append(sectionForm(ctx, {
@@ -2076,11 +2130,17 @@ function dataCollection(ctx, panel, data, editable) {
     ],
   }));
 
+  let routingCard = null;
   const routingAction = telemetryOn ? button({ label: t('Telemetry Extensions'), icon: 'plug', variant: 'ghost', onClick: () => ctx.navigate('#/extensions') }) : null;
-  panel.append(sectionForm(ctx, {
+  const routingWebhookTest = webhookTestButton('telemetry', () => {
+    const inp = routingCard ? routingCard.querySelector('input[placeholder="https://chat.googleapis.com/..."]') : null;
+    return inp ? inp.value : getPath(data.effective, ['telemetry', 'routing', 'notify_webhook_url']);
+  }, editable);
+  const routingExtras = (routingAction || routingWebhookTest) ? h('div', { class: 'row' }, routingAction, routingWebhookTest) : null;
+  routingCard = sectionForm(ctx, {
     title: t('BigQuery routing cost controls'),
     subtitle: t('Defaults for routes that copy log entries to BigQuery with the Log Router. Routed entries are billed as BigQuery streaming inserts and storage; each route can override these values.'),
-    section: 'telemetry', resetKeys: ['routing'], data, editable, showDefaults: true, extraActions: routingAction,
+    section: 'telemetry', resetKeys: ['routing'], data, editable, showDefaults: true, extraActions: routingExtras,
     fields: [
       { heading: t('Destination') },
       { path: ['routing', 'dataset'], label: t('Routed dataset'), mono: true, check: (v) => (/^[A-Za-z0-9_]{1,1024}$/.test(v) ? '' : t('Use letters, digits and underscores only.')), help: t('BigQuery dataset that receives routed entries. It is created on first use.') },
@@ -2098,9 +2158,10 @@ function dataCollection(ctx, panel, data, editable) {
       { path: ['routing', 'auto_resume'], label: t('Resume automatically'), type: 'switch', help: t('Paused routes resume at the start of the next local day.') },
       { path: ['routing', 'max_sinks'], label: t('Maximum routes'), type: 'number', min: 1, max: 200, integer: true, range: true, help: t('Log Router sinks that this workspace may create.') },
       { path: ['routing', 'follow_groups'], label: t('Follow log groups'), type: 'switch', help: t('Logs that join a routed group later are added to its route while the volume stays within budget.') },
-      { path: ['routing', 'notify_webhook_url'], label: t('Notification webhook'), mono: true, wide: true, placeholder: 'https://chat.googleapis.com/...', check: (v) => (!v || isHttpsUrl(v) ? '' : t('Enter an https address or leave it empty.')), tip: t('Slack or Google Chat webhook (https) notified when a route is paused or over budget. Empty = no notifications.') },
+      { path: ['routing', 'notify_webhook_url'], label: t('Notification webhook'), mono: true, wide: true, placeholder: 'https://chat.googleapis.com/...', help: t('Allowed hosts: hooks.slack.com, chat.googleapis.com.'), check: (v) => (!v || isAllowedWebhookUrl(v) ? '' : t('Enter an https URL on hooks.slack.com or chat.googleapis.com, or leave it empty.')), tip: t('Slack or Google Chat webhook (https) notified when a route is paused or over budget. Empty = no notifications.') },
     ],
-  }));
+  });
+  panel.append(routingCard);
 }
 
 function access(ctx, panel, data, editable) {

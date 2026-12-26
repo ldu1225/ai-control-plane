@@ -543,7 +543,7 @@ class GoogleModeConfigTest(unittest.TestCase):
                         "POST", "/api/v1/auth/login",
                         body=json.dumps({"username": "admin", "password": password}).encode("utf-8"),
                         headers={"Host": "dash.example.com", "Content-Type": "application/json",
-                                 "Cookie": "cp_csrf=%s" % csrf, "X-CSRF-Token": csrf},
+                                 "Cookie": "__Host-cp_csrf=%s" % csrf, "X-CSRF-Token": csrf},
                     )
                     r = conn.getresponse()
                     return r.status, json.loads(r.read().decode("utf-8"))
