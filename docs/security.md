@@ -170,7 +170,7 @@ AI 애널리스트는 모델이 쓴 SQL을 실행하므로 매개변수 바인�
 
 **1단계: 텍스트 검사** (`services/analyst.py` `guard_sql`)
 
-- 문장 하나만(세미콜론 금지), `SELECT` 또는 `WITH`로 시작, 20,000자 이하.
+- 문장 하나만(세미콜론 금지), `SELECT` 또는 `WITH`로 시작, 20,000자 이하. `WITH RECURSIVE` 거부.
 - 금지 키워드: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`, `DROP`, `ALTER`, `TRUNCATE`, `GRANT`, `REVOKE`, `EXPORT`,
   `LOAD`, `CALL`, `DECLARE`, `SET`, `EXECUTE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `ASSERT`, `RAISE`(문자열·주석·백틱 식별자 밖).
 - 테이블 범위: 모든 FROM 절의 모든 항목(첫 항목, 쉼표 뒤, `JOIN` 뒤, 조인 조건 뒤, 괄호 조인, 하위 쿼리, 파이프 구문)과
@@ -201,7 +201,7 @@ AI 애널리스트는 모델이 쓴 SQL을 실행하므로 매개변수 바인�
 
 **실행과 대상**
 
-- 실행: `analyst.max_bytes_billed`(실행 작업에도 `maximumBytesBilled`로 적용), `analyst.max_rows` 상한. 실패 시 최대 2번
+- 실행: `analyst.max_bytes_billed`(실행 작업에도 `maximumBytesBilled`로 적용), `analyst.max_rows`, `analyst.job_timeout_ms`(기본 `60000` ms, 설정 범위 `1000..120000` ms; BigQuery `jobTimeoutMs`로 서버 측 작업을 취소해 실행 상태로 남기지 않음, 타임아웃 시 재시도 안 함), 사용자당 동시 실행 1건 상한. SQL 오류 시 최대 2번
   고쳐 쓰며 매번 두 단계를 다시 거칩니다.
 - 사용 가능 대상(`available_to`): 관리자는 항상. 뷰어는 관리자가 허용했거나(`analyst.allow_viewers`) 뷰어 마스킹이 꺼져
   있을 때. 게스트는 관리자가 뷰어를 허용했을 때만.

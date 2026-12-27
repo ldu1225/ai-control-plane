@@ -442,8 +442,39 @@ def summary(ctx):
         kpis["notebooklmPrompts"] = _kpi(disabled=not mods.get("notebooklm"))
     if agy is not None and agy.ok:
         prev_tokens = prev_totals.get("agyTokens")
-        kpis["antigravityTokens"] = _kpi(sum(u["tokens"] for u in agy.users.values()), prev_tokens,
-                                         users=people_with_requests(agy))
+        agy_truncated = bool(getattr(agy, "truncated", False))
+        agy_total_count = getattr(agy, "total_count", None)
+        agy_tokens = sum(u["tokens"] for u in agy.users.values())
+        agy_users = people_with_requests(agy)
+        # Eliminate silent truncation on Overview KPIs: when the user list was truncated, prefer server-aggregated
+        # summary totals or /v1/usage/facts so org-wide Antigravity tokens are never silently undercounted.
+        if agy_truncated:
+            agy_summary = getattr(agy, "summary", None) if isinstance(getattr(agy, "summary", None), dict) else {}
+            by_surf = agy_summary.get("by_surface") if isinstance(agy_summary.get("by_surface"), dict) else {}
+            surf_agy = by_surf.get("antigravity") if isinstance(by_surf.get("antigravity"), dict) else {}
+            agg_tokens = surf_agy.get("total_tokens")
+            if agg_tokens is None and models is not None:
+                # Re-use already-computed aggregated Antigravity facts from models_usage if available.
+                cache = getattr(getattr(ctx, "app", None), "cache", None)
+                if cache is not None and hasattr(cache, "get"):
+                    hit, cached = cache.get(("memo", "models_usage", ctx.version, ctx.selected_project, rng))
+                    if hit and isinstance(cached, tuple) and cached and isinstance(cached[0], dict) and cached[0].get("capsApi"):
+                        agg_tokens = sum(int(v.get("tokens") or 0) for entry in (cached[0].get("models") or {}).values()
+                                         for v in (entry.get("agy") or {}).values())
+            if agg_tokens is None:
+                sub_facts = caps_usage.facts(ctx, rng, "surface", surface="antigravity", max_pages=5)
+                if sub_facts and sub_facts.get("rows") is not None:
+                    agg_tokens = sum(to_int(item.get("total_tokens")) for _, item in sub_facts["rows"])
+            if isinstance(agg_tokens, (int, float)) and not isinstance(agg_tokens, bool) and int(agg_tokens) >= agy_tokens:
+                agy_tokens = int(agg_tokens)
+            if isinstance(agy_total_count, int) and agy_total_count > agy_users:
+                agy_users = max(agy_users, to_int(surf_agy.get("users")) or agy_users)
+        extra_agy = {"users": agy_users}
+        if agy_truncated:
+            extra_agy["truncated"] = True
+            extra_agy["total_count"] = agy_total_count
+            extra_agy["totalCount"] = agy_total_count
+        kpis["antigravityTokens"] = _kpi(agy_tokens, prev_tokens, **extra_agy)
     else:
         kpis["antigravityTokens"] = _kpi(disabled=not mods.get("antigravity"), users=None)
 

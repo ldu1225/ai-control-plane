@@ -257,8 +257,10 @@ class QueryParsingTest(unittest.TestCase):
             with self.assertRaises(ApiError):
                 httpkit.parse_json_object(raw)
         self.assertEqual(httpkit.parse_query("start=2026-10-01&start=2026-10-02"), {"start": "2026-10-01"})
+        # Max WIF principal URI (647 chars) fits within the 700-char limit; >700 is rejected.
+        self.assertEqual(httpkit.parse_query("email=" + "a" * 647)["email"], "a" * 647)
         with self.assertRaises(ApiError):
-            httpkit.parse_query("x=" + "a" * 600)
+            httpkit.parse_query("x=" + "a" * 701)
 
 
 class StartupBindTest(unittest.TestCase):

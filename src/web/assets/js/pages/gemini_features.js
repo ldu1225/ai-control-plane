@@ -108,20 +108,17 @@ const MODEL_GROUPS = [
 ];
 
 /* Fallback Gemini Enterprise catalog used only when WidgetConfig (modelInfoView=ADMIN) cannot be read.
+   Do not assert defaultOn/defaultOff here: authoritative per-app defaults come only from live WidgetConfig.
    Entry shape: [modelId, group, displayName, flags]. */
 const FALLBACK_MODELS = [
+  ['gemini-helium', 'gemini', 'Gemini Helium', {}],
   ['gemini-4-neon', 'gemini', 'Gemini 4 Neon', {}],
   ['gemini-4-hydrogen', 'gemini', 'Gemini 4 Hydrogen', {}],
+  ['gemini-4-hydrogen-fast', 'gemini', 'Gemini 4 Hydrogen Fast', {}],
   ['gemini-4-carbon', 'gemini', 'Gemini 4 Carbon', {}],
   ['gemini-4-argon', 'gemini', 'Gemini 4 Argon', {}],
-  ['gemini-3.8-flash', 'gemini', 'Gemini 3.8 Flash', { defaultOn: true }],
-  ['gemini-3.7-flash', 'gemini', 'Gemini 3.7 Flash', {}],
-  ['gemini-3.5-flash', 'gemini', 'Gemini 3.5 Flash', { defaultOn: true, lockedOn: true }],
-  ['gemini-3.1-pro-preview', 'gemini', 'Gemini 3.1 Pro', { preview: true }],
-  ['gemini-2.5-pro', 'gemini', 'Gemini 2.5 Pro', { defaultOn: true }],
   ['gemini-3.1-flash-image', 'image', 'Gemini 3.1 Flash Image', {}],
   ['gemini-3-pro-image', 'image', 'Gemini 3 Pro Image', { globalOnly: true }],
-  ['gemini-2.5-flash-image', 'image', 'Gemini 2.5 Flash Image', { defaultOn: true }],
   ['claude-opus-5-5', 'partner', 'Claude Opus 5.5', { partner: true }],
   ['claude-sonnet-5-5', 'partner', 'Claude Sonnet 5.5', { partner: true }],
 ];
@@ -192,7 +189,7 @@ function modelRows(modelKeys, resolvedMeta, availableModels) {
         group,
         label: (live && live.displayName) || label,
         description: (live && live.description) || null,
-        defaultOn: Boolean(flags.defaultOn),
+        defaultOn: typeof flags.defaultOn === 'boolean' ? flags.defaultOn : null,
         lockedOn: Boolean(flags.lockedOn),
         preview: Boolean(flags.preview || (live && live.isPreview)),
         partner: Boolean(flags.partner),
@@ -756,12 +753,14 @@ function matrixRow(model, row, apps, admin, repaint) {
     apps.map((app) => cell(model, row, app, admin, repaint)));
 }
 
-/** Label of a state as shown to people; model defaults say whether the default is on or off. */
+/** Label of a state as shown to people; model defaults say whether the default is on or off only when live WidgetConfig confirmed it. */
 function stateLabel(model, row, state) {
   const isModels = model.section === 'models';
   const labels = isModels ? MODEL_STATE_LABELS : STATE_LABELS;
   if (!isModels || state !== 'default' || row.legacy) return t(labels[state]);
-  return row.defaultOn || row.lockedOn ? t('Default (on)') : t('Default (off)');
+  if (row.lockedOn || row.defaultOn === true) return t('Default (on)');
+  if (row.defaultOn === false) return t('Default (off)');
+  return t(labels[state]);
 }
 
 function cell(model, row, app, admin, repaint) {

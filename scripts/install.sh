@@ -36,11 +36,11 @@ export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${ACP_REPO_URL:-https://github.com/ldu1225/ai-control-plane.git}"
 INSTALL_DIR="${ACP_INSTALL_DIR:-$HOME/ai-control-plane}"
-# Branch or release tag to install. Production installs pin a release, for example ACP_REF=v2.12.1 (the install report
+# Branch or release tag to install. Production installs pin a release, for example ACP_REF=v2.13.0 (the install report
 # prints its follow-up commands with the release of the checkout it ran from). Default: main.
 REPO_REF="${ACP_REF:-main}"
 [[ "$REPO_REF" =~ ^[A-Za-z0-9._/-]{1,80}$ && "$REPO_REF" != -* ]] || {
-  echo "error: ACP_REF must be a branch or tag name such as v2.12.1 (got '${REPO_REF}') [한국어] ACP_REF 는 브랜치나 릴리스 태그 이름이어야 합니다(예: v2.12.1)." >&2
+  echo "error: ACP_REF must be a branch or tag name such as v2.13.0 (got '${REPO_REF}') [한국어] ACP_REF 는 브랜치나 릴리스 태그 이름이어야 합니다(예: v2.13.0)." >&2
   exit 1
 }
 export ACP_REF="$REPO_REF"
@@ -106,9 +106,11 @@ Options
   --dataset NAME  --dataset-location LOC  --ge-locations LIST
   --vpc-network NAME  --vpc-subnet NAME  --vpc-egress MODE  ("none" clears --vpc-network/--vpc-subnet)
   --ingress MODE                      Cloud Run ingress (all | internal-and-cloud-load-balancing | internal; auto-adapted under run.allowedIngress)
+  --public-base-url URL               Public https:// URL for custom domain / HTTPS Load Balancer (saved as PUBLIC_BASE_URL)
   --kms-key auto|KEY  --dataset-kms-key KEY   CMEK Cloud KMS key for buckets, secrets, AR, BigQuery, Cloud Run & Scheduler
   --read-only | --no-read-only  --[no-]data-access-logs  --[no-]log-prompts
-  --[no-]prepare-linked-projects  --[no-]auto-discover-projects
+  --prepare-linked-projects | --no-prepare-linked-projects
+  --auto-discover-projects | --no-auto-discover-projects
   --maintenance-schedule CRON | --no-maintenance-schedule
   --caps-api-url URL                  Caps API base URL (required, https; install the Caps API first)
   --caps-api-project ID               Project of the Caps API: issues this dashboard's API key with its bootstrap
@@ -117,7 +119,8 @@ Options
                                       (projects/P/locations/R/workerPools/NAME, or NAME in --region; none clears)
   --settings-bucket NAME  --session-secret NAME  --billing-export PROJECT.DATASET.TABLE (alias --billing-table)
                                       Resources of the deployment; a re-run inherits them from the running dashboard
-  Passed to scripts/deploy.sh for this run only: --config FILE  --skip-preflight-blockers
+  Passed to scripts/deploy.sh for this run only: --config FILE  --skip-preflight-blockers  --skip-caps-probe
+  --reset-admin-password              Break-glass: rotate built-in 'admin' one-time reset token (acp-reset-...) in Secret Manager
   --allow-config-change               Go ahead although this run changes the region, settings bucket or session secret
                                       of the running dashboard (without it the run stops with a guide)
   --new-deployment                    A new, separate dashboard: nothing is inherited from a running one
@@ -353,6 +356,12 @@ while [[ $# -gt 0 ]]; do
     --ingress)
       need_val "$@"; one_of "$1" "$(lower_trim "$2")" all internal internal-and-cloud-load-balancing
       save_setting INGRESS "$(lower_trim "$2")"; EXTRA_ARGS+=("$1" "$(lower_trim "$2")"); shift 2 ;;
+    --public-base-url)
+      need_val "$@"
+      _pub_url="$(trim_ws "$2")"
+      _pub_url="${_pub_url%/}"
+      valid_caps_api_url "$_pub_url" || die "$1 must be an https:// URL without credentials, query or fragment"
+      save_setting PUBLIC_BASE_URL "$_pub_url"; EXTRA_ARGS+=("$1" "$_pub_url"); shift 2 ;;
     --kms-key)
       need_val "$@"
       save_setting KMS_KEY "$2"; EXTRA_ARGS+=("$1" "$2"); PREPARE_ARGS+=("$1" "$2"); shift 2 ;;
@@ -393,7 +402,7 @@ while [[ $# -gt 0 ]]; do
       EXTRA_ARGS+=("$1"); shift ;;
     # Passed to deploy.sh for this run only (never saved; a saved rotation would issue a new key on every run).
     --config|--image) need_val "$@"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
-    --skip-preflight-blockers|--rotate-caps-api-key) EXTRA_ARGS+=("$1"); shift ;;
+    --skip-preflight-blockers|--rotate-caps-api-key|--skip-caps-probe|--reset-admin-password) EXTRA_ARGS+=("$1"); shift ;;
     # This run only as well: change an existing deployment's region / settings bucket / session secret on purpose, deploy
     # a separate new dashboard, or add the first-install IAP allowlist entries on an update.
     --allow-config-change) ALLOW_CONFIG_CHANGE=1; EXTRA_ARGS+=("$1"); shift ;;

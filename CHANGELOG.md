@@ -2,6 +2,28 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.13.0 — 2026-12-27
+
+Enterprise-scale BigQuery & Caps API v1.12.0 integration, security & break-glass recovery hardening, full CMEK (including EU/`europe` and US/`us` multi-regions) & internal-ingress/air-gap infrastructure readiness, and 17-route UI/Dark-Mode/mobile/i18n polish. Targets Caps API 1.12.0 (`7b297e9`).
+
+### Added & Hardened
+
+- **Caps API v1.12.0 Integration, Case-Sensitive Workforce Identity & BigQuery Scale (`caps_client.py`, `activity_months.py`, `caps_governance.py`, `caps_groups.py`, `caps_control.py`, `caps_chargeback.py`, `caps_requests.py`, `caps_wtu.py`, `org_model.py`, `chargeback.py`, `gemini_enterprise.py`, `model_armor.py`, `models.py`, `overview.py`, `users.py`)**:
+  - Uses Caps API v1.12.0 `/v1/usage/months` (with clean v1.11.1 fallback), `/v1/caps/users/batch` for bulk actions, `X-Caps-Timeout-Seconds` wait-only budget forwarding, `X-Request-Id` correlation, and `ETag`/`If-Match` optimistic locking on policy saves; pins `scripts/deploy.sh` auto-upgrade to `v1.12.0` (`7b297e9c79ffed658ac1f10fc1301bb51ed1e011`) and syncs `tests/unit/fixtures/caps_api_openapi.yaml`.
+  - Preserves exact case for external Workforce Identity (`principal://iam.googleapis.com/locations/global/workforcePools/.../subject/...`) across Governance, Chargeback, Org Model (rollback-safe dual-field storage compatible with v2.12.1 and Caps API v1.11.1), Requests, WTU, and Project Drilldown while keeping Google emails lower-cased.
+  - Known limitation: per-user credit terms (`paidBudget` / `creditMonth`) stored in `settings.json` cannot be saved separately for two external Workforce Identity subjects differing only by letter case; saving a colliding subject emits a warning.
+  - Replaces quadratic Model Armor attribution joins with bucketed `DIV(UNIX_SECONDS(ts), 900)` CTEs, adds partition pruning (`+3 DAY` upper bound for late-arriving logs) across Gemini Enterprise and Model Armor queries, and verifies identical results against v2.12.1.
+- **Security, Break-Glass Recovery, Key Rotation & AI Analyst Guard (`auth.py`, `security.py`, `app.py`, `httpkit.py`, `gcp.py`, `config.py`, `analyst.py`, `oauth_client.py`, `settings_store.py`, `pricing_sync.py`, `telemetry_routing.py`, `route_snapshots.py`)**:
+  - Adds `--reset-admin-password` one-time break-glass recovery tokens (`acp-reset-...`, single-use with forced password change, refused cleanly in IAP mode with recovery guide), stateless HMAC-signed `cp_known` known-device cookies (eliminating cross-IP global admin lockout DoS across multi-instance restarts), and zero-downtime `SESSION_SECRET_PREVIOUS` session-key rotation.
+  - Adds air-gapped IAP JWT verification via `IAP_JWKS_URL` and `IAP_PUBLIC_KEYS_JSON`, enforces `ALLOWED_OAUTH_HOSTS` / `PUBLIC_BASE_URL` host binding, and validates `TRUST_PROXY_HOPS` with automatic LB-only derivation (`TRUST_PROXY_HOPS_AUTO=1`) while preserving hand-set operator overrides.
+  - Enforces AI Analyst `WITH RECURSIVE` rejection, server-side BigQuery job cancellation via `analyst.job_timeout_ms` (default `60000` ms, equal to v2.12.1's wait; configurable `1000..120000` ms in `config.yaml` / Settings; cancels timed-out jobs on BigQuery with no retries), and a 1-running-query-per-user concurrency cap.
+- **CMEK, Internal Ingress, Supply Chain & Day-2 Operations (`terraform/*`, `scripts/{deploy,install,install_all,acp_freeze_enforcement}.sh`, `scripts/lib/common.sh`, `Dockerfile`, `requirements.lock`, `.github/workflows/tests.yml`, `README.md`, `README.en.md`, `docs/*`)**:
+  - Wires `KMS_KEY`, `BIGQUERY_KMS_KEY`, `DATASET_LOCATION`, and `PUBLIC_BASE_URL` in both Terraform and `deploy.sh`, provisions BigQuery's encryption service agent via `data "google_bigquery_default_service_account"`, and aligns BigQuery multi-region to Cloud KMS location matching (`EU -> europe`, `US -> us`, `global`, case-insensitive regional) across `Gcp.query()`, `telemetry_routing.py`, Terraform, `common.sh`, and `deploy.sh`.
+  - Upgrades GCS versioning lifecycle to `numNewerVersions=200` + `age=30` days plus 2-day expiry for `control-plane/aux/rs_*` snapshots (protecting customer `Delete` rules and applying to pre-existing buckets), routes Cloud Scheduler maintenance to `.run.app` `RUN_URL` for `internal` ingress, adds `--skip-caps-probe` and `--public-base-url`, lists uncarried hand-set variables on cross-region `--allow-config-change` moves, and respects `ORGPOL_LOCATIONS_RESTRICTED`.
+  - Pins all GitHub Actions to 40-char commit SHAs, adds universal hash-locked `requirements.lock` (with `tzdata`) installed via `pip install --require-hashes --no-deps` in multi-stage `Dockerfile` and CI, adds 8 mock-provider `terraform test` checks (`terraform/tests/deploy_matrix.tftest.hcl`), and adds Day-2 Break-Glass Admin Lockout Recovery and Cloud Monitoring SLO sections to `README.md` and `README.en.md`.
+- **Console UI, Dark Mode, Mobile 390px, i18n & Full 17-Route Chrome Verification (`src/web/*`, `tests/ui/smoke_chrome.py`)**:
+  - Fixes Dark Mode blocked-user avatar contrast (5.66:1), eliminates `390px` mobile horizontal overflow and KPI clipping across all 17 routes, adds actionable Caps 503 degraded banners (`unavailable` / `caps_api_not_configured`), localizes Active Blocking Layers and Project Spend Caps labels (EN/KO), fixes undefined CSS tokens and Dark Mode chart/category icon colors, removes all legacy Gemini model strings (`gemini-helium` / `gemini-4-*`), and expands `tests/ui/smoke_chrome.py` to verify all 17 routes across Admin/Viewer, Light/Dark, EN/KO, 1440/1024/390px, real CDP `Escape` on `<dialog>`, Caps 503 degraded state, and Dark Mode avatar contrast.
+
 ## 2.12.1 — 2026-12-27
 
 Pre-customer-handover live verification patch release: `curl` process-substitution self-bootstrap for `scripts/install_all.sh`, defense-in-depth `Origin` host enforcement in CSRF validation, mobile `390px` KPI layout polish, and Terraform hardening (`settings_bucket_force_destroy` opt-in + `gemini-helium` default). Targets Caps API 1.11.1 (`650f807`).
@@ -175,7 +197,7 @@ Zero-Mercy 7-Gate red-team audit hardening for Caps API 1.8.2 parity, UI/i18n ac
 
 ### Verification
 
-- Unit tests: **1,480/1,480 PASS**, `bash -n` OK, `prepublish_scan.py` clean (`340 files, 0 issues`), AI Analyst golden eval `698/698 PASS`.
+- Unit tests: **1,480/1,480 PASS**, `bash -n` OK, `prepublish_scan.py` clean (`340 files, 0 issues`), AI Analyst evaluation dataset format check (`run_eval.py validate`) `698/698 PASS`.
 
 ## 2.9.1 — 2026-12-21
 
@@ -189,7 +211,7 @@ Live-verified hardening for Caps API 1.8.1 large-scale IAM Deny (>2,500 principa
 
 ### Verification
 
-- Unit tests: **1,477 tests PASS**, `prepublish_scan.py` clean (`340 files, 0 issues`), AI Analyst eval `698/698 PASS`.
+- Unit tests: **1,477 tests PASS**, `prepublish_scan.py` clean (`340 files, 0 issues`), AI Analyst evaluation dataset format check (`run_eval.py validate`) `698/698 PASS`.
 - Live end-to-end verified against live Caps API 1.8.1 server at 2,503 blocked principals (`G6_DENY_CAPACITY: pass`, `min_capacity: 5000`, `projects` and `organization` attachment modes).
 
 ## 2.9.0 — 2026-12-21

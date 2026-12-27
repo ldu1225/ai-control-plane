@@ -21,6 +21,11 @@ YM_COMPACT_RE = re.compile(r"^(20\d{2})(0[1-9]|1[0-2])\Z")
 YM_RE = re.compile(r"^(20\d{2})-(0[1-9]|1[0-2])\Z")
 SHARD_DATE_RE = re.compile(r"^(20\d{2})(0[1-9]|1[0-2])\d{2}\Z")
 
+USAGE_MONTHS_PATH = "/v1/usage/months"
+SUCCESS_CACHE_TTL = 1800
+ERROR_CACHE_TTL = 45          # short negative TTL prevents request storms during transient outages
+FALLBACK_DAY_WINDOW = 365     # keep full 12 months at explicit day grain on legacy Caps APIs (<=1,095 rows)
+
 _AGY_PREFIXES = ("businessaicode_",)
 _MODEL_TABLE_PREFIXES = ("businessaicode_", "aiplatform_googleapis_com_inference")
 _USER_TABLE_PREFIXES = (
@@ -125,35 +130,151 @@ def _billing_months(ctx, errors=None):
     return months
 
 
+def _add_surface_month(buckets, ym, surface):
+    ym = _norm_ym(ym)
+    if not ym:
+        return
+    surf = str(surface or "").strip().lower()
+    buckets["all"].add(ym)
+    buckets["users"].add(ym)
+    if surf != "gemini_enterprise":
+        buckets["models"].add(ym)
+    if surf == "antigravity":
+        buckets["antigravity"].add(ym)
+
+
 def _caps_months(ctx, today, errors=None):
-    """Months with Antigravity or Gemini Platform activity reported by the Caps API (1 day-granularity call)."""
+    """Months with Antigravity or Gemini Platform activity reported by the Caps API.
+
+    Uses the lightweight GET /v1/usage/months endpoint first (distinct YYYY-MM aggregation in BigQuery),
+    falling back to GET /v1/usage/facts?granularity=month, and only on legacy Caps APIs without either
+    to a bounded 90-day day-granularity query (eliminating the 365-day minute/hour OOM bomb)."""
     buckets = {"all": set(), "models": set(), "users": set(), "antigravity": set()}
-    if caps_client.client_for(ctx) is None:
+    client = caps_client.client_for(ctx)
+    if client is None:
         return buckets
-    start = today - dt.timedelta(days=364)
-    rng = timeutil.DateRange(start, today, "day", ctx.tz_name)
-    sub = ctx.child() if hasattr(ctx, "child") else ctx
+    selected_proj = getattr(ctx, "selected_project", "all")
+    params = {"days": 365}
+    if selected_proj and selected_proj != "all":
+        params["project"] = selected_proj
+
+    # 1. Preferred: dedicated lightweight GET /v1/usage/months endpoint.
     try:
-        got = caps_usage.facts(sub, rng, "surface")
+        reply = client.get(USAGE_MONTHS_PATH, params)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        telemetry = data.get("telemetry") if isinstance(data.get("telemetry"), dict) else {}
+        if telemetry.get("telemetry_ok") is False or telemetry.get("degraded_sources"):
+            if errors is not None:
+                errors.append("caps")
+        by_surface = data.get("by_surface") if isinstance(data.get("by_surface"), dict) else {}
+        populated = False
+        for surf, mlist in by_surface.items():
+            if not isinstance(mlist, list):
+                continue
+            for raw_ym in mlist:
+                _add_surface_month(buckets, raw_ym, surf)
+                populated = True
+        for entry in data.get("data") or ():
+            if not isinstance(entry, dict):
+                continue
+            raw_ym = entry.get("month")
+            surfs = entry.get("surfaces") if isinstance(entry.get("surfaces"), list) else ()
+            if surfs:
+                for surf in surfs:
+                    _add_surface_month(buckets, raw_ym, surf)
+                    populated = True
+            elif raw_ym:
+                _add_surface_month(buckets, raw_ym, "")
+                populated = True
+        if not populated:
+            for raw_ym in data.get("months") or ():
+                _add_surface_month(buckets, raw_ym, "")
+        return buckets
+    except caps_client.CapsApiError as err:
+        if err.status not in (404, 405):
+            LOG.info("caps /v1/usage/months unavailable: %s", err.code)
+            if errors is not None:
+                errors.append("caps")
+            return buckets
     except Exception as err:  # pylint: disable=broad-except
-        LOG.info("caps month discovery unavailable: %s", type(err).__name__)
+        LOG.info("caps /v1/usage/months unavailable: %s", type(err).__name__)
         if errors is not None:
             errors.append("caps")
         return buckets
-    if not got:
-        if errors is not None and any(w.get("code") in _base.TRANSIENT_CODES for w in getattr(sub, "warnings", ())):
+
+    # 2. Fallback 1: GET /v1/usage/facts?granularity=month&group_by=surface (365 days in <=13 rows).
+    start = today - dt.timedelta(days=364)
+    start_iso, end_iso = caps_usage.utc_day_window(start, today)
+    month_params = {
+        "start_time": start_iso,
+        "end_time": end_iso,
+        "granularity": "month",
+        "group_by": "surface",
+        "include": "none",
+        "limit": 1000,
+    }
+    if selected_proj and selected_proj != "all":
+        month_params["project"] = selected_proj
+    try:
+        reply = client.get(caps_usage.FACTS_PATH, month_params)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        for item in data.get("data") or ():
+            if not isinstance(item, dict):
+                continue
+            if not (item.get("requests") or item.get("total_tokens")):
+                continue
+            bstart = str(item.get("bucket_start") or "")
+            _add_surface_month(buckets, bstart[:7], item.get("surface") or "")
+        return buckets
+    except caps_client.CapsApiError as err:
+        if err.status not in (400, 404):
+            LOG.info("caps month-grain facts unavailable: %s", err.code)
+            if errors is not None:
+                errors.append("caps")
+            return buckets
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.info("caps month-grain facts unavailable: %s", type(err).__name__)
+        if errors is not None:
             errors.append("caps")
         return buckets
-    for day, item in got.get("rows") or ():
+
+    # 3. Fallback 2 (legacy Caps API v1.11.1 without /v1/usage/months or granularity=month):
+    # Query the full 365 days at EXPLICIT day grain (<= 1,095 rows across 3 surfaces, 1-2 pages, never hour/minute
+    # grain), preserving all 12 months without silent shortening.
+    fb_start = today - dt.timedelta(days=FALLBACK_DAY_WINDOW - 1)
+    fb_start_iso, fb_end_iso = caps_usage.utc_day_window(fb_start, today)
+    day_params = {
+        "start_time": fb_start_iso,
+        "end_time": fb_end_iso,
+        "granularity": "day",
+        "group_by": "surface",
+        "include": "none",
+        "limit": 1000,
+    }
+    if selected_proj and selected_proj != "all":
+        day_params["project"] = selected_proj
+    try:
+        if hasattr(client, "get_all"):
+            reply = client.get_all(caps_usage.FACTS_PATH, day_params, max_pages=3)
+        else:
+            reply = client.get(caps_usage.FACTS_PATH, day_params)
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.info("caps day-grain month discovery unavailable: %s", type(err).__name__)
+        if errors is not None:
+            errors.append("caps")
+        return buckets
+    data = reply.data if isinstance(getattr(reply, "data", None), dict) else {}
+    telemetry = data.get("telemetry") if isinstance(data.get("telemetry"), dict) else {}
+    if telemetry.get("telemetry_ok") is False or telemetry.get("degraded_sources"):
+        if errors is not None:
+            errors.append("caps")
+    for item in data.get("data") or ():
+        if not isinstance(item, dict):
+            continue
         if not (item.get("requests") or item.get("total_tokens")):
             continue
-        ym = day.strftime("%Y-%m")
-        surface = str(item.get("surface") or "")
-        buckets["all"].add(ym)
-        buckets["users"].add(ym)
-        buckets["models"].add(ym)
-        if surface == "antigravity":
-            buckets["antigravity"].add(ym)
+        bstart = str(item.get("bucket_start") or "")
+        _add_surface_month(buckets, bstart[:7], item.get("surface") or "")
     return buckets
 
 
@@ -232,6 +353,10 @@ def discover(ctx):
         kwargs = {"cacheable": lambda pair: not pair[1]}
         if want_fresh:
             kwargs["fresh"] = True
-        result, _ = cache.get_or_compute(cache_key, 1800, lambda: compute(ctx), **kwargs)
-        return result[0]
+        pair, cached = cache.get_or_compute(cache_key, SUCCESS_CACHE_TTL, lambda: compute(ctx), **kwargs)
+        result, had_error = pair
+        if had_error and not cached and hasattr(cache, "set"):
+            # Short negative TTL prevents transient Caps/BQ errors from causing request storms on every page load.
+            cache.set(cache_key, (result, True), ERROR_CACHE_TTL)
+        return result
     return compute(ctx)[0]

@@ -145,7 +145,7 @@ a.login-btn:hover { text-decoration: none; }
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--text);

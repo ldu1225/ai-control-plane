@@ -49,7 +49,8 @@ def _secret_id(name):
 
 def redirect_uri(app, headers=None):
     """The callback Google redirects to, which the client must list as an authorized redirect URI:
-    GOOGLE_OAUTH_REDIRECT_URI, else PUBLIC_BASE_URL + /auth/google/callback, else the request host."""
+    GOOGLE_OAUTH_REDIRECT_URI, else PUBLIC_BASE_URL + /auth/google/callback, else a trusted request host
+    (validated fail-closed by auth.callback_uri)."""
     auth = getattr(app, "auth", None)
     if auth is None:
         return None

@@ -666,6 +666,8 @@ class SchemaRegistry:
             partitioning = getattr(tbl, "time_partitioning", None)
             ingestion = bool(partitioning is not None and not getattr(partitioning, "field", None))
             loc = (getattr(tbl, "location", None) or "").strip().upper() or None
+            if loc and hasattr(self.gcp, "remember_dataset_location"):
+                self.gcp.remember_dataset_location(project, dataset, loc)
             return {"schema": TableSchema(tbl.schema, partition_field=getattr(partitioning, "field", None),
                                           ingestion_partitioned=ingestion),
                     "rows": getattr(tbl, "num_rows", None), "bytes": getattr(tbl, "num_bytes", None),

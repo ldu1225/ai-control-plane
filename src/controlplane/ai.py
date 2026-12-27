@@ -34,8 +34,27 @@ def strip_emoji(text):
     return _EMOJI_RE.sub("", text)
 
 
+_CURRENT_GEN_TIERS = ("helium", "hydrogen", "neon", "carbon", "argon", "fable")
+
+
+def is_current_generation_model(model_id):
+    """True for current-generation Gemini models (Gemini 4+ or versionless element tiers such as gemini-helium).
+    Legacy generations (gemini-1.x, gemini-2.x, gemini-3.x) return False so automatic discovery fallback
+    never silently downgrades to an obsolete model."""
+    mid = str(model_id or "").strip().lower()
+    family, version, tier = parse_model_id(mid)
+    if family != "gemini":
+        return False
+    if version:
+        try:
+            return float(version) >= 4.0
+        except ValueError:
+            return False
+    return any(tier == t or tier.startswith(t + "-") for t in _CURRENT_GEN_TIERS)
+
+
 def parse_model_id(model_id):
-    """'gemini-4-argon' -> ('gemini', '4', 'argon'); 'gemini-3.8-flash-lite' -> ('gemini', '3.8', 'flash-lite')."""
+    """'gemini-4-argon' -> ('gemini', '4', 'argon'); 'gemini-helium' -> ('gemini', '', 'helium')."""
     parts = model_id.split("-")
     family = parts[0] if parts else model_id
     version = ""
@@ -174,7 +193,8 @@ class AiEngine:
                     if cand in discovered and cand != failed_model and (project, location, cand) not in dead:
                         return cand
                 for cand in reversed(discovered):
-                    if cand != failed_model and (project, location, cand) not in dead:
+                    if (is_current_generation_model(cand)
+                            and cand != failed_model and (project, location, cand) not in dead):
                         return cand
         for cand in candidates:
             if cand != failed_model and (project, location, cand) not in dead:
@@ -217,8 +237,7 @@ class AiEngine:
                 status = getattr(err, "code", None) or getattr(err, "status_code", None)
                 if (status in (404, 429, 503, 504) and type(self.gcp).__name__ == "Gcp"
                         and (active_model == settings["ai_engine"].get("default_model")
-                             or active_model.startswith("gemini-4-")
-                             or active_model.startswith("gemini-3.8-"))):
+                             or active_model.startswith(("gemini-4-", "gemini-helium")))):
                     if status == 404:
                         self._mark_unavailable((project, location, active_model))
                     fb = self.fallback_model(settings, active_model)
@@ -251,15 +270,24 @@ class AiEngine:
                                         raise GcpError(kind, status=fb2_st if isinstance(fb2_st, int) else None,
                                                        message=type(fb2_err).__name__)
                                 else:
-                                    raise GcpError("not_found", status=404, message=type(fb_err).__name__)
+                                    raise GcpError(
+                                        "not_found", status=404,
+                                        message="No available Gemini model after fallback (last tried %s). Configure "
+                                                "ai_engine.default_model / ai_engine.fallback_models in Settings > "
+                                                "AI Engine or config.yaml." % active_model,
+                                    )
                             else:
                                 kind = "denied" if fb_st in (401, 403) else "unavailable"
                                 raise GcpError(kind, status=fb_st if isinstance(fb_st, int) else None,
                                                message=type(fb_err).__name__)
                     else:
                         kind = "not_found" if status == 404 else "unavailable"
-                        raise GcpError(kind, status=status if isinstance(status, int) else None,
-                                       message=type(err).__name__)
+                        raise GcpError(
+                            kind, status=status if isinstance(status, int) else None,
+                            message="No available Gemini model (tried %s; %s). Configure ai_engine.default_model / "
+                                    "ai_engine.fallback_models in Settings > AI Engine or config.yaml."
+                                    % (active_model, type(err).__name__),
+                        )
                 else:
                     LOG.warning("generate_content failed model=%s error=%s status=%s", active_model,
                                 type(err).__name__, status)
@@ -332,10 +360,8 @@ def _apply_thinking(cfg, types_mod, model_id, thinking_level):
         return
     mid = (model_id or "").lower()
     try:
-        if mid.startswith(("gemini-4-", "gemini-3")):
+        if mid.startswith(("gemini-4-", "gemini-helium")):
             cfg["thinking_config"] = thinking_cls(thinking_level=thinking_level)
-        elif mid.startswith("gemini-2.5-") and str(thinking_level).upper() == "LOW":
-            cfg["thinking_config"] = thinking_cls(thinking_budget=512)
         else:
             cfg.pop("thinking_config", None)
     except Exception:  # pylint: disable=broad-except

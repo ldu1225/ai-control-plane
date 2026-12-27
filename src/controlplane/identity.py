@@ -34,6 +34,9 @@ WORKFORCE_PREFIX = "principal://iam.googleapis.com/locations/global/workforcepoo
 WORKFORCE_URI_PREFIX = "principal://iam.googleapis.com/locations/global/workforcePools/"
 # Deny policies name a Google Account as principal://goog/subject/EMAIL.
 GOOGLE_SUBJECT_PREFIX = "principal://goog/subject/"
+# Deny policies name a Service Account as principal://iam.googleapis.com/projects/-/serviceAccounts/SA_EMAIL.
+SA_PRINCIPAL_PREFIX = "principal://iam.googleapis.com/projects/-/serviceAccounts/"
+_SA_EMAIL_RE = re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,127}@[a-z0-9.\-]+\.gserviceaccount\.com\Z")
 # Pool ids: letters, digits and hyphens. Subjects: 1 to 512 printable characters without whitespace.
 WORKFORCE_RE = re.compile(
     r"^principal://iam\.googleapis\.com/locations/global/workforcePools/([A-Za-z0-9][A-Za-z0-9\-]{1,62})"
@@ -76,6 +79,11 @@ def parse(value):
     if not raw:
         return None
     if raw.lower().startswith("principal://"):
+        if raw.lower().startswith(SA_PRINCIPAL_PREFIX.lower()):
+            email = raw[len(SA_PRINCIPAL_PREFIX):].strip().lower()
+            if _SA_EMAIL_RE.match(email):
+                return Principal(SERVICE_ACCOUNT, email, email)
+            return Principal(OTHER, raw, raw)
         if raw.lower().startswith(GOOGLE_SUBJECT_PREFIX):
             email = raw[len(GOOGLE_SUBJECT_PREFIX):].strip().lower()
             if EMAIL_RE.match(email) and not email.endswith(".gserviceaccount.com"):

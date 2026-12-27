@@ -25,13 +25,14 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import os
 import re
 import secrets
 import urllib.parse
 import urllib.request
 
 from .. import config, timeutil
-from ..gcp import GcpError
+from ..gcp import GcpError, kms_key_location, kms_location_matches
 from ..httpkit import ApiError, now_iso
 from ..settings_store import aux_docs, dict_field, list_field
 from .base import iso, parse_rfc3339, require_identity_admin, to_float, to_int
@@ -263,12 +264,92 @@ def exported_bytes_today(ctx, project, tz_name, now=None):
 # Google Cloud resources
 # ---------------------------------------------------------------------------
 
+def _env_lookup(ctx, *names):
+    """Reads the first non-empty environment variable from ctx.app.environ (if present) or os.environ."""
+    app_env = getattr(getattr(ctx, "app", None), "environ", None)
+    for src in (app_env, os.environ):
+        if not isinstance(src, dict) and not hasattr(src, "get"):
+            continue
+        for name in names:
+            raw = src.get(name)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return ""
+
+
+def _bigquery_kms_key(ctx, dataset_location=None, pol=None):
+    """Configured CMEK key name for routed BigQuery datasets (BIGQUERY_KMS_KEY / DATASET_KMS_KEY / KMS_KEY).
+
+    BigQuery requires the KMS key location to equal the dataset location. When `dataset_location` is known (or
+    derivable from configured settings/env) and the key's location segment differs (for example, a regional Cloud Run
+    `KMS_KEY` in `us-central1` alongside a multi-region `US` dataset), returns `""` instead of failing POST/PATCH."""
+    settings = getattr(ctx, "settings", None) or {}
+    kms_key = ""
+    for candidate in (
+        ((settings.get("bigquery") or {}).get("kms_key")),
+        ((settings.get("telemetry") or {}).get("routing") or {}).get("kms_key"),
+        ((settings.get("workspace") or {}).get("bigquery_kms_key")),
+        _env_lookup(ctx, "BIGQUERY_KMS_KEY", "DATASET_KMS_KEY"),
+        ((settings.get("workspace") or {}).get("kms_key")),
+        _env_lookup(ctx, "KMS_KEY"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            kms_key = candidate.strip()
+            break
+    if not kms_key:
+        return ""
+    kms_loc = kms_key_location(kms_key)
+    if not kms_loc:
+        return kms_key
+    ds_loc = str(dataset_location or "").strip().lower()
+    if not ds_loc:
+        ds_loc = str(
+            (pol or {}).get("datasetLocation")
+            or ((settings.get("bigquery") or {}).get("location") or "")
+            or _env_lookup(ctx, "TELEMETRY_DATASET_LOCATION", "DATASET_LOCATION", "BIGQUERY_LOCATION", "BQ_LOCATION")
+            or ""
+        ).strip().lower()
+    if not ds_loc:
+        LOG.warning("skipping BigQuery CMEK key for routing dataset: target dataset location is unknown (key location=%s)",
+                    kms_loc)
+        return ""
+    if not kms_location_matches(kms_key, ds_loc):
+        LOG.warning("skipping BigQuery CMEK key for routing dataset: key location %s != dataset location %s",
+                    kms_loc, ds_loc)
+        return ""
+    return kms_key
+
+
 def _dataset_location(ctx, pol):
-    """Location for a new routing dataset: the setting, else the audit dataset's own location (read from the dataset
-    itself, so it works while the dataset is still empty on a new project), else a table-based guess, else US.
-    Organizations that restrict resource locations reject a dataset created outside the allowed region."""
-    if pol["datasetLocation"]:
+    """Location for a new routing dataset: explicit routing setting, configured DATASET_LOCATION / bigquery.location,
+    audit dataset metadata, table-based inference, or hub REGION. Never falls back to hardcoded 'US' so
+    gcp.resourceLocations org policies cannot be violated silently."""
+    if pol.get("datasetLocation"):
         return pol["datasetLocation"]
+    settings = getattr(ctx, "settings", None) or {}
+    bq_loc = ((settings.get("bigquery") or {}).get("location") or "").strip()
+    if bq_loc:
+        return bq_loc
+    env_loc = _env_lookup(ctx, "TELEMETRY_DATASET_LOCATION", "DATASET_LOCATION", "BIGQUERY_LOCATION", "BQ_LOCATION")
+    if env_loc:
+        return env_loc
+    # Existing deployment upgrade safety: if the target routing dataset already exists, honor its real BQ location
+    # instead of failing when no explicit location env/setting was configured.
+    target_ds = (pol or {}).get("dataset")
+    if isinstance(target_ds, str) and target_ds.strip() and config.valid_dataset(target_ds.strip()):
+        try:
+            meta = ctx.rest("GET", "%s/projects/%s/datasets/%s" % (
+                BQ_V2, urllib.parse.quote(str(ctx.project), safe=""), urllib.parse.quote(target_ds.strip(), safe="")))
+            if isinstance(meta, dict) and meta.get("location"):
+                return meta["location"]
+        except Exception:  # pylint: disable=broad-except
+            pass
+        try:
+            loc = ctx.registry.dataset_location(ctx.project, target_ds.strip(), ctx.quota_project)
+        except Exception:  # pylint: disable=broad-except
+            loc = None
+        if loc:
+            return loc
     audit_proj = getattr(ctx, "central_audit_project", None) or ctx.project
     try:
         meta = ctx.rest("GET", "%s/projects/%s/datasets/%s" % (BQ_V2, urllib.parse.quote(str(audit_proj), safe=""),
@@ -281,12 +362,28 @@ def _dataset_location(ctx, pol):
         loc = ctx.registry.dataset_location(audit_proj, ctx.audit_dataset, ctx.quota_project)
     except Exception:  # pylint: disable=broad-except
         loc = None
-    return loc or "US"
+    if loc:
+        return loc
+    region_loc = _env_lookup(ctx, "REGION", "HUB_REGION", "GOOGLE_CLOUD_REGION", "CLOUD_RUN_REGION")
+    if region_loc:
+        return region_loc
+    ai_loc = str(((settings.get("ai_engine") or {}).get("location") or "")).strip()
+    if ai_loc and ai_loc.lower() != "global":
+        return ai_loc
+    ae_regions = ((settings.get("workspace") or {}).get("agent_engine_regions") or [])
+    for reg in ae_regions:
+        if isinstance(reg, str) and reg.strip() and reg.strip().lower() != "global":
+            return reg.strip()
+    raise ApiError(
+        "bad_request",
+        "Cannot determine a BigQuery location for the routing dataset. Set telemetry.routing.dataset_location "
+        "in Settings or configure DATASET_LOCATION / REGION.",
+    )
 
 
 def ensure_dataset(ctx, pol):
-    """Creates the routing dataset when missing (labelled, with the retention as default partition expiration) or
-    updates the default expiration of a dataset this control plane created. Returns dataset metadata."""
+    """Creates the routing dataset when missing (labelled, with retention expiration and CMEK when configured) or
+    updates the default expiration / CMEK of a dataset this control plane created. Returns dataset metadata."""
     project, dataset = ctx.project, pol["dataset"]
     if not config.valid_dataset(dataset):
         raise ApiError("bad_request", "The routing dataset name in Settings is invalid.")
@@ -297,11 +394,15 @@ def ensure_dataset(ctx, pol):
     except GcpError as err:
         if err.kind != "not_found":
             raise ApiError("upstream_error", "The routing dataset %s.%s could not be read." % (project, dataset))
-        body = {"datasetReference": {"projectId": project, "datasetId": dataset}, "location": _dataset_location(ctx, pol),
+        target_loc = _dataset_location(ctx, pol)
+        kms_key = _bigquery_kms_key(ctx, dataset_location=target_loc, pol=pol)
+        body = {"datasetReference": {"projectId": project, "datasetId": dataset}, "location": target_loc,
                 "description": "Logs routed by AI Control Plane telemetry routes (cost-controlled).",
                 "labels": {DATASET_LABEL[0]: DATASET_LABEL[1]}}
         if expiration:
             body["defaultPartitionExpirationMs"] = expiration
+        if kms_key:
+            body["defaultEncryptionConfiguration"] = {"kmsKeyName": kms_key}
         try:
             meta = ctx.rest("POST", "%s/projects/%s/datasets" % (BQ_V2, project), json_body=body)
         except GcpError as err2:
@@ -309,11 +410,19 @@ def ensure_dataset(ctx, pol):
                                                                                                     err2.kind))
         return meta
     managed = (meta.get("labels") or {}).get(DATASET_LABEL[0]) == DATASET_LABEL[1]
-    if managed and meta.get("defaultPartitionExpirationMs") != expiration:
-        try:
-            meta = ctx.rest("PATCH", url, json_body={"defaultPartitionExpirationMs": expiration})
-        except GcpError as err:
-            LOG.warning("routing dataset expiration update failed kind=%s", err.kind)
+    if managed:
+        kms_key = _bigquery_kms_key(ctx, dataset_location=meta.get("location"), pol=pol)
+        patch_body = {}
+        if meta.get("defaultPartitionExpirationMs") != expiration:
+            patch_body["defaultPartitionExpirationMs"] = expiration
+        cur_kms = ((meta.get("defaultEncryptionConfiguration") or {}).get("kmsKeyName") or "").strip()
+        if kms_key and cur_kms != kms_key:
+            patch_body["defaultEncryptionConfiguration"] = {"kmsKeyName": kms_key}
+        if patch_body:
+            try:
+                meta = ctx.rest("PATCH", url, json_body=patch_body)
+            except GcpError as err:
+                LOG.warning("routing dataset update failed kind=%s", err.kind)
     return meta
 
 

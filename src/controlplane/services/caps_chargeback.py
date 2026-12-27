@@ -95,7 +95,8 @@ def _legacy_agy_project_usage(client, month, project=None):
     out = {}
     for row in (reply.data or {}).get("data") or []:
         if isinstance(row, dict):
-            email = str(row.get("email") or "").strip().lower()
+            raw_p = caps_governance.row_raw_principal(row)
+            email = caps_governance.case_safe_person_key(raw_p)
             if email:
                 out[email] = row
     return out
@@ -264,10 +265,19 @@ def billing_report(ctx, month, project=None):
               "chargeable": 0.0}
     cost_known = charge_known = True
     user_qbs = []
+    wif_variants = {}
     for item in raw_items:
-        email = str(item.get("email") or "").strip().lower()
-        if not identity.is_person_key(email):
+        raw_p = caps_governance.row_raw_principal(item)
+        if identity.is_workforce_key(raw_p):
+            wif_variants.setdefault(caps_governance.principal_key(raw_p), set()).add(
+                caps_governance.case_safe_person_key(raw_p))
+    colliding_wif = {k for k, vs in wif_variants.items() if len(vs) > 1}
+    for item in raw_items:
+        raw_p = caps_governance.row_raw_principal(item)
+        email = caps_governance.case_safe_person_key(raw_p)
+        if not caps_governance.is_person_identifier(email):
             continue
+        is_col = identity.is_workforce_key(email) and caps_governance.principal_key(email) in colliding_wif
         models = [m for m in item.get("by_model") or [] if isinstance(m, dict)]
         agy = [m for m in models if str(m.get("surface") or SURFACE) == SURFACE]
         other_models = [m for m in models if str(m.get("surface") or SURFACE) != SURFACE]
@@ -317,7 +327,8 @@ def billing_report(ctx, month, project=None):
         has_usage = bool(requests or tokens or (cost is not None and cost > 0))
         row_basis = (qb["costBasis"] if (qb is not None and qb.get("costBasis") and has_usage)
                      else ("list_price" if has_usage else None))
-        rows.append({"uid": uid_for(email), "email": email, "requests": requests, "tokens": tokens,
+        row_uid = caps_governance.uid_for_principal(email, email, colliding=is_col)
+        rows.append({"uid": row_uid, "email": email, "requests": requests, "tokens": tokens,
                      "promptTokens": prompt, "cachedTokens": cached, "outputTokens": output,
                      "cost": cost, "costPartial": bool(item.get("cost_partial")), "credit": credit,
                      "chargeable": chargeable, "byModel": by_model, "byProject": by_project, "last": None,

@@ -22,6 +22,7 @@ maintenance tick (Cloud Scheduler job plus an in-process monitor) and on demand 
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
 import hashlib
 import html as html_lib
@@ -30,9 +31,11 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import re
 import socket
 import statistics
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,17 +44,25 @@ from .. import caps_client, config, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
 from ..security import mask_billing_ids, redact_gcp_resource_ids, redact_sa_and_agent_in_text
+from ..settings_store import aux_docs
 from . import models, pricing
 from .base import parse_rfc3339, require_identity_admin, to_float
 
 LOG = logging.getLogger("controlplane.pricing_sync")
 
+BACKOFF_DOC = "pricing_sync_backoff"
 MAX_HTTP_BYTES = 3 * 1024 * 1024
-HTTP_TIMEOUT_SECONDS = 15
+HTTP_TIMEOUT_SECONDS = 5
+FETCH_MAX_WORKERS = 4
+FX_BAND_MAX_AGE_DAYS = 14
+FAILURE_BACKOFF_BASE_SECONDS = 900
+FAILURE_BACKOFF_MAX_SECONDS = 24 * 3600
 MAX_CATALOG_SERVICE_PAGES = 4
 MAX_SKU_PAGES = 8
 # A per-token price above this is a per-request/per-clip SKU, not a token rate (USD per 1M tokens).
 MAX_TOKEN_USD_PER_MILLION = 500.0
+_BACKOFF_LOCK = threading.Lock()
+_MEMORY_BACKOFF = {}
 
 DOLLAR_RE = re.compile(r"\$\s*(\d+(?:\.\d+)?)")
 INPUT_TOK_PRICE_RE = re.compile(r"(?i)input(?:\s*\([^)]*\))?\s*tokens?\s*:\s*\$\s*(\d+(?:\.\d+)?)")
@@ -114,8 +125,100 @@ def last_scheduled_time(settings, now=None):
     return run.astimezone(dt.timezone.utc)
 
 
-def is_due(settings, synced_at, now=None):
-    """True when no sync happened since the most recent scheduled time."""
+def is_offline_mode(app=None, settings=None):
+    """True when PRICING_SYNC_OFFLINE=true (or pricing.offline=true) disables public internet doc/FX fetches."""
+    env = getattr(app, "environ", None) if app is not None else None
+    for src in (env, os.environ):
+        if src is None or not hasattr(src, "get"):
+            continue
+        raw = src.get("PRICING_SYNC_OFFLINE")
+        if raw is not None and str(raw).strip() != "":
+            return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    return bool(_pricing_settings(settings).get("offline"))
+
+
+def failure_backoff_seconds(consecutive_failures):
+    """Exponential backoff (15m -> 30m -> 1h -> ... -> 24h cap) after consecutive full-sync failures."""
+    n = max(0, int(consecutive_failures or 0))
+    if n <= 0:
+        return 0
+    return min(FAILURE_BACKOFF_MAX_SECONDS, FAILURE_BACKOFF_BASE_SECONDS * (2 ** min(n - 1, 10)))
+
+
+def _in_failure_backoff(state, now=None, *, last_attempt_at=None, consecutive_failures=0):
+    """True when a cold or failed install is still within its exponential failure backoff window."""
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
+    st = state if isinstance(state, dict) else {}
+    next_retry = parse_rfc3339(st.get("nextRetryAt")) if st.get("nextRetryAt") else None
+    if next_retry is not None and now_dt < next_retry:
+        return True
+    fails = int(st.get("consecutiveFailures") or consecutive_failures or 0)
+    if fails <= 0:
+        return False
+    attempt_raw = last_attempt_at or st.get("lastAttemptAt")
+    attempt_dt = parse_rfc3339(attempt_raw) if attempt_raw else None
+    if attempt_dt is None:
+        return False
+    return (now_dt - attempt_dt).total_seconds() < failure_backoff_seconds(fails)
+
+
+def backoff_state(app):
+    """Durable (aux/pricing_sync_backoff.json) + in-process failure backoff state for cold air-gapped installs."""
+    if app is None:
+        return {}
+    app_key = id(app)
+    with _BACKOFF_LOCK:
+        mem = dict(_MEMORY_BACKOFF.get(app_key) or {})
+    try:
+        doc, _ = aux_docs(app).load(BACKOFF_DOC, fresh=False)
+        if isinstance(doc, dict) and (doc.get("nextRetryAt") or doc.get("consecutiveFailures")):
+            return {
+                "lastAttemptAt": doc.get("lastAttemptAt"),
+                "consecutiveFailures": int(doc.get("consecutiveFailures") or 0),
+                "nextRetryAt": doc.get("nextRetryAt"),
+            }
+    except Exception:  # pylint: disable=broad-except
+        pass
+    return mem
+
+
+def _persist_backoff(app, last_attempt_at, consecutive_failures, next_retry_at):
+    if app is None:
+        return
+    app_key = id(app)
+    payload = {
+        "lastAttemptAt": last_attempt_at,
+        "consecutiveFailures": int(consecutive_failures or 0),
+        "nextRetryAt": next_retry_at,
+    }
+    with _BACKOFF_LOCK:
+        if len(_MEMORY_BACKOFF) > 64:
+            _MEMORY_BACKOFF.clear()
+        if next_retry_at or payload["consecutiveFailures"] > 0:
+            _MEMORY_BACKOFF[app_key] = payload
+        else:
+            _MEMORY_BACKOFF.pop(app_key, None)
+    try:
+        def _upd(doc):
+            doc.clear()
+            if next_retry_at or payload["consecutiveFailures"] > 0:
+                doc.update(payload)
+            return True
+        aux_docs(app).mutate(BACKOFF_DOC, _upd, cache=True)
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("pricing backoff state persist failed: %s", type(err).__name__)
+
+
+def is_due(settings, synced_at, now=None, *, state=None, app=None, last_attempt_at=None, consecutive_failures=0):
+    """True when no sync happened since the most recent scheduled time and the install is not in failure backoff."""
+    effective_state = state if isinstance(state, dict) and (state.get("nextRetryAt") or state.get("consecutiveFailures")) else (
+        backoff_state(app) if app is not None else state
+    )
+    if _in_failure_backoff(effective_state, now=now, last_attempt_at=last_attempt_at,
+                           consecutive_failures=consecutive_failures):
+        return False
     parsed = parse_rfc3339(synced_at) if synced_at else None
     return parsed is None or parsed < last_scheduled_time(settings, now)
 
@@ -746,40 +849,102 @@ def _reject_json_constant(token):
     raise ValueError("non-finite JSON constant: %s" % token)
 
 
-def fetch_fx(currencies, settings, catalog_rates, previous, fetcher, now_str):
+def _fetch_parallel(urls, fn):
+    """Runs `fn(url)` concurrently across bounded workers, returning results in the exact input order."""
+    url_list = list(urls or ())
+    if len(url_list) <= 1:
+        return [_safe_call(fn, u) for u in url_list]
+    results = [None] * len(url_list)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(FETCH_MAX_WORKERS, len(url_list)),
+                                               thread_name_prefix="pricing-fetch") as pool:
+        futs = {pool.submit(_safe_call, fn, u): idx for idx, u in enumerate(url_list)}
+        for fut in concurrent.futures.as_completed(futs):
+            results[futs[fut]] = fut.result()
+    return results
+
+
+def _safe_call(fn, arg):
+    try:
+        return True, fn(arg)
+    except Exception as err:  # pylint: disable=broad-except
+        return False, err
+
+
+def _fx_prev_within_band_age(prev_entry, previous, now_str):
+    """True when the FX 50% sanity band still applies (previous rate is younger than FX_BAND_MAX_AGE_DAYS)."""
+    now_dt = parse_rfc3339(now_str)
+    if now_dt is None:
+        return True
+    prev_as_of = None
+    if isinstance(prev_entry, dict) and prev_entry.get("asOf"):
+        prev_as_of = parse_rfc3339(prev_entry.get("asOf"))
+    if prev_as_of is None and isinstance(previous, dict) and previous.get("updatedAt"):
+        prev_as_of = parse_rfc3339(previous.get("updatedAt"))
+    if prev_as_of is None:
+        return True
+    age_seconds = (now_dt - prev_as_of).total_seconds()
+    return age_seconds <= FX_BAND_MAX_AGE_DAYS * 86400
+
+
+def fetch_fx(currencies, settings, catalog_rates, previous, fetcher, now_str, *, offline=False):
     """({currency: {"rate", "previous", "source", "asOf"}}, [source status]) for USD -> each currency."""
     p = _pricing_settings(settings)
     prev_rates = (previous or {}).get("rates") or {}
     rates, statuses = {}, []
     feeds = {}
-    for url in p.get("fx_sources") or []:
-        safe_url = config.redact_url(url)
-        host_label = urllib.parse.urlparse(url).hostname or "feed"
-        try:
-            payload = json.loads(fetcher(url), parse_constant=_reject_json_constant)
-            if not isinstance(payload, dict):
-                raise ValueError("exchange-rate feed payload is not a JSON object")
-            raw_rates = payload.get("rates") or {}
-            if not isinstance(raw_rates, dict):
-                raise ValueError("exchange-rate feed rates field is not a JSON object")
-            feed = {}
-            for k, v in raw_rates.items():
-                if not isinstance(k, str):
-                    continue
-                fv = _finite_pos_float(v)
-                if fv is not None:
-                    feed[k.upper()] = fv
-            feeds[url] = (feed, str(payload.get("time_last_update_utc") or payload.get("date") or now_str)[:60])
+    catalog_rates = catalog_rates or {}
+    target_currencies = list(currencies or ())
+    if not target_currencies and prev_rates:
+        target_currencies = [k for k in prev_rates if isinstance(k, str) and k != "USD"]
+    missing_currencies = [
+        cur for cur in target_currencies
+        if cur not in catalog_rates or _finite_pos_float(catalog_rates[cur][0]) is None
+    ]
+    fx_urls = list(p.get("fx_sources") or [])
+    if offline:
+        for url in fx_urls:
+            safe_url = config.redact_url(url)
+            host_label = urllib.parse.urlparse(url).hostname or "feed"
             statuses.append({"id": "fx:%s" % host_label, "url": safe_url,
-                             "status": "ok", "checkedAt": now_str, "detail": "%d rates" % len(feed),
-                             "modelsFound": 0})
-        except Exception as err:  # pylint: disable=broad-except
-            LOG.info("fx feed %s unavailable: %s", safe_url, type(err).__name__)
-            statuses.append({"id": "fx:%s" % host_label, "url": safe_url,
-                             "status": "error", "checkedAt": now_str, "detail": type(err).__name__,
-                             "modelsFound": 0})
-    for cur in currencies:
-        prev = _finite_pos_float((prev_rates.get(cur) or {}).get("rate"))
+                             "status": "skipped", "checkedAt": now_str,
+                             "detail": "offline mode (PRICING_SYNC_OFFLINE=true)", "modelsFound": 0})
+    elif missing_currencies and fx_urls:
+        fetched = _fetch_parallel(fx_urls, fetcher)
+        for url, (ok, raw_or_err) in zip(fx_urls, fetched):
+            safe_url = config.redact_url(url)
+            host_label = urllib.parse.urlparse(url).hostname or "feed"
+            if not ok:
+                LOG.info("fx feed %s unavailable: %s", safe_url, type(raw_or_err).__name__)
+                statuses.append({"id": "fx:%s" % host_label, "url": safe_url,
+                                 "status": "error", "checkedAt": now_str, "detail": type(raw_or_err).__name__,
+                                 "modelsFound": 0})
+                continue
+            try:
+                payload = json.loads(raw_or_err, parse_constant=_reject_json_constant)
+                if not isinstance(payload, dict):
+                    raise ValueError("exchange-rate feed payload is not a JSON object")
+                raw_rates = payload.get("rates") or {}
+                if not isinstance(raw_rates, dict):
+                    raise ValueError("exchange-rate feed rates field is not a JSON object")
+                feed = {}
+                for k, v in raw_rates.items():
+                    if not isinstance(k, str):
+                        continue
+                    fv = _finite_pos_float(v)
+                    if fv is not None:
+                        feed[k.upper()] = fv
+                feeds[url] = (feed, str(payload.get("time_last_update_utc") or payload.get("date") or now_str)[:60])
+                statuses.append({"id": "fx:%s" % host_label, "url": safe_url,
+                                 "status": "ok", "checkedAt": now_str, "detail": "%d rates" % len(feed),
+                                 "modelsFound": 0})
+            except Exception as err:  # pylint: disable=broad-except
+                LOG.info("fx feed %s unavailable: %s", safe_url, type(err).__name__)
+                statuses.append({"id": "fx:%s" % host_label, "url": safe_url,
+                                 "status": "error", "checkedAt": now_str, "detail": type(err).__name__,
+                                 "modelsFound": 0})
+    for cur in target_currencies:
+        prev_entry = prev_rates.get(cur) or {}
+        prev = _finite_pos_float(prev_entry.get("rate"))
         chosen = None
         if cur in catalog_rates:
             rate, as_of = catalog_rates[cur]
@@ -792,15 +957,17 @@ def fetch_fx(currencies, settings, catalog_rates, previous, fetcher, now_str):
                 if f_rate is not None:
                     chosen = (f_rate, urllib.parse.urlparse(url).hostname or "feed", as_of)
                     break
-        if chosen and prev is not None and abs(chosen[0] - prev) / prev > 0.5:
-            # A jump of more than half in one day is a feed error, not a market move: keep the last rate.
+        if (chosen and chosen[1] != "cloud_billing_catalog" and prev is not None
+                and _fx_prev_within_band_age(prev_entry, previous, now_str)
+                and abs(chosen[0] - prev) / prev > 0.5):
+            # A >50% jump from a third-party feed against a recent rate is treated as a feed error.
+            # Official Cloud Billing Catalog rates and stale rates (>FX_BAND_MAX_AGE_DAYS old) are exempt.
             LOG.warning("exchange rate USD/%s rejected as implausible (%.4f -> %.4f)", cur, prev, chosen[0])
             chosen = None
         if chosen:
             rates[cur] = {"rate": round(chosen[0], 6), "previous": prev, "source": chosen[1], "asOf": chosen[2]}
         elif prev is not None:
-            old = prev_rates.get(cur) or {}
-            rates[cur] = {"rate": prev, "previous": prev, "source": "last_known", "asOf": old.get("asOf")}
+            rates[cur] = {"rate": prev, "previous": prev, "source": "last_known", "asOf": prev_entry.get("asOf")}
     return rates, statuses
 
 
@@ -869,33 +1036,55 @@ def _system_ctx(app, settings, version):
 def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
     """Reads official prices and exchange rates, stores the snapshot and records change alerts."""
     now_str = now_iso()
+    now_dt = parse_rfc3339(now_str) or dt.datetime.now(dt.timezone.utc)
     settings_mgr = getattr(app, "settings", None)
     settings, version = settings_mgr.snapshot() if settings_mgr else (config.finalize(dict(config.DEFAULTS)), 1)
     prev_state = settings_mgr.pricing_state() if settings_mgr else {}
+    prev_backoff = backoff_state(app)
+    if trigger == "scheduled":
+        effective_backoff_state = prev_backoff if (prev_backoff.get("nextRetryAt") or prev_backoff.get("consecutiveFailures")) else prev_state
+        if _in_failure_backoff(effective_backoff_state, now=now_dt):
+            LOG.info("pricing sync skipped due to failure backoff until=%s",
+                     effective_backoff_state.get("nextRetryAt"))
+            return format_pricing_response(prev_state, settings, new_alerts_count=0)
     p = _pricing_settings(settings)
+    offline = is_offline_mode(app, settings)
     hosts = allowed_hosts(settings)
     page_fetcher = fetcher or make_fetcher(hosts, allow_redirects=True)
     fx_fetcher = fetcher or make_fetcher(hosts, allow_redirects=False)
     sources = []
     merged = {}
 
-    # 1. Official Google price pages (fill models the catalog does not list yet).
-    for url in p.get("public_sources") or []:
-        sid = _page_source_id(url)
-        safe_url = config.redact_url(url)
-        try:
-            found = parse_price_page(page_fetcher(url), source=sid)
-            for key, entry in found.items():
-                if valid_token_entry(key, entry):
-                    cur = dict(merged.get(key) or {})
-                    cur.update({k: v for k, v in entry.items() if v is not None})
-                    merged[key] = cur
-            sources.append({"id": sid, "url": safe_url, "status": "ok", "checkedAt": now_str,
-                            "detail": "%d models" % len(found), "modelsFound": len(found)})
-        except Exception as err:  # pylint: disable=broad-except
-            LOG.info("price page %s unavailable: %s", safe_url, type(err).__name__)
-            sources.append({"id": sid, "url": safe_url, "status": "error", "checkedAt": now_str,
-                            "detail": type(err).__name__, "modelsFound": 0})
+    # 1. Official Google price pages (parallelized with short timeout; skipped in PRICING_SYNC_OFFLINE mode).
+    pub_urls = list(p.get("public_sources") or [])
+    if offline:
+        for url in pub_urls:
+            sid = _page_source_id(url)
+            sources.append({"id": sid, "url": config.redact_url(url), "status": "skipped", "checkedAt": now_str,
+                            "detail": "offline mode (PRICING_SYNC_OFFLINE=true)", "modelsFound": 0})
+    elif pub_urls:
+        fetched_pages = _fetch_parallel(pub_urls, page_fetcher)
+        for url, (ok, body_or_err) in zip(pub_urls, fetched_pages):
+            sid = _page_source_id(url)
+            safe_url = config.redact_url(url)
+            if not ok:
+                LOG.info("price page %s unavailable: %s", safe_url, type(body_or_err).__name__)
+                sources.append({"id": sid, "url": safe_url, "status": "error", "checkedAt": now_str,
+                                "detail": type(body_or_err).__name__, "modelsFound": 0})
+                continue
+            try:
+                found = parse_price_page(body_or_err, source=sid)
+                for key, entry in found.items():
+                    if valid_token_entry(key, entry):
+                        cur = dict(merged.get(key) or {})
+                        cur.update({k: v for k, v in entry.items() if v is not None})
+                        merged[key] = cur
+                sources.append({"id": sid, "url": safe_url, "status": "ok", "checkedAt": now_str,
+                                "detail": "%d models" % len(found), "modelsFound": len(found)})
+            except Exception as err:  # pylint: disable=broad-except
+                LOG.info("price page %s unavailable: %s", safe_url, type(err).__name__)
+                sources.append({"id": sid, "url": safe_url, "status": "error", "checkedAt": now_str,
+                                "detail": type(err).__name__, "modelsFound": 0})
 
     # 2. Cloud Billing Catalog list prices (official SKUs) win over page prices.
     catalog_services = list(prev_state.get("catalogServices") or [])
@@ -942,17 +1131,34 @@ def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
     if not merged:
         merged = {k: v for k, v in (prev_state.get("models") or {}).items() if valid_token_entry(k, v)}
 
-    # 3. Exchange rates (reject redirects on default FX fetcher).
-    rates, fx_status = fetch_fx(currencies, settings, catalog_rates, prev_state.get("fx"), fx_fetcher, now_str)
+    # 3. Exchange rates (reject redirects on default FX fetcher; skip public FX feeds when offline or satisfied by catalog).
+    rates, fx_status = fetch_fx(currencies, settings, catalog_rates, prev_state.get("fx"), fx_fetcher, now_str,
+                                offline=offline)
     sources.extend(fx_status)
     failed_sources = [s["id"] for s in sources if s.get("status") == "error"]
-    any_ok = any(s.get("status") == "ok" for s in sources)
-    all_failed = bool(sources) and not any_ok
+    attempted_sources = [s for s in sources if s.get("status") != "skipped"]
+    any_ok = any(s.get("status") == "ok" for s in attempted_sources)
+    all_failed = bool(attempted_sources) and not any_ok
     valid_cat_fx = any(_finite_pos_float(v[0]) is not None for v in catalog_rates.values())
     any_fx_ok = any(s.get("status") == "ok" for s in fx_status) or valid_cat_fx
     prev_fx = prev_state.get("fx") if isinstance(prev_state.get("fx"), dict) else {}
     fx_updated_at = now_str if any_fx_ok else prev_fx.get("updatedAt")
-    fx_obj = {"base": "USD", "rates": rates, "updatedAt": fx_updated_at}
+    effective_rates = (prev_fx.get("rates") or {}) if (all_failed and not rates) else rates
+    fx_obj = {"base": "USD", "rates": effective_rates, "updatedAt": fx_updated_at}
+
+    prev_failures = int(prev_backoff.get("consecutiveFailures") or prev_state.get("consecutiveFailures") or 0)
+    if all_failed:
+        consecutive_failures = prev_failures + 1
+        backoff_sec = failure_backoff_seconds(consecutive_failures)
+        next_retry_at = (now_dt + dt.timedelta(seconds=backoff_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif offline and not attempted_sources:
+        consecutive_failures = 0
+        next_retry_at = (now_dt + dt.timedelta(seconds=FAILURE_BACKOFF_MAX_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        consecutive_failures = 0
+        next_retry_at = None
+
+    _persist_backoff(app, now_str, consecutive_failures, next_retry_at)
 
     added_alerts = [] if all_failed else diff_snapshots(prev_state, merged, fx_obj, now_str, settings)
     changed = (not all_failed) and (
@@ -970,7 +1176,8 @@ def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
             ids = {a.get("id") for a in existing}
             existing.extend(a for a in added_alerts if a["id"] not in ids)
             state.update({"syncedAt": new_synced_at, "syncedBy": new_synced_by, "trigger": trigger,
-                          "lastAttemptAt": now_str, "fx": fx_obj,
+                          "lastAttemptAt": now_str, "consecutiveFailures": consecutive_failures,
+                          "nextRetryAt": next_retry_at, "fx": fx_obj,
                           "models": merged, "unitPrices": unit_prices, "sources": sources,
                           "alerts": existing[-100:], "lastError": last_error,
                           "catalogServices": catalog_services, "storage": storage})
@@ -985,7 +1192,8 @@ def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
             app.on_settings_changed()
     else:
         saved = {"syncedAt": new_synced_at, "syncedBy": new_synced_by, "trigger": trigger,
-                 "lastAttemptAt": now_str, "fx": fx_obj, "models": merged,
+                 "lastAttemptAt": now_str, "consecutiveFailures": consecutive_failures,
+                 "nextRetryAt": next_retry_at, "fx": fx_obj, "models": merged,
                  "unitPrices": unit_prices, "sources": sources, "alerts": added_alerts, "lastError": last_error,
                  "catalogServices": catalog_services, "storage": storage}
     return format_pricing_response(saved, settings, new_alerts_count=len(added_alerts))

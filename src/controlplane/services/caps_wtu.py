@@ -121,12 +121,12 @@ def pools_viewer_view(data):
 def quota_status(ctx):
     """GET /api/v1/governance/antigravity/quota-status?email="""
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
-    raw = str(_params(ctx).get("email") or "").strip().lower()
+    raw = str(_params(ctx).get("email") or "").strip()
     parsed = identity.parse(raw)
     if parsed is not None and parsed.kind == identity.WORKFORCE:
-        email = parsed.key
-    elif _EMAIL_RE.match(raw):
-        email = raw
+        email = caps_governance.case_safe_person_key(raw)
+    elif _EMAIL_RE.match(raw.lower()):
+        email = raw.lower()
     else:
         raise ApiError("bad_request", "Enter a valid email address.")
     try:

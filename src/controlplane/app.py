@@ -12,11 +12,18 @@ import urllib.parse
 
 from . import __version__, caps_client, config, timeutil
 from .ai import AiEngine
-from .auth import GoogleSignIn, PASSWORD_CHANGE_REQUIRED_MESSAGE, SESSION_COOKIE, SignInBridge, safe_next
+from .auth import (
+    GoogleSignIn,
+    PASSWORD_CHANGE_REQUIRED_MESSAGE,
+    SESSION_COOKIE,
+    SignInBridge,
+    hash_reset_token,
+    safe_next,
+)
 from .cache import TTLCache
 from .gcp import Gcp, GcpError
 from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, StaticSite, csrf_valid, envelope, \
-    now_iso, parse_json_object, parse_query, read_cookie
+    now_iso, parse_json_object, parse_query, read_cookie, sanitize_log_value
 from .schema import SchemaRegistry
 from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, LoginThrottle, RateLimiter, \
     anonymous_key, authenticate, guest_scrub, is_loopback_host, mask_billing_ids, mask_for_viewer, \
@@ -396,14 +403,17 @@ class App:
         resolve_auth_mode(base["security"]["auth_mode"], self.environ)  # validates early
         _refuse_unprotected_bind(base, self.environ)
         _refuse_iap_without_audience(base, self.environ)
-        self.gcp = Gcp()
+        self.gcp = Gcp(
+            kms_key=config.bigquery_kms_key(base, self.environ),
+            default_bq_location=config.bigquery_location(base, self.environ),
+            environ=self.environ,
+        )
         self.registry = SchemaRegistry(self.gcp)
         self.ai = AiEngine(self.gcp)
         self.cache = TTLCache(1024)
         self.limiter = RateLimiter()
         # Failed password checks per account (sign-in and change-password), on top of the per-client buckets.
         self.login_throttle = LoginThrottle()
-        self.verifier = IapVerifier()
         self.site = StaticSite(WEB_ROOT, __version__)
         self.router = ROUTER
         self.settings = SettingsManager(base, make_store(base, self.gcp, self.environ))
@@ -412,6 +422,7 @@ class App:
         self.caps_client = caps_client.from_settings(base, self.environ)
         self.user_docs = UserDocStore(self.settings.store)
         self.aux_docs = AuxDocStore(self.settings.store)
+        self.verifier = IapVerifier(environ=self.environ, aux_docs=self.aux_docs)
         mode = resolve_auth_mode(base["security"]["auth_mode"], self.environ)
         self.auth = None
         if mode == "google":
@@ -507,7 +518,11 @@ class ControlPlaneHandler(BaseHandler):
             self.close_connection = True
         raw = self.read_body_bytes() if (method == "POST" and not big) else b""
         fn, opts = app.router.resolve(method, path)
-        app.settings.maybe_reload()
+        if (opts.get("admin") or opts.get("admin_read")
+                or path.startswith("/api/v1/auth/") or path.startswith("/api/v1/access")):
+            app.settings.sync_if_stale()
+        else:
+            app.settings.maybe_reload()
         settings, version = app.settings.snapshot()
         self._request_settings = settings
         bearer = opts.get("scheduler") and (self.headers.get("Authorization") or "")[:7].lower() == "bearer "
@@ -523,12 +538,13 @@ class ControlPlaneHandler(BaseHandler):
                                     sessions=app.auth, settings_mgr=app.settings)
         self._request_identity = identity
         guest = identity.auth_mode == GUEST_MODE
+        limiter_key = identity.rate_key
         # Signed-in sessions (verified cp_session cookie) get their own general bucket (QA WS4-10).
         session_token = None
         if identity.auth_mode == "google" and not bearer and not opts.get("public"):
             session_name = ("__Host-" + SESSION_COOKIE) if self.is_https else SESSION_COOKIE
             session_token = read_cookie(self.headers, session_name)
-        app.limiter.check_general(identity.rate_key, session_token,
+        app.limiter.check_general(limiter_key, session_token,
                                   (opts.get("general") if bearer else None) or "general")
         if (not opts.get("public") and not bearer and app.auth is not None
                 and (method, path) not in PASSWORD_CHANGE_ALLOWED_API
@@ -550,7 +566,7 @@ class ControlPlaneHandler(BaseHandler):
                                             "Grant the required Administrator / IAM permissions to proceed.")
             if big:
                 if opts.get("rate"):
-                    app.limiter.check(identity.rate_key, opts["rate"])
+                    app.limiter.check(limiter_key, opts["rate"])
                 if opts.get("module") and not settings["modules"].get(opts["module"], False):
                     raise ApiError("module_disabled", "This module is disabled in the workspace settings.")
                 mb = max(1, big // (1024 * 1024))
@@ -559,7 +575,25 @@ class ControlPlaneHandler(BaseHandler):
                                            "The upload is larger than %d MB. Use a smaller file." % mb)
             body = parse_json_object(raw)
         if opts.get("rate") and not big:
-            app.limiter.check(identity.rate_key, opts["rate"])
+            app.limiter.check(limiter_key, opts["rate"])
+        # Stateless trusted-device binding for password auth routes: verified via HMAC cp_known cookie (bound to
+        # account + revocation epoch) or constant-time match of an active unused reset token, never via headers.
+        if method == "POST" and app.auth is not None and isinstance(body, dict) \
+                and path in ("/api/v1/auth/login", "/api/v1/auth/change-password"):
+            if path == "/api/v1/auth/login":
+                target_acct = str((body.get("username") if "username" in body else body.get("email")) or "").strip().lower()
+                pw_cand = body.get("password")
+            else:
+                target_acct = str(identity.email or "").strip().lower()
+                pw_cand = body.get("currentPassword")
+            tdev = app.auth.verified_device_id(self.headers, target_acct) if target_acct else ""
+            if not tdev and target_acct == "admin" and app.auth.matches_active_reset_token(pw_cand):
+                tdev = "reset:" + hash_reset_token(pw_cand)[:16]
+            if tdev:
+                identity = Identity(identity.email, identity.role, identity.auth_mode,
+                                    "%s|tdev:%s" % (limiter_key, tdev),
+                                    name=identity.name, picture=identity.picture)
+                self._request_identity = identity
         module = opts.get("module")
         if module:
             if not settings["modules"].get(module, False):
@@ -723,12 +757,25 @@ class ControlPlaneHandler(BaseHandler):
         if app.bridge is not None:
             return self._handle_bridge(path, query)
         canonical = app.auth.canonical_host() if app.auth is not None else None
-        if canonical and (self.headers.get("Host") or "").strip().lower() != canonical:
+        base_url = (app.auth.public_base_url or "").rstrip("/") if app.auth is not None else ""
+        proxy_trusted = bool(
+            app.environ.get("K_SERVICE")
+            or str(app.environ.get("TRUST_PROXY_HTTPS") or "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        host_header = (self.headers.get("Host") or "").strip().lower()
+        need_canonical_redirect = bool(canonical and host_header != canonical)
+        need_https_redirect = bool(proxy_trusted and not self.is_https)
+        if need_canonical_redirect or (need_https_redirect and base_url.startswith("https://")):
             safe_path = path if path.startswith("/") else "/" + path
             if safe_path.startswith("//"):
                 safe_path = "/" + safe_path.lstrip("/")
-            base_url = (app.auth.public_base_url or "").rstrip("/")
             self.send_redirect(base_url + safe_path + ("?" + query if query else ""))
+            return True
+        if need_https_redirect and app.auth is not None and app.auth.is_trusted_host(host_header):
+            safe_path = path if path.startswith("/") else "/" + path
+            if safe_path.startswith("//"):
+                safe_path = "/" + safe_path.lstrip("/")
+            self.send_redirect("https://" + host_header + safe_path + ("?" + query if query else ""))
             return True
         app.settings.maybe_reload()
         settings, _ = app.settings.snapshot()
@@ -776,7 +823,8 @@ class ControlPlaneHandler(BaseHandler):
             self.send_redirect(app.bridge.return_url + "/login")
             return True
         settings, _ = app.settings.snapshot()
-        identity = authenticate(self.headers, self.client_ip(), settings, app.verifier, app.environ)
+        identity = authenticate(self.headers, self.client_ip(), settings, app.verifier, app.environ,
+                                settings_mgr=app.settings)
         allowed, _retry = app.limiter.allow("login:%s" % identity.rate_key, "login")
         if not allowed:
             self.send_redirect(app.bridge.return_url + "/login?error=rate_limited")
@@ -837,10 +885,39 @@ def make_server(app, host, port):
     return _AppServer((host, port), handler, app)
 
 
+class _SafeKvFormatter(logging.Formatter):
+    """Formats structured stdout log records while neutralizing CRLF, ANSI escapes, and double quotes so
+    untrusted inputs can never forge log lines or break key=value parsers. Message and exception tracebacks
+    are bounded separately, preserving the tail of long tracebacks so root-cause exceptions are never truncated."""
+
+    MSG_LIMIT = 1200
+    EXC_LIMIT = 4000
+    EXC_HEAD = 400
+
+    def format(self, record):
+        raw_msg = record.getMessage()
+        safe_msg = sanitize_log_value(raw_msg, limit=self.MSG_LIMIT, replace_ctrl=" ", escape_quotes=True)
+        if record.exc_info:
+            raw_exc = self.formatException(record.exc_info)
+            safe_exc = sanitize_log_value(raw_exc, limit=None, replace_ctrl=" ", escape_quotes=True)
+            if len(safe_exc) > self.EXC_LIMIT:
+                tail_len = self.EXC_LIMIT - self.EXC_HEAD - 19
+                head = safe_exc[:self.EXC_HEAD].rstrip("\\")
+                tail = safe_exc[-tail_len:]
+                if tail.startswith('"'):
+                    tail = tail[1:]
+                safe_exc = "%s ...[truncated]... %s" % (head, tail)
+            safe_msg = "%s | exc=%s" % (safe_msg, safe_exc)
+        safe_name = sanitize_log_value(record.name, limit=120, replace_ctrl="")
+        safe_level = sanitize_log_value(record.levelname, limit=20, replace_ctrl="")
+        return 'level=%s module=%s msg="%s"' % (safe_level, safe_name, safe_msg)
+
+
 def _configure_logging():
     level = os.environ.get("LOG_LEVEL", "INFO").upper()
-    logging.basicConfig(level=getattr(logging, level, logging.INFO), stream=sys.stdout,
-                        format='level=%(levelname)s module=%(name)s msg="%(message)s"')
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(_SafeKvFormatter())
+    logging.basicConfig(level=getattr(logging, level, logging.INFO), handlers=[handler], force=True)
     for noisy in ("urllib3", "google.auth", "google.cloud", "google_genai", "httpx", "httpcore", "google.api_core"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 

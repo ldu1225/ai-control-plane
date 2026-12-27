@@ -25,7 +25,7 @@
 # Usage:
 #   scripts/acp_freeze_enforcement.sh --project PROJECT [--region asia-northeast3] [--job-region REGION]
 #       [--service ai-control-plane] [--settings gs://BUCKET/control-plane/settings.json | PATH]
-#       [--sink-projects p1,p2] [--apply] [--delete]
+#       [--sink-projects p1,p2] [--dry-run] [--apply] [--delete]
 # Reads (also in a dry run): the settings document (gcloud storage objects describe + cat of that generation for
 # gs://). Writes only with --apply.
 set -euo pipefail

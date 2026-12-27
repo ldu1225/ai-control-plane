@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import calendar as _calendar
 import datetime as dt
+import logging
 import re
 from dataclasses import dataclass
 
-from .httpkit import ApiError, iso_z
+from .httpkit import ApiError, iso_z, sanitize_log_value
+
+LOG = logging.getLogger("controlplane.timeutil")
 
 try:  # zoneinfo needs system tz data (present in python:3.12-slim) or the tzdata package.
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -37,12 +40,18 @@ def valid_timezone(name):
 
 
 def get_zone(name):
-    """Returns a tzinfo for an IANA name; falls back to UTC for invalid or unknown names."""
-    if name == "UTC" or not valid_timezone(name):
+    """Returns a tzinfo for an IANA name; logs a warning and falls back to UTC for unresolved or invalid names."""
+    if not name or name == "UTC":
+        return UTC
+    if not valid_timezone(name):
+        LOG.warning("unresolved timezone %r; falling back to UTC (check tzdata / IANA canonical name)",
+                    sanitize_log_value(name, limit=64, replace_ctrl="", escape_quotes=False))
         return UTC
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError, OSError):  # pragma: no cover
+        LOG.warning("unresolved timezone %r; falling back to UTC (check tzdata / IANA canonical name)",
+                    sanitize_log_value(name, limit=64, replace_ctrl="", escape_quotes=False))
         return UTC
 
 

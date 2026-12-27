@@ -205,7 +205,7 @@ class _Parsed:
         found = identity.parse(raw) if len(raw) <= MAX_PRINCIPAL else None
         if found is not None and found.is_person and \
                 (found.kind != identity.GOOGLE_USER or len(found.key) <= MAX_EMAIL):
-            return "person", found.key
+            return "person", _person_storage_key(raw)
         if found is not None and found.kind == identity.SERVICE_ACCOUNT:
             message = "Service accounts cannot be unit members. Map their project with project:PROJECT_ID instead."
         else:
@@ -376,18 +376,75 @@ def _require_admin(ctx):
         raise ApiError("forbidden", "Administrator privileges are required.")
 
 
+def _serialize_members(members, legacy_keys=frozenset()):
+    """Splits case-safe `members` into (legacy_members, exact_members) so v2.12.1 can still read the document on
+    rollback while v2.12.2+ preserves exact workforce subject casing.
+
+    - Google Accounts stay in `legacy_members` unchanged.
+    - Unchanged legacy lower-cased WIF keys from a v2.12.1 document (`legacy_keys`) stay ONLY in `legacy_members`
+      (when no other case-variant with the same lower-cased key is saved) so renaming/saving a unit in the editor
+      does not promote them to exact-only entries and unassign real mixed-case users (G2B4-02).
+    - Every other WIF member is recorded in `exact_members` with its exact subject casing; when all variants sharing
+      a lower-cased `identity.person_key` map to the same unit, that lower-cased key is also mirrored into
+      `legacy_members` for v2.12.1 rollback."""
+    legacy, exact, wif_by_lk = {}, {}, {}
+    for key, uid in (members or {}).items():
+        if identity.is_workforce_key(key):
+            lk = identity.person_key(key)
+            if lk:
+                wif_by_lk.setdefault(lk, []).append((key, uid))
+        else:
+            legacy[key] = uid
+    for lk, entries in wif_by_lk.items():
+        if len(entries) == 1 and entries[0][0] == lk and lk in legacy_keys:
+            legacy[lk] = entries[0][1]
+            continue
+        for key, uid in entries:
+            exact[key] = uid
+        if len({uid for _, uid in entries}) == 1:
+            legacy[lk] = entries[0][1]
+    return legacy, exact
+
+
+def _serialize_group_members(snapshot, legacy_by_group=None):
+    """Splits group member snapshots into (legacy_group_members, exact_group_members) for v2.12.1 rollback safety,
+    preserving unchanged legacy v2.12.1 group members as legacy when live directory was unavailable on save."""
+    legacy, exact = {}, {}
+    legacy_by_group = legacy_by_group or {}
+    for gid, people in (snapshot or {}).items():
+        legacy[gid] = sorted({lk for p in people for lk in (identity.person_key(p),) if lk})
+        gid_leg = legacy_by_group.get(gid) or frozenset()
+        by_lk = {}
+        for p in people:
+            if identity.is_workforce_key(p):
+                lk = identity.person_key(p)
+                if lk:
+                    by_lk.setdefault(lk, set()).add(p)
+        wifs = sorted(
+            p for lk, variants in by_lk.items() for p in variants
+            if not (len(variants) == 1 and p == lk and lk in gid_leg)
+        )
+        if wifs:
+            exact[gid] = wifs
+    return legacy, exact
+
+
 def _save(ctx, parsed, digest):
     """Replaces the stored model with `parsed`; returns the new version."""
     now = now_iso()
     actor = str(getattr(ctx.identity, "email", "") or "")[:254]
+    legacy_members, exact_members = _serialize_members(parsed.members)
 
     def apply(doc):
         version = _count(doc.get("version")) + 1
         doc.clear()
-        doc.update({"version": version, "updatedAt": now, "updatedBy": actor,
-                    "source": {"kind": "csv", "sha256": digest, "rows": parsed.rows, "importedAt": now,
-                               "importedBy": actor},
-                    "units": parsed.units, "members": parsed.members, "projects": parsed.projects})
+        payload = {"version": version, "updatedAt": now, "updatedBy": actor,
+                   "source": {"kind": "csv", "sha256": digest, "rows": parsed.rows, "importedAt": now,
+                              "importedBy": actor},
+                   "units": parsed.units, "members": legacy_members, "projects": parsed.projects}
+        if exact_members:
+            payload["exactMembers"] = exact_members
+        doc.update(payload)
         return version
     store = aux_docs(getattr(ctx, "app", None))
     try:
@@ -473,14 +530,55 @@ def _read_groups(raw, units):
     return out
 
 
-def _read_group_members(raw, groups):
-    out = {}
-    for gid, people in (raw.items() if isinstance(raw, dict) else ()):
-        if gid not in groups or not isinstance(people, (list, tuple)):
+def _person_storage_key(raw):
+    """Canonical case-safe key for org_model members/groups: lowercased email for Google Accounts,
+    case-preserving WIF subject (`workforcepools/<pool_lower>/subject/<EXACT_SUBJECT>`) for WIF."""
+    from . import caps_governance
+    if not isinstance(raw, str) or len(raw) > MAX_PRINCIPAL:
+        return None
+    key = caps_governance.case_safe_person_key(raw)
+    if not key or not caps_governance.is_person_identifier(key):
+        return None
+    return key
+
+
+def _read_group_members(raw, groups, raw_exact=None):
+    """Returns ({gid: tuple(person keys)}, {gid: frozenset(legacy lower-cased WIF keys)})."""
+    out, legacy_by_group = {}, {}
+    raw_exact = raw_exact if isinstance(raw_exact, dict) else {}
+    raw = raw if isinstance(raw, dict) else {}
+    for gid in groups:
+        exact_list = raw_exact.get(gid)
+        people = raw.get(gid)
+        if not isinstance(people, (list, tuple)) and not isinstance(exact_list, (list, tuple)):
             continue
-        out[gid] = tuple(sorted({p for p in people[:MAX_GROUP_SNAPSHOT] if isinstance(p, str) and
-                                 len(p) <= MAX_PRINCIPAL and identity.is_person_key(p)}))
-    return out
+        exact_wifs = set()
+        if isinstance(exact_list, (list, tuple)):
+            for p in exact_list[:MAX_GROUP_SNAPSHOT]:
+                ck = _person_storage_key(p)
+                if ck and p == ck and identity.is_workforce_key(ck):
+                    exact_wifs.add(ck)
+        covered_lk = {lk for p in exact_wifs for lk in (identity.person_key(p),) if lk}
+        cleaned = set(exact_wifs)
+        legacy_wifs = set()
+        if isinstance(people, (list, tuple)):
+            for p in people[:MAX_GROUP_SNAPSHOT]:
+                ck = _person_storage_key(p)
+                if not (ck and p == ck):
+                    continue
+                if identity.is_workforce_key(ck):
+                    lk = identity.person_key(ck)
+                    if lk in covered_lk:
+                        continue
+                    cleaned.add(ck)
+                    if lk and ck == lk:
+                        legacy_wifs.add(lk)
+                else:
+                    cleaned.add(ck)
+        out[gid] = tuple(sorted(cleaned))
+        if legacy_wifs:
+            legacy_by_group[gid] = frozenset(legacy_wifs)
+    return out, legacy_by_group
 
 
 def group_units(groups, members_by_group):
@@ -489,7 +587,7 @@ def group_units(groups, members_by_group):
     out = {}
     for gid in sorted(groups):
         for person in members_by_group.get(gid) or ():
-            key = identity.person_key(person) if isinstance(person, str) and len(person) <= MAX_PRINCIPAL else None
+            key = _person_storage_key(person)
             if key and key not in out:
                 out[key] = groups[gid]
     return out
@@ -538,13 +636,32 @@ def _read_units(raw):
     return units, tuple(roots), {uid: tuple(children[uid]) for uid in order}, tuple(order)
 
 
-def _read_members(raw, units):
-    out = {}
+def _read_members(raw, units, raw_exact=None):
+    """Returns ({person key: unit id}, frozenset(legacy lower-cased WIF keys from pre-case-exact documents))."""
+    exact = {}
+    for key, uid in (raw_exact.items() if isinstance(raw_exact, dict) else ()):
+        if isinstance(uid, str) and uid in units and isinstance(key, str):
+            ck = _person_storage_key(key)
+            if ck and key == ck and identity.is_workforce_key(ck):
+                exact[ck] = uid
+    covered_lk = {lk for k in exact for lk in (identity.person_key(k),) if lk}
+    out = dict(exact)
+    legacy_wif = set()
     for key, uid in (raw.items() if isinstance(raw, dict) else ()):
-        if isinstance(uid, str) and uid in units and isinstance(key, str) and len(key) <= MAX_PRINCIPAL and \
-                identity.is_person_key(key):
-            out[key] = uid
-    return out
+        if isinstance(uid, str) and uid in units and isinstance(key, str):
+            ck = _person_storage_key(key)
+            if not (ck and key == ck):
+                continue
+            if identity.is_workforce_key(ck):
+                lk = identity.person_key(ck)
+                if lk in covered_lk:
+                    continue
+                out[ck] = uid
+                if lk and ck == lk:
+                    legacy_wif.add(lk)
+            else:
+                out[ck] = uid
+    return out, frozenset(legacy_wif)
 
 
 def _read_projects(raw, units):
@@ -585,10 +702,20 @@ class OrgModel:
         self.source = _read_source(doc.get("source"))
         units, self._roots, self._children, self._order = _read_units(doc.get("units"))
         self.units = _ReadOnly(units)
-        self.members = _ReadOnly(_read_members(doc.get("members"), units))
+        members, self.legacy_wif_members = _read_members(doc.get("members"), units, doc.get("exactMembers"))
+        self.members = _ReadOnly(members)
+        self._exact_wif_by_lk = {}
+        for mk in members:
+            if identity.is_workforce_key(mk) and mk not in self.legacy_wif_members:
+                lk = identity.person_key(mk)
+                if lk:
+                    self._exact_wif_by_lk.setdefault(lk, []).append(mk)
         self.projects = _ReadOnly(_read_projects(doc.get("projects"), units))
         self.groups = _ReadOnly(_read_groups(doc.get("groups"), units))
-        self.group_members = _ReadOnly(_read_group_members(doc.get("groupMembers"), self.groups))
+        group_members, self.legacy_wif_group_members = _read_group_members(
+            doc.get("groupMembers"), self.groups, doc.get("exactGroupMembers")
+        )
+        self.group_members = _ReadOnly(group_members)
         self.empty = not units
         # Project label values name a cost center case-insensitively; several units with the same cost center
         # resolve to the highest one, then to the first path.
@@ -624,18 +751,36 @@ class OrgModel:
         """Every unit id in depth-first order: top-level units by name, each followed by its children by name."""
         return list(self._order)
 
-    def unit_for(self, person_key, project, labels=None, label_key=""):
+    def unit_for(self, person_key, project, labels=None, label_key="", *, ambiguous_wif=frozenset()):
         """(unit id, via) for usage by `person_key` in `project`, by precedence:
         "member"      the person's unit;
         "project"     the project's unit from the CSV file;
         "label"       the project label `label_key` (in `labels`, a mapping or a billing export list of
                       {"key", "value"}) names a unit's cost center, case-insensitively, or a unit id;
-        "unassigned"  (UNASSIGNED, "unassigned") otherwise. An empty label_key skips the label step."""
+        "unassigned"  (UNASSIGNED, "unassigned") otherwise. An empty label_key skips the label step.
+
+        For a legacy v2.12.1 document that stored a lower-cased workforce subject (`legacy_wif_members`), an
+        unambiguous lookup still maps the real mixed-case user, while any lower-cased key listed in `ambiguous_wif`
+        (matching 2+ case-distinct real users) is skipped for all variants so neither person is misattributed."""
         if isinstance(person_key, str) and person_key:
-            uid = self.members.get(person_key)
-            if uid is None and len(person_key) <= MAX_PRINCIPAL:
-                key = identity.person_key(person_key)
-                uid = self.members.get(key) if key else None
+            lk = identity.person_key(person_key) if len(person_key) <= MAX_PRINCIPAL else None
+            if lk and lk in self.legacy_wif_members and lk in ambiguous_wif:
+                uid = None
+            else:
+                uid = self.members.get(person_key)
+                if uid is None and len(person_key) <= MAX_PRINCIPAL:
+                    ck = _person_storage_key(person_key)
+                    if ck:
+                        uid = self.members.get(ck)
+                    if uid is None and lk and lk in self.legacy_wif_members:
+                        uid = self.members.get(lk)
+                    # Caps API v1.11.1 compatibility (G2B4-03): when usage arrives with a lower-cased WIF key
+                    # (no raw_principal) and there is no case collision in the active set, match if exactly one
+                    # exact-case WIF member shares that lower-cased key.
+                    if uid is None and lk and ck == lk and lk not in ambiguous_wif:
+                        exact_matches = self._exact_wif_by_lk.get(lk) or ()
+                        if len(exact_matches) == 1:
+                            uid = self.members.get(exact_matches[0])
             if uid is not None:
                 return uid, "member"
         if isinstance(project, str) and project:
@@ -750,12 +895,12 @@ MAX_CANDIDATES = 5000
 
 
 def _people_of(raw):
-    """Person keys of a Caps group record (effective members, else members + synced - excluded)."""
+    """Case-safe person keys of a Caps group record (effective members, else members + synced - excluded)."""
     def keys(values):
         out = set()
         for value in values or ():
             if isinstance(value, str) and len(value) <= MAX_PRINCIPAL:
-                key = identity.person_key(value.strip())
+                key = _person_storage_key(value.strip())
                 if key:
                     out.add(key)
         return out
@@ -794,18 +939,36 @@ def group_directory(ctx):
     return out
 
 
-def live_group_units(ctx, model):
-    """{person key: unit id} through the mapped groups: live Caps members, else the snapshot saved with the model."""
+def _resolve_group_units(ctx, model):
+    """({person key: unit id}, frozenset(legacy lower-cased WIF keys from saved v2.12.1 group snapshots))."""
     groups = getattr(model, "groups", None) or {}
     if not groups:
-        return {}
+        return {}, frozenset()
     directory = group_directory(ctx)
     snapshot = getattr(model, "group_members", None) or {}
-    members = {}
-    for gid in groups:
+    legacy_snap_map = getattr(model, "legacy_wif_group_members", None) or {}
+    out = {}
+    legacy_wifs = set()
+    for gid in sorted(groups):
         live = (directory or {}).get(gid)
-        members[gid] = live["members"] if live is not None else snapshot.get(gid, ())
-    return group_units(groups, members)
+        if live is not None:
+            people = live["members"]
+            gid_legacy = frozenset()
+        else:
+            people = snapshot.get(gid, ())
+            gid_legacy = legacy_snap_map.get(gid, frozenset())
+        for person in people:
+            key = _person_storage_key(person)
+            if key and key not in out:
+                out[key] = groups[gid]
+                if key in gid_legacy:
+                    legacy_wifs.add(key)
+    return out, frozenset(legacy_wifs)
+
+
+def live_group_units(ctx, model):
+    """{person key: unit id} through the mapped groups: live Caps members, else the snapshot saved with the model."""
+    return _resolve_group_units(ctx, model)[0]
 
 
 def _known_people(ctx):
@@ -841,14 +1004,31 @@ def editor(ctx):
     _require_admin(ctx)
     model = load(ctx)
     directory = group_directory(ctx)
-    people = set()
+    live_people = set()
     for key in _known_people(ctx):
-        person = identity.person_key(key) if len(key) <= MAX_PRINCIPAL else None
+        person = _person_storage_key(key)
         if person:
-            people.add(person)
-    people |= set(model.members)
+            live_people.add(person)
     for item in (directory or {}).values():
-        people.update(item["members"])
+        live_people.update(item["members"])
+    people = set(live_people) | set(model.members)
+    if getattr(model, "legacy_wif_members", None):
+        live_variants = {}
+        for p in live_people:
+            if identity.is_workforce_key(p):
+                lk = identity.person_key(p)
+                if lk:
+                    live_variants.setdefault(lk, set()).add(p)
+        ambig = {lk for lk in model.legacy_wif_members if len(live_variants.get(lk, ())) > 1}
+        if ambig and callable(getattr(ctx, "warn", None)):
+            n = len(ambig)
+            ctx.warn(
+                "org_model",
+                "ambiguous_legacy_workforce_members",
+                "The stored organization model has %d lower-cased workforce %s matching multiple case-distinct users. "
+                "Re-import the CSV or save the organization model to record exact workforce subject casing."
+                % (n, "entry" if n == 1 else "entries"),
+            )
     projects = _known_projects(ctx)
     for pid in model.projects:
         projects.setdefault(pid, "")
@@ -980,7 +1160,7 @@ def _clean_person(raw):
     found = identity.parse(raw.strip())
     if found is None or not found.is_person or (found.kind == identity.GOOGLE_USER and len(found.key) > MAX_EMAIL):
         return None
-    return found.key
+    return _person_storage_key(raw.strip())
 
 
 def _clean_project(raw):
@@ -1010,6 +1190,7 @@ def save_model(ctx):
     groups = _editor_map(body.get("groups"), "groups", ids, MAX_GROUPS, _clean_group)
     projects = _editor_map(body.get("projects"), "projects", ids, MAX_MEMBERS, _clean_project)
     snapshot = {}
+    preserved_legacy_gm = {}
     if groups:
         directory = group_directory(ctx) or {}
         for gid in groups:
@@ -1017,18 +1198,27 @@ def save_model(ctx):
                 snapshot[gid] = list(directory[gid]["members"][:MAX_GROUP_SNAPSHOT])
             elif gid in current.group_members:
                 snapshot[gid] = list(current.group_members[gid])
+                if gid in current.legacy_wif_group_members:
+                    preserved_legacy_gm[gid] = current.legacy_wif_group_members[gid]
     now = now_iso()
     actor = str(getattr(ctx.identity, "email", "") or "")[:254]
+    legacy_members, exact_members = _serialize_members(members, legacy_keys=current.legacy_wif_members)
+    legacy_gm, exact_gm = _serialize_group_members(snapshot, legacy_by_group=preserved_legacy_gm)
 
     def apply(doc):
         version = _count(doc.get("version"))
         if expect is not None and expect != version:
             raise ApiError("conflict", "The organization structure was changed meanwhile. Reload and try again.")
         doc.clear()
-        doc.update({"version": version + 1, "updatedAt": now, "updatedBy": actor,
-                    "source": {"kind": "manual", "savedAt": now, "savedBy": actor},
-                    "units": units, "members": members, "projects": projects, "groups": groups,
-                    "groupMembers": snapshot})
+        payload = {"version": version + 1, "updatedAt": now, "updatedBy": actor,
+                   "source": {"kind": "manual", "savedAt": now, "savedBy": actor},
+                   "units": units, "members": legacy_members, "projects": projects, "groups": groups,
+                   "groupMembers": legacy_gm}
+        if exact_members:
+            payload["exactMembers"] = exact_members
+        if exact_gm:
+            payload["exactGroupMembers"] = exact_gm
+        doc.update(payload)
         return version + 1
     store = aux_docs(getattr(ctx, "app", None))
     try:

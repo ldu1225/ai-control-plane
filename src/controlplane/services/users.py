@@ -24,7 +24,7 @@ METRICS = ("gePrompts", "agentCalls", "notebooklmPrompts", "antigravityRequests"
 ACTIVITY_METRICS = ("geActivity", "notebooklmActivity")
 # Long-format metric for scheduled agent runs: summed into agentCalls, ignored for last activity.
 AUTO_METRIC = "agentCallsScheduled"
-MAX_USERS = 2000
+MAX_USERS = 10000
 MODEL_CALL_METHODS = r"(GenerateContent|StreamGenerateContent|Predict|RawPredict|StreamRawPredict|ChatCompletions)"
 
 
@@ -126,7 +126,8 @@ def pivot_sql(ctes, parts, email_filter=False, per_bucket=False):
         return ("WITH %s,\n%s\nSELECT %s AS bucket, %s, %s FROM long WHERE %s GROUP BY bucket"
                 % (",\n".join(ctes), long_cte, bucket_sql("ts"), cols, last, where))
     order = " + ".join(m for m in METRICS if m != "antigravityTokens")
-    return ("WITH %s,\n%s\nSELECT * FROM (SELECT email, %s, %s FROM long WHERE %s GROUP BY email)\n"
+    return ("WITH %s,\n%s\nSELECT *, COUNT(*) OVER () AS _total_users FROM ("
+            "SELECT email, %s, %s FROM long WHERE %s GROUP BY email)\n"
             "ORDER BY (%s + geActivity + notebooklmActivity) DESC, email LIMIT %d"
             % (",\n".join(ctes), long_cte, cols, last, where, order, MAX_USERS))
 
@@ -168,6 +169,8 @@ def user_table(ctx, rng):
     sourced = False
     parts = []
     available = set()
+    bq_truncated = False
+    bq_total = 0
     ok_bq, bq_val = sub["bq"]
     if ok_bq:
         rows, parts, labels, available = bq_val
@@ -175,6 +178,8 @@ def user_table(ctx, rng):
             sourced = True
             for lbl in labels:
                 ctx.add_source(lbl)
+            if rows and rows[0].get("_total_users") is not None:
+                bq_total = to_int(rows[0].get("_total_users"))
             for row in rows:
                 email = row.get("email")
                 if not email:
@@ -182,7 +187,8 @@ def user_table(ctx, rng):
                 m = {k: to_int(row.get(k)) for k in METRICS + ACTIVITY_METRICS}
                 m["lastActive"] = row.get("last_active")
                 users[email] = m
-            if len(rows) >= MAX_USERS:
+            if len(rows) >= MAX_USERS or bq_total > len(rows):
+                bq_truncated = True
                 ctx.warn(labels[0] if labels else "bigquery", "truncated",
                          "Only the %d most active users are listed." % MAX_USERS)
         else:
@@ -194,10 +200,15 @@ def user_table(ctx, rng):
         else:
             raise bq_val
 
+    caps_truncated = False
+    caps_total = 0
     if caps:
         ok_c, caps_val = sub["caps"]
         if not ok_c:
             raise caps_val
+        if isinstance(caps_val, dict):
+            caps_truncated = bool(caps_val.get("truncated"))
+            caps_total = to_int(caps_val.get("total_count"))
         _merge_caps_users(ctx, rng, users, available, caps_rows=caps_val)
         sourced = sourced or bool(available & {"antigravityRequests", "agentPlatformCalls"})
     elif ctx.settings["modules"].get("antigravity", True):
@@ -205,7 +216,10 @@ def user_table(ctx, rng):
     if not sourced and not parts and ctx.audit_dataset_ready() and not ctx.has_transient_warning():
         sourced = True
         ctx.add_source("bigquery:%s" % ctx.audit_dataset)
-    return {"users": users, "available": sorted(available), "sourced": sourced}
+    total_count = max(len(users), bq_total, caps_total)
+    truncated = bool(bq_truncated or caps_truncated or total_count > len(users))
+    return {"users": users, "available": sorted(available), "sourced": sourced,
+            "truncated": truncated, "total_count": total_count}
 
 
 def _merge_caps_users(ctx, rng, users, available, caps_rows=None):
@@ -294,12 +308,13 @@ def caps_access_state(email, internal, ctx=None):
 
 
 def _identity(key):
-    """Whether a usage key names someone: a person key (email or WIF subject), a principal with an @, or an agent that
-    runs with its own identity."""
+    """Whether a usage key names someone: a person key (email or WIF subject, including case-preserving WIF URIs),
+    a principal with an @, or an agent that runs with its own identity."""
     if not isinstance(key, str) or not key:
         return False
     from . import caps_governance
-    return identity.is_person_key(key) or "@" in key or caps_governance.principal_type(key) == "agent_identity"
+    return (identity.is_person_key(key) or identity.person_key(key) is not None
+            or "@" in key or caps_governance.principal_type(key) == "agent_identity")
 
 
 ACCOUNT_FIELDS = ("protected", "protectedReason", "onLimit", "meteredServices", "unappliedServices",
@@ -453,7 +468,7 @@ def list_users(ctx):
     out = {"kpis": {"activeUsers": None, "antigravityUsers": None, "overCap": None, "manualActionRequired": None,
                     "enforceableCoverage": None, "estimatedCost": None},
            "currency": None, "users": None, "serviceAccounts": None, "noIdentity": None, "userModels": [],
-           "iamAvailable": False}
+           "iamAvailable": False, "truncated": False, "total_count": 0, "totalCount": 0}
     caps = caps_client.client_for(ctx) is not None
     tasks = {"rows": lambda: ctx.memo("user_table", rng, lambda c: user_table(c, rng)),
              "iam": lambda: iam_context(ctx)}
@@ -518,10 +533,31 @@ def list_users(ctx):
     any_cost = any_account_cost = False
     status_users_by_email = None
     status_exc_by_email = None
+    raw_principals = dict((caps_rows.get("rawPrincipals") if isinstance(caps_rows, dict) else None) or {})
     if status_payload is not None and internal is not None:
-        status_users_by_email = {u["email"]: u for u in (status_payload.get("users") or []) +
-                                 (status_payload.get("serviceAccounts") or []) if isinstance(u, dict) and u.get("email")}
-        status_exc_by_email = {r["email"]: r for r in (status_payload.get("exceptions") or []) if isinstance(r, dict) and r.get("email")}
+        for k, rp in (internal.get("rawPrincipals") or {}).items():
+            if rp is None:
+                raw_principals[k] = None
+            elif k not in raw_principals or raw_principals[k] is not None:
+                raw_principals[k] = caps_governance.prefer_principal_case(raw_principals.get(k), rp)
+        status_users_by_email = {}
+        for u in (status_payload.get("users") or []) + (status_payload.get("serviceAccounts") or []):
+            if isinstance(u, dict) and u.get("email"):
+                raw_u = u.get("rawPrincipal") or u["email"]
+                status_users_by_email[caps_governance.preserve_principal(raw_u)] = u
+                status_users_by_email.setdefault(caps_governance.principal_key(raw_u), u)
+        status_exc_by_email = {}
+        for r in (status_payload.get("exceptions") or []):
+            if isinstance(r, dict) and r.get("email"):
+                status_exc_by_email[caps_governance.preserve_principal(r["email"])] = r
+                status_exc_by_email.setdefault(caps_governance.principal_key(r["email"]), r)
+    # Detect WIF subjects differing only by case so each keeps its own row, spend, and distinct UID.
+    _wif_by_lower = {}
+    for _ek in table["users"]:
+        if identity.is_workforce_key(_ek):
+            _wif_by_lower.setdefault(caps_governance.principal_key(_ek), set()).add(
+                caps_governance.preserve_principal(_ek))
+    _colliding_wif_lower = {k for k, vs in _wif_by_lower.items() if len(vs) > 1}
     for email, m in table["users"].items():
         u_models = sorted(entries_by_email.get(email) or (), key=_model_sort_key)
         priced = [e["cost"] for e in u_models if e.get("cost") is not None]
@@ -535,7 +571,12 @@ def list_users(ctx):
         elif est_cost is not None and ptype != "agent_identity":
             total_cost += est_cost
             any_cost = True
-        row = {"uid": uid_for(email), "email": email, "principalType": caps_governance.principal_type(email),
+        is_wif_colliding = identity.is_workforce_key(email) and (
+            caps_governance.principal_key(email) in _colliding_wif_lower)
+        display_email = (caps_governance.preserve_principal(email) if is_wif_colliding
+                         else (raw_principals.get(email) or email))
+        row_uid = caps_governance.uid_for_principal(email, display_email, colliding=is_wif_colliding)
+        row = {"uid": row_uid, "email": display_email, "principalType": caps_governance.principal_type(email),
                "surfaces": surfaces_of(m),
                "models": sorted(models_by_email.get(email) or ()),
                "byModel": u_models,
@@ -564,15 +605,58 @@ def list_users(ctx):
         listed.sort(key=lambda r: (-(r["estimatedCost"] if r["estimatedCost"] is not None else -1.0),
                                    -sum(r[k] or 0 for k in ("gePrompts", "agentCalls", "notebooklmPrompts",
                                                             "antigravityRequests", "agentPlatformCalls")), r["email"]))
-    out["users"] = rows
+    raw_limit = (ctx.params or {}).get("limit")
+    raw_offset = (ctx.params or {}).get("offset")
+    page_limit = None
+    page_offset = 0
+    if raw_limit is not None and str(raw_limit).strip() != "":
+        try:
+            page_limit = max(1, min(int(str(raw_limit).strip()), MAX_USERS))
+        except ValueError:
+            raise ApiError("bad_request", "Parameter 'limit' must be a positive integer.")
+    if raw_offset is not None and str(raw_offset).strip() != "":
+        try:
+            page_offset = max(0, int(str(raw_offset).strip()))
+        except ValueError:
+            raise ApiError("bad_request", "Parameter 'offset' must be a non-negative integer.")
+    total_people = max(len(rows), int(table.get("total_count") or 0) - len(accounts))
+    if total_people < len(rows):
+        total_people = len(rows)
+    upstream_truncated = bool(table.get("truncated")) or total_people > len(rows)
+    if page_limit is not None:
+        sliced = rows[page_offset:page_offset + page_limit]
+        page_truncated = (page_offset + len(sliced)) < total_people
+    elif page_offset > 0:
+        sliced = rows[page_offset:]
+        page_truncated = upstream_truncated
+    else:
+        sliced = rows
+        page_truncated = upstream_truncated
+    out["users"] = sliced
+    out["truncated"] = bool(upstream_truncated or page_truncated)
+    out["total_count"] = total_people
+    out["totalCount"] = total_people
+    out["offset"] = page_offset
+    if page_limit is not None:
+        out["limit"] = page_limit
     # Service accounts are listed, but no people figure of this page counts them.
     out["serviceAccounts"] = accounts
     out["noIdentity"] = caps_rows.get("noIdentity") if caps_rows is not None else None
     out["kpis"]["serviceAccounts"] = sum(1 for r in accounts if r["principalType"] == "service_account")
     out["kpis"]["serviceAccountCost"] = round(account_cost, 6) if any_account_cost else None
     out["userModels"] = user_models
-    active = {e for e, m in table["users"].items() if any(m.get(k) for k in METRICS + ACTIVITY_METRICS)}
-    out["kpis"]["activeUsers"] = sum(1 for r in rows if r["email"] in active or not r.get("failedRequests"))
+    active_exact = {e for e, m in table["users"].items() if any(m.get(k) for k in METRICS + ACTIVITY_METRICS)}
+    active_keys = {caps_governance.principal_key(e) for e in active_exact if not (
+        identity.is_workforce_key(e) and caps_governance.principal_key(e) in _colliding_wif_lower
+    )}
+    out["kpis"]["activeUsers"] = sum(
+        1 for r in rows if (
+            r["email"] in active_exact
+            or caps_governance.preserve_principal(r["email"]) in active_exact
+            or caps_governance.principal_key(r["email"]) in active_keys
+            or not r.get("failedRequests")
+        )
+    )
     out["kpis"]["estimatedCost"] = round(total_cost, 6) if any_cost else None
     if "antigravityRequests" in available:
         out["kpis"]["antigravityUsers"] = sum(1 for r in rows if (r["antigravityRequests"] or 0) > 0)
@@ -580,9 +664,16 @@ def list_users(ctx):
 
 
 def find_email(ctx, uid, rng):
+    from . import caps_governance
     table = ctx.memo("user_table", rng, lambda c: user_table(c, rng))
+    wif_by_lower = {}
+    for e in table["users"]:
+        if identity.is_workforce_key(e):
+            wif_by_lower.setdefault(caps_governance.principal_key(e), set()).add(caps_governance.preserve_principal(e))
+    colliding = {k for k, vs in wif_by_lower.items() if len(vs) > 1}
     for email in table["users"]:
-        if uid_for(email) == uid:
+        is_col = identity.is_workforce_key(email) and caps_governance.principal_key(email) in colliding
+        if caps_governance.uid_for_principal(email, email, colliding=is_col) == uid or uid_for(email) == uid:
             return email
     for email in _blocked_map(ctx):
         if uid_for(email) == uid:
@@ -598,20 +689,30 @@ def find_email(ctx, uid, rng):
 def _hinted_email(ctx, uid):
     """The email the page sent with the uid (the row that was opened) when it is a valid address of exactly that uid.
     Ignored for non-admin callers (viewers and guests) to prevent an email-existence oracle.
-    It saves resolving the uid against every user's activity of the range (find_email), which used to run before any
-    of this person's queries; detail() still answers 404 when the address has no trace at all."""
+    Preserves canonical mixed-case WIF subject casing when a WIF principal is hinted."""
+    from . import caps_governance
     ident = getattr(ctx, "identity", None)
     if ident is not None and not getattr(ident, "can_write", False):
         return None
     raw = ctx.params.get("email")
     if not isinstance(raw, str):
         return None
-    email = raw.strip().lower()
-    if not email:
+    trimmed = raw.strip()
+    if not trimmed:
         return None
+    is_wif = len(trimmed) <= 700 and identity.is_workforce_key(trimmed) and identity.person_key(trimmed) is not None
+    if is_wif:
+        parsed = identity.parse(trimmed)
+        canon = caps_governance.preserve_principal(trimmed)
+        if uid_for(canon) == uid or caps_governance.uid_for_principal(canon, canon, colliding=True) == uid:
+            # Preserve exact mixed-case WIF subject verbatim; keep lowercased person_key when subject is all-lowercase.
+            if parsed is not None and parsed.display != parsed.display.lower():
+                return canon
+            return parsed.key if parsed is not None else canon
+        return None
+    email = trimmed.lower()
     is_email = len(email) <= 320 and bool(config.EMAIL_RE.match(email))
-    is_wif = len(email) <= 700 and identity.is_workforce_key(email) and identity.is_person_key(email)
-    if not (is_email or is_wif) or uid_for(email) != uid:
+    if not is_email or uid_for(email) != uid:
         return None
     return email
 

@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.12.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.13.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -59,14 +59,14 @@ AI Control Plane은 사용자별 사용량, 한도, 차단, 집행을 **Caps API
 # 1) 클론 없이 원라이너 실행 (권장, ACP_REF로 릴리스 태그 고정):
 # 검증된 고정 릴리스의 Caps API를 먼저 배포하고 GET /v1/health(HTTP 200)를 확인한 뒤,
 # AI Control Plane을 자동 연결해 배포하고 GET /health(HTTP 200)까지 검증합니다.
-ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+ACP_REF=v2.13.0 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.0/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID \
   --managed-projects SPOKE_A,SPOKE_B \
   --region asia-northeast3 \
   --grant-org-roles
 
 # Caps API 단독 설치 (AI Control Plane 생략):
-ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+ACP_REF=v2.13.0 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.0/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID --caps-only --grant-org-roles
 
 # 2) 로컬 체크아웃에서 직접 실행 (사내망·오프라인 환경은 --caps-api-dir PATH 함께 지정):
@@ -930,7 +930,7 @@ Gemini Notebook Data Access 감사 로그에서 활성 노트북, 사용자, 프
 
 ### 7.7 모델 및 토큰
 
-- 모델은 결제 SKU, Cloud Monitoring `model_user_id`, Antigravity 추론 로그의 `model` 라벨(이전 형식 `model_id`)에서 자동으로 발견됩니다. SKU 설명에서 모델 계열 단어(Gemini, Claude, Llama 등)를 찾고 리전, 모달리티, 입출력, 컨텍스트 구간 같은 수식어를 빼서 하나의 키(예: `gemini-3.8-flash`)로 묶습니다. Gemini Platform 형식(`Gemini 3.8 Flash Global Text Input`), Gemini API 형식, Monitoring 모델 ID가 같은 모델로 합쳐집니다.
+- 모델은 결제 SKU, Cloud Monitoring `model_user_id`, Antigravity 추론 로그의 `model` 라벨(이전 형식 `model_id`)에서 자동으로 발견됩니다. SKU 설명에서 모델 계열 단어(Gemini, Claude, Llama 등)를 찾고 리전, 모달리티, 입출력, 컨텍스트 구간 같은 수식어를 빼서 하나의 키(예: `gemini-helium`)로 묶습니다. Gemini Platform 형식(`Gemini Helium Global Text Input`), Gemini API 형식, Monitoring 모델 ID가 같은 모델로 합쳐집니다.
 - 모델별 토큰은 Cloud Monitoring `publisher/online_serving/token_count`(Gemini Platform)를 기준으로 하고, Monitoring에 잡히지 않는 Gemini API 결제 토큰을 더합니다. Monitoring 지표가 없는 모델은 결제 SKU의 토큰 사용량을 씁니다. 호출 수와 오류율은 `model_invocation_count`에서 계산합니다.
 - 제품이 모델 사용량을 자체 SKU로 다시 청구하는 경우 "제품별 사용량" 카드에 따로 표시하고, 같은 토큰이 기반 모델에도 청구되므로 모델 토큰 합계에는 더하지 않습니다.
 - Gemini 4 Carbon, Gemini 4 Argon처럼 새 모델이 처음 발견되면 "새 모델 감지" 알림이 뜹니다. `auto_enable_new_models: true`이면 바로 추적하고, `false`이면 관리자가 켤 때까지 합계에서 뺍니다.
@@ -959,7 +959,7 @@ Gemini Notebook Data Access 감사 로그에서 활성 노트북, 사용자, 프
 
 ### 7.11 AI 애널리스트
 
-자연어 질문을 BigQuery SQL로 바꿔 실행하고 표, 차트, 요약을 보여 줍니다. 생성된 SQL은 실행 전에 검증합니다. 주석과 문자열을 제거한 뒤 단일 `SELECT`/`WITH` 문인지 확인하고, DML/DDL을 거부하고, 참조 테이블이 허용된 데이터셋(감사 로그, 결제, 등록된 커넥터)에 속하는지 확인합니다. 실행에는 `analyst.max_bytes_billed`와 `analyst.max_rows` 상한이 적용됩니다. 요약은 결과 행만 근거로 쓰며, 결과 데이터 안의 지시문은 따르지 않습니다.
+자연어 질문을 BigQuery SQL로 바꿔 실행하고 표, 차트, 요약을 보여 줍니다. 생성된 SQL은 실행 전에 검증합니다. 주석과 문자열을 제거한 뒤 단일 `SELECT`/`WITH` 문인지 확인하고, DML/DDL·`WITH RECURSIVE`를 거부하고, 참조 테이블이 허용된 데이터셋(감사 로그, 결제, 등록된 커넥터)에 속하는지 확인합니다. 실행에는 `analyst.max_bytes_billed`, `analyst.max_rows`, BigQuery 서버 측 작업 타임아웃 `analyst.job_timeout_ms`(기본 `60000` ms·설정 범위 `1000..120000` ms, 초과 시 BigQuery 작업을 취소하여 백그라운드에 남기지 않음) 상한과 사용자당 동시 실행 1건 제한이 적용됩니다. 요약은 결과 행만 근거로 쓰며, 결과 데이터 안의 지시문은 따르지 않습니다.
 
 쿼리 결과에는 프롬프트 같은 원문 열이 포함될 수 있어, 뷰어 마스킹(`security.mask_pii_for_viewers`)이 켜져 있으면 기본적으로 관리자만 AI 애널리스트를 쓸 수 있습니다. 뷰어에게도 허용하려면 **설정 > 거버넌스 정책 > AI 애널리스트 제한**에서 **뷰어도 AI 애널리스트 사용 허용**을 켭니다(`analyst.allow_viewers`). 뷰어의 결과는 이메일만 마스킹되므로, 원문이 담긴 테이블이 데이터셋에 있는지 먼저 확인하세요.
 
@@ -989,7 +989,7 @@ Antigravity 사용 금액을 사람, 프로젝트, 조직 계층으로 나누고
 
 - **범위**: `workspace.scope_type`을 `folder` 또는 `organization`으로 바꾸고 `workspace.scope_ids`에 숫자 ID를 넣으면 하위 프로젝트(중첩 폴더 포함)를 `workspace.scope_max_projects`(기본 500)까지 찾습니다. `workspace.scope_filter: gemini_enterprise`(기본)는 Gemini Enterprise 라이선스 구성이 배포된 프로젝트만 남기며, 권한 문제로 확인할 수 없는 프로젝트는 빼지 않습니다. 런타임 서비스 계정에 범위(폴더·조직) 수준 `roles/browser`가 필요합니다. 범위는 고객이 직접 고릅니다: **설정 > 워크스페이스 및 데이터 소스 > 워크스페이스 범위**에서 서비스 계정이 볼 수 있는 프로젝트·폴더·조직을 이름이나 ID로 검색해 추가하거나(한 번에 최대 500건, 더 있으면 검색어로 좁힘), ID를 직접 입력합니다.
 - **중앙 감사 데이터셋**: 조직·폴더 집계 싱크로 모든 프로젝트의 로그를 한 데이터셋에 모으면 `workspace.audit_project`(`AUDIT_PROJECT`)에 그 프로젝트를 지정합니다. 그 데이터셋 하나만 읽고, 프로젝트를 선택하면 `logName`으로 거릅니다. VPC Service Controls 경계 안이면 싱크 서비스 계정의 인그레스 규칙이 필요합니다.
-- **Workforce ID(외부 IdP) 사용자**: 사용량과 금액은 집계합니다. 정지와 차단은 Caps API의 IAM 거부 정책이 하며, Workforce 주체를 다루는 방식은 Caps API 문서를 따릅니다.
+- **Workforce ID(외부 IdP) 사용자**: 사용량과 금액은 집계합니다. 정지와 차단은 Caps API의 IAM 거부 정책이 하며, Workforce 주체를 다루는 방식은 Caps API 문서를 따릅니다. 알려진 한계: `settings.json`에 저장되는 개별 크레딧 조건(`paidBudget`/`creditMonth`)은 대소문자만 다른 두 Workforce 주체를 구분해 따로 저장할 수 없으며, 충돌하는 주체를 저장하면 경고가 표시됩니다.
 - **에디션별 월 크레딧**: `governance.antigravity.credit_source: license`(기본)이면 라이선스 배정의 구독 등급으로 사람별 월 크레딧을 정합니다(`credit_by_tier`, 기본 Standard 10 / Plus 15 / Standard 신흥 시장·종량제 0). 등급을 모르거나 라이선스를 읽지 못하면 `credit_per_user_month`를 쓰고, 개별 한도 규칙에 월 크레딧이 있으면 규칙이 우선합니다. 한도 판단과 리포트가 같은 값을 씁니다.
 - **라이선스 조회 상한**: `workspace.license_max_pages`(기본 200페이지 × 500건 = 프로젝트·위치당 100,000건).
 
@@ -1145,7 +1145,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
 
-**안정성·보안 강화 (v2.12.1, Caps API 1.11.1 권장)**: 글로벌 비관리자 출력 가드 미들웨어(200 및 4xx/5xx/인증 전 에러 응답 전수 보호, 운영 fail-closed + CI `ACP_STRICT_VIEWER_GUARD=1`), 전체 GET 경로 명시적 뷰어 마스킹, `Origin` 교차 출처 방어, 다중 차단 사유(`Active Blocking Layers` / `활성 차단 사유`, `N중 차단` 배지) 설명 UI, 모바일 `390px` KPI 레이아웃 개선, 원커맨드 통합 설치기(`scripts/install_all.sh`, `curl` 직접 실행 부트스트랩 및 `--caps-only` 포함), Terraform `settings_bucket_force_destroy` 옵트인 및 `gemini-helium` 기본 모델, 138개 라우트 자동 탐색 보안 메타테스트 및 헤드리스 Chrome CDP UI 스모크 러너를 추가했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.11.1`로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
+**엔터프라이즈 규모·보안·인프라·UI 일괄 고도화 (v2.13.0, Caps API 1.12.0 권장)**: Caps API `v1.12.0`의 대용량 스트리밍 집계·월간 집계(`/v1/usage/months`)·배치 사용자 작업(`/v1/caps/users/batch`)·대소문자 보존 Workforce ID 주체·409 서비스 계정 확인·`X-Caps-Timeout-Seconds` 대기 전용 예산·`ETag`/`If-Match` 낙관적 잠금과 연동하고, `Gcp.query()`/`telemetry_routing`의 EU(`europe`)·US(`us`)·`global` CMEK 정합성, `SESSION_SECRET_PREVIOUS` 무중단 키 순환, 상태 비저장 `cp_known` 디바이스 신뢰 및 `--reset-admin-password` 비상 복구 토큰, 에어갭 IAP JWKS(`IAP_JWKS_URL`/`IAP_PUBLIC_KEYS_JSON`), AI 애널리스트 `WITH RECURSIVE` 차단·BigQuery `analyst.job_timeout_ms`(기본 60,000 ms 서버 취소)·사용자당 동시 실행 1건 제한, GCS 200버전/30일 수명 주기, SHA 고정 CI 워크플로·해시 고정 `requirements.lock`, 다크 모드·390px 모바일·한/영 i18n 및 17개 전체 경로 헤드리스 Chrome CDP 검증을 적용했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.12.0`으로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
 
 ---
 
@@ -1187,7 +1187,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 | `chargeback` | `allocation_mode`(`credit_share` 기본 / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | 비용 정산([7.12](#712-비용-정산-사람프로젝트조직)) |
 | `telemetry` | `discovery.*`, `ai.*`(`model` 기본 `gemini-4-argon`), `inference.*`, `routing.*`(데이터셋 `telemetry_routed`, 샘플링, 최소 심각도, 보존 기간, 일일 GiB 한도) | 텔레메트리 확장 |
 | `caps_api` | `base_url`(`CAPS_API_BASE_URL`), `read_timeout_seconds`(35), `write_timeout_seconds`(180), `max_retries`(2, 멱등 GET만·타임아웃은 재시도 안 함), `cache_ttl_seconds`(60), `stale_ttl_seconds`(3600), `swr_ttl_seconds`(600) | Caps API 연결. 키는 설정에 두지 않고 환경 변수 `CAPS_API_KEY`(Secret Manager 마운트)로만 읽습니다. 화면에서 바꿀 수 없습니다. |
-| `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI 애널리스트 쿼리 상한(기본 10 GB, 500행), 뷰어 사용 허용 여부(기본 `false`) |
+| `analyst` | `max_bytes_billed`, `max_rows`, `job_timeout_ms`, `allow_viewers` | AI 애널리스트 쿼리 상한(기본 10 GB, 500행, BigQuery 작업 타임아웃 `60000` ms·설정 범위 `1000..120000` ms·초과 시 BigQuery 작업 자동 취소), 뷰어 사용 허용 여부(기본 `false`) |
 
 ### 9.3 환경 변수
 
@@ -1254,7 +1254,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.13.0 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
@@ -1569,6 +1569,67 @@ done
 ```
 
 그다음 **설정 > 워크스페이스 및 데이터 소스 > 추가 스캔 프로젝트**에 Gemini Enterprise 프로젝트를 넣습니다. 그 프로젝트에 감사 로그 싱크(`ge_analytics`)가 아직 없으면 `scripts/prepare.sh --project GE_PROJECT_ID`로 만듭니다(`--no-log-prompts`, `--no-data-access-logs` 동일하게 사용 가능).
+
+### 14.6 비상 관리자 잠금 해제 (Break-Glass Admin Lockout Recovery)
+
+Google SSO/OAuth/IAP 장애와 내장 `admin` 비밀번호 분실이 동시에 발생해 대시보드 관리자 접근이 막혔을 때는 아래 비상 복구 절차를 사용합니다.
+
+1. **원커맨드 내장 `admin` 비밀번호 초기화 (권장, `--reset-admin-password`)**
+   - `google` / `password` / `google_oauth` 모드에서 사용합니다. `admin` 계정에 이미 비밀번호(`passwordHash`)가 설정되어 Secret Manager 시크릿이 `__RETIRED__` 상태여도 새 일회용 복구 토큰(`acp-reset-...`)을 발급해 Secret Manager(`ai-control-plane-admin-password`)에 저장하고 새 리비전을 배포합니다.
+   - 이 토큰으로 `/login`에서 `admin` 로그인 시 즉시 새 비밀번호 변경을 강제하며, 사용 완료 시 기존 `admin` 세션을 모두 만료하고 시크릿을 다시 `__RETIRED__`로 회수합니다(1회용, 재사용 불가).
+   - **IAP 모드(`--access-mode iap`) 제한**: IAP 모드에서는 내장 `admin` 비밀번호 로그인이 비활성화되어 있어 `--reset-admin-password`가 차단됩니다. IAP 환경에서는 아래 2번(`ADMIN_EMAILS` + IAP 권한)을 사용하거나, 임시로 `--access-mode password --reset-admin-password`로 전환해 복구하세요.
+
+   ```bash
+   scripts/deploy.sh --project PROJECT_ID --reset-admin-password
+   # 새 일회용 복구 토큰 확인 (터미널/로그에 자동 출력되지 않음)
+   gcloud secrets versions access latest --secret=ai-control-plane-admin-password --project=PROJECT_ID
+   ```
+
+2. **환경 변수 `ADMIN_EMAILS`를 통한 비상 Google/IAP 관리자 복구**
+   - 환경 변수로 지정된 `ADMIN_EMAILS`는 `auth.blocked` 잠금에서 보호되는 비상 관리자 경로를 제공합니다. 기존 환경 관리자가 삭제되지 않도록 먼저 현재 `ADMIN_EMAILS` 값을 읽고, 조회 결과가 비어 있지 않을 때만 `^##^` 구분자로 뒤에 추가합니다.
+
+   ```bash
+   CURRENT_ADMINS="$(gcloud run services describe ai-control-plane --project PROJECT_ID --region REGION \
+     --format="value(spec.template.spec.containers[0].env.filter('name=ADMIN_EMAILS').extract('value').flatten())")"
+   if [ -n "$CURRENT_ADMINS" ]; then
+     gcloud run services update ai-control-plane --project PROJECT_ID --region REGION \
+       --update-env-vars "^##^ADMIN_EMAILS=${CURRENT_ADMINS},breakglass-admin@example.com"
+   else
+     echo "기존 ADMIN_EMAILS가 비어 있거나 조회에 실패했습니다. 아래 describe 명령으로 설정 여부를 먼저 확인하세요." >&2
+   fi
+   ```
+
+   - 만약 `password` 전용 배포처럼 기존에 `ADMIN_EMAILS` 자체가 설정되지 않은 상태라면 `gcloud run services describe ai-control-plane --project PROJECT_ID --region REGION --format=yaml`로 `ADMIN_EMAILS`가 실제로 없음을 확인한 뒤 `--update-env-vars "^##^ADMIN_EMAILS=breakglass-admin@example.com"`을 실행합니다.
+
+   - Direct Cloud Run IAP(`ACCESS_MODE=iap`)를 사용 중이라면 해당 계정에 `roles/iap.httpsResourceAccessor` 바인딩도 함께 부여합니다.
+
+3. **GCS 설정 버킷(`settings.json`) 이전 버전 복원**
+   - 설정 버킷은 객체 버전 관리(최소 200개 비현행 버전 및 30일 보존)와 `control-plane/aux/rs_` 경로 스냅샷 2일 자동 만료 정책을 적용합니다. 잘못된 권한·설정 변경을 되돌리려면 이전 세대를 복원합니다.
+
+   ```bash
+   gcloud storage ls -a gs://SETTINGS_BUCKET/control-plane/settings.json
+   gcloud storage cp gs://SETTINGS_BUCKET/control-plane/settings.json#GENERATION gs://SETTINGS_BUCKET/control-plane/settings.json
+   ```
+
+4. **폐쇄망 / VPC-SC 환경의 IAP 공개키(`www.gstatic.com` 차단 시) 및 로드밸런서 프록시 홉**
+   - `--vpc-egress=all-traffic` 환경에서 `www.gstatic.com` 송신이 막혀 IAP 서명 검증이 실패할 때는 `IAP_JWKS_URL`(사내 미러 URL) 또는 `IAP_PUBLIC_KEYS_JSON`(사전 수집된 키 JSON 번들) 환경 변수를 설정합니다. 한 번 검증에 성공한 키는 설정 버킷의 `control-plane/aux/iap_certs.json`에도 캐시되어 일시적 단절 시 자동 폴백합니다.
+   - HTTPS Load Balancer 뒤(`--ingress=internal-and-cloud-load-balancing` 또는 Terraform `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`)에 배포하면 실제 클라이언트 IP 기반 로그인 스로틀링을 위해 `TRUST_PROXY_HOPS=2`가 자동 설정됩니다(추가 프록시가 있으면 `TRUST_PROXY_HOPS`로 조정).
+
+### 14.7 Cloud Monitoring SLO 및 알림 기준
+
+AI Control Plane은 GCS에 의존하지 않는 경량 생존 프로브(`/health`)와 실제 백엔드 상태를 점검하는 인증 헬스 API(`/api/v1/health`)를 분리 제공합니다. Cloud Run은 `z`로 끝나는 경로(`/healthz`, `/readyz`)를 자체 예약·가로채므로, 외부 Uptime Check와 Cloud Run URL 경유 헬스 체크는 반드시 `GET /health`(또는 인증된 `GET /api/v1/health`)를 사용하세요(`/readyz`는 컨테이너 내부 프로브나 로컬 실행 전용). 운영 환경에서는 아래 SLO와 Cloud Monitoring 알림 정책을 권장합니다.
+
+| 지표 / 대상 | 권장 SLO / 임계값 | 감지 방법 (Cloud Monitoring / Cloud Logging) | 대응 절차 |
+|---|---|---|---|
+| 서비스 가용성 (Cloud Run 5xx 비율) | 99.5% 이상 / 5분간 5xx 비율 > 1% | `run.googleapis.com/request_count` (`response_code_class="5xx"`) | Cloud Run 로그에서 `status=503` 또는 `StoreError` 확인, 필요 시 이전 리비전으로 트래픽 롤백([14.3](#143-업그레이드)) |
+| API 지연 시간 (비-BigQuery 경로 p95) | p95 < 3초 / 10분간 p95 > 5초 | `run.googleapis.com/request_latencies` | Caps API 응답 지연 여부 및 BigQuery 쿼리 슬롯 경합 점검 |
+| 컨테이너 메모리 사용률 | 1Gi 기준 상시 < 80% / 5분간 > 85% | `run.googleapis.com/container/memory/utilizations` | `MEMORY=2Gi` 상향 또는 `MAX_INSTANCES` 확장 검토 |
+| 유지관리 스케줄러 (`SERVICE_NAME-maintenance`) | 연속 2회 이상 실패 시 알림 | Cloud Scheduler 실행 로그 `status.code != 0` 또는 Cloud Run `/api/v1/system/maintenance` 4xx/5xx | OIDC 대상(`PUBLIC_BASE_URL`)·서비스 계정 `roles/run.invoker`·내부 인그레스(`.run.app`) 상태 확인 |
+| Caps API 연결 장애 | 5분간 HTTP 503 또는 `caps api unavailable` >= 3건 | Cloud Logging 로그 기반 지표 (`caps api unavailable` 또는 `status=503`) | Caps API `/v1/health`, `CAPS_API_KEY` 만료/권한(`ROTATE_CAPS_API_KEY=1`), `roles/run.invoker` 점검 |
+| 설정 저장소 (`settings.json`) 쓰기 오류 | 5분간 `StoreError` / `429` / `412` 실패 >= 1건 | Cloud Logging 로그 기반 지표 (`settings_store` 오류) | GCS 버킷 권한(`roles/storage.objectAdmin`), CMEK 키 상태, 객체 손상 여부 점검 |
+| VPC-SC 정책 거부 | 1건 이상 즉시 알림 | `cloudaudit.googleapis.com/policy` (`ai-control-plane-sa`) | 출력된 인그레스 규칙 YAML을 VPC-SC 경계에 반영([14.4](#144-고객-프로젝트-사전-점검-조직-정책vpc-service-controls)) |
+
+- **Uptime Check 구성**: 공개 또는 로드밸런서 뒤 배포에서는 `GET /health`(HTTP 200; Cloud Run이 `/healthz`를 자체 가로채므로 `/health` 사용)를 1분 주기 Uptime Check로 등록합니다. 내부 전용(`--ingress=internal`) 배포는 VPC 내부 Cloud Monitoring Private Uptime Check를 사용합니다.
 
 ## 15. 삭제
 

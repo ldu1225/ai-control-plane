@@ -43,7 +43,8 @@ NON_TOKEN_FAMILIES = frozenset({"imagen", "veo", "chirp", "lyria"})
 # Words that can directly follow the family word as the start of a model name (besides a version).
 TIERS = {"pro", "flash", "lite", "ultra", "nano", "omni", "sonnet", "opus", "haiku", "instant", "large", "medium",
          "small", "fast", "mini", "oss", "live", "embedding", "native", "image", "tts", "hd", "clip", "coder",
-         "maverick", "scout", "max", "plus", "turbo", "air", "vision", "reasoning"}
+         "maverick", "scout", "max", "plus", "turbo", "air", "vision", "reasoning",
+         "helium", "hydrogen", "neon", "carbon", "argon", "fable", "sol"}
 # Words that end a model name: modality, measure, pricing dimension or connector.
 STOP_WORDS = {"text", "input", "output", "caching", "cached", "cache", "token", "tokens", "count", "predictions",
               "prediction", "generation", "generations", "characters", "character", "seconds", "second", "requests",

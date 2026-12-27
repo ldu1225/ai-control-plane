@@ -13,7 +13,7 @@ from ..schema import expr, quote_ident
 from ..security import uid_for
 from .base import (ARMOR_OPS, GE_ACTIVITY, bucket_or_sentinel, bucket_values, human_sql, iso, period_sql,
                    range_params, ratio, split_rollup, to_int)
-from .gemini_enterprise import act_ctes
+from .gemini_enterprise import act_ctes, source_cte
 
 E = "jsonpayload_v1_sanitizeoperationlogentry"
 J = "jsonPayload"
@@ -58,7 +58,7 @@ def armor_ctes(src, start_param="prev_start_ts"):
     caps = {"verdict": bool(verdict), "corr": bool(corr)}
     ts = "m.%s" % quote_ident(src.time_column())
     ctes = [
-        src.cte("ma_src", start=start_param),
+        source_cte(src, "ma_src", (E, J, "labels", "resource", "insertId"), start=start_param),
         ("ma AS (SELECT %s AS ts, %s AS verdict, %s AS op, %s AS reason, %s AS text, %s AS corr, %s AS template, "
          "%s AS insert_id, %s FROM ma_src m)" % (ts, verdict or null, op or null, reason or null, text or null,
                                                 corr or null, template or null, insert_id or null, ", ".join(flags))),
@@ -88,11 +88,10 @@ def attribution_ctes(asrc):
     empty (nothing is attributed to a person yet), which is not an unsupported schema. None without user identities."""
     if asrc is None:
         return None
-    ctes, caps = act_ctes(asrc, start_param="act_start_ts")
+    # Activity rows are written around the sanitize call; pad the window by one day on both sides.
+    ctes, caps = act_ctes(asrc, start_param="act_start_ts", end_param="act_end_ts")
     if not caps["user"]:
         return None
-    # Activity rows are written around the sanitize call; pad the window by one day on both sides.
-    ctes[0] = asrc.cte("a_src", start="act_start_ts", end="act_end_ts")
     ctes.append("act_tok AS (SELECT token, ANY_VALUE(email) AS email, LOGICAL_OR(is_auto) AS auto FROM act "
                 "WHERE token IS NOT NULL AND email IS NOT NULL GROUP BY token)")
     ctes.append("act_auto AS (SELECT ts, email FROM act WHERE is_auto AND email IS NOT NULL)")
@@ -100,23 +99,37 @@ def attribution_ctes(asrc):
 
 
 AUTO_WINDOW_MINUTES = 15
+AUTO_BUCKET_SECONDS = AUTO_WINDOW_MINUTES * 60
 # Grounding results (web or data store search results) screened as part of an assistant call.
 SEARCH_RESULT_RE = r"^\{'uri': 'https://vertexaisearch\.cloud\.google\.com/grounding-api-redirect/"
 
 
 def attributed_ops_cte():
-    """ops_attr: ops plus origin ('user' | 'automatic' | 'unknown'), email, inferred flag and kind."""
+    """ops_attr: ops plus origin ('user' | 'automatic' | 'unknown'), email, inferred flag and kind.
+
+    Avoids an O(M x A) quadratic range join by:
+    1) Matching ops against act_tok first and filtering to unmatched rows (tok_email IS NULL) before the window join.
+    2) Expanding act_auto into overlapping AUTO_WINDOW_MINUTES time buckets so BigQuery executes a hash equi-join
+       on `ts_bucket` followed by the exact +/-AUTO_WINDOW_MINUTES bound."""
     return (
-        "ops_attr AS (SELECT o.*, "
-        "CASE WHEN t.email IS NOT NULL THEN IF(IFNULL(t.auto, FALSE), 'automatic', 'user') "
+        "ops_tok AS (SELECT o.*, t.email AS tok_email, t.auto AS tok_auto "
+        "FROM ops o LEFT JOIN act_tok t ON t.token = o.token),\n"
+        "act_auto_buckets AS (SELECT ts, email, ts_bucket FROM ("
+        "SELECT ts, email, DIV(UNIX_SECONDS(ts), %d) AS base_bucket FROM act_auto"
+        "), UNNEST([base_bucket - 1, base_bucket, base_bucket + 1]) AS ts_bucket),\n"
+        "ops_auto_match AS (SELECT o2.op_id, COUNT(DISTINCT x.email) AS owners, ANY_VALUE(x.email) AS owner "
+        "FROM (SELECT op_id, ts, DIV(UNIX_SECONDS(ts), %d) AS ts_bucket FROM ops_tok WHERE tok_email IS NULL) o2 "
+        "JOIN act_auto_buckets x ON x.ts_bucket = o2.ts_bucket "
+        "AND x.ts BETWEEN TIMESTAMP_SUB(o2.ts, INTERVAL %d MINUTE) "
+        "AND TIMESTAMP_ADD(o2.ts, INTERVAL %d MINUTE) GROUP BY o2.op_id),\n"
+        "ops_attr AS (SELECT o.* EXCEPT(tok_email, tok_auto), "
+        "CASE WHEN o.tok_email IS NOT NULL THEN IF(IFNULL(o.tok_auto, FALSE), 'automatic', 'user') "
         "WHEN w.owners = 1 OR (w.owners > 1 AND o.search_result) THEN 'automatic' ELSE 'unknown' END AS origin, "
-        "COALESCE(t.email, IF(w.owners = 1, w.owner, NULL)) AS email, "
-        "t.email IS NULL AND w.owners = 1 AS inferred "
-        "FROM ops o LEFT JOIN act_tok t ON t.token = o.token "
-        "LEFT JOIN (SELECT o2.op_id, COUNT(DISTINCT x.email) AS owners, ANY_VALUE(x.email) AS owner "
-        "FROM ops o2 JOIN act_auto x ON x.ts BETWEEN TIMESTAMP_SUB(o2.ts, INTERVAL %d MINUTE) "
-        "AND TIMESTAMP_ADD(o2.ts, INTERVAL %d MINUTE) GROUP BY o2.op_id) w ON w.op_id = o.op_id "
-        "AND t.email IS NULL)" % (AUTO_WINDOW_MINUTES, AUTO_WINDOW_MINUTES))
+        "COALESCE(o.tok_email, IF(w.owners = 1, w.owner, NULL)) AS email, "
+        "o.tok_email IS NULL AND w.owners = 1 AS inferred "
+        "FROM ops_tok o LEFT JOIN ops_auto_match w ON w.op_id = o.op_id)"
+        % (AUTO_BUCKET_SECONDS, AUTO_BUCKET_SECONDS, AUTO_WINDOW_MINUTES, AUTO_WINDOW_MINUTES)
+    )
 
 
 def armor_params(rng, with_prev=True):

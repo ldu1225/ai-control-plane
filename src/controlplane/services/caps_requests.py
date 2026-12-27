@@ -34,7 +34,7 @@ CAPS = (("costCap", "cost_cap", False, 1e9), ("tokenCap", "token_cap", True, 10 
 PAGE = 100
 _ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}\Z")
 _KEY_RE = re.compile(r"^[A-Za-z0-9_\-]{8,64}\Z")
-_EMAIL_MAX = 320
+_EMAIL_MAX = 700
 
 DECIDED = ("This request was already decided, or another administrator is deciding it right now. The list shows its "
            "current state.")
@@ -56,12 +56,16 @@ def _text(value, limit=500):
     return value[:limit] if isinstance(value, str) and value else None
 
 
-def _view(raw):
+def _view(raw, *, colliding_wif=frozenset()):
     """One request in the page's shape. Unknown states are passed on, so a newer Caps API stays readable."""
     raw = raw if isinstance(raw, dict) else {}
-    email = str(raw.get("email") or "").strip()
+    raw_p = caps_governance.row_raw_principal(raw)
+    email = caps_governance.preserve_principal(raw_p) if raw_p else ""
+    is_col = bool(email and caps_governance.identity.is_workforce_key(email)
+                  and caps_governance.principal_key(email) in colliding_wif)
     current = raw.get("current") if isinstance(raw.get("current"), dict) else {}
-    return {"id": str(raw.get("id") or ""), "email": email, "uid": uid_for(email) if email else None,
+    return {"id": str(raw.get("id") or ""), "email": email,
+            "uid": caps_governance.uid_for_principal(email, email, colliding=is_col) if email else None,
             "principalType": caps_governance.principal_type(email), "status": _text(raw.get("status"), 40),
             "requested": _amounts(raw.get("requested")), "current": _amounts(
                 # The Caps API writes "no limit" as null here; a missing `current` stays unknown.
@@ -91,7 +95,8 @@ def list_requests(ctx):
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
     if not _available(ctx):
         return empty
-    query = {"status": None if status == "all" else status, "email": email.lower() or None, "limit": PAGE,
+    query_email = caps_governance.preserve_principal(email) if email else None
+    query = {"status": None if status == "all" else status, "email": query_email, "limit": PAGE,
              "cursor": cursor or None}
     try:
         reply = client.get(LIST_PATH, query, fresh=str(params.get("fresh") or "") == "1")
@@ -103,7 +108,15 @@ def list_requests(ctx):
         raise ApiError("unavailable", UNREADABLE) from err
     data = reply.data if isinstance(reply.data, dict) else {}
     caps_governance._note(ctx, LIST_PATH, reply)  # pylint: disable=protected-access
-    items = [_view(r) for r in data.get("data") or () if isinstance(r, dict) and _ID_RE.match(str(r.get("id") or ""))]
+    raw_rows = [r for r in data.get("data") or () if isinstance(r, dict) and _ID_RE.match(str(r.get("id") or ""))]
+    wif_variants = {}
+    for r in raw_rows:
+        rp = caps_governance.row_raw_principal(r)
+        if rp and caps_governance.identity.is_workforce_key(rp):
+            wif_variants.setdefault(caps_governance.principal_key(rp), set()).add(
+                caps_governance.preserve_principal(rp))
+    colliding_wif = {k for k, vs in wif_variants.items() if len(vs) > 1}
+    items = [_view(r, colliding_wif=colliding_wif) for r in raw_rows]
     count = data.get("open_count")
     return {"supported": True, "status": status, "items": items,
             "openCount": max(0, to_int(count)) if isinstance(count, int) and not isinstance(count, bool) else None,

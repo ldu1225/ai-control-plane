@@ -359,8 +359,9 @@ class XYChart extends BaseChart {
           const topVal = stacked
             ? base[i]
             : Math.max(...visible.map((sr) => (isNum(sr.values[i]) ? sr.values[i] : 0)), 0);
-          const marker = s('circle', { cx: xAt(i), cy: yAt(topVal), r: 4, stroke: '#fff', 'stroke-width': 1.5, class: 'chart-highlight-dot' });
+          const marker = s('circle', { cx: xAt(i), cy: yAt(topVal), r: 4, 'stroke-width': 1.5, class: 'chart-highlight-dot' });
           paint(marker, 'fill', o.highlightColor || TONES.danger);
+          paint(marker, 'stroke', 'var(--surface)');
           plot.append(marker);
         });
       }
@@ -414,8 +415,9 @@ class XYChart extends BaseChart {
         visible.forEach((sr) => {
           if (o.gaps && !isNum(sr.values[idx])) return;
           const v = isNum(sr.values[idx]) ? sr.values[idx] : 0;
-          const c = s('circle', { cx: gx, cy: yAt(v), r: 3.5, stroke: '#fff', 'stroke-width': 1.5 });
+          const c = s('circle', { cx: gx, cy: yAt(v), r: 3.5, 'stroke-width': 1.5 });
           paint(c, 'fill', sr.color);
+          paint(c, 'stroke', 'var(--surface)');
           focusDots.append(c);
         });
       }

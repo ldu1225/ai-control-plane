@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.12.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.13.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -59,14 +59,14 @@ AI Control Plane leaves per-user usage, caps, blocks and enforcement to the **Ca
 # 1) Zero-clone one-liner (recommended; pin a release tag via ACP_REF):
 # Deploys the pinned Caps API release first, verifies GET /v1/health (HTTP 200),
 # then deploys AI Control Plane wired to it and verifies GET /health (HTTP 200).
-ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+ACP_REF=v2.13.0 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.0/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID \
   --managed-projects SPOKE_A,SPOKE_B \
   --region asia-northeast3 \
   --grant-org-roles
 
 # Caps API standalone only (skip AI Control Plane):
-ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+ACP_REF=v2.13.0 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.0/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID --caps-only --grant-org-roles
 
 # 2) From an existing local checkout (add --caps-api-dir PATH for air-gapped installs):
@@ -922,7 +922,7 @@ Shows verdicts over time, matched filters (prompt injection, sensitive data and 
 
 ### 7.7 Models & Tokens
 
-- Models are discovered automatically from billing SKUs, Cloud Monitoring `model_user_id` and the `model` label of Antigravity inference logs (`model_id` in older entries). The SKU description is searched for a model family word (Gemini, Claude, Llama and others), and qualifiers such as region, modality, input/output and context tier are removed to group the SKUs under one key (for example, `gemini-3.8-flash`). The Gemini Platform format (`Gemini 3.8 Flash Global Text Input`), the Gemini API format and the Monitoring model ID are merged into the same model.
+- Models are discovered automatically from billing SKUs, Cloud Monitoring `model_user_id` and the `model` label of Antigravity inference logs (`model_id` in older entries). The SKU description is searched for a model family word (Gemini, Claude, Llama and others), and qualifiers such as region, modality, input/output and context tier are removed to group the SKUs under one key (for example, `gemini-helium`). The Gemini Platform format (`Gemini Helium Global Text Input`), the Gemini API format and the Monitoring model ID are merged into the same model.
 - Tokens per model are based on Cloud Monitoring `publisher/online_serving/token_count` (Gemini Platform), plus billed Gemini API tokens that Monitoring does not capture. For models without Monitoring metrics, token usage from billing SKUs is used. Invocations and error rate are calculated from `model_invocation_count`.
 - When a product re-bills model usage under its own SKUs, that usage is shown separately in the "Usage by product" card. The same tokens are also billed to the underlying model, so they are not added to the model token total.
 - When a new model such as Gemini 4 Carbon or Gemini 4 Argon is discovered for the first time, a "new models detected" notice appears. With `auto_enable_new_models: true`, the model is tracked immediately. With `false`, it is left out of totals until an administrator turns it on.
@@ -954,7 +954,7 @@ Without any hardcoded log catalog, Telemetry Extensions inspects live Cloud Logg
 
 ### 7.11 AI Analyst
 
-Converts natural language questions into BigQuery SQL, runs it, and shows tables, charts and a summary. The generated SQL is validated before it runs. After comments and strings are removed, the validator checks that it is a single `SELECT`/`WITH` statement, rejects DML/DDL, and checks that the referenced tables belong to allowed datasets (audit logs, billing, registered connectors). Execution is limited by `analyst.max_bytes_billed` and `analyst.max_rows`. The summary is based only on the result rows and does not follow instructions found inside the result data.
+Converts natural language questions into BigQuery SQL, runs it, and shows tables, charts and a summary. The generated SQL is validated before it runs. After comments and strings are removed, the validator checks that it is a single `SELECT`/`WITH` statement, rejects DML/DDL and `WITH RECURSIVE`, and checks that the referenced tables belong to allowed datasets (audit logs, billing, registered connectors). Execution is limited by `analyst.max_bytes_billed`, `analyst.max_rows`, server-side BigQuery job timeout `analyst.job_timeout_ms` (default `60000` ms, configurable `1000..120000` ms; cancels the BigQuery job on timeout instead of leaving it running), and at most 1 running query per user. The summary is based only on the result rows and does not follow instructions found inside the result data.
 
 Query results can contain raw text columns such as prompts. Therefore, when viewer masking (`security.mask_pii_for_viewers`) is on, only administrators can use AI Analyst by default. To allow viewers, turn on **Allow viewers to use AI Analyst** in **Settings > Governance policy > AI Analyst limits** (`analyst.allow_viewers`). Viewer results mask only email addresses, so first check whether the datasets contain tables with raw text.
 
@@ -984,7 +984,7 @@ Foundations for many projects, external identity providers and editions:
 
 - **Scope**: set `workspace.scope_type` to `folder` or `organization` and `workspace.scope_ids` to numeric ids to find every project below (nested folders included), up to `workspace.scope_max_projects` (default 500). `workspace.scope_filter: gemini_enterprise` (default) keeps projects with a Gemini Enterprise license configuration and never drops projects it cannot check. The runtime service account needs `roles/browser` on the folder or organization. Customers choose the scope themselves: in **Settings > Workspace and data sources > Workspace scope**, search the projects, folders and organizations the service account can see by name or ID and add them (up to 500 results at a time; narrow the search when there are more), or enter IDs directly.
 - **Central audit dataset**: when an organization or folder aggregated sink writes every project's logs into one dataset, set `workspace.audit_project` (`AUDIT_PROJECT`) to that project. Only that dataset is read, filtered by `logName` when a project is selected. Inside a VPC Service Controls perimeter the sink's writer identity needs an ingress rule.
-- **Workforce identity (external IdP) users**: usage and cost are counted. Suspensions and blocks are applied by the Caps API's IAM deny policy; how it handles workforce principals is described in the Caps API documentation.
+- **Workforce identity (external IdP) users**: usage and cost are counted. Suspensions and blocks are applied by the Caps API's IAM deny policy; how it handles workforce principals is described in the Caps API documentation. Known limitation: per-user credit terms (`paidBudget`/`creditMonth`) stored in `settings.json` cannot be saved separately for two workforce subjects that differ only by letter case; saving a colliding subject emits a warning.
 - **Monthly credit by edition**: with `governance.antigravity.credit_source: license` (default) each person's monthly credit follows the subscription tier of their assigned license (`credit_by_tier`, default Standard 10 / Plus 15 / Standard emerging markets and pay-as-you-go 0). Unknown tiers or unreadable licenses fall back to `credit_per_user_month`; an individual limit rule with a monthly credit wins. Caps and reports use the same value.
 - **License read cap**: `workspace.license_max_pages` (default 200 pages × 500 = 100,000 per project and location).
 
@@ -1140,7 +1140,7 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
 
-**Permanent safety nets, multi-layer explainer UI & one-command installer (v2.12.1, Caps API 1.11.1 recommended)**: adds Global Non-Admin Output Guard middleware (protecting all non-admin `200` and `4xx`/`5xx`/pre-auth JSON envelopes in production fail-closed and CI strict modes), explicit `viewer_view` redaction across all non-admin GET routes, defense-in-depth `Origin` host validation, the `Active Blocking Layers` (`N layers`) multi-layer block explainer UI powered by Caps API v1.11.x `blocking_layers`, mobile `390px` KPI layout polish, the one-command unified installer (`scripts/install_all.sh`, with `curl` self-bootstrap and `--caps-only`), Terraform `settings_bucket_force_destroy` opt-in & `gemini-helium` default, auto-discovery 138-route security invariant meta-tests, and a stdlib-only headless Chrome CDP UI smoke runner, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.11.1`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
+**Enterprise scale, security, CMEK/air-gap infra & full-surface UI hardening (v2.13.0, Caps API 1.12.0 recommended)**: integrates Caps API `v1.12.0` (streaming BigQuery aggregation, `/v1/usage/months`, `/v1/caps/users/batch`, case-sensitive Workforce Identity principals, 409 service-account confirmation, wait-only `X-Caps-Timeout-Seconds`, and `ETag`/`If-Match` optimistic locking), adds BigQuery CMEK EU (`europe`)/US (`us`)/`global` matching across `Gcp.query()`, `telemetry_routing`, Terraform, and `deploy.sh`, zero-downtime `SESSION_SECRET_PREVIOUS` rotation, stateless `cp_known` device trust + `--reset-admin-password` break-glass recovery tokens, air-gapped IAP JWKS (`IAP_JWKS_URL`/`IAP_PUBLIC_KEYS_JSON`), AI Analyst `WITH RECURSIVE` blocking + server-side `analyst.job_timeout_ms` (60,000 ms default with BigQuery cancellation) + 1 running query per user, GCS 200-version/30-day lifecycle, SHA-pinned CI + hash-locked `requirements.lock`, Dark Mode/390px mobile/KO-EN i18n polish with 17-route headless Chrome CDP verification, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.12.0`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
 
 ---
 
@@ -1182,7 +1182,7 @@ Items changed in the UI are marked "Customized", and you can use **Reset to defa
 | `chargeback` | `allocation_mode` (`credit_share` default / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | Chargeback ([7.12](#712-chargeback-people-projects-organization)) |
 | `telemetry` | `discovery.*`, `ai.*` (`model` default `gemini-4-argon`), `inference.*`, `routing.*` (dataset `telemetry_routed`, sampling, minimum severity, retention, daily GiB caps) | Telemetry Extensions |
 | `caps_api` | `base_url` (`CAPS_API_BASE_URL`), `read_timeout_seconds` (35), `write_timeout_seconds` (180), `max_retries` (2, idempotent GETs only; timeouts are not retried), `cache_ttl_seconds` (60), `stale_ttl_seconds` (3600), `swr_ttl_seconds` (600) | Caps API connection. The key is never in the settings; it is read only from the `CAPS_API_KEY` environment variable (Secret Manager mount). Not editable in the UI. |
-| `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI Analyst query limits (default 10 GB, 500 rows), and whether viewers may use it (default `false`) |
+| `analyst` | `max_bytes_billed`, `max_rows`, `job_timeout_ms`, `allow_viewers` | AI Analyst query limits (default 10 GB, 500 rows, BigQuery job timeout `60000` ms, range `1000..120000` ms, cancels the BigQuery job on timeout), and whether viewers may use it (default `false`) |
 
 ### 9.3 Environment variables
 
@@ -1249,7 +1249,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.13.0 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1564,6 +1564,67 @@ done
 ```
 
 Then add the Gemini Enterprise project under **Settings > Workspace and data sources > Additional projects to scan**. If that project has no audit log sink (`ge_analytics`) yet, create it with `scripts/prepare.sh --project GE_PROJECT_ID` (it takes the same `--no-log-prompts` and `--no-data-access-logs` options).
+
+### 14.6 Break-Glass Admin Lockout Recovery
+
+If Google SSO/OAuth/IAP fails at the same time that the built-in `admin` password is lost, use one of the following break-glass recovery procedures.
+
+1. **One-command built-in `admin` password reset (recommended, `--reset-admin-password`)**
+   - Supported in `google`, `password`, and `google_oauth` modes. Works even after a real password (`passwordHash`) has been set and the initial Secret Manager secret was retired (`__RETIRED__`). It generates a one-time `acp-reset-...` token in Secret Manager (`ai-control-plane-admin-password`) and deploys a new revision.
+   - Signing in as `admin` on `/login` with this token forces an immediate password change, revokes all prior `admin` sessions, records a consumed hash so the token cannot be replayed, and retires the secret back to `__RETIRED__`.
+   - **IAP mode (`--access-mode iap`) limitation**: built-in `admin` password sign-in is disabled in IAP mode, so `deploy.sh` refuses `--reset-admin-password` in IAP mode. Under IAP, use step 2 (`ADMIN_EMAILS` + IAP access) or temporarily switch with `--access-mode password --reset-admin-password`.
+
+   ```bash
+   scripts/deploy.sh --project PROJECT_ID --reset-admin-password
+   # Read the one-time reset token (never printed in terminal output or logs)
+   gcloud secrets versions access latest --secret=ai-control-plane-admin-password --project=PROJECT_ID
+   ```
+
+2. **Emergency Google/IAP administrator recovery via `ADMIN_EMAILS`**
+   - Administrators listed in the `ADMIN_EMAILS` environment variable are protected as break-glass admins even if locked in `auth.blocked`. Read the existing `ADMIN_EMAILS` value first, and update only when the read is non-empty so existing admins are never overwritten:
+
+   ```bash
+   CURRENT_ADMINS="$(gcloud run services describe ai-control-plane --project PROJECT_ID --region REGION \
+     --format="value(spec.template.spec.containers[0].env.filter('name=ADMIN_EMAILS').extract('value').flatten())")"
+   if [ -n "$CURRENT_ADMINS" ]; then
+     gcloud run services update ai-control-plane --project PROJECT_ID --region REGION \
+       --update-env-vars "^##^ADMIN_EMAILS=${CURRENT_ADMINS},breakglass-admin@example.com"
+   else
+     echo "Existing ADMIN_EMAILS is empty or could not be read; inspect the service before updating." >&2
+   fi
+   ```
+
+   - If the deployment has no `ADMIN_EMAILS` configured yet (for example a `password`-only install), first confirm with `gcloud run services describe ai-control-plane --project PROJECT_ID --region REGION --format=yaml` that `ADMIN_EMAILS` is truly absent, then run `--update-env-vars "^##^ADMIN_EMAILS=breakglass-admin@example.com"`.
+
+   - Under Direct Cloud Run IAP (`ACCESS_MODE=iap`), also ensure the recovery email holds `roles/iap.httpsResourceAccessor`.
+
+3. **Restore an earlier `settings.json` version from the GCS settings bucket**
+   - The settings bucket enforces object versioning (retaining at least 200 noncurrent versions and 30 days of age) plus a 2-day TTL on `control-plane/aux/rs_` route snapshots. Restore a prior generation to roll back accidental auth or configuration changes:
+
+   ```bash
+   gcloud storage ls -a gs://SETTINGS_BUCKET/control-plane/settings.json
+   gcloud storage cp gs://SETTINGS_BUCKET/control-plane/settings.json#GENERATION gs://SETTINGS_BUCKET/control-plane/settings.json
+   ```
+
+4. **Air-gapped / VPC-SC IAP JWKS (`www.gstatic.com` unreachable) & Load Balancer proxy hops**
+   - When `--vpc-egress=all-traffic` blocks `www.gstatic.com`, set `IAP_JWKS_URL` (internal mirror) or `IAP_PUBLIC_KEYS_JSON` (pre-fetched ES256 key bundle). Last-good IAP certificates are also cached in `control-plane/aux/iap_certs.json` inside the settings bucket for outage resilience.
+   - Behind an HTTPS Load Balancer (`--ingress=internal-and-cloud-load-balancing` or Terraform `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`), `TRUST_PROXY_HOPS=2` is automatically configured so login throttling resolves the real visitor IP instead of the load balancer address (adjust `TRUST_PROXY_HOPS` if additional reverse proxies sit in front).
+
+### 14.7 Cloud Monitoring SLO & Alerting
+
+AI Control Plane separates lightweight liveness probes (`/health`, independent of GCS) from authenticated deep dependency health (`/api/v1/health`, checking GCS, BigQuery, and Caps API). Cloud Run reserves paths ending in `z` (both `/healthz` and `/readyz`), so external uptime checks and probes through the Cloud Run URL must use `GET /health` or authenticated `GET /api/v1/health` (`/readyz` works only inside the container or locally). Configure the following SLOs and Cloud Monitoring alerts in production:
+
+| Signal / Target | Recommended SLO / Threshold | Detection (Cloud Monitoring / Cloud Logging) | Runbook Action |
+|---|---|---|---|
+| Service availability (Cloud Run 5xx rate) | >= 99.5% / 5xx ratio > 1% for 5m | `run.googleapis.com/request_count` (`response_code_class="5xx"`) | Inspect Cloud Run logs for `503` or `StoreError`; roll back traffic to the previous revision if needed ([14.3](#143-upgrading)) |
+| API latency (non-BigQuery p95) | p95 < 3s / p95 > 5s for 10m | `run.googleapis.com/request_latencies` | Check Caps API latency and BigQuery slot contention |
+| Container memory utilization | < 80% steady / > 85% for 5m | `run.googleapis.com/container/memory/utilizations` | Increase `MEMORY=2Gi` or raise `MAX_INSTANCES` |
+| Maintenance scheduler (`SERVICE_NAME-maintenance`) | >= 2 consecutive failed runs | Cloud Scheduler logs (`status.code != 0`) or Cloud Run `/api/v1/system/maintenance` 4xx/5xx | Verify OIDC audience (`PUBLIC_BASE_URL`), `roles/run.invoker` for runtime SA, and `.run.app` internal target |
+| Caps API connectivity loss | >= 3 HTTP 503 or `caps api unavailable` logs in 5m | Log-based metric (`caps api unavailable` or `status=503`) | Check Caps API `/v1/health`, key scope/expiry (`ROTATE_CAPS_API_KEY=1`), and `roles/run.invoker` |
+| Settings store (`settings.json`) write errors | >= 1 `StoreError` / persistent 429/412 error in 5m | Log-based metric (`settings_store` errors) | Verify `roles/storage.objectAdmin`, KMS CMEK key state, and JSON integrity |
+| VPC-SC policy denials | >= 1 denial (immediate) | `cloudaudit.googleapis.com/policy` (`ai-control-plane-sa`) | Add the required ingress rule YAML to the perimeter ([14.4](#144-customer-project-preflight-organization-policies-vpc-service-controls)) |
+
+- **Uptime Check**: Point a 1-minute Cloud Monitoring Uptime Check at `GET /health` (expecting HTTP 200; Cloud Run intercepts `/healthz` itself, so use `/health`). For `--ingress=internal` deployments, configure a Private Uptime Check inside the VPC.
 
 ## 15. Removal
 

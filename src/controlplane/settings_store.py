@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - non-POSIX
 import json
 import logging
 import os
+import random
 import re
 import tempfile
 import threading
@@ -34,6 +35,21 @@ from . import config, identity
 from .httpkit import ApiError, now_iso
 
 LOG = logging.getLogger("controlplane.settings")
+
+_SLEEP = time.sleep
+MUTATE_MAX_ATTEMPTS = 6
+GCS_SAVE_429_RETRIES = 4
+KNOWN_TOP_KEYS = frozenset({"version", "overrides", "connectors", "updatedAt", "updatedBy",
+                            "auth", "governance", "pricing"})
+KNOWN_AUTH_KEYS = frozenset({"requests", "lastLogin", "revoked", "accounts", "blocked", "oauth"})
+KNOWN_GOVERNANCE_KEYS = frozenset({"exceptions", "suspensions", "notified", "lastRun", "lastScheduledRun",
+                                   "deny", "markers", "usageEvents", "runRequest"})
+KNOWN_PRICING_KEYS = frozenset({"syncedAt", "syncedBy", "lastAttemptAt", "trigger", "fx", "models",
+                                "unitPrices", "sources", "alerts", "lastError", "catalogServices", "storage"})
+
+
+def _retry_backoff(attempt, *, base=0.1, cap=1.5, jitter=0.08):
+    return min(cap, base * (1.5 ** max(0, attempt - 1))) + random.uniform(0, jitter)  # nosec B311
 
 RELOAD_SECONDS = 30
 # Between full reloads a cheap generation probe (object metadata only) runs at most this often, so a settings or
@@ -142,7 +158,11 @@ def sanitize_auth(auth):
         pw_hash = str(meta.get("passwordHash") or "")[:256]
         name = str(meta.get("name") or "")[:120]
         updated_at = str(meta.get("updatedAt") or "")[:40]
-        account_items[key] = {"role": role, "passwordHash": pw_hash, "name": name, "updatedAt": updated_at}
+        entry = {"role": role, "passwordHash": pw_hash, "name": name, "updatedAt": updated_at}
+        reset_hash = str(meta.get("consumedResetHash") or "").strip().lower()
+        if len(reset_hash) == 64 and all(c in "0123456789abcdef" for c in reset_hash):
+            entry["consumedResetHash"] = reset_hash
+        account_items[key] = entry
     if len(account_items) > MAX_AUTH_ENTRIES:
         admin_entry = account_items.pop("admin", None)
         limit = MAX_AUTH_ENTRIES - (1 if admin_entry is not None else 0)
@@ -206,7 +226,7 @@ def _person(value):
     """A person key of the governance state: a Google Account e-mail or a workforce principal (identity.py), lower-cased;
     "" for anything else."""
     key = str(value or "").strip().lower()
-    return key if (config.EMAIL_RE.match(key) or identity.is_workforce_key(key)) and len(key) <= 600 else ""
+    return key if (config.EMAIL_RE.match(key) or identity.is_workforce_key(key)) and len(key) <= 700 else ""
 
 
 def _deny_record(raw):
@@ -462,6 +482,91 @@ def sanitize_pricing(state):
     }
 
 
+def _extract_unknown_overrides(raw_overrides):
+    """Returns a nested dict of unknown future keys inside `raw_overrides` so version rollbacks do not wipe
+    newer-release settings during routine saves. Invalid values for known keys and UI-locked keys are NOT preserved."""
+    if not isinstance(raw_overrides, dict):
+        return {}
+    known_dict_keys = config._DICT_KEYS  # pylint: disable=protected-access
+    known_leaves = set(config.VALIDATORS) | set(config.INTERNAL_KEYS) | set(config.UI_LOCKED_KEYS)
+
+    def walk(node, prefix):
+        out = {}
+        for k, v in node.items():
+            if not isinstance(k, str):
+                continue
+            dotted = "%s.%s" % (prefix, k) if prefix else k
+            if dotted in known_dict_keys:
+                if isinstance(v, dict):
+                    sub = walk(v, dotted)
+                    if sub:
+                        out[k] = sub
+            elif dotted in known_leaves:
+                continue
+            else:
+                out[k] = copy.deepcopy(v)
+        return out
+
+    return walk(raw_overrides, "")
+
+
+def _extract_passthrough(raw_doc):
+    """Captures future-version schema version (>1) and unknown top-level/nested keys from a raw loaded document."""
+    if not isinstance(raw_doc, dict):
+        return {}
+    out = {}
+    ver = raw_doc.get("version")
+    if isinstance(ver, int) and not isinstance(ver, bool) and ver > 1:
+        out["version"] = ver
+    top = {k: copy.deepcopy(v) for k, v in raw_doc.items() if isinstance(k, str) and k not in KNOWN_TOP_KEYS}
+    if top:
+        out["top"] = top
+    ov = _extract_unknown_overrides(raw_doc.get("overrides"))
+    if ov:
+        out["overrides"] = ov
+    sections = {}
+    for sec_name, known in (("auth", KNOWN_AUTH_KEYS), ("governance", KNOWN_GOVERNANCE_KEYS),
+                            ("pricing", KNOWN_PRICING_KEYS)):
+        raw_sec = raw_doc.get(sec_name)
+        if isinstance(raw_sec, dict):
+            unknown_sec = {k: copy.deepcopy(v) for k, v in raw_sec.items()
+                           if isinstance(k, str) and k not in known}
+            if unknown_sec:
+                sections[sec_name] = unknown_sec
+    if sections:
+        out["sections"] = sections
+    return out
+
+
+def _merge_missing_dict(target, extra):
+    for k, v in (extra or {}).items():
+        if k in target and isinstance(target[k], dict) and isinstance(v, dict):
+            _merge_missing_dict(target[k], v)
+        elif k not in target:
+            target[k] = copy.deepcopy(v)
+
+
+def _apply_passthrough(doc, passthrough):
+    """Returns a copy of `doc` with preserved future-version keys merged back (without overwriting active keys)."""
+    if not passthrough:
+        return doc
+    out = copy.deepcopy(doc)
+    if "version" in passthrough:
+        out["version"] = passthrough["version"]
+    for k, v in (passthrough.get("top") or {}).items():
+        if k not in out:
+            out[k] = copy.deepcopy(v)
+    if passthrough.get("overrides"):
+        out_ov = out.setdefault("overrides", {})
+        if isinstance(out_ov, dict):
+            _merge_missing_dict(out_ov, passthrough["overrides"])
+    for sec_name, unknown_sec in (passthrough.get("sections") or {}).items():
+        sec = out.get(sec_name)
+        if isinstance(sec, dict):
+            _merge_missing_dict(sec, unknown_sec)
+    return out
+
+
 def _settings_part(doc):
     return doc.get("overrides"), doc.get("connectors")
 
@@ -536,7 +641,9 @@ class FileStore:
                     doc = json.load(fh)
             except (OSError, ValueError) as err:
                 raise StoreError("settings file unreadable: %s" % type(err).__name__)
-            return doc if isinstance(doc, dict) else copy.deepcopy(EMPTY_DOC), gen
+            if not isinstance(doc, dict):
+                raise StoreError("settings file must contain a JSON object (got %s)" % type(doc).__name__)
+            return doc, gen
 
     def _save_locked(self, doc, generation, directory):
         if self._generation() != generation:
@@ -584,11 +691,12 @@ class GcsStore:
     backend = "gcs"
     durable = True
 
-    def __init__(self, gcp, bucket, obj, quota_project_fn):
+    def __init__(self, gcp, bucket, obj, quota_project_fn, *, sleep=None):
         self.gcp = gcp
         self.bucket = bucket
         self.obj = obj
         self.quota_project_fn = quota_project_fn
+        self._sleep = sleep
 
     @property
     def location(self):
@@ -610,16 +718,24 @@ class GcsStore:
             doc = json.loads(content.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise StoreError("settings object is not valid JSON")
-        return doc if isinstance(doc, dict) else copy.deepcopy(EMPTY_DOC), generation
+        if not isinstance(doc, dict):
+            raise StoreError("settings object must contain a JSON object (got %s)" % type(doc).__name__)
+        return doc, generation
 
     def generation(self):
-        """Current object generation from metadata only (no body); None when it cannot be read."""
+        """Current object generation from metadata only (no body); None when it cannot be read.
+        Uses a short timeout and disables 429/503 retries so staleness probes fail fast during GCS outages."""
         from .gcp import GcpError
         url = "https://storage.googleapis.com/storage/v1/b/%s/o/%s" % (
             urllib.parse.quote(self.bucket, safe=""), urllib.parse.quote(self.obj, safe=""))
         try:
-            payload, _ = self.gcp.request("GET", url, quota_project=self.quota_project_fn(),
-                                          params={"fields": "generation"}, quiet_statuses=(404,))
+            try:
+                payload, _ = self.gcp.request("GET", url, quota_project=self.quota_project_fn(),
+                                              params={"fields": "generation"}, timeout=3,
+                                              quiet_statuses=(404,), retry_on_429=False)
+            except TypeError:
+                payload, _ = self.gcp.request("GET", url, quota_project=self.quota_project_fn(),
+                                              params={"fields": "generation"}, quiet_statuses=(404,))
         except GcpError as err:
             return 0 if err.kind == "not_found" else None
         try:
@@ -629,18 +745,27 @@ class GcsStore:
 
     def save(self, doc, generation):
         from .gcp import GcpError
+        if not isinstance(doc, dict):
+            raise StoreError("settings document must be a JSON object")
         url = "https://storage.googleapis.com/upload/storage/v1/b/%s/o" % urllib.parse.quote(self.bucket, safe="")
         body = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-        try:
-            payload, _ = self.gcp.request("POST", url, quota_project=self.quota_project_fn(),
-                                          params={"uploadType": "media", "name": self.obj,
-                                                  "ifGenerationMatch": str(generation)},
-                                          data=body, headers={"Content-Type": "application/json"})
-        except GcpError as err:
-            if err.kind == "precondition":
-                raise StoreConflict()
-            raise StoreError("settings object could not be written (%s)" % err.kind)
-        return int(payload.get("generation") or 0)
+        sleep_fn = self._sleep if self._sleep is not None else _SLEEP
+        for attempt in range(1, GCS_SAVE_429_RETRIES + 2):
+            try:
+                payload, _ = self.gcp.request("POST", url, quota_project=self.quota_project_fn(),
+                                              params={"uploadType": "media", "name": self.obj,
+                                                      "ifGenerationMatch": str(generation)},
+                                              data=body, headers={"Content-Type": "application/json"})
+                return int(payload.get("generation") or 0)
+            except GcpError as err:
+                if err.kind == "precondition":
+                    raise StoreConflict()
+                if err.status in (429, 503) and attempt <= GCS_SAVE_429_RETRIES:
+                    delay = min(4.0, 0.2 * (2 ** (attempt - 1))) + random.uniform(0, 0.15)  # nosec B311
+                    sleep_fn(delay)
+                    continue
+                raise StoreError("settings object could not be written (%s)" % err.kind)
+        raise StoreError("settings object could not be written (rate_limited)")
 
 
 def make_store(base_settings, gcp, environ=None):
@@ -701,9 +826,9 @@ class UserDocStore:
         doc, generation = store.load()
         return (doc if generation and isinstance(doc, dict) else {}), generation
 
-    def mutate(self, key, fn, attempts=3):
+    def mutate(self, key, fn, attempts=5):
         """Applies fn(doc) to the current document and saves it; returns the saved document."""
-        for _ in range(attempts):
+        for attempt in range(1, max(1, int(attempts)) + 1):
             doc, generation = self.load(key)
             fn(doc)
             store = self._store(key)
@@ -717,6 +842,8 @@ class UserDocStore:
                     store.save(doc, generation)
                 return doc
             except StoreConflict:
+                if attempt < attempts:
+                    _SLEEP(_retry_backoff(attempt))
                 continue
         raise StoreConflict()
 
@@ -780,9 +907,9 @@ class AuxDocStore:
                 self._cache_put(name, doc, generation, now)
         return doc, generation
 
-    def mutate(self, name, fn, attempts=4, cache=True):
+    def mutate(self, name, fn, attempts=6, cache=True):
         """Applies fn(doc) to the current document, saves it and returns fn's result."""
-        for _ in range(attempts):
+        for attempt in range(1, max(1, int(attempts)) + 1):
             doc, generation = self.load(name, fresh=True, cache=cache)
             result = fn(doc)
             store = self._store(name)
@@ -803,6 +930,8 @@ class AuxDocStore:
             except StoreConflict:
                 with self._lock:
                     self._cache.pop(name, None)
+                if attempt < attempts:
+                    _SLEEP(_retry_backoff(attempt))
                 continue
         raise StoreConflict()
 
@@ -833,18 +962,38 @@ def aux_docs(app):
 class SettingsManager:
     """Effective settings = finalize(base (defaults+yaml+env) merged with persisted overrides)."""
 
-    def __init__(self, base, store):
+    def __init__(self, base, store, *, sleep=None):
         self.base = base
         self.store = store
+        self._sleep = sleep
         self._lock = threading.RLock()
         self._doc = copy.deepcopy(EMPTY_DOC)
+        self._passthrough = {}
         self._generation = 0
         self._loaded_at = 0.0
+        self._loaded_once = False
         self._reloading = False
+        self._probe_failed_at = 0.0
+        self._probe_backoff = 0.0
         self.version = 1
         self.load_error = None
         self._effective = self._compute()
         self.reload(initial=True)
+
+    @property
+    def loaded_once(self):
+        return bool(getattr(self, "_loaded_once", False))
+
+    def require_loaded(self, retry=True):
+        """Fails closed (HTTP 503) if the backing store has never loaded cleanly since startup so
+        cold-start GCS errors or corrupt settings.json can never bypass auth.blocked / auth.revoked."""
+        if self._loaded_once:
+            return
+        if retry:
+            self.reload(initial=True)
+        if not self._loaded_once:
+            raise ApiError("unavailable", "Settings store is unavailable. Authentication is temporarily disabled "
+                                          "until settings load cleanly.")
 
     # -- loading ------------------------------------------------------------------
     def _sanitize(self, doc):
@@ -877,21 +1026,33 @@ class SettingsManager:
         except StoreError as err:
             self.load_error = str(err)
             LOG.warning("settings store load failed: %s", err)
-            self._loaded_at = time.monotonic()
+            now_m = time.monotonic()
+            with self._lock:
+                self._loaded_at = now_m
+                if self._loaded_once:
+                    self._probe_failed_at = now_m
+                    prev = getattr(self, "_probe_backoff", 0.0)
+                    self._probe_backoff = min(RELOAD_SECONDS, prev * 2 if prev else GENERATION_PROBE_SECONDS)
             return
         with self._lock:
             self._loaded_at = time.monotonic()
-            if generation == self._generation and not initial:
+            self._probe_failed_at = 0.0
+            self._probe_backoff = 0.0
+            was_loaded = self._loaded_once
+            self._loaded_once = True
+            if generation == self._generation and not initial and was_loaded:
                 return
+            passthrough = _extract_passthrough(doc)
             clean = self._sanitize(doc)
             changed = _settings_part(clean) != _settings_part(self._doc)
             pricing_changed = (clean.get("pricing") or {}).get("models") != (self._doc.get("pricing") or {}).get("models") \
                 or (clean.get("pricing") or {}).get("fx") != (self._doc.get("pricing") or {}).get("fx")
             self._doc = clean
+            self._passthrough = passthrough
             self._generation = generation
-            if changed or initial:
+            if changed or initial or not was_loaded:
                 self._effective = self._compute()
-                if not initial:
+                if not initial and was_loaded:
                     self.version += 1
             elif pricing_changed and not initial:
                 self.version += 1
@@ -928,7 +1089,28 @@ class SettingsManager:
 
     def sync_if_stale(self):
         """Immediately checks the backing store generation (bypassing the periodic throttle) and reloads on change.
-        Used on authentication-critical paths (login, password change) so multi-instance updates propagate immediately."""
+        Used on authentication-critical and privileged admin paths so multi-instance updates propagate immediately.
+        When already loaded once and experiencing a transient GCS outage (failed probe or load_error), applies
+        exponential backoff (3s -> 6s -> 12s -> 24s -> 30s) so serving from last-known-good state never stalls."""
+        loaded = getattr(self, "_loaded_once", True)
+        now = time.monotonic()
+        if loaded:
+            with self._lock:
+                failed_at = getattr(self, "_probe_failed_at", 0.0)
+                backoff = getattr(self, "_probe_backoff", 0.0)
+                if failed_at and backoff and (now - failed_at) < backoff:
+                    return
+        if not loaded or getattr(self, "load_error", None):
+            with self._lock:
+                if self._reloading:
+                    return
+                self._reloading = True
+            try:
+                self.reload(initial=not loaded)
+            finally:
+                with self._lock:
+                    self._reloading = False
+            return
         probe = getattr(self.store, "generation", None)
         if probe is None:
             return
@@ -939,10 +1121,18 @@ class SettingsManager:
         try:
             current = probe()
         except Exception:
-            return
+            current = None
+        now_after = time.monotonic()
         with self._lock:
-            self._probed_at = time.monotonic()
-            if current is None or current == known_gen or self._reloading:
+            self._probed_at = now_after
+            if current is None:
+                self._probe_failed_at = now_after
+                prev = getattr(self, "_probe_backoff", 0.0)
+                self._probe_backoff = min(RELOAD_SECONDS, prev * 2 if prev else GENERATION_PROBE_SECONDS)
+                return
+            self._probe_failed_at = 0.0
+            self._probe_backoff = 0.0
+            if current == known_gen or self._reloading:
                 return
             self._reloading = True
         try:
@@ -975,16 +1165,22 @@ class SettingsManager:
 
     # -- writing ------------------------------------------------------------------
     def _mutate(self, fn, actor, bump=True, check=None):
-        """Applies fn(doc) with optimistic concurrency (one retry after reload). bump=False is used
-        for internal sign-in state: the settings version (cache key) and audit fields stay unchanged.
-        check(effective) may raise ApiError to refuse the change before anything is written."""
+        """Applies fn(doc) with optimistic concurrency (multi-retry with exponential jittered backoff after reload).
+        Preserves unknown future-version keys loaded in `_passthrough` so version rollbacks do not destroy newer
+        settings during routine saves. bump=False is used for internal sign-in state: the settings version (cache key)
+        and audit fields stay unchanged. check(effective) may raise ApiError to refuse the change before writing."""
+        if not self._loaded_once:
+            self.require_loaded(retry=True)
         hold_lock = getattr(self.store, "backend", None) in ("memory", "file")
-        for attempt in (1, 2):
+        sleep_fn = self._sleep if self._sleep is not None else _SLEEP
+        for attempt in range(1, MUTATE_MAX_ATTEMPTS + 1):
+            retry_conflict = False
             if hold_lock:
                 self._lock.acquire()
             try:
                 with self._lock:
                     doc = copy.deepcopy(self._doc)
+                    passthrough = copy.deepcopy(self._passthrough)
                     generation = self._generation
                 result = fn(doc)
                 if check is not None:
@@ -992,27 +1188,34 @@ class SettingsManager:
                 if bump:
                     doc["updatedAt"] = now_iso()
                     doc["updatedBy"] = actor
+                to_save = _apply_passthrough(doc, passthrough)
                 try:
-                    new_gen = self.store.save(doc, generation)
+                    new_gen = self.store.save(to_save, generation)
                 except StoreConflict:
-                    if attempt == 1:
-                        self.reload()
-                        continue
-                    raise ApiError("conflict", "Settings were changed concurrently. Reload and try again.")
+                    if attempt < MUTATE_MAX_ATTEMPTS:
+                        retry_conflict = True
+                    else:
+                        raise ApiError("conflict", "Settings were changed concurrently. Reload and try again.")
                 except (StoreError, OSError) as err:
                     LOG.error("settings store write failed: %s", type(err).__name__)
                     raise ApiError("upstream_error", "The settings could not be saved.")
-                with self._lock:
-                    self._doc = self._sanitize(doc)
-                    self._generation = new_gen
-                    if bump:
-                        self._effective = self._compute()
-                        self.version += 1
-                    self._loaded_at = time.monotonic()
-                return result
+                if not retry_conflict:
+                    with self._lock:
+                        self._doc = self._sanitize(doc)
+                        self._passthrough = passthrough
+                        self._generation = new_gen
+                        self._loaded_once = True
+                        if bump:
+                            self._effective = self._compute()
+                            self.version += 1
+                        self._loaded_at = time.monotonic()
+                    return result
             finally:
                 if hold_lock:
                     self._lock.release()
+            if retry_conflict:
+                sleep_fn(_retry_backoff(attempt))
+                self.reload()
         raise ApiError("conflict", "Settings were changed concurrently. Reload and try again.")
 
     def update_section(self, section, values, actor, check=None):
@@ -1065,6 +1268,19 @@ class SettingsManager:
             return False
         with self._lock:
             return key in (((self._doc.get("auth") or {}).get("blocked")) or {})
+
+    def is_break_glass_admin(self, email):
+        """True when `email` is explicitly listed (exact email, not wildcard) in deployment-configured
+        security.admins (config.yaml / ADMIN_EMAILS). Break-glass env admins cannot be permanently locked out
+        by a stale auth.blocked entry in settings.json."""
+        key = str(email or "").strip().lower()
+        if not key or "@" not in key:
+            return False
+        base_admins = (self.base.get("security") or {}).get("admins") or ()
+        return any(
+            isinstance(entry, str) and not entry.strip().startswith("*") and entry.strip().lower() == key
+            for entry in base_admins
+        )
 
     def revoked_at(self, email):
         """Epoch (ms) before which sessions of this account are invalid; 0 when never revoked."""

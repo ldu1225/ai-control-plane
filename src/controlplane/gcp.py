@@ -6,15 +6,186 @@ import concurrent.futures
 import contextvars
 import datetime as dt
 import logging
+import os
+import random
 import re
 import threading
 import time
 import urllib.parse
 
+from .httpkit import sanitize_log_value
+
 LOG = logging.getLogger("controlplane.gcp")
 
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 QUERY_TIMEOUT_SECONDS = 60
+MAX_RATE_RETRIES = 3
+DATASET_LOCATION_TTL = 1800
+_KMS_LOCATION_RE = re.compile(r"^projects/[^/]+/locations/([^/]+)/keyRings/[^/]+/cryptoKeys/[^/]+\Z")
+_SQL_STRIP_RE = re.compile(
+    r"--[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"",
+)
+_SQL_NON_TABLE_FROM_RES = (
+    re.compile(r"\bEXTRACT\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s+FROM\b", re.IGNORECASE),
+    re.compile(r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b", re.IGNORECASE),
+    re.compile(r"\b(?:TRIM|SUBSTRING)\s*\([^()]*?\bFROM\b", re.IGNORECASE),
+)
+_BQ_REGION_IS_RE = re.compile(
+    r"`?region-([a-z0-9-]+)`?\s*\.\s*`?INFORMATION_SCHEMA`?\s*\.",
+    re.IGNORECASE,
+)
+_BQ_QUOTED_3PART_RE = re.compile(
+    r"`([a-z][a-z0-9\-.:]{1,120})\.([A-Za-z0-9_]{1,1024})\.[A-Za-z0-9_*.-]+`"
+)
+_BQ_TABLE_SPEC_RE = re.compile(
+    r"(?!UNNEST\b|\()"
+    r"(?:`([^`\s]+)`|([A-Za-z0-9_.:*-]+))"
+    r"(?:\s*\.\s*(?:`([^`\s]+)`|([A-Za-z0-9_*.-]+)))?"
+    r"(?:\s*\.\s*(?:`([^`\s]+)`|([A-Za-z0-9_*.-]+)))?",
+    re.IGNORECASE,
+)
+_BQ_FROM_OR_JOIN_RE = re.compile(r"\b(FROM|JOIN)\s+", re.IGNORECASE)
+_BQ_FROM_ALIAS_COMMA_RE = re.compile(
+    r"(?:\s+(?:AS\s+)?(?!(?:WHERE|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|GROUP|ORDER|HAVING|QUALIFY|LIMIT|UNION|"
+    r"WINDOW|SET|VALUES|ON|USING|SELECT)\b)[A-Za-z_][A-Za-z0-9_]*)?\s*,\s*",
+    re.IGNORECASE,
+)
+
+
+# BigQuery multi-region dataset locations -> Cloud KMS location IDs.
+# BigQuery names the Europe multi-region "EU" while Cloud KMS names it "europe";
+# single regions match 1:1 case-insensitively and a Cloud KMS "global" key can
+# protect BigQuery datasets/queries in any known location via API/bq/SQL.
+BQ_TO_KMS_LOCATION = {
+    "eu": "europe",
+    "us": "us",
+}
+
+
+def kms_key_location(kms_key):
+    """Returns the lowercased location segment of a Cloud KMS cryptoKey resource name, or ''."""
+    m = _KMS_LOCATION_RE.match(str(kms_key or "").strip())
+    return m.group(1).lower() if m else ""
+
+
+def bq_to_kms_location(bq_location):
+    """Maps a BigQuery dataset/job location (e.g. 'EU', 'US', 'asia-northeast3') to its Cloud KMS location ID."""
+    loc = str(bq_location or "").strip().lower()
+    if not loc:
+        return ""
+    return BQ_TO_KMS_LOCATION.get(loc, loc)
+
+
+def kms_location_matches(kms_key_or_loc, bq_location):
+    """True when a Cloud KMS key (full CryptoKey resource name or bare KMS location ID) can protect a BigQuery
+    resource in `bq_location` (EU <-> europe, US <-> us, case-insensitive regional match, or global KMS key)."""
+    raw_kms = str(kms_key_or_loc or "").strip()
+    if not raw_kms:
+        return False
+    kms_loc = kms_key_location(raw_kms) if "/" in raw_kms else raw_kms.lower()
+    target_kms_loc = bq_to_kms_location(bq_location)
+    if not kms_loc or not target_kms_loc:
+        return False
+    if kms_loc == "global":
+        return True
+    return kms_loc == target_kms_loc
+
+
+def _sql_dataset_refs(sql, default_project="", limit=16):
+    """Extracts unique (project, dataset) refs and explicit `region-<loc>.INFORMATION_SCHEMA` locations across
+    all BigQuery table spellings (`p.d.t`, `p`.`d`.`t`, `p`.d.t, p.d.t, `d.t`, d.t) inside FROM/JOIN clauses
+    only (never mistaking EXTRACT(... FROM col), IS DISTINCT FROM col, or SELECT a.b.c columns for datasets).
+    Returns (refs, regions)."""
+    cleaned = _SQL_STRIP_RE.sub(" ", str(sql or ""))
+    for rx in _SQL_NON_TABLE_FROM_RES:
+        cleaned = rx.sub(" __EXPR__ ", cleaned)
+    refs = []
+    seen_refs = set()
+    regions = []
+    seen_regions = set()
+
+    def _add_ref(proj, ds):
+        proj = str(proj or "").strip()
+        ds = str(ds or "").strip()
+        if not proj or not ds or ds.upper() == "INFORMATION_SCHEMA":
+            return
+        if proj.lower().startswith("region-"):
+            loc = proj[7:].lower()
+            if loc and loc not in seen_regions:
+                seen_regions.add(loc)
+                regions.append(loc)
+            return
+        key = (proj, ds)
+        if key not in seen_refs and len(refs) < limit:
+            seen_refs.add(key)
+            refs.append(key)
+
+    def _consume_table_match(tm):
+        raw_parts = [tm.group(1) or tm.group(2), tm.group(3) or tm.group(4), tm.group(5) or tm.group(6)]
+        parts = []
+        for seg in raw_parts:
+            if not seg:
+                continue
+            parts.extend(p for p in seg.split(".") if p)
+        if len(parts) >= 3:
+            _add_ref(parts[0], parts[1])
+        elif len(parts) == 2:
+            if parts[0].lower().startswith("region-"):
+                loc = parts[0][7:].lower()
+                if loc and loc not in seen_regions:
+                    seen_regions.add(loc)
+                    regions.append(loc)
+            elif default_project:
+                _add_ref(default_project, parts[0])
+
+    for m in _BQ_REGION_IS_RE.finditer(cleaned):
+        loc = m.group(1).lower()
+        if loc and loc not in seen_regions:
+            seen_regions.add(loc)
+            regions.append(loc)
+
+    for proj, ds in _BQ_QUOTED_3PART_RE.findall(cleaned):
+        _add_ref(proj, ds)
+
+    for kw_match in _BQ_FROM_OR_JOIN_RE.finditer(cleaned):
+        is_from = kw_match.group(1).upper() == "FROM"
+        pos = kw_match.end()
+        tm = _BQ_TABLE_SPEC_RE.match(cleaned, pos)
+        if not tm:
+            continue
+        _consume_table_match(tm)
+        pos = tm.end()
+        # Follow comma-separated tables ONLY inside a FROM clause (never SELECT lists).
+        while is_from:
+            cm = _BQ_FROM_ALIAS_COMMA_RE.match(cleaned, pos)
+            if not cm:
+                break
+            pos = cm.end()
+            # Skip UNNEST(...) items in FROM clauses cleanly while continuing to any following comma table.
+            if re.match(r"UNNEST\s*\(", cleaned[pos:], re.IGNORECASE):
+                depth = 0
+                i = cleaned.find("(", pos)
+                if i < 0:
+                    break
+                while i < len(cleaned):
+                    if cleaned[i] == "(":
+                        depth += 1
+                    elif cleaned[i] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            pos = i + 1
+                            break
+                    i += 1
+                else:
+                    break
+                continue
+            tm2 = _BQ_TABLE_SPEC_RE.match(cleaned, pos)
+            if not tm2:
+                break
+            _consume_table_match(tm2)
+            pos = tm2.end()
+
+    return refs, regions
 DISABLED_API_TTL = 600
 MAX_NEGATIVE_CACHE_ENTRIES = 4096
 _PARAM_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -50,12 +221,13 @@ def _is_service_disabled_403(status, message):
 
 def log_safe(message, limit=200):
     """Upstream error text for server logs: quoted literals (which can echo user questions or prompt text)
-    and e-mail addresses are removed, and the result is cut to `limit` characters. Clients never receive
-    upstream messages; they get a curated message instead."""
+    and e-mail addresses are removed, control characters / CRLF / ANSI escapes / double quotes are neutralized,
+    and the result is cut to `limit` characters. Clients never receive upstream messages; they get a curated
+    message instead."""
     text = _QUOTED_RE.sub("\x00", str(message or "").replace("\x00", ""))
     text = re.sub(r"['\"][^'\"]*$", "\x00", text)  # an unterminated literal runs to the end
     text = _EMAIL_RE.sub("<email>", text.replace("\x00", "'?'"))
-    return text[:limit]
+    return sanitize_log_value(text, limit=limit, replace_ctrl=" ", escape_quotes=True)
 
 
 def sql_parameter_names(sql):
@@ -157,7 +329,8 @@ def _google_error(payload):
 class Gcp:
     """Shared credentials, thread-local HTTP sessions, BigQuery clients and a worker pool."""
 
-    def __init__(self, max_workers=32, *, clock=time.monotonic, negative_ttl=DISABLED_API_TTL):
+    def __init__(self, max_workers=32, *, clock=time.monotonic, negative_ttl=DISABLED_API_TTL,
+                 sleep=time.sleep, kms_key="", default_bq_location="", environ=None):
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._base = None
@@ -166,14 +339,23 @@ class Gcp:
         self._bq = {}
         self._local = threading.local()
         self._clock = clock
+        self._sleep = sleep
+        self._kms_key = str(kms_key or "").strip()
+        self._default_bq_location = str(default_bq_location or "").strip()
+        self._environ = environ
         self._neg_ttl = max(0, int(negative_ttl or 0))
         self._neg_cache = {}         # key -> (expires_at, kind, status, message, reason)
+        self._ds_loc_cache = {}      # (project, dataset) -> (expires_at, location_lower_or_empty)
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers,
                                                           thread_name_prefix="cp-query")
         self.subpool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers,
                                                              thread_name_prefix="cp-sub")
         self.orchestrator = concurrent.futures.ThreadPoolExecutor(max_workers=16,
                                                                   thread_name_prefix="cp-orch")
+
+    def _env(self):
+        env = getattr(self, "_environ", None)
+        return os.environ if env is None else env
 
     # -- negative / disabled API cache ------------------------------------------
     def clear_negative_cache(self, project=None):
@@ -294,30 +476,41 @@ class Gcp:
 
     # -- REST ---------------------------------------------------------------------
     def request(self, method, url, *, quota_project, params=None, json_body=None, data=None,
-                headers=None, timeout=30, expect_json=True, quiet_statuses=()):
-        """Performs an authenticated REST call. Returns (payload, response_headers)."""
+                headers=None, timeout=30, expect_json=True, quiet_statuses=(), retry_on_429=True):
+        """Performs an authenticated REST call. Returns (payload, response_headers).
+
+        Idempotent GET/HEAD calls receive bounded jittered backoff retries on HTTP 429/503 (up to
+        MAX_RATE_RETRIES times, disabled with retry_on_429=False). All methods retry once on 401 token refresh."""
         require_google_api_url(url)
-        if method == "GET":
+        method_up = str(method or "GET").upper()
+        if method_up == "GET":
             neg = self._lookup_negative(url)
             if neg is not None:
                 kind, status, message, reason = neg
                 parsed = urllib.parse.urlsplit(url)
                 LOG.debug("cached disabled-API error host=%s path=%s status=%s reason=%s",
-                          parsed.hostname, parsed.path[:160], status, reason)
+                          sanitize_log_value(parsed.hostname, 120),
+                          sanitize_log_value(parsed.path, 160), status,
+                          sanitize_log_value(reason, 60))
                 raise GcpError(kind, status=status, message=message, reason=reason)
         import requests
         hdrs = self.auth_headers(quota_project)
         if headers:
             hdrs.update(headers)
-        for attempt in (1, 2):
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        auth_refreshed = False
+        rate_retries = 0
+        resp = None
+        for _attempt in range(MAX_RATE_RETRIES + 2):
             try:
-                resp = self._session().request(method, url, params=params, json=json_body, data=data,
+                resp = self._session().request(method_up, url, params=params, json=json_body, data=data,
                                                headers=hdrs, timeout=timeout, allow_redirects=False)
             except requests.exceptions.Timeout:
                 raise GcpError("timeout", message="request timed out")
             except requests.exceptions.RequestException as err:
                 raise GcpError("network", message=type(err).__name__)
-            if resp.status_code == 401 and attempt == 1:
+            if resp.status_code == 401 and not auth_refreshed:
+                auth_refreshed = True
                 creds = self.credentials(quota_project)
                 with self._refresh_lock:
                     try:
@@ -326,6 +519,18 @@ class Gcp:
                     except Exception:  # pylint: disable=broad-except
                         break
                 hdrs.update(self.auth_headers(quota_project))
+                continue
+            if (retry_on_429 and resp.status_code in (429, 503) and method_up in ("GET", "HEAD")
+                    and rate_retries < MAX_RATE_RETRIES):
+                rate_retries += 1
+                ra = (resp.headers or {}).get("Retry-After")
+                delay = min(8.0, 0.5 * (2 ** (rate_retries - 1)) + random.uniform(0, 0.25))  # nosec B311
+                if ra is not None:
+                    try:
+                        delay = max(0.1, min(8.0, float(ra)))
+                    except (TypeError, ValueError):
+                        pass
+                sleep_fn(min(8.0, delay))
                 continue
             break
         payload = None
@@ -337,12 +542,15 @@ class Gcp:
         if resp.status_code >= 300:
             message, reason = _google_error(payload)
             kind = _kind_for_status(resp.status_code, reason)
-            if method == "GET":
+            if method_up == "GET":
                 self._remember_negative(url, resp.status_code, kind, message, reason)
             parsed = urllib.parse.urlsplit(url)
             log_fn = LOG.debug if resp.status_code in quiet_statuses else LOG.warning
-            log_fn("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s", method,
-                   parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
+            log_fn("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s",
+                   sanitize_log_value(method_up, 16, replace_ctrl=""),
+                   sanitize_log_value(parsed.hostname, 120),
+                   sanitize_log_value(parsed.path, 160), resp.status_code,
+                   sanitize_log_value(reason, 60), log_safe(message))
             raise GcpError(kind, status=resp.status_code, message=message, reason=reason)
         if not expect_json:
             return resp.content, resp.headers
@@ -398,8 +606,11 @@ class Gcp:
                         payload = None
                     message, reason = _google_error(payload)
                     parsed = urllib.parse.urlsplit(url)
-                    LOG.warning("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s", method,
-                                parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
+                    LOG.warning("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s",
+                                sanitize_log_value(method, 16, replace_ctrl=""),
+                                sanitize_log_value(parsed.hostname, 120),
+                                sanitize_log_value(parsed.path, 160), resp.status_code,
+                                sanitize_log_value(reason, 60), log_safe(message))
                     raise GcpError(_kind_for_status(resp.status_code, reason), status=resp.status_code,
                                    message=message, reason=reason)
                 pending = b""
@@ -472,15 +683,92 @@ class Gcp:
             raise ValueError("missing query parameters: %s" % ", ".join(sorted(missing)))
         return out
 
+    def remember_dataset_location(self, project, dataset, location):
+        """Caches the real BigQuery location of `(project, dataset)` so CMEK queries avoid extra metadata RPCs."""
+        loc = str(location or "").strip().lower()
+        if not project or not dataset or not loc:
+            return
+        cache = getattr(self, "_ds_loc_cache", None)
+        if cache is None:
+            cache = {}
+            self._ds_loc_cache = cache
+        clock = getattr(self, "_clock", time.monotonic)
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                cache[(project, dataset)] = (clock() + DATASET_LOCATION_TTL, loc)
+        else:
+            cache[(project, dataset)] = (clock() + DATASET_LOCATION_TTL, loc)
+
+    def _dataset_location(self, client, project, dataset):
+        """Returns the lowercased real location of `(project, dataset)`, or '' if unknown/unreadable.
+        Cached per `(project, dataset)` for DATASET_LOCATION_TTL seconds; only invoked when CMEK is configured."""
+        cache = getattr(self, "_ds_loc_cache", None)
+        if cache is None:
+            cache = {}
+            self._ds_loc_cache = cache
+        clock = getattr(self, "_clock", time.monotonic)
+        now = clock()
+        lock = getattr(self, "_lock", None)
+        key = (project, dataset)
+        if lock is not None:
+            with lock:
+                hit = cache.get(key)
+                if hit is not None and hit[0] > now:
+                    return hit[1]
+        else:
+            hit = cache.get(key)
+            if hit is not None and hit[0] > now:
+                return hit[1]
+        getter = getattr(client, "get_dataset", None)
+        if not callable(getter):
+            return ""
+        try:
+            ds_obj = getter("%s.%s" % (project, dataset), timeout=10)
+            loc = str(getattr(ds_obj, "location", "") or "").strip().lower()
+        except Exception:  # pylint: disable=broad-except
+            loc = ""
+        ttl = DATASET_LOCATION_TTL if loc else 120
+        if lock is not None:
+            with lock:
+                cache[key] = (now + ttl, loc)
+        else:
+            cache[key] = (now + ttl, loc)
+        return loc
+
+    def _should_attach_cmek(self, client, sql, eff_kms, eff_loc, quota_project=""):
+        """Attaches destination_encryption_configuration ONLY when EVERY referenced dataset's location (or explicit
+        job location) is known and compatible with `eff_kms` via `kms_location_matches()` (mapping BigQuery 'EU' ->
+        Cloud KMS 'europe', 'US' -> 'us', exact case-insensitive regional match, or 'global' KMS key). Otherwise
+        omits the key so cross-region queries never fail with a KMS location mismatch."""
+        if not eff_kms:
+            return False
+        kms_loc = kms_key_location(eff_kms)
+        if not kms_loc:
+            return False
+        if eff_loc:
+            return kms_location_matches(kms_loc, eff_loc)
+        refs, regions = _sql_dataset_refs(sql, default_project=quota_project)
+        if not refs and not regions:
+            return False
+        if any(not kms_location_matches(kms_loc, loc) for loc in regions):
+            return False
+        for proj, ds in refs:
+            ds_loc = self._dataset_location(client, proj, ds)
+            if not ds_loc or not kms_location_matches(kms_loc, ds_loc):
+                return False
+        return True
+
     def query(self, sql, params=None, *, quota_project, module, max_bytes, max_rows=None,
-              timeout=QUERY_TIMEOUT_SECONDS, location=None, quiet_not_found=False):
+              timeout=QUERY_TIMEOUT_SECONDS, location=None, quiet_not_found=False, kms_key=None,
+              job_timeout_ms=None):
         """Runs a parameterized query. Returns a QueryResult. Raises GcpError."""
         from google.api_core import exceptions as gexc
         from google.cloud import bigquery
         try:
             query_parameters = self.build_params(sql, params)
         except ValueError as err:
-            LOG.warning("query parameter error module=%s: %s", module, err)
+            LOG.warning("query parameter error module=%s: %s", module, log_safe(err))
             raise GcpError("invalid", message=str(err))
         client = self.bq_client(quota_project)
         job_config = bigquery.QueryJobConfig(
@@ -489,11 +777,26 @@ class Gcp:
             labels={"app": "control-plane", "module": re.sub(r"[^a-z0-9_\-]", "_", module.lower())[:63]},
             maximum_bytes_billed=int(max_bytes),
         )
+        if job_timeout_ms is not None and int(job_timeout_ms) > 0:
+            job_config.job_timeout_ms = int(job_timeout_ms)
+        # Never default job location from DATASET_LOCATION / REGION: BigQuery infers each query's location
+        # from the referenced dataset(s) (e.g. US billing export, EU audit dataset, Seoul telemetry dataset).
+        eff_loc = str(location or "").strip()
+        env = self._env()
+        eff_kms = ""
+        for raw_kms in (kms_key, getattr(self, "_kms_key", ""), env.get("BIGQUERY_KMS_KEY"), env.get("KMS_KEY")):
+            cand = str(raw_kms or "").strip()
+            if cand and cand.lower() != "auto":
+                eff_kms = cand
+                break
+        if self._should_attach_cmek(client, sql, eff_kms, eff_loc, quota_project=quota_project):
+            # gcp.restrictNonCmekServices: encrypt anonymous query destination tables when key location matches dataset.
+            job_config.destination_encryption_configuration = bigquery.EncryptionConfiguration(kms_key_name=eff_kms)
         job = None
         try:
             qkwargs = {"job_config": job_config, "timeout": 30}
-            if location:
-                qkwargs["location"] = location
+            if eff_loc:
+                qkwargs["location"] = eff_loc
             job = client.query(sql, **qkwargs)
             rows_iter = job.result(timeout=timeout, max_results=max_rows)
             schema = [(f.name, f.field_type) for f in (rows_iter.schema or [])]
@@ -501,14 +804,13 @@ class Gcp:
             total = getattr(rows_iter, "total_rows", None)
             return QueryResult(rows, schema, job.total_bytes_processed, total)
         except (concurrent.futures.TimeoutError, TimeoutError):
-            if job is not None:
-                try:
-                    job.cancel()
-                except Exception:  # pylint: disable=broad-except
-                    pass
+            _cancel_bq_job(client, job, eff_loc)
             raise GcpError("timeout", message="query timed out")
         except gexc.GoogleAPICallError as err:
-            raise _classify_api_error(err, module, quiet_not_found=quiet_not_found)
+            classified = _classify_api_error(err, module, quiet_not_found=quiet_not_found)
+            if classified.kind == "timeout" and job is not None and getattr(job, "state", None) != "DONE":
+                _cancel_bq_job(client, job, eff_loc)
+            raise classified
         except GcpError:
             raise
         except Exception as err:  # pylint: disable=broad-except
@@ -516,6 +818,7 @@ class Gcp:
             if "RefreshError" in name or "DefaultCredentialsError" in name or "TransportError" in name:
                 raise GcpError("credentials", message=name)
             if "Timeout" in name:
+                _cancel_bq_job(client, job, eff_loc)
                 raise GcpError("timeout", message=name)
             LOG.warning("query failure module=%s error=%s", module, name)
             raise GcpError("http", message=name)
@@ -584,6 +887,27 @@ class QueryResult:
         self.total_rows = total_rows
 
 
+def _cancel_bq_job(client, job, eff_loc=""):
+    """Best-effort confirmed BigQuery job cancellation: calls job.cancel() and falls back to client.cancel_job()
+    whenever job.cancel() raises or the job is not yet DONE so timed-out queries are not left running."""
+    if job is None:
+        return
+    cancel_failed = False
+    try:
+        job.cancel()
+    except Exception:  # pylint: disable=broad-except
+        cancel_failed = True
+    if cancel_failed or getattr(job, "state", None) != "DONE":
+        job_id = getattr(job, "job_id", None)
+        cancel_fn = getattr(client, "cancel_job", None)
+        if job_id and callable(cancel_fn):
+            loc = getattr(job, "location", None) or eff_loc or None
+            try:
+                cancel_fn(job_id, location=loc)
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+
 def _classify_api_error(err, module, quiet_not_found=False):
     status = getattr(err, "code", None)
     message = str(getattr(err, "message", "") or "")[:500]
@@ -601,6 +925,11 @@ def _classify_api_error(err, module, quiet_not_found=False):
                     log_safe(message))
     if "bytesBilledLimitExceeded" in reason or "bytes billed" in message.lower():
         return GcpError("cost_limit", status=status, message=message, reason=reason)
+    reason_low = reason.lower()
+    msg_low = message.lower()
+    if ("timeout" in reason_low or "stopped" in reason_low
+            or "timed out" in msg_low or "jobtimeoutms" in msg_low):
+        return GcpError("timeout", status=status, message=message, reason=reason)
     if is_not_found:
         return GcpError("not_found", status=status, message=message, reason=reason)
     if status in (401, 403) or "accessDenied" in reason:

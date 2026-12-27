@@ -1,8 +1,9 @@
-# Docker build context: only what the image needs (config.yaml, requirements.txt and src/).
+# Docker build context: only what the image needs (config.yaml, requirements.txt, requirements.lock and src/).
 # Everything else (local configuration, documents, tests, evaluation files, Terraform) is excluded.
 *
 !Dockerfile
 !requirements.txt
+!requirements.lock
 !config.yaml
 !src/
 **/__pycache__

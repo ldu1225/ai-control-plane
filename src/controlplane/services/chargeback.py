@@ -347,7 +347,7 @@ def build(ctx, month):
     report = _billing_report(ctx, month)
     currency = report.get("currency") or "USD"
     org = org_model.load(ctx)
-    by_group = org_model.live_group_units(ctx, org)
+    by_group, legacy_group_wifs = org_model._resolve_group_units(ctx, org)  # pylint: disable=protected-access
     labels = _project_labels(ctx) if label_key else {}
     prices = config.tier_amounts(cb.get("seat_prices"))
     index = None
@@ -359,30 +359,85 @@ def build(ctx, month):
         if index is None:
             ctx.warn("chargeback:seats", "licenses_unavailable",
                      "License assignments could not be read, so seat costs are missing.")
+    from . import caps_governance
     rows = {}
     facts = []
-    for row in report.get("users") or []:
-        person = row.get("email")
-        if not identity.is_person_key(person):
+    report_users = [row for row in (report.get("users") or []) if isinstance(row, dict)]
+    for row in report_users:
+        raw_p = row.get("email")
+        person = caps_governance.case_safe_person_key(raw_p) if isinstance(raw_p, str) else ""
+        if not caps_governance.is_person_identifier(person):
             continue
-        rows[person] = row
-        facts.extend(usage_facts(row, mode))
-    facts.extend(seat_facts(index, prices))
+        norm_row = row if person == raw_p else dict(row, email=person)
+        rows[person] = norm_row
+        facts.extend(usage_facts(norm_row, mode))
+    for sf in seat_facts(index, prices):
+        sp = caps_governance.case_safe_person_key(sf.get("person")) if isinstance(sf.get("person"), str) else ""
+        if caps_governance.is_person_identifier(sp):
+            sf["person"] = sp
+        facts.append(sf)
+    wif_variants = {}
     for fact in facts:
-        fact["unit"], fact["via"] = org.unit_for(fact["person"], fact["project"],
-                                                 labels.get(fact["project"]) or {}, label_key)
+        fp = fact.get("person")
+        if isinstance(fp, str) and identity.is_workforce_key(fp):
+            wif_variants.setdefault(caps_governance.principal_key(fp), set()).add(fp)
+    colliding_wif = {k for k, vs in wif_variants.items() if len(vs) > 1}
+    legacy_member_wifs = getattr(org, "legacy_wif_members", frozenset()) or frozenset()
+    ambiguous_legacy_members = colliding_wif & legacy_member_wifs
+    ambiguous_legacy_groups = colliding_wif & legacy_group_wifs
+    ambiguous_legacy_all = ambiguous_legacy_members | ambiguous_legacy_groups
+    group_wif_units_by_lk = {}
+    for gp, gu in by_group.items():
+        if identity.is_workforce_key(gp):
+            glk = identity.person_key(gp)
+            if glk:
+                group_wif_units_by_lk.setdefault(glk, set()).add(gu)
+    is_real_org = isinstance(org, org_model.OrgModel)
+    for fact in facts:
+        if colliding_wif and is_real_org:
+            fact["unit"], fact["via"] = org.unit_for(fact["person"], fact["project"],
+                                                     labels.get(fact["project"]) or {}, label_key,
+                                                     ambiguous_wif=colliding_wif)
+        else:
+            fact["unit"], fact["via"] = org.unit_for(fact["person"], fact["project"],
+                                                     labels.get(fact["project"]) or {}, label_key)
         if fact["via"] != "member" and by_group:
-            unit = by_group.get(fact["person"]) or by_group.get(identity.person_key(fact["person"]) or "")
+            fp = fact["person"]
+            lk = identity.person_key(fp) if identity.is_workforce_key(fp) else None
+            if lk and lk in ambiguous_legacy_groups:
+                unit = None
+            else:
+                unit = by_group.get(fp)
+                if unit is None and lk and lk not in colliding_wif:
+                    if lk in legacy_group_wifs:
+                        unit = by_group.get(lk)
+                    elif fp == lk:
+                        # Caps API v1.11.1 lower-cased usage matching an unambiguous live/exact mixed-case group member.
+                        u_set = group_wif_units_by_lk.get(lk) or ()
+                        if len(u_set) == 1:
+                            unit = next(iter(u_set))
             if unit is not None:
                 fact["unit"], fact["via"] = unit, "group"
+    if ambiguous_legacy_all:
+        count = len(ambiguous_legacy_all)
+        ctx.warn(
+            "chargeback:org_model",
+            "ambiguous_legacy_workforce_members",
+            "The organization model has %d lower-cased workforce %s matching multiple case-distinct users. "
+            "Neither user was attributed to that unit; re-import the CSV or re-save the organization model to record "
+            "exact workforce subject casing." % (count, "entry" if count == 1 else "entries"),
+        )
+        LOG.warning("ambiguous legacy workforce org mappings skipped: count=%d", count)
     model = _rollup(month, report, org, facts, rows, index, mode, currency, bool(prices and index is not None),
-                    label_key, labels)
+                    label_key, labels, colliding_wif=colliding_wif)
     model["summary"]["quotaBasis"] = basis
     model["summary"]["orgModel"]["groups"] = len(getattr(org, "groups", None) or {})
     return model
 
 
-def _rollup(month, report, org, facts, rows, index, mode, currency, seat_pricing, label_key, labels):
+def _rollup(month, report, org, facts, rows, index, mode, currency, seat_pricing, label_key, labels, *,
+            colliding_wif=frozenset()):
+    from . import caps_governance
     people, units, projects = {}, {}, {}
     total = _zero()
     unknown_people = set()
@@ -440,8 +495,10 @@ def _rollup(month, report, org, facts, rows, index, mode, currency, seat_pricing
         source = rows.get(person) or {}
         tiers = index.tiers(person) if index is not None else []
         parsed = identity.parse(person)
+        is_col = identity.is_workforce_key(person) and caps_governance.principal_key(person) in colliding_wif
+        row_uid = source.get("uid") or caps_governance.uid_for_principal(person, person, colliding=is_col)
         user_rows.append(dict(_amounts(item["acc"], unknown=person in unknown_people),
-                              uid=source.get("uid") or uid_for(person), person=person,
+                              uid=row_uid, person=person,
                               kind=parsed.kind if parsed else identity.OTHER, unitId=unit_id, unitPath=unit["path"],
                               costCenter=unit["costCenter"], via=via, projects=sorted(item["projects"]),
                               byModel=list(source.get("byModel") or []),

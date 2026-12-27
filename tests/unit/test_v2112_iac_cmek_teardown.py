@@ -473,9 +473,10 @@ class CmekAndBuildBucketTest(unittest.TestCase):
             self.assertIn(DS_KMS_KEY, res.stdout + res.stderr)
             self.assertIn(f"--default_kms_key={DS_KMS_KEY}", res.stdout + res.stderr)
 
-    def test_settings_bucket_lifecycle_json_matches_terraform_50_versions(self):
+    def test_settings_bucket_lifecycle_json_matches_terraform_200_versions_30_days(self):
         deploy = _read("scripts/deploy.sh")
-        self.assertIn('"numNewerVersions":50,"isLive":false', deploy)
+        self.assertIn('"numNewerVersions":200,"age":30,"isLive":false', deploy)
+        self.assertIn('"age":2,"matchesPrefix":["control-plane/aux/rs_"]', deploy)
         self.assertIn('"age":7', deploy)
 
 

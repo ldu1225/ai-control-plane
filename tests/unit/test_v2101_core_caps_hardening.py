@@ -502,9 +502,9 @@ class AccessActionAndReviewTest(unittest.TestCase):
 
         s = support.make_settings(security={"admins": ["admin@example.com", "*@example.com"]})
         ctx = _make_ctx(client=_Client(), settings=s, email="admin@example.com")
-        # WIF user can be blocked
+        # WIF user can be blocked (canonical IAM Deny v2 URI preserves workforcePools prefix + subject case)
         res = caps_governance.access_action(ctx, "block_all", email=WIF_USER)
-        self.assertEqual(res["email"], WIF_USER)
+        self.assertEqual(res["email"], "principal://iam.googleapis.com/locations/global/workforcePools/corp-pool/subject/alice-123")
         self.assertEqual(res["principalType"], "workforce")
         # Non-explicit user matching wildcard *@example.com is NOT blocked by lockout guard
         res2 = caps_governance.access_action(ctx, "block_all", email="bob@example.com")

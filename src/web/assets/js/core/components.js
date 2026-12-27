@@ -581,6 +581,8 @@ const ERROR_COPY = {
   unauthenticated: ['Sign-in required', 'Your session is not authenticated. Reload the page to sign in again.', 'lock'],
   rate_limited: ['Too many requests', 'The request rate limit was reached. Wait a moment and try again.', 'clock'],
   upstream_error: ['Data source unavailable', 'A Google Cloud data source did not respond as expected.', 'alert-triangle'],
+  unavailable: ['Service temporarily unavailable', 'A required backend service is temporarily unavailable. Check Data source health and retry shortly.', 'alert-triangle'],
+  caps_api_not_configured: ['Caps API not configured', 'Connect the Caps API URL and API key before using usage caps, WTU pools, or chargeback.', 'database'],
   network: ['Connection problem', 'The server could not be reached. Check your connection and retry.', 'globe'],
   not_found: ['Not found', 'The requested item no longer exists or is outside the selected period.', 'search'],
   bad_request: ['Invalid request', 'The server did not accept the request.', 'alert-circle'],
@@ -588,7 +590,7 @@ const ERROR_COPY = {
 };
 
 /* Codes whose server message explains the cause to the user (shown under the generic copy; QA WS4-13). */
-const SHOW_SERVER_DETAIL = new Set(['upstream_error', 'bad_request', 'conflict', 'not_found']);
+const SHOW_SERVER_DETAIL = new Set(['upstream_error', 'unavailable', 'caps_api_not_configured', 'bad_request', 'conflict', 'not_found']);
 
 export function emptyState({ icon: iconName = 'info', title, body, action, tone, compact }) {
   return h('div', { class: ['empty', tone || '', compact ? 'compact' : ''] },
@@ -603,15 +605,15 @@ export function errorState(err, { onRetry, compact } = {}) {
   const copy = ERROR_COPY[code] || ['Something went wrong', 'The request could not be completed.', 'alert-circle'];
   const detail = err && err.message && SHOW_SERVER_DETAIL.has(code) ? serverText(err.message) : null;
   const actions = [];
-  if (code === 'module_disabled' || code === 'not_configured') {
+  if (code === 'module_disabled' || code === 'not_configured' || code === 'caps_api_not_configured') {
     actions.push(button({ label: t('Open settings'), size: 'sm', onClick: () => { window.location.hash = code === 'module_disabled' ? '#/settings/modules' : '#/settings/workspace'; } }));
   }
-  if (onRetry && !['module_disabled', 'not_configured', 'forbidden'].includes(code)) {
+  if (onRetry && !['module_disabled', 'not_configured', 'caps_api_not_configured', 'forbidden'].includes(code)) {
     actions.push(button({ label: t('Retry'), icon: 'refresh', size: 'sm', onClick: onRetry }));
   }
   return emptyState({
     icon: copy[2],
-    tone: ['module_disabled', 'not_configured'].includes(code) ? 'warning' : 'error',
+    tone: ['module_disabled', 'not_configured', 'caps_api_not_configured'].includes(code) ? 'warning' : 'error',
     title: t(copy[0]),
     body: detail ? `${t(copy[1])} ${detail}` : t(copy[1]),
     action: actions.length ? h('div', { class: 'row' }, actions) : null,

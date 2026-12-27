@@ -111,15 +111,17 @@ DEFAULTS = {
     },
     "bigquery": {
         "max_bytes_billed": 20000000000,
+        "kms_key": "",
+        "location": "",
     },
     "ai_engine": {
         "location": "global",
-        "default_model": "gemini-3.8-flash",
-        "models": ["gemini-3.8-flash", "gemini-3.8-pro", "gemini-4-carbon", "gemini-4-argon"],
+        "default_model": "gemini-helium",
+        "models": ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
         "discover_models": True,
         "restrict_to_allowed": True,
         # Tried in order when a requested model is not available in this project (for example a preview model).
-        "fallback_models": ["gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
+        "fallback_models": ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"],
     },
     "modules": {module_id: True for module_id in MODULE_IDS},
     "model_catalog": {
@@ -363,7 +365,7 @@ DEFAULTS = {
                              "Cloud Text-to-Speech API", "Cloud Speech API"],  # Billing Catalog display names
         "include_partner_models": True,     # partner models billed under their own service (for example Claude)
         "storage_service": "BigQuery",      # Billing Catalog service used for routing cost estimates
-        "model_aliases": [],                # "my-tuned-model=gemini-2.5-flash"
+        "model_aliases": [],                # "my-tuned-model=gemini-helium"
         "model_overrides": [],              # [{model, input, output, cached}] USD per 1M tokens
         "alert_price_change_pct": 0.5,
         "alert_fx_change_pct": 1.0,
@@ -375,7 +377,7 @@ DEFAULTS = {
     # Manager mount). Not editable from the UI.
     "caps_api": {
         "base_url": "",
-        "read_timeout_seconds": 35,
+        "read_timeout_seconds": 45,
         "write_timeout_seconds": 180,
         "max_retries": 2,
         "cache_ttl_seconds": 60,
@@ -385,6 +387,7 @@ DEFAULTS = {
     "analyst": {
         "max_bytes_billed": 10000000000,
         "max_rows": 500,
+        "job_timeout_ms": 60000,
         # Viewers may use AI Analyst strictly when this is true (never implicitly unlocked by mask_pii_for_viewers).
         "allow_viewers": False,
     },
@@ -888,6 +891,12 @@ def redact_url(url):
         return url.split("?", 1)[0].split("#", 1)[0]
 
 
+_NUMERIC_HOST_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)){0,3}\Z",
+    re.IGNORECASE,
+)
+
+
 def public_https_host(url):
     """Host of an https URL on a public DNS name (no IP literal, credentials, ports or internal names)."""
     if not isinstance(url, str) or len(url) > 500 or CONTROL_RE.search(url):
@@ -900,7 +909,7 @@ def public_https_host(url):
     host = (parts.hostname or "").lower().rstrip(".")
     if parts.scheme != "https" or not host or "." not in host or parts.username or parts.password:
         return None
-    if port not in (None, 443) or re.match(r"^[0-9.]+\Z", host) or ":" in host:
+    if port not in (None, 443) or _NUMERIC_HOST_RE.match(host) or ":" in host:
         return None
     if host == "localhost" or host.endswith((".internal", ".local", ".localhost")):
         return None
@@ -964,6 +973,25 @@ def _date_or_empty(value):
 
 
 
+KMS_KEY_RE = re.compile(
+    r"^(projects/[a-z0-9][a-z0-9\-:.]{4,99}/locations/[a-z0-9\-]{1,40}"
+    r"/keyRings/[A-Za-z0-9_\-]{1,63}/cryptoKeys/[A-Za-z0-9_\-]{1,63})?\Z"
+)
+
+
+def _kms_key_or_empty(value):
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise Invalid("must be a Cloud KMS CryptoKey resource name or empty")
+    text = value.strip()
+    if text.lower() == "auto":
+        return ""
+    if not KMS_KEY_RE.match(text):
+        raise Invalid("must be a Cloud KMS CryptoKey resource name (projects/.../locations/.../keyRings/.../cryptoKeys/...)")
+    return text
+
+
 VALIDATORS = {
     "product.name": _text(60, allow_empty=False),
     "product.tagline": _text(140),
@@ -1014,6 +1042,8 @@ VALIDATORS = {
     "storage.gcs_bucket": _regex(re.compile(r"^([a-z0-9][a-z0-9_.\-]{1,220}[a-z0-9])?\Z"), "bucket name"),
     "storage.gcs_object": _regex(re.compile(r"^[A-Za-z0-9_.\-/]{1,512}\Z"), "object name"),
     "bigquery.max_bytes_billed": _int(10000000, 10 ** 13),
+    "bigquery.kms_key": _kms_key_or_empty,
+    "bigquery.location": _regex(BQ_LOCATION_RE, "BigQuery location (for example asia-northeast3) or empty"),
     "ai_engine.location": _regex(LOCATION_RE, "location"),
     "ai_engine.default_model": _regex(MODEL_ID_RE, "model id"),
     "ai_engine.models": _list(_regex(MODEL_ID_RE, "model id"), 30),
@@ -1099,6 +1129,7 @@ VALIDATORS = {
     "caps_api.swr_ttl_seconds": _int(0, 86400),
     "analyst.max_bytes_billed": _int(10000000, 10 ** 13),
     "analyst.max_rows": _int(1, 5000),
+    "analyst.job_timeout_ms": _int(1000, 120000),
     "analyst.allow_viewers": _bool,
     # Telemetry discovery, Gemini profiling and field inference
     "telemetry.discovery.max_projects": _int(1, 50),
@@ -1161,7 +1192,7 @@ UI_LOCKED_KEYS = {"security.auth_mode", "security.iap_audience", "security.googl
                   "security.public_base_url", "security.sign_in_bridge_url", "security.bridge_return_url",
                   "security.guest_access", "security.guest_redact_terms",
                   "governance.antigravity.scheduler_invokers", "governance.antigravity.deny_policy_id",
-                  "caps_api.base_url"}
+                  "caps_api.base_url", "bigquery.kms_key", "bigquery.location"}
 INTERNAL_KEYS = {"model_catalog.known_models", "telemetry.connectors"}
 
 EDITABLE_SECTIONS = ("product", "branding", "workspace", "security", "modules", "model_catalog",
@@ -1337,6 +1368,8 @@ ENV_MAP = {
     "TELEMETRY_AI_MODEL": "telemetry.ai.model",
     "TELEMETRY_DATASET": "telemetry.routing.dataset",
     "TELEMETRY_DATASET_LOCATION": "telemetry.routing.dataset_location",
+    "DATASET_LOCATION": "bigquery.location",
+    "BIGQUERY_KMS_KEY": "bigquery.kms_key",
     "HOST": "server.host",
     "PORT": "server.port",
     # The Caps API key is not mapped here on purpose: caps_client reads CAPS_API_KEY from the environment directly.
@@ -1399,6 +1432,14 @@ def env_layer(environ=None):
     allowed = environ.get("ALLOWED_USERS", "")
     if allowed.strip():
         set_path(layer, "security.allowed_users", [a.strip() for a in allowed.split(",") if a.strip()])
+    if not get_path(layer, "bigquery.kms_key"):
+        fallback_kms = (environ.get("KMS_KEY") or "").strip()
+        if fallback_kms and fallback_kms.lower() != "auto":
+            set_path(layer, "bigquery.kms_key", fallback_kms)
+    if not get_path(layer, "telemetry.routing.dataset_location"):
+        ds_loc = (environ.get("DATASET_LOCATION") or "").strip()
+        if ds_loc:
+            set_path(layer, "telemetry.routing.dataset_location", ds_loc)
     return validate_layer(layer, "environment")
 
 
@@ -1473,6 +1514,52 @@ def billing_project(settings):
 
 def quota_project(settings):
     return get_path(settings, "workspace.quota_project_id") or get_path(settings, "workspace.project_id")
+
+
+def bigquery_kms_key(settings=None, environ=None):
+    """Configured Cloud KMS key for BigQuery destination tables / routed datasets, or '' (never 'auto')."""
+    environ = os.environ if environ is None else environ
+    for raw in (
+        get_path(settings or {}, "bigquery.kms_key", ""),
+        environ.get("BIGQUERY_KMS_KEY") or "",
+        environ.get("KMS_KEY") or "",
+    ):
+        val = str(raw or "").strip()
+        if val and val.lower() != "auto":
+            return val
+    return ""
+
+
+def bigquery_location(settings=None, environ=None):
+    """Explicitly configured BigQuery job/dataset location (bigquery.location / DATASET_LOCATION), or ''
+    (empty lets BigQuery infer location from referenced datasets; never hardcodes 'US')."""
+    environ = os.environ if environ is None else environ
+    for raw in (
+        get_path(settings or {}, "bigquery.location", ""),
+        environ.get("DATASET_LOCATION") or "",
+    ):
+        val = str(raw or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def default_dataset_location(settings=None, environ=None):
+    """Preferred BigQuery location when creating datasets: telemetry.routing.dataset_location -> bigquery.location ->
+    TELEMETRY_DATASET_LOCATION -> DATASET_LOCATION -> HUB_REGION -> REGION -> '' (never hardcoded 'US')."""
+    environ = os.environ if environ is None else environ
+    for raw in (
+        get_path(settings or {}, "telemetry.routing.dataset_location", ""),
+        get_path(settings or {}, "bigquery.location", ""),
+        environ.get("TELEMETRY_DATASET_LOCATION") or "",
+        environ.get("DATASET_LOCATION") or "",
+        environ.get("HUB_REGION") or "",
+        environ.get("REGION") or "",
+    ):
+        val = str(raw or "").strip()
+        if val:
+            return val
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -1574,6 +1661,7 @@ VIEWER_HIDDEN_KEYS = (
     "workspace.quota_project_id",
     "security.guest_redact_terms",
     "caps_api.base_url",
+    "bigquery.kms_key",
     "telemetry.connectors",
 )
 

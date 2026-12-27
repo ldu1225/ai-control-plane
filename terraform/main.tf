@@ -134,7 +134,7 @@ locals {
     "cloudbilling.googleapis.com",
     "serviceusage.googleapis.com",
     "secretmanager.googleapis.com",
-  ], var.enable_iap ? ["iap.googleapis.com"] : [], var.vpc_network != "" ? ["compute.googleapis.com"] : [], (var.kms_key_name != "" && startswith(var.kms_key_name, "projects/${var.project_id}/")) ? ["cloudkms.googleapis.com"] : [], local.optional_apis)
+  ], var.enable_iap ? ["iap.googleapis.com"] : [], var.vpc_network != "" ? ["compute.googleapis.com"] : [], ((var.kms_key_name != "" && startswith(var.kms_key_name, "projects/${var.project_id}/")) || (var.bigquery_kms_key_name != "" && startswith(var.bigquery_kms_key_name, "projects/${var.project_id}/"))) ? ["cloudkms.googleapis.com"] : [], local.optional_apis)
 
   # Project IAM Admin is opt-in (var.grant_project_iam_admin, default false; the same default as scripts/deploy.sh,
   # GRANT_PROJECT_IAM_ADMIN). The dashboard uses it only to release the marker roles the retired local enforcement
@@ -148,9 +148,17 @@ locals {
   # Caps API key: an existing Secret Manager secret (this module never manages secret values).
   caps_api_key_secret = var.caps_api_key_secret != "" ? var.caps_api_key_secret : "${var.service_name}-caps-api-key"
 
-  caps_api_invoker_project = var.caps_api_project != "" ? var.caps_api_project : (var.caps_api_project_id != "" ? var.caps_api_project_id : var.project_id)
-  caps_api_invoker_region  = var.caps_api_region != "" ? var.caps_api_region : var.region
-  cmek_manage_iam          = var.kms_key_name != "" && var.manage_kms_iam
+  caps_api_invoker_project   = var.caps_api_project != "" ? var.caps_api_project : (var.caps_api_project_id != "" ? var.caps_api_project_id : var.project_id)
+  caps_api_invoker_region    = var.caps_api_region != "" ? var.caps_api_region : var.region
+  cmek_manage_iam            = var.kms_key_name != "" && var.manage_kms_iam
+  effective_dataset_location = var.telemetry_dataset_location != "" ? var.telemetry_dataset_location : var.region
+  effective_dataset_kms_loc  = lookup({ eu = "europe", us = "us" }, lower(local.effective_dataset_location), lower(local.effective_dataset_location))
+  kms_key_location           = var.kms_key_name != "" ? try(regex("locations/([^/]+)/", var.kms_key_name)[0], "") : ""
+  bigquery_kms_key = var.bigquery_kms_key_name != "" ? var.bigquery_kms_key_name : (
+    var.kms_key_name != "" && (lower(local.kms_key_location) == local.effective_dataset_kms_loc || lower(local.kms_key_location) == "global") ? var.kms_key_name : ""
+  )
+  cmek_bq_manage_iam         = local.bigquery_kms_key != "" && var.manage_kms_iam
+  effective_trust_proxy_hops = var.trust_proxy_hops != "" ? var.trust_proxy_hops : (var.ingress == "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" ? "2" : "")
   # Deterministic Cloud Run URL (https://SERVICE-PROJECT_NUMBER.REGION.run.app), known before the service exists.
   run_url         = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
   public_base_url = var.public_base_url != "" ? trimsuffix(var.public_base_url, "/") : local.run_url
@@ -190,7 +198,13 @@ locals {
     PRICING_CURRENCY           = var.pricing_currency
     TELEMETRY_AI_MODEL         = var.telemetry_ai_model
     TELEMETRY_DATASET          = var.telemetry_dataset
-    TELEMETRY_DATASET_LOCATION = var.telemetry_dataset_location
+    TELEMETRY_DATASET_LOCATION = local.effective_dataset_location
+    DATASET_LOCATION           = local.effective_dataset_location
+    KMS_KEY                    = var.kms_key_name
+    BIGQUERY_KMS_KEY           = local.bigquery_kms_key
+    IAP_JWKS_URL               = var.iap_jwks_url
+    IAP_PUBLIC_KEYS_JSON       = var.iap_public_keys_json
+    TRUST_PROXY_HOPS           = local.effective_trust_proxy_hops
     GOOGLE_OAUTH_CLIENT_ID     = var.google_oauth_client_id
     GOOGLE_OAUTH_REDIRECT_URI  = var.google_oauth_redirect_uri
     GOOGLE_OAUTH_START_URL     = var.google_oauth_start_url
@@ -201,8 +215,8 @@ locals {
 
     CAPS_API_INVOKER_IAM  = "auto"
     CLOUD_RUN_INVOKER_IAM = (!var.enable_iap && !var.no_invoker_iam_check) ? "true" : "false"
-    # Scheduled calls are accepted only with a token for this URL (security.public_base_url).
-    PUBLIC_BASE_URL = var.public_base_url != "" ? local.public_base_url : ""
+    # Canonical origin for OAuth callbacks and scheduled OIDC audience (defaults to deterministic run.app URL).
+    PUBLIC_BASE_URL = local.public_base_url
   }
 }
 
@@ -298,6 +312,20 @@ resource "google_kms_crypto_key_iam_member" "cmek_agents" {
   member        = "serviceAccount:${google_project_service_identity.cmek[each.value].email}"
 }
 
+data "google_bigquery_default_service_account" "bq_cmek" {
+  count      = local.cmek_bq_manage_iam ? 1 : 0
+  project    = var.project_id
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_kms_crypto_key_iam_member" "cmek_bigquery" {
+  count         = local.cmek_bq_manage_iam ? 1 : 0
+  crypto_key_id = local.bigquery_kms_key
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${data.google_bigquery_default_service_account.bq_cmek[0].email}"
+  depends_on    = [google_project_service.apis]
+}
+
 # 4. Private, versioned bucket for settings saved from the UI.
 resource "google_storage_bucket" "settings" {
   name                        = local.settings_bucket
@@ -320,8 +348,19 @@ resource "google_storage_bucket" "settings" {
 
   lifecycle_rule {
     condition {
-      num_newer_versions = 50
+      num_newer_versions = 200
+      age                = 30
       with_state         = "ARCHIVED"
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
+  lifecycle_rule {
+    condition {
+      age            = 2
+      matches_prefix = ["control-plane/aux/rs_"]
     }
     action {
       type = "Delete"
@@ -443,6 +482,7 @@ resource "google_cloud_run_v2_service" "dashboard" {
     google_storage_bucket_iam_member.settings_object_admin,
     google_secret_manager_secret_iam_member.caps_api_key_accessor,
     google_kms_crypto_key_iam_member.cmek_agents,
+    google_kms_crypto_key_iam_member.cmek_bigquery,
   ]
 }
 
@@ -481,6 +521,64 @@ resource "google_cloud_run_v2_service_iam_member" "caps_api_invoker" {
   }
 
   depends_on = [google_project_service.apis]
+}
+
+# Optional: pre-register ACP's runtime service account in Caps API's protected service accounts list at apply time
+# so there is no cold-start gap before the first maintenance tick (pass output.service_account_email to Caps API's
+# protected_service_accounts variable as well for immutable built-in protection).
+resource "terraform_data" "caps_self_protection" {
+  count = var.caps_api_register_self_protection ? 1 : 0
+
+  triggers_replace = [
+    google_service_account.dashboard_sa.email,
+    trimsuffix(var.caps_api_base_url, "/"),
+    local.caps_api_key_secret,
+  ]
+
+  provisioner "local-exec" {
+    interpreter = ["python3", "-c"]
+    command     = <<-EOT
+      import json, os, subprocess, urllib.parse, urllib.request
+      project = os.environ["ACP_TF_PROJECT"]
+      secret = os.environ["ACP_TF_SECRET"]
+      base = os.environ["ACP_TF_CAPS_URL"].rstrip("/")
+      sa = os.environ["ACP_TF_SA"]
+      key = subprocess.check_output(
+          ["gcloud", "secrets", "versions", "access", "latest", "--secret", secret, "--project", project],
+          text=True,
+      ).strip()
+      headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"}
+      try:
+          aud = urllib.parse.urlsplit(base)
+          origin = f"{aud.scheme}://{aud.netloc}"
+          id_tok = subprocess.check_output(
+              ["gcloud", "auth", "print-identity-token", f"--audiences={origin}"],
+              text=True,
+          ).strip()
+          if id_tok:
+              headers["X-Serverless-Authorization"] = f"Bearer {id_tok}"
+      except Exception:
+          pass
+      url = f"{base}/v1/caps/protected-service-accounts/{urllib.parse.quote(sa, safe='')}"
+      body = json.dumps({"note": "AI Control Plane runtime service account (registered by Terraform)", "locked": True}).encode("utf-8")
+      req = urllib.request.Request(url, data=body, headers=headers, method="PUT")
+      with urllib.request.urlopen(req, timeout=30) as resp:
+          if not (200 <= resp.status < 300):
+              raise SystemExit(f"Caps API self-protection registration failed: HTTP {resp.status}")
+    EOT
+    environment = {
+      ACP_TF_PROJECT  = var.project_id
+      ACP_TF_SECRET   = local.caps_api_key_secret
+      ACP_TF_CAPS_URL = trimsuffix(var.caps_api_base_url, "/")
+      ACP_TF_SA       = google_service_account.dashboard_sa.email
+    }
+  }
+
+  depends_on = [
+    google_cloud_run_v2_service.dashboard,
+    google_secret_manager_secret_iam_member.caps_api_key_accessor,
+    google_cloud_run_v2_service_iam_member.caps_api_invoker,
+  ]
 }
 
 # 7. IAP: the IAP service agent is created lazily on new projects; ensure it exists before granting roles/run.invoker.
@@ -697,6 +795,11 @@ output "iap_audience" {
 output "caps_api_key_secret" {
   value       = local.caps_api_key_secret
   description = "Secret Manager secret holding the Caps API key (mounted as CAPS_API_KEY; only the runtime service account may read it)."
+}
+
+output "caps_api_protected_service_account" {
+  value       = google_service_account.dashboard_sa.email
+  description = "Pass this service account email to the Caps API protected_service_accounts variable (or enable caps_api_register_self_protection) so ACP's runtime identity stays protected from accidental caps/blocks."
 }
 
 

@@ -25,7 +25,7 @@ variable "service_account_id" {
 
 variable "container_image" {
   type        = string
-  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.12.1."
+  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.13.0."
 }
 
 variable "audit_dataset_id" {
@@ -256,7 +256,7 @@ variable "caps_api_key_secret" {
 variable "public_base_url" {
   type        = string
   default     = ""
-  description = "Public URL of the dashboard (for example https://ai-governance.example.com behind your load balancer). Empty means the run.app URL https://SERVICE_NAME-PROJECT_NUMBER.REGION.run.app. Scheduled calls must carry a Google token for this URL; set as PUBLIC_BASE_URL when given."
+  description = "Public URL of the dashboard (for example https://ai-governance.example.com behind your load balancer). Empty means the deterministic run.app URL https://SERVICE_NAME-PROJECT_NUMBER.REGION.run.app. Always passed as PUBLIC_BASE_URL so OAuth callbacks and scheduled calls bind to the canonical origin."
 
   validation {
     condition     = var.public_base_url == "" || can(regex("^https://[^/\\s]+(/.*)?$", var.public_base_url))
@@ -446,5 +446,45 @@ variable "manage_kms_iam" {
   type        = bool
   default     = true
   description = "When kms_key_name is set, create the Google-managed service identities and grant roles/cloudkms.cryptoKeyEncrypterDecrypter on the key. Set false when a central KMS administrator pre-grants the key."
+}
+
+variable "bigquery_kms_key_name" {
+  type        = string
+  default     = ""
+  description = "Optional Cloud KMS crypto key resource name for BigQuery query destination tables and routed telemetry datasets (BIGQUERY_KMS_KEY). Empty falls back to kms_key_name only when its location matches the effective dataset location."
+
+  validation {
+    condition     = var.bigquery_kms_key_name == "" || can(regex("^projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+$", var.bigquery_kms_key_name))
+    error_message = "bigquery_kms_key_name must be empty or a full Cloud KMS crypto key resource name."
+  }
+}
+
+variable "caps_api_register_self_protection" {
+  type        = bool
+  default     = false
+  description = "Opt-in: after deploying Cloud Run, pre-register the dashboard runtime service account (dashboard_sa) in the Caps API protected service accounts list via PUT /v1/caps/protected-service-accounts/{sa} (requires gcloud and secretAccessor on caps_api_key_secret from the Terraform runner). For immutable built-in protection, also pass output.service_account_email to the Caps API protected_service_accounts variable."
+}
+
+variable "iap_jwks_url" {
+  type        = string
+  default     = ""
+  description = "Optional custom or internal mirror URL for Google IAP ES256 public keys (IAP_JWKS_URL) in air-gapped or VPC-SC egress-restricted deployments."
+}
+
+variable "iap_public_keys_json" {
+  type        = string
+  default     = ""
+  description = "Optional pre-fetched JSON map/JWKS of Google IAP ES256 public keys (IAP_PUBLIC_KEYS_JSON) for air-gapped VPC-SC deployments where www.gstatic.com is unreachable (public verification keys, not secrets)."
+}
+
+variable "trust_proxy_hops" {
+  type        = string
+  default     = ""
+  description = "Optional trusted X-Forwarded-For proxy hop count (TRUST_PROXY_HOPS). Empty defaults to 2 when ingress is INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER (HTTPS Load Balancer -> Cloud Run) and leaves the app default (1) otherwise."
+
+  validation {
+    condition     = var.trust_proxy_hops == "" || can(regex("^([1-9]|10)$", var.trust_proxy_hops))
+    error_message = "trust_proxy_hops must be empty or an integer between 1 and 10."
+  }
 }
 

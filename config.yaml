@@ -91,12 +91,12 @@ bigquery:
 
 ai_engine:
   location: "global"
-  default_model: "gemini-3.8-flash"
-  models: ["gemini-3.8-flash", "gemini-3.8-pro", "gemini-4-carbon", "gemini-4-argon"]
+  default_model: "gemini-helium"
+  models: ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
   discover_models: true
   restrict_to_allowed: true       # only configured (and discovered, if enabled) models are accepted
   # Tried in order when a requested model is not available in this project (for example a preview model).
-  fallback_models: ["gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash-lite"]
+  fallback_models: ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]
 
 modules:
   overview: true
@@ -115,7 +115,7 @@ modules:
 
 model_catalog:
   auto_enable_new_models: true
-  disabled_models: []             # model keys, for example gemini-3.8-flash-lite
+  disabled_models: []             # model keys, for example gemini-4-carbon
   excluded_sku_patterns: ["code assist", "duet ai"]   # always enforced, even if removed here
   ai_grouping: false              # optional Gemini refinement of model family names (cached 6 hours)
 
@@ -178,7 +178,7 @@ governance:
                                   # manual = the prices below
     input_price_per_million: 0    # manual prices only; model_prices also override automatic prices
     output_price_per_million: 0   # applies to candidate and thinking tokens
-    model_prices: []              # [{model: "gemini-3.8-pro", input: 0, output: 0, cached: 0}] (exact id or prefix;
+    model_prices: []              # [{model: "gemini-4-neon", input: 0, output: 0, cached: 0}] (exact id or prefix;
                                   # cached = prompt tokens served from the prompt cache, optional)
     enforcement_mode: "manual"    # manual = review queue | auto = the Caps API suspends over-cap users (synced to
                                   # its policy; the Caps API enforcer job applies it, not this service)
@@ -269,7 +269,7 @@ pricing:
     - "Cloud Speech API"
   include_partner_models: true    # partner models billed under their own service (for example Claude)
   storage_service: "BigQuery"     # Cloud Billing Catalog service used for telemetry routing cost estimates
-  model_aliases: []               # "my-tuned-model=gemini-2.5-flash": price a model like another
+  model_aliases: []               # "my-tuned-model=gemini-helium": price a model like another
   model_overrides: []             # [{model: "acme-llm", input: 1.0, output: 4.0, cached: 0.1}] USD per 1M tokens
   alert_price_change_pct: 0.5     # alert when an official token price moves at least this much
   alert_fx_change_pct: 1.0        # alert when an exchange rate moves at least this much
@@ -280,7 +280,7 @@ pricing:
 # (or contract prices set in the Caps API); invoiced cost with credits and discounts stays on the FinOps page.
 caps_api:
   base_url: ""                    # CAPS_API_BASE_URL, https only (for example https://gcp-ai-usage-caps-api-....run.app)
-  read_timeout_seconds: 35        # covers cold multi-surface BigQuery reads across regions; stale cache still backs outages
+  read_timeout_seconds: 45        # strictly > Caps API interactive BQ timeout (25s) and < browser timeout (60s); stale cache still backs outages
   write_timeout_seconds: 180
   max_retries: 2                  # idempotent GETs only; timeouts and writes are never retried
   cache_ttl_seconds: 60
@@ -290,4 +290,5 @@ caps_api:
 analyst:
   max_bytes_billed: 10000000000
   max_rows: 500
+  job_timeout_ms: 60000           # BigQuery server-side query timeout in ms (1000..120000); matches v2.12.1 60s wait and cancels timed-out jobs on BigQuery
   allow_viewers: false

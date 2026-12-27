@@ -724,7 +724,8 @@ class GatewayCentralAuditAndP2HardeningTest(unittest.TestCase):
         self.assertEqual(app.cache._clear_gen, gen_before)
         self.assertEqual(app.cache.get(("caps_api_health",)), (True, "kept"))
 
-        # activity_months does not cache [cur_ym] on error.
+        # L1-01: activity_months caches [cur_ym] briefly on transient error (ERROR_CACHE_TTL) to stop request storms,
+        # while explicit refresh=1 bypasses the negative cache and recovers immediately.
         ctx_am = _make_ctx()
         attempts = [0]
         def flaky_query(sql, params, mod):
@@ -738,8 +739,12 @@ class GatewayCentralAuditAndP2HardeningTest(unittest.TestCase):
                 mock.patch.object(activity_months, "_monitoring_months", return_value=set()):
             out1 = activity_months.discover(ctx_am)
             out2 = activity_months.discover(ctx_am)
+            ctx_am.params = {"refresh": "1"}
+            out3 = activity_months.discover(ctx_am)
         self.assertEqual(out1["all"], ["2026-12"])
-        self.assertEqual(out2["all"], ["2026-11"])
+        self.assertEqual(out2["all"], ["2026-12"])
+        self.assertEqual(attempts[0], 2)
+        self.assertEqual(out3["all"], ["2026-11"])
 
     def test_monitoring_model_armor_and_notebooklm_p2s(self):
         # monitoring warns on max_pages truncation across all 3 paginated helpers (and replays on cache hit).

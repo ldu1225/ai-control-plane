@@ -16,7 +16,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 
-from .httpkit import ApiError, coalesce_header, trust_proxy_hops
+from .httpkit import ApiError, coalesce_header, now_iso, sanitize_log_value, trust_proxy_hops
 from .identity import SERVICE_ACCOUNT, mask_workforce_in_text, parse as parse_principal
 
 LOG = logging.getLogger("controlplane.security")
@@ -24,6 +24,9 @@ LOG = logging.getLogger("controlplane.security")
 IAP_CERTS_URL = "https://www.gstatic.com/iap/verify/public_key"
 IAP_ISSUER = "https://cloud.google.com/iap"
 IAP_HEADER = "x-goog-iap-jwt-assertion"
+IAP_CACHE_DOC = "iap_certs"
+IAP_CACHE_MAX_AGE_SECONDS = 30 * 86400
+IAP_CACHE_PERSIST_INTERVAL = 6 * 3600
 # Google-signed OIDC ID tokens (Cloud Scheduler HTTP targets with an OIDC token).
 GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v1/certs"
 GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
@@ -130,30 +133,236 @@ def admin_guard(identity):
 # IAP JWT verification
 # ---------------------------------------------------------------------------
 
-class _CachingRequest:
-    """google-auth transport request that caches the IAP and Google public key sets for one hour."""
+def resolve_iap_certs_url(environ=None):
+    """Configured IAP JWKS/cert URL (IAP_JWKS_URL), falling back to IAP_CERTS_URL.
+    Requires https (http is accepted only for loopback outside Cloud Run for local tests)."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get("IAP_JWKS_URL") or "").strip()
+    if not raw:
+        return IAP_CERTS_URL
+    if len(raw) > 500 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        LOG.warning("ignoring malformed IAP_JWKS_URL; falling back to default")
+        return IAP_CERTS_URL
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        parts.port  # noqa: B018
+    except ValueError:
+        LOG.warning("ignoring invalid IAP_JWKS_URL; falling back to default")
+        return IAP_CERTS_URL
+    host = (parts.hostname or "").lower()
+    if parts.username is not None or parts.password is not None or parts.fragment or not host:
+        LOG.warning("ignoring unsafe IAP_JWKS_URL; falling back to default")
+        return IAP_CERTS_URL
+    if parts.scheme == "https":
+        return raw
+    if parts.scheme == "http" and is_loopback_host(host) and not env.get("K_SERVICE"):
+        return raw
+    LOG.warning("ignoring non-HTTPS IAP_JWKS_URL; falling back to default")
+    return IAP_CERTS_URL
 
-    def __init__(self, ttl_seconds=3600):
-        from google.auth.transport import requests as ga_requests  # lazy import
-        self._inner = ga_requests.Request()
+
+def _parse_iap_public_keys_json(raw):
+    """Validates an IAP public-key bundle ({kid: pem} or JWKS {'keys': [...]}) and returns UTF-8 JSON bytes or None."""
+    if not raw:
+        return None
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    text = text.strip()
+    if not text or len(text) > 256 * 1024:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or not parsed:
+        return None
+    if "keys" in parsed:
+        keys = parsed.get("keys")
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, dict) for k in keys):
+            return None
+    else:
+        if not any(isinstance(k, str) and k and isinstance(v, str) and v.strip() for k, v in parsed.items()):
+            return None
+    return json.dumps(parsed, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+class _StaticCertResponse:
+    """Minimal google.auth.transport.Response implementation for offline/cached IAP public keys."""
+
+    def __init__(self, data, status=200):
+        self.status = int(status)
+        self.data = bytes(data)
+        self.headers = {"content-type": "application/json"}
+
+
+IAP_FALLBACK_RETRY_SECONDS = 60
+
+
+class _CachingRequest:
+    """google-auth transport request that caches IAP and Google public key sets for one hour, supports
+    air-gapped IAP_PUBLIC_KEYS_JSON / IAP_JWKS_URL overrides, and persists/recovers last-good IAP keys
+    in the GCS settings bucket (aux/iap_certs.json) when www.gstatic.com is unreachable."""
+
+    def __init__(self, ttl_seconds=3600, *, environ=None, aux_docs=None, iap_certs_url=IAP_CERTS_URL, inner=None,
+                 fallback_ttl_seconds=IAP_FALLBACK_RETRY_SECONDS, clock=time.monotonic, wall_clock=time.time):
+        self._inner = inner
         self._ttl = ttl_seconds
+        self._fallback_ttl = max(1, int(fallback_ttl_seconds))
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self._environ = environ
+        self._aux_docs = aux_docs
+        self._iap_certs_url = iap_certs_url or IAP_CERTS_URL
         self._lock = threading.Lock()
         self._cached = {}
+        self._stale = {}  # url -> (fetched_wall_epoch, response)
+        self._last_persisted = (None, 0.0)  # (sha256_hex, monotonic_ts)
+
+    def _get_inner(self):
+        if self._inner is None:
+            from google.auth.transport import requests as ga_requests  # lazy import
+            self._inner = ga_requests.Request()
+        return self._inner
+
+    def _env(self):
+        return os.environ if self._environ is None else self._environ
+
+    def _env_keys_bytes(self):
+        raw = self._env().get("IAP_PUBLIC_KEYS_JSON")
+        if not raw:
+            return None
+        parsed = _parse_iap_public_keys_json(raw)
+        if parsed is None:
+            LOG.warning("IAP_PUBLIC_KEYS_JSON is configured but invalid JSON; ignoring")
+        return parsed
+
+    def _persist_iap_certs(self, raw_bytes):
+        if self._aux_docs is None:
+            return
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        now_m = self._clock()
+        with self._lock:
+            prev_digest, prev_at = self._last_persisted
+            if prev_digest == digest and (now_m - prev_at) < IAP_CACHE_PERSIST_INTERVAL:
+                return
+            self._last_persisted = (digest, now_m)
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            fetched_at = int(self._wall_clock())
+            fetched_iso = now_iso()
+
+            def _save(doc):
+                doc["keys_doc"] = parsed
+                doc["fetchedAtEpoch"] = fetched_at
+                doc["fetchedAt"] = fetched_iso
+                doc["sha256"] = digest
+                doc["source"] = sanitize_log_value(self._iap_certs_url, limit=120, replace_ctrl="")
+
+            self._aux_docs.mutate(IAP_CACHE_DOC, _save)
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.debug("could not persist IAP public keys cache reason=%s", type(err).__name__)
+
+    def _load_persisted_iap_certs(self):
+        if self._aux_docs is None:
+            return None
+        try:
+            doc, _gen = self._aux_docs.load(IAP_CACHE_DOC, fresh=False, cache=True)
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.warning("could not read persisted IAP public keys cache reason=%s", type(err).__name__)
+            return None
+        if not isinstance(doc, dict) or not doc.get("keys_doc"):
+            return None
+        now_wall = float(self._wall_clock())
+        fetched_epoch = doc.get("fetchedAtEpoch")
+        if isinstance(fetched_epoch, (int, float)) and not isinstance(fetched_epoch, bool):
+            age_s = max(0.0, now_wall - float(fetched_epoch))
+            if age_s > IAP_CACHE_MAX_AGE_SECONDS:
+                LOG.warning("persisted IAP public keys cache expired age_h=%d", int(age_s // 3600))
+                return None
+            eff_epoch = float(fetched_epoch)
+        else:
+            age_s = 0.0
+            eff_epoch = now_wall
+        raw = _parse_iap_public_keys_json(json.dumps(doc["keys_doc"]))
+        if raw is None:
+            return None
+        LOG.warning("IAP public keys endpoint unreachable; using persisted last-good JWKS cache age_h=%d",
+                    int(age_s // 3600))
+        return eff_epoch, _StaticCertResponse(raw)
+
+    def _iap_fallback(self, url, reason):
+        now_wall = float(self._wall_clock())
+        now_m = self._clock()
+        with self._lock:
+            stale_entry = self._stale.get(url)
+            if stale_entry is not None:
+                stale_epoch, stale_resp = stale_entry
+                if max(0.0, now_wall - stale_epoch) <= IAP_CACHE_MAX_AGE_SECONDS:
+                    self._cached[url] = (now_m + self._fallback_ttl, stale_resp)
+                    LOG.warning("IAP public keys refresh failed (%s); using in-memory last-good JWKS", reason)
+                    return stale_resp
+                self._stale.pop(url, None)
+                LOG.warning("in-memory IAP public keys cache expired age_h=%d",
+                            int(max(0.0, now_wall - stale_epoch) // 3600))
+        env_bytes = self._env_keys_bytes()
+        if env_bytes is not None:
+            resp = _StaticCertResponse(env_bytes)
+            with self._lock:
+                self._cached[url] = (now_m + self._fallback_ttl, resp)
+            LOG.warning("IAP public keys endpoint unreachable (%s); using IAP_PUBLIC_KEYS_JSON", reason)
+            return resp
+        persisted = self._load_persisted_iap_certs()
+        if persisted is not None:
+            fetched_epoch, resp = persisted
+            with self._lock:
+                self._stale[url] = (fetched_epoch, resp)
+                self._cached[url] = (now_m + self._fallback_ttl, resp)
+            return resp
+        return None
 
     def __call__(self, url, method="GET", body=None, headers=None, timeout=None, **kwargs):
-        if method == "GET" and url in CACHED_CERT_URLS:
+        is_iap_url = (method == "GET" and url in (self._iap_certs_url, IAP_CERTS_URL))
+        is_cached_url = is_iap_url or (method == "GET" and url in CACHED_CERT_URLS)
+        if is_cached_url:
+            now_m = self._clock()
             with self._lock:
                 hit = self._cached.get(url)
-                if hit and hit[0] > time.monotonic():
+                if hit and hit[0] > now_m:
                     return hit[1]
-            resp = self._inner(url, method=method, body=body, headers=headers, timeout=timeout or 10,
-                               **kwargs)
+            # Air-gapped fast path: when IAP_PUBLIC_KEYS_JSON is supplied without an explicit IAP_JWKS_URL mirror,
+            # serve the configured key bundle directly without stalling on an unreachable www.gstatic.com socket.
+            if is_iap_url and not str(self._env().get("IAP_JWKS_URL") or "").strip():
+                env_bytes = self._env_keys_bytes()
+                if env_bytes is not None:
+                    resp = _StaticCertResponse(env_bytes)
+                    with self._lock:
+                        self._cached[url] = (self._clock() + self._ttl, resp)
+                        self._stale[url] = (float(self._wall_clock()), resp)
+                    return resp
+            try:
+                resp = self._get_inner()(url, method=method, body=body, headers=headers,
+                                         timeout=timeout or 10, **kwargs)
+            except Exception as err:  # pylint: disable=broad-except
+                if is_iap_url:
+                    fb = self._iap_fallback(url, type(err).__name__)
+                    if fb is not None:
+                        return fb
+                raise
             if getattr(resp, "status", None) == 200:
-                _ = resp.data  # materialize the body so the cached response can be re-read
+                raw_data = resp.data  # materialize the body so the cached response can be re-read
+                if is_iap_url:
+                    parsed = _parse_iap_public_keys_json(raw_data)
+                    if parsed is not None:
+                        self._persist_iap_certs(parsed)
                 with self._lock:
-                    self._cached[url] = (time.monotonic() + self._ttl, resp)
+                    self._cached[url] = (self._clock() + self._ttl, resp)
+                    self._stale[url] = (float(self._wall_clock()), resp)
+                return resp
+            if is_iap_url:
+                fb = self._iap_fallback(url, "HTTP_%s" % getattr(resp, "status", "error"))
+                if fb is not None:
+                    return fb
             return resp
-        return self._inner(url, method=method, body=body, headers=headers, timeout=timeout, **kwargs)
+        return self._get_inner()(url, method=method, body=body, headers=headers, timeout=timeout, **kwargs)
 
 
 def _reject_json_constant(token):
@@ -220,14 +429,25 @@ def _root_service_urls(audiences):
 
 
 class IapVerifier:
-    def __init__(self):
+    def __init__(self, *, environ=None, aux_docs=None, inner_request=None):
+        self._environ = environ
+        self._aux_docs = aux_docs
+        self._inner_request = inner_request
         self._request = None
         self._lock = threading.Lock()
+
+    def _certs_url(self):
+        return resolve_iap_certs_url(self._environ)
 
     def _get_request(self):
         with self._lock:
             if self._request is None:
-                self._request = _CachingRequest()
+                self._request = _CachingRequest(
+                    environ=self._environ,
+                    aux_docs=self._aux_docs,
+                    iap_certs_url=self._certs_url(),
+                    inner=self._inner_request,
+                )
             return self._request
 
     def verify(self, token, audience):
@@ -243,8 +463,9 @@ class IapVerifier:
         if _unverified_header(token).get("alg") != "ES256":
             raise ValueError("unexpected algorithm")
         from google.oauth2 import id_token  # lazy import
+        certs_url = self._certs_url()
         claims = id_token.verify_token(token, self._get_request(), audience=audience,
-                                       certs_url=IAP_CERTS_URL, clock_skew_in_seconds=10)
+                                       certs_url=certs_url, clock_skew_in_seconds=10)
         if claims.get("iss") != IAP_ISSUER:
             raise ValueError("unexpected issuer")
         email = (claims.get("email") or "").strip().lower()
@@ -411,13 +632,51 @@ def scheduler_identity(headers, settings, verifier, path, environ=None):
     return Identity(email, "admin", SCHEDULER_MODE, "scheduler:" + email)
 
 
+_INTERNAL_PROXY_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _is_internal_hop(ip_text):
+    try:
+        addr = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in _INTERNAL_PROXY_NETS)
+
+
 def client_key(headers, peer, environ=None):
     """Per-visitor key for rate limits. Coalesces duplicate X-Forwarded-For headers via get_all() and selects
-    the entry appended by TRUST_PROXY_HOPS trusted proxy hops (default 1: direct Cloud Run; 2 behind GLB)."""
+    the entry appended by TRUST_PROXY_HOPS trusted proxy hops (default 1: direct Cloud Run; 2 behind GLB).
+    When TRUST_PROXY_HOPS > 1, refuses to walk back past an internal/VPC last hop (RFC1918/CGNAT/loopback/
+    link-local/ULA) or a Host header that bypasses a configured custom PUBLIC_BASE_URL (e.g. direct *.run.app
+    calls), preventing forged X-Forwarded-For spoofing on direct run.app or VPC requests."""
+    environ = os.environ if environ is None else environ
     raw = coalesce_header(headers, "X-Forwarded-For")
     entries = [p.strip() for p in raw.split(",") if p.strip()]
     if entries:
         hops = trust_proxy_hops(environ)
+        if hops > 1:
+            if _is_internal_hop(entries[-1]):
+                hops = 1
+            else:
+                pub = str(environ.get("PUBLIC_BASE_URL") or "").strip()
+                host_hdr = (coalesce_header(headers, "Host") or "").strip().lower()
+                if pub and host_hdr:
+                    pub_host = (urllib.parse.urlsplit(pub).netloc or "").lower()
+                    if pub_host and host_hdr != pub_host:
+                        hops = 1
         candidate = entries[-hops] if len(entries) >= hops else entries[0]
         try:
             return str(ipaddress.ip_address(candidate))
@@ -452,6 +711,8 @@ def authenticate(headers, peer, settings, verifier, environ=None, sessions=None,
     admins = sec.get("admins") or []
     mgr = settings_mgr or getattr(sessions, "settings", None)
     if mode == "google":
+        if mgr is not None and not getattr(mgr, "loaded_once", True):
+            mgr.require_loaded(retry=True)
         user = sessions.user_from_headers(headers, settings) if sessions is not None else None
         if user is None:
             if sec.get("guest_access"):
@@ -473,8 +734,22 @@ def authenticate(headers, peer, settings, verifier, environ=None, sessions=None,
         except Exception as err:  # pylint: disable=broad-except
             LOG.warning("IAP assertion rejected reason=%s", type(err).__name__)
             raise ApiError("unauthenticated", "Authentication is required.")
-        if mgr is not None and mgr.is_blocked(email) and not is_admin_email(email, admins):
-            raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
+        if mgr is not None and not getattr(mgr, "loaded_once", True):
+            mgr.require_loaded(retry=True)
+        if mgr is not None and mgr.is_blocked(email):
+            bg_fn = getattr(mgr, "is_break_glass_admin", None)
+            is_bg = bool(callable(bg_fn) and bg_fn(email))
+            exact_admin = email.strip().lower() in {
+                str(a).strip().lower() for a in admins if isinstance(a, str) and "*" not in a
+            }
+            if is_bg:
+                LOG.warning(
+                    "audit: break-glass admin uid=%s bypassed auth.blocked context=iap "
+                    "(remove from deployment ADMIN_EMAILS or clear stale block in settings)",
+                    uid_for(email),
+                )
+            elif not exact_admin:
+                raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
         role = "admin" if is_admin_email(email, admins) else "viewer"
         return Identity(email, role, mode, "iap:" + email)
     if mode == "local":
@@ -563,36 +838,80 @@ class RateLimiter:
 # Failed sign-in throttling (per account, in memory)
 # ---------------------------------------------------------------------------
 
+def _split_throttle_client(client):
+    raw = str(client or "").strip()
+    base, sep, dev = raw.partition("|tdev:")
+    return base.strip()[:120], (dev.strip()[:64] if sep else "")
+
+
+def normalize_throttle_client(client):
+    """Normalizes a LoginThrottle client key so IPv6 addresses collapse to their /64 network prefix (blocking
+    single-/64 brute-force rotation) and IPv4-mapped IPv6 addresses collapse to their IPv4 address. Strips any
+    verified '|tdev:<id>' suffix so per-network limits can never be split or evaded via cookies."""
+    raw, _dev = _split_throttle_client(client)
+    if not raw:
+        return ""
+    prefix = ""
+    candidate = raw
+    for tag in ("anon:", "guest:", "local:"):
+        if raw.startswith(tag):
+            prefix = tag
+            candidate = raw[len(tag):].strip()
+            break
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return raw
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return prefix + str(addr.ipv4_mapped)
+        if not addr.is_loopback:
+            net = ipaddress.ip_network((addr, 64), strict=False)
+            return prefix + str(net)
+    return prefix + str(addr)
+
+
 class LoginThrottle:
-    """Counts failed password checks per account. The per-client "login" bucket alone lets one address try 120
-    passwords a minute and does nothing against guesses spread over many addresses, so failures are also counted
-    per account: at most `per_client` failures of one account from one client in `client_window` seconds, and at
-    most `per_account` failures of one account from all clients in `account_window` seconds (OWASP ASVS 2.2.1: no
-    more than 100 failed attempts per hour on a single account). While a limit is reached every further attempt on
-    that account is refused with 429 before the password is checked; the counters are sliding windows, so access
-    returns on its own. A successful sign-in clears the (account, client) counter only: a correct password from
-    one place does not reopen the account for guesses from elsewhere. Counters are per instance (in memory)."""
+    """Counts failed password checks with stateless verified-device isolation.
+
+    - Untrusted callers (no verified '|tdev:<id>' suffix):
+      * Per-(account, network) bucket ('c'): `per_client` failures / `client_window` (10 / 900s = 40/hr per IPv4
+        or IPv6 /64). Scoped per account so failed guesses on other accounts never lock out users behind a shared
+        NAT or load balancer.
+      * Account-wide sliding window ('a'): `per_account` failures / `account_window` (100 / 3600s = 100/hr total
+        across all untrusted IPs, INCLUDING 'admin').
+    - Statelessly verified trusted devices ('|tdev:<id>', emitted ONLY by app.py after HMAC verification of the
+      account-bound, revocation-checked cp_known cookie or constant-time active reset token match):
+      * Uses its OWN per-device bucket ('d'), isolated from the shared network bucket ('c') so another person
+        failing 10 times behind the same NAT/LB address never locks out the trusted admin device, and works
+        across multiple Cloud Run instances and restarts with zero instance-local trust state.
+      * Limit on ('d'): `per_client` (10 / 900s) normally, tightening to `under_attack_per_client` (2 / 900s)
+        while the account-wide window is saturated, plus a global ceiling `per_account_trusted` (20 / 3600s)
+        across all trusted devices combined.
+    Counters are per instance (in memory) and strictly bounded by MAX_KEYS."""
 
     MAX_KEYS = 20000
 
-    def __init__(self, per_client=10, client_window=900, per_account=100, account_window=3600, clock=time.monotonic):
+    def __init__(self, per_client=10, client_window=900, per_account=100, account_window=3600,
+                 under_attack_per_client=2, per_account_trusted=20, clock=time.monotonic):
         self.per_client = int(per_client)
         self.client_window = float(client_window)
         self.per_account = int(per_account)
         self.account_window = float(account_window)
+        self.under_attack_per_client = max(1, int(under_attack_per_client))
+        self.per_account_trusted = max(1, int(per_account_trusted))
         self._clock = clock
         self._lock = threading.Lock()
         self._failures = {}
 
     @staticmethod
-    def _account_key(account):
-        text = str(account or "").strip().lower()[:254]
-        return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
+    def _norm_account(account):
+        return str(account or "").strip().lower()[:254]
 
-    def _keys(self, account, client):
-        acct = self._account_key(account)
-        return (("a", acct), self.per_account, self.account_window), \
-               (("c", acct, str(client or "")[:120]), self.per_client, self.client_window)
+    @classmethod
+    def _account_key(cls, account):
+        text = cls._norm_account(account)
+        return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
 
     def _recent(self, key, window, now):
         stamps = self._failures.get(key)
@@ -609,11 +928,30 @@ class LoginThrottle:
         """Seconds until another attempt on `account` from `client` is accepted (0 = accepted now)."""
         now = self._clock()
         wait = 0.0
+        acct = self._account_key(account)
+        _base, tdev = _split_throttle_client(client)
+        acct_key = ("a", acct)
         with self._lock:
-            for key, limit, window in self._keys(account, client):
-                stamps = self._recent(key, window, now)
-                if len(stamps) >= limit:
-                    wait = max(wait, window - (now - stamps[len(stamps) - limit]))
+            acct_stamps = self._recent(acct_key, self.account_window, now)
+            under_attack = len(acct_stamps) >= self.per_account
+            if tdev:
+                # Statelessly verified device: isolated per-device bucket (never locked by shared NAT peers),
+                # tightened under distributed attack and bounded globally by per_account_trusted.
+                dev_key = ("d", acct, tdev)
+                dev_stamps = self._recent(dev_key, self.client_window, now)
+                dev_limit = min(self.per_client, self.under_attack_per_client) if under_attack else self.per_client
+                if len(dev_stamps) >= dev_limit:
+                    wait = max(wait, self.client_window - (now - dev_stamps[len(dev_stamps) - dev_limit]))
+                t_stamps = self._recent(("t", acct), self.account_window, now)
+                if len(t_stamps) >= self.per_account_trusted:
+                    wait = max(wait, self.account_window - (now - t_stamps[len(t_stamps) - self.per_account_trusted]))
+            else:
+                cli_key = ("c", acct, normalize_throttle_client(client))
+                cli_stamps = self._recent(cli_key, self.client_window, now)
+                if len(cli_stamps) >= self.per_client:
+                    wait = max(wait, self.client_window - (now - cli_stamps[len(cli_stamps) - self.per_client]))
+                if under_attack:
+                    wait = max(wait, self.account_window - (now - acct_stamps[len(acct_stamps) - self.per_account]))
         return int(math.ceil(wait)) if wait > 0 else 0
 
     def check(self, account, client):
@@ -624,32 +962,45 @@ class LoginThrottle:
 
     def fail(self, account, client):
         now = self._clock()
+        acct = self._account_key(account)
+        _base, tdev = _split_throttle_client(client)
         with self._lock:
             if len(self._failures) >= self.MAX_KEYS:
                 horizon = max(self.client_window, self.account_window)
                 for key in [k for k, v in self._failures.items() if not v or now - v[-1] >= horizon]:
                     del self._failures[key]
                 if len(self._failures) >= self.MAX_KEYS:
-                    # Still full of live counters: evict unlocked per-client buckets before per-account buckets so a
-                    # flood of distinct client IPs or dummy names cannot evict an active account lockout.
+                    # Evict unlocked per-client/device buckets before account-wide buckets so floods cannot evict locks.
                     def _evict_priority(k):
                         stamps = self._failures[k]
-                        is_acct = k[0] == "a"
+                        kind = k[0]
+                        is_acct = kind in ("a", "t")
                         window = self.account_window if is_acct else self.client_window
-                        limit = self.per_account if is_acct else self.per_client
+                        limit = (self.per_account if kind == "a"
+                                 else (self.per_account_trusted if kind == "t" else self.per_client))
                         live = sum(1 for t in stamps if now - t < window)
-                        locked = live >= limit
-                        return (locked, is_acct, stamps[-1] if stamps else 0.0)
+                        return (live >= limit, is_acct, stamps[-1] if stamps else 0.0)
                     for key in sorted(self._failures, key=_evict_priority)[:max(1, self.MAX_KEYS // 4)]:
                         del self._failures[key]
-            for key, limit, window in self._keys(account, client):
+            buckets = [(("a", acct), self.per_account, self.account_window)]
+            if tdev:
+                buckets.append((("d", acct, tdev), self.per_client, self.client_window))
+                buckets.append((("t", acct), self.per_account_trusted, self.account_window))
+            else:
+                buckets.append((("c", acct, normalize_throttle_client(client)), self.per_client, self.client_window))
+            for key, limit, window in buckets:
                 stamps = self._recent(key, window, now)
                 stamps.append(now)
                 self._failures[key] = stamps[-limit:]
 
     def success(self, account, client):
+        acct = self._account_key(account)
+        _base, tdev = _split_throttle_client(client)
         with self._lock:
-            self._failures.pop(self._keys(account, client)[1][0], None)
+            if tdev:
+                self._failures.pop(("d", acct, tdev), None)
+            else:
+                self._failures.pop(("c", acct, normalize_throttle_client(client)), None)
 
 
 # ---------------------------------------------------------------------------
@@ -916,6 +1267,7 @@ _RAW_SECRET_RE = re.compile(
     r"(?:\bgcpai_[A-Za-z0-9_\-]{4,}"
     r"|\bwhsec_[A-Za-z0-9_\-]{4,}"
     r"|\bacp-init-[A-Za-z0-9_\-]{4,}"
+    r"|\bacp-reset-[A-Za-z0-9_\-]{4,}"
     r"|\b(?i:bearer)\s+eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)?"
     r"|\bsk-(?:ant|proj)-[A-Za-z0-9_\-]{6,})"
 )

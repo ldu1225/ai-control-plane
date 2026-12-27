@@ -212,10 +212,11 @@ class RowErrorsTest(unittest.TestCase):
 
     def test_people_use_identity_keys(self):
         workforce = "principal://iam.googleapis.com/locations/global/workforcePools/Corp-Pool/subject/Kim.Lee"
+        expected_wf = "principal://iam.googleapis.com/locations/global/workforcepools/corp-pool/subject/Kim.Lee"
         app = types.SimpleNamespace()
         apply(HEADER + workforce + ",Sales\nprincipal://goog/subject/Bob@example.com,Sales\n", app)
         self.assertEqual(sorted(org_model.load(make_ctx(app=app)).members),
-                         sorted([identity.person_key(workforce), "bob@example.com"]))
+                         sorted([expected_wf, "bob@example.com"]))
 
 
 class LimitsTest(unittest.TestCase):

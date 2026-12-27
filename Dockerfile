@@ -12,19 +12,33 @@
 # different image. To update: gcloud container images describe mirror.gcr.io/library/python:3.12-slim \
 #   --format='value(image_summary.digest)' (or docker buildx imagetools inspect python:3.12-slim), replace the digest,
 # rebuild and run the tests.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+COPY requirements.lock /build/requirements.lock
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --require-hashes --no-deps -r /build/requirements.lock \
+    && rm -rf /opt/venv/lib/python3.12/site-packages/pip* /opt/venv/bin/pip*
+
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PATH="/opt/venv/bin:$PATH" \
     HOST=0.0.0.0 \
     PORT=8080
 
 WORKDIR /app
 
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+# Full IANA timezone database including legacy aliases (e.g. US/Eastern, US/Pacific, ROK) for zoneinfo.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata tzdata-legacy \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/venv /opt/venv
 
 # Unprivileged runtime user. Application files stay root-owned (read-only for the app);
 # only /app/data (file-based settings store when not on Cloud Run) is writable.

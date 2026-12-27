@@ -163,11 +163,24 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
     top_models = _sorted_model_list(entry.get("models"))
 
     raw_users = entry.get("users") if isinstance(entry.get("users"), dict) else {}
+    wif_variants = {}
+    for email in raw_users:
+        if isinstance(email, str) and caps_governance.identity.is_workforce_key(email):
+            wif_variants.setdefault(caps_governance.principal_key(email), set()).add(
+                caps_governance.preserve_principal(email))
+    colliding_wif = {k for k, vs in wif_variants.items() if len(vs) > 1}
     proj_users = []
     user_view_by_email = {}
+    user_key_by_csk = {}
     for email, urec in raw_users.items():
         u_models = _sorted_model_list(urec.get("models"))
-        u_groups = user_groups_map.get(email) or ()
+        canon_e = caps_governance.preserve_principal(email)
+        csk_e = caps_governance.case_safe_person_key(email)
+        lkey_e = caps_governance.principal_key(email)
+        is_col = caps_governance.identity.is_workforce_key(email) and lkey_e in colliding_wif
+        u_groups = user_groups_map.get(csk_e) or user_groups_map.get(canon_e) or (
+            () if is_col else (user_groups_map.get(email) or user_groups_map.get(lkey_e) or ())
+        )
         g_names = []
         g_ids = []
         for g in u_groups:
@@ -181,8 +194,9 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         u_tokens = to_int(urec.get("tokens"))
         u_reqs = to_int(urec.get("requests"))
         kind = caps_governance.principal_type(email)
+        row_uid = caps_governance.uid_for_principal(email, canon_e, colliding=is_col)
         row = {
-            "uid": uid_for(email),
+            "uid": row_uid,
             "email": email,
             "principalType": kind,
             "tokens": u_tokens,
@@ -195,7 +209,7 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         }
         proj_users.append(row)
         user_view_by_email[email] = {
-            "uid": uid_for(email),
+            "uid": row_uid,
             "email": email,
             "principalType": kind,
             "spent": u_cost,
@@ -205,6 +219,8 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
             "models": u_models,
             **caps_usage.sum_metering(urec.get("meters")),
         }
+        if csk_e:
+            user_key_by_csk[csk_e] = email
     proj_users.sort(key=lambda r: (-r["cost"], -r["tokens"], -r["requests"], r["email"]))
 
     proj_groups = []
@@ -216,7 +232,13 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         eff_members = g.get("effectiveMembers") or ()
         iam_projects = {str(p).strip().lower() for p in (g.get("iamProjects") or ()) if isinstance(p, str)}
         iam_bound = pid in iam_projects
-        active_members = [m for m in eff_members if m in user_view_by_email]   # failed calls alone: listed, not active
+        active_members = []
+        seen_m = set()
+        for m in eff_members:
+            matched = m if m in user_view_by_email else user_key_by_csk.get(caps_governance.case_safe_person_key(m))
+            if matched and matched not in seen_m:
+                seen_m.add(matched)
+                active_members.append(matched)   # failed calls alone: listed, not active
         if not active_members and not iam_bound:
             continue
         g_users = [user_view_by_email[m] for m in active_members]
@@ -620,7 +642,18 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
         # Whether a hard cap stops service accounts too, and the identities it never stops with what they spent.
         "serviceAccounts": (configured or {}).get("service_accounts") if has_cap else None,
         "exemptIdentities": [
-            {"uid": uid_for(str(e["email"]).lower()), "email": str(e["email"]).lower(),
+            {"uid": caps_governance.uid_for_principal(
+                caps_governance.case_safe_person_key(caps_governance.row_raw_principal(e)),
+                caps_governance.preserve_principal(caps_governance.row_raw_principal(e)),
+                colliding=(
+                    caps_governance.identity.is_workforce_key(caps_governance.row_raw_principal(e))
+                    and sum(1 for x in (row.get("exempt_identities") or ())
+                            if isinstance(x, dict) and isinstance(x.get("email"), str)
+                            and caps_governance.principal_key(caps_governance.row_raw_principal(x))
+                            == caps_governance.principal_key(caps_governance.row_raw_principal(e))) > 1
+                ),
+            ),
+             "email": caps_governance.case_safe_person_key(caps_governance.row_raw_principal(e)),
              "principalType": caps_governance.principal_type(e["email"]), "reason": e.get("reason"),
              "spent": _float_or_none(e.get("current_spend")), "currency": e.get("currency") or row_currency}
             for e in row.get("exempt_identities") or () if isinstance(e, dict) and isinstance(e.get("email"), str)],
@@ -698,7 +731,8 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
         total_requests += reqs
 
         pid = str(item.get("project") or "").strip().lower()
-        email = str(item.get("email") or "").strip().lower()
+        raw_e = caps_governance.row_raw_principal(item)
+        email = caps_governance.case_safe_person_key(raw_e) if raw_e else ""
         model = str(item.get("model") or "").strip()
 
         for dim_name, key in (("project", pid), ("user", email or NO_IDENTITY_KEY), ("model", model)):
@@ -903,7 +937,8 @@ def project_caps(ctx):
     user_groups_map = {}
     for g in unified_groups:
         for email in g.get("effectiveMembers") or ():
-            user_groups_map.setdefault(email, []).append(g)
+            csk = caps_governance.case_safe_person_key(email) or email
+            user_groups_map.setdefault(csk, []).append(g)
 
     # Best-effort usage facts for exact per-project (model, user) drill-down, with fallback to /v1/usage/users.
     facts_rows = []
@@ -995,12 +1030,15 @@ def project_caps(ctx):
         for pid in ordered_pids
     ]
     for project in projects:   # accounts that no cap stops are not listed as if one did
-        spared = dict({e["email"]: e["reason"] for e in project["exemptIdentities"]
-                       if e.get("reason") in caps_identity.REASONS}, **protected)
+        spared = {caps_governance.case_safe_person_key(e["email"]) or e["email"]: e["reason"]
+                  for e in project["exemptIdentities"] if e.get("reason") in caps_identity.REASONS}
+        for pk, reason in protected.items():
+            spared[caps_governance.case_safe_person_key(pk) or pk] = reason
         for rows in [project["users"]] + [g["users"] for g in project["groups"]]:
             for row in rows:
-                if row["email"] in spared:
-                    row.update(protected=True, protectedReason=spared[row["email"]])
+                rkey = caps_governance.case_safe_person_key(row["email"]) or row["email"]
+                if rkey in spared:
+                    row.update(protected=True, protectedReason=spared[rkey])
 
     currency, currency_summary = _summarize_project_currencies(
         ctx, projects, by_pid, projects_data, policy_data, has_custom, facts_currency=facts_resp_ccy,

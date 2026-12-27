@@ -490,7 +490,8 @@ SECRET_KEYS = {"SESSION_SECRET": "SESSION_SECRET_NAME", "ADMIN_INITIAL_PASSWORD"
 MANAGED = set(PLAIN) | set(SECRET_KEYS) | {
     "PROJECT_ID", "OAUTH_CONNECT_SECRET", "RUNTIME_SERVICE_ACCOUNT", "IAP_ORG_DOMAIN", "AUTH_MODE",
     "SIGN_IN_BRIDGE_URL", "PUBLIC_BASE_URL", "IAP_ACCESS_RESOURCE", "IAP_OAUTH_CLIENT", "IAP_AUDIENCE",
-    "BRIDGE_RETURN_URL", "CAPS_API_INVOKER_IAM", "CLOUD_RUN_INVOKER_IAM"}
+    "BRIDGE_RETURN_URL", "CAPS_API_INVOKER_IAM", "CLOUD_RUN_INVOKER_IAM",
+    "KMS_KEY", "BIGQUERY_KMS_KEY", "DATASET_LOCATION", "TRUST_PROXY_HOPS_AUTO"}
 RETIRED = {"ENFORCEMENT_BACKEND", "DENY_ATTACHMENT", "ENFORCEMENT_JOB", "ENFORCEMENT_JOB_REGION",
            "USAGE_EVENTS_SUBSCRIPTION", "SCHEDULER_INVOKERS", "PYTHONPATH", "REALTIME_ENFORCEMENT",
            "ENFORCEMENT_SCHEDULE", "GRANT_ORG_ROLES"}
@@ -527,6 +528,16 @@ if annotations.get("autoscaling.knative.dev/maxScale"):
     out("MAP", "MAX_INSTANCES", annotations["autoscaling.knative.dev/maxScale"])
 if annotations.get("autoscaling.knative.dev/minScale"):
     out("MAP", "MIN_INSTANCES", annotations["autoscaling.knative.dev/minScale"])
+enc_key = (annotations.get("run.googleapis.com/encryption-key") or env.get("KMS_KEY") or "").strip()
+if enc_key:
+    out("MAP", "KMS_KEY", enc_key)
+bq_key = (env.get("BIGQUERY_KMS_KEY") or "").strip()
+if bq_key and bq_key != enc_key:
+    out("MAP", "DATASET_KMS_KEY", bq_key)
+svc_annotations = (svc.get("metadata") or {}).get("annotations") or {}
+svc_ingress = (svc_annotations.get("run.googleapis.com/ingress") or "").strip().lower()
+if svc_ingress in ("all", "internal", "internal-and-cloud-load-balancing"):
+    out("MAP", "INGRESS", svc_ingress)
 nics = parse(annotations.get("run.googleapis.com/network-interfaces") or "", [])
 if isinstance(nics, list) and nics and isinstance(nics[0], dict) and nics[0].get("network"):
     out("MAP", "VPC_NETWORK", nics[0]["network"])
@@ -538,9 +549,12 @@ sa = (tspec.get("serviceAccountName") or "").strip()
 m = re.match(r"^([a-z][a-z0-9-]{4,28}[a-z0-9])@%s\.iam\.gserviceaccount\.com$" % re.escape(project), sa)
 if m:
     out("MAP", "SERVICE_ACCOUNT_ID", m.group(1))
+auto_tph = env.get("TRUST_PROXY_HOPS_AUTO", "").strip() == "1" and env.get("TRUST_PROXY_HOPS", "").strip() == "2"
 for key in sorted(env):
     if key in RETIRED:
         out("RETIRED", key)
+    elif key == "TRUST_PROXY_HOPS" and auto_tph:
+        continue
     elif key not in MANAGED:
         out("EXTRA_ENV", key, env[key])
 for key in sorted(secrets):
@@ -2020,21 +2034,24 @@ except Exception:
 # Probes Gemini Platform endpoints to pick reachable AGENT_ENGINE_REGIONS and AI_LOCATION automatically.
 # Prints "AGENT_ENGINE_REGIONS|AI_LOCATION".
 auto_detect_ai_locations() {
-  local project="$1" region="$2" token
+  local project="$1" region="$2" token fallback_loc="global"
+  [[ "${ORGPOL_LOCATIONS_RESTRICTED:-0}" == "1" ]] && fallback_loc="$region"
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    printf '%s|global' "$region"
+    printf '%s|%s' "$region" "$fallback_loc"
     return 0
   fi
   token="$(gcloud auth print-access-token 2>/dev/null || true)"
   if [[ -z "$token" ]]; then
-    printf '%s|global' "$region"
+    printf '%s|%s' "$region" "$fallback_loc"
     return 0
   fi
-  ACP_ACCESS_TOKEN="$token" python3 - "$project" "$region" <<'PYAI' || printf '%s|global' "$region"
+  ACP_ACCESS_TOKEN="$token" ACP_LOCATIONS_RESTRICTED="${ORGPOL_LOCATIONS_RESTRICTED:-0}" \
+    python3 - "$project" "$region" <<'PYAI' || printf '%s|%s' "$region" "$fallback_loc"
 import os, sys, urllib.error, urllib.request
 
 project, region = sys.argv[1], sys.argv[2]
 token = os.environ["ACP_ACCESS_TOKEN"]
+loc_restricted = os.environ.get("ACP_LOCATIONS_RESTRICTED") == "1"
 
 
 def ok(url):
@@ -2052,7 +2069,10 @@ def ok(url):
         return False
 
 
-ae_candidates = [region] + (["us-central1"] if region != "us-central1" else [])
+if loc_restricted:
+    ae_candidates = [region]
+else:
+    ae_candidates = [region] + (["us-central1"] if region != "us-central1" else [])
 ae_ok = []
 for cand in ae_candidates:
     if ok("https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/reasoningEngines?pageSize=1"
@@ -2060,10 +2080,13 @@ for cand in ae_candidates:
         ae_ok.append(cand)
 ae_regions = ",".join(ae_ok) if ae_ok else region
 
-ai_loc = "global"
-if not ok("https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1"):
-    if ok("https://%s-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1" % region):
-        ai_loc = region
+if loc_restricted:
+    ai_loc = region
+else:
+    ai_loc = "global"
+    if not ok("https://aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1"):
+        if ok("https://%s-aiplatform.googleapis.com/v1beta1/publishers/google/models?pageSize=1" % region):
+            ai_loc = region
 
 print("%s|%s" % (ae_regions, ai_loc))
 PYAI
@@ -3524,6 +3547,32 @@ CMEK_BQ_FLAGS=()
 kms_key_project() { local k="${1#projects/}"; printf '%s' "${k%%/*}"; }
 kms_key_location() { local k="${1#*/locations/}"; printf '%s' "${k%%/*}"; }
 
+# BigQuery dataset location -> Cloud KMS location (EU -> europe, US -> us, regional -> lowercase region).
+bq_kms_location() {
+  local low
+  low="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  case "$low" in
+    eu) printf 'europe' ;;
+    us) printf 'us' ;;
+    *)  printf '%s' "$low" ;;
+  esac
+}
+
+# True when KMS key resource KEY (or bare KMS location) is valid for BigQuery dataset location BQ_LOC.
+bq_kms_location_matches() {
+  local key_or_loc="${1:-}" bq_loc="${2:-}" kloc want
+  [[ -n "$key_or_loc" && -n "$bq_loc" ]] || return 1
+  if [[ "$key_or_loc" == */locations/* ]]; then
+    kloc="$(kms_key_location "$key_or_loc")"
+  else
+    kloc="$key_or_loc"
+  fi
+  kloc="$(printf '%s' "$kloc" | tr '[:upper:]' '[:lower:]')"
+  want="$(bq_kms_location "$bq_loc")"
+  [[ -n "$kloc" && -n "$want" ]] || return 1
+  [[ "$kloc" == "$want" || "$kloc" == "global" ]]
+}
+
 # validate_cmek_flags [ALLOW_DATASET_ONLY=0]
 validate_cmek_flags() {
   local allow_ds_only="${1:-0}" lower_kms=""
@@ -3562,7 +3611,7 @@ kms_key_for() {
 cmek_vars() {
   local proj="$1" reg="$2" dsloc="${3:-$2}"
   REGION_KMS_KEY="$(kms_key_for "$proj" "$reg")"
-  DATASET_KMS_KEY_EFFECTIVE="${DATASET_KMS_KEY:-$(kms_key_for "$proj" "$dsloc")}"
+  DATASET_KMS_KEY_EFFECTIVE="${DATASET_KMS_KEY:-$(kms_key_for "$proj" "$(bq_kms_location "$dsloc")")}"
   CMEK_BUCKET_FLAGS=()
   CMEK_AR_FLAGS=()
   CMEK_RUN_FLAGS=()
@@ -3723,18 +3772,37 @@ ensure_cmek() {
       fi
     fi
   fi
-  local rloc dloc lower_reg lower_ds
+  local rloc dloc lower_reg want_ds_kms
   lower_reg="$(printf '%s' "$region" | tr '[:upper:]' '[:lower:]')"
-  lower_ds="$(printf '%s' "$dsloc" | tr '[:upper:]' '[:lower:]')"
+  want_ds_kms="$(bq_kms_location "$dsloc")"
   if [[ "$dataset_only" != "1" && -n "$REGION_KMS_KEY" ]]; then
     rloc="$(kms_key_location "$REGION_KMS_KEY")"
-    [[ "$rloc" == "$lower_reg" ]] \
+    [[ "$(printf '%s' "$rloc" | tr '[:upper:]' '[:lower:]')" == "$lower_reg" ]] \
       || warn "--kms-key is in ${rloc}, deployment region is ${region}: Cloud Storage, Artifact Registry, Secret Manager, Cloud Run and Cloud Scheduler need a key in ${region}"
   fi
   if [[ -n "$DATASET_KMS_KEY_EFFECTIVE" ]]; then
     dloc="$(kms_key_location "$DATASET_KMS_KEY_EFFECTIVE")"
-    [[ "$dloc" == "$lower_ds" ]] \
-      || die "BigQuery dataset KMS key is in ${dloc} but dataset location is ${dsloc}: pass --dataset-kms-key with a key in ${dsloc} (or --kms-key auto)"
+    if ! bq_kms_location_matches "$DATASET_KMS_KEY_EFFECTIVE" "$dsloc"; then
+      if [[ ( "${ACP_KMS_KEY_INHERITED:-0}" == "1" || "${EXISTING_IN_REGION:-0}" == "1" ) && -z "${DATASET_KMS_KEY:-}" && -z "${CLI_KMS_KEY:-}" ]]; then
+        local _ds_p="${ds_csv%%,*}" _existing_bq_kms=""
+        if [[ -n "$_ds_p" && -n "${AUDIT_DATASET:-}" ]] && command -v bq >/dev/null 2>&1; then
+          _existing_bq_kms="$(bq --headless --project_id="$_ds_p" show --format=json "${AUDIT_DATASET}" </dev/null 2>/dev/null \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("defaultEncryptionConfiguration") or {}).get("kmsKeyName") or "")' 2>/dev/null || true)"
+          _existing_bq_kms="$(trim_ws "$_existing_bq_kms")"
+        fi
+        if [[ -n "$_existing_bq_kms" && "$_existing_bq_kms" =~ $ACP_KMS_KEY_RE ]] && bq_kms_location_matches "$_existing_bq_kms" "$dsloc"; then
+          DATASET_KMS_KEY_EFFECTIVE="$_existing_bq_kms"
+          CMEK_BQ_FLAGS=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
+          info "inherited BigQuery dataset CMEK key from existing dataset ${_ds_p}:${AUDIT_DATASET}: ${DATASET_KMS_KEY_EFFECTIVE}"
+        else
+          warn "inherited Cloud Run CMEK key is in ${dloc} while BigQuery dataset location is ${dsloc}; leaving BigQuery CMEK unset on upgrade (pass --dataset-kms-key with a key in ${want_ds_kms} to enable BigQuery CMEK)"
+          DATASET_KMS_KEY_EFFECTIVE=""
+          CMEK_BQ_FLAGS=()
+        fi
+      else
+        die "BigQuery dataset KMS key is in ${dloc} but dataset location is ${dsloc}: pass --dataset-kms-key with a key in ${want_ds_kms} (or --kms-key auto)"
+      fi
+    fi
   fi
   if [[ "$dataset_only" != "1" && -n "$REGION_KMS_KEY" ]]; then
     local num="${PROJECT_NUMBER:-}" gcs_sa="" member=""
@@ -4438,9 +4506,9 @@ prepare_linked_project_telemetry() {
       # fallback to the US multi-region could put a linked project's audit logs outside the chosen region).
       local -a lp_kms_args=() lp_fb_kms_args=()
       if [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]]; then
-        [[ "$(kms_key_location "$DATASET_KMS_KEY_EFFECTIVE")" == "$(printf '%s' "$location" | tr '[:upper:]' '[:lower:]')" ]] \
+        bq_kms_location_matches "$DATASET_KMS_KEY_EFFECTIVE" "$location" \
           && lp_kms_args=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
-        [[ -n "$fallback_loc" && "$(kms_key_location "$DATASET_KMS_KEY_EFFECTIVE")" == "$(printf '%s' "$fallback_loc" | tr '[:upper:]' '[:lower:]')" ]] \
+        [[ -n "$fallback_loc" ]] && bq_kms_location_matches "$DATASET_KMS_KEY_EFFECTIVE" "$fallback_loc" \
           && lp_fb_kms_args=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
       fi
       bq --project_id "$project" --location "$location" mk --dataset ${lp_kms_args[@]+"${lp_kms_args[@]}"} \

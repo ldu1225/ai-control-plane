@@ -47,24 +47,25 @@ from controlplane.services import org_model  # noqa: E402
 
 ROUTES = (
     "#/overview",
-    "#/project-caps",
-    "#/antigravity",
-    "#/users",
-    "#/wtu",
-    "#/chargeback",
-    "#/finops",
+    "#/gemini-enterprise",
+    "#/notebooklm",
+    "#/gateway",
+    "#/registry",
+    "#/deployments",
+    "#/model-armor",
     "#/models",
+    "#/finops",
+    "#/chargeback",
+    "#/users",
+    "#/antigravity",
+    "#/project-caps",
+    "#/wtu",
+    "#/extensions",
+    "#/analyst",
     "#/settings",
 )
 
-VIEWER_ROUTES = (
-    "#/overview",
-    "#/project-caps",
-    "#/antigravity",
-    "#/users",
-    "#/wtu",
-    "#/settings",
-)
+VIEWER_ROUTES = ROUTES
 
 # Comprehensive emoji range (excludes plain monochrome U+2713 check mark).
 EMOJI_RE = re.compile(
@@ -705,6 +706,33 @@ def _inspect_page(cdp: CdpClient, route: str) -> dict:
                     textOverflow: st.textOverflow,
                 };
             });
+            const allKpiLabels = Array.from(document.querySelectorAll('.kpi .kpi-label-text, .kpi .kpi-label > span:first-child, .gv-stat-k, .stat .stat-label'))
+                .filter((el) => isVisible(el))
+                .map((el) => {
+                    const st = window.getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return {
+                        cls: el.className,
+                        text: (el.innerText || el.textContent || '').trim(),
+                        scrollWidth: el.scrollWidth,
+                        clientWidth: el.clientWidth,
+                        width: Math.round(r.width),
+                        height: Math.round(r.height),
+                        whiteSpace: st.whiteSpace,
+                    };
+                });
+            const allKpiValues = Array.from(document.querySelectorAll('.kpi .kpi-value, .gv-stat-v, .stat .stat-value'))
+                .filter((el) => isVisible(el))
+                .map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        cls: el.className,
+                        text: (el.innerText || el.textContent || '').trim(),
+                        scrollWidth: el.scrollWidth,
+                        clientWidth: el.clientWidth,
+                        width: Math.round(r.width),
+                    };
+                });
             const kpiCols = kpiGrid ? window.getComputedStyle(kpiGrid).gridTemplateColumns.trim().split(/\s+/).length : 0;
             return {
                 hash: window.location.hash,
@@ -717,6 +745,8 @@ def _inspect_page(cdp: CdpClient, route: str) -> dict:
                 brokenSvgs,
                 kpiCols,
                 kpiLabels,
+                allKpiLabels,
+                allKpiValues,
             };
         })()"""
     )
@@ -804,13 +834,149 @@ def _verify_blocking_layers_drawer(cdp: CdpClient, *, locale: str) -> dict:
             "수동 차단",
             "그룹 차단",
             "프로젝트 하드캡",
+            "프로젝트 월간 하드캡 도달",
+            "그룹 한도 초과",
         ):
             if expected not in drawer_info["text"]:
                 raise AssertionError(f"Missing KO callout text {expected!r} in {drawer_info['text']!r}")
-    # Close drawer cleanly before continuing.
-    cdp.eval_js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); true;")
+        for forbidden_raw in ("Project monthly hard cap reached", "Group quota exceeded", "Manual incident hold"):
+            if forbidden_raw in drawer_info["text"]:
+                raise AssertionError(f"Untranslated English reason {forbidden_raw!r} in KO drawer: {drawer_info['text']!r}")
+    if "secret-proj-1 \u00b7 secret-proj-1" in drawer_info["text"] or "project:secret-proj-1" in drawer_info["text"]:
+        raise AssertionError(f"Duplicated or raw project prefix in blocking layers ({locale}): {drawer_info['text']!r}")
+
+    # Close native <dialog> via real CDP Input.dispatchKeyEvent Escape (not a synthetic JS KeyboardEvent).
+    has_open_before = cdp.eval_js("Boolean(document.querySelector('dialog[open]'))")
+    if not has_open_before:
+        raise AssertionError(f"Expected open native <dialog> before Escape ({locale})")
+    cdp.call("Input.dispatchKeyEvent", {
+        "type": "rawKeyDown",
+        "key": "Escape",
+        "code": "Escape",
+        "windowsVirtualKeyCode": 27,
+        "nativeVirtualKeyCode": 27,
+    })
+    cdp.call("Input.dispatchKeyEvent", {
+        "type": "keyUp",
+        "key": "Escape",
+        "code": "Escape",
+        "windowsVirtualKeyCode": 27,
+        "nativeVirtualKeyCode": 27,
+    })
+    closed = _wait_until(cdp, "!document.querySelector('dialog[open]')", timeout=5.0)
+    if not closed:
+        raise AssertionError(f"Native <dialog> did not close after CDP Escape key ({locale})")
     time.sleep(0.15)
     return drawer_info
+
+
+def _parse_rgba(css_color: str) -> tuple[float, float, float, float]:
+    s = (css_color or "").strip()
+    m = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)", s)
+    if m:
+        return (float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4)) if m.group(4) is not None else 1.0)
+    m = re.match(r"color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*/\s*([\d.]+))?\s*\)", s)
+    if m:
+        return (
+            float(m.group(1)) * 255.0,
+            float(m.group(2)) * 255.0,
+            float(m.group(3)) * 255.0,
+            float(m.group(4)) if m.group(4) is not None else 1.0,
+        )
+    return (0.0, 0.0, 0.0, 0.0)
+
+
+def _composite(fg: tuple[float, float, float, float], bg: tuple[float, float, float]) -> tuple[float, float, float]:
+    a = max(0.0, min(1.0, fg[3]))
+    return (fg[0] * a + bg[0] * (1.0 - a), fg[1] * a + bg[1] * (1.0 - a), fg[2] * a + bg[2] * (1.0 - a))
+
+
+def _wcag_contrast(c1: tuple[float, float, float], c2: tuple[float, float, float]) -> float:
+    def _lum(rgb: tuple[float, float, float]) -> float:
+        def _chan(v: float) -> float:
+            s = v / 255.0
+            return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+        return 0.2126 * _chan(rgb[0]) + 0.7152 * _chan(rgb[1]) + 0.0722 * _chan(rgb[2])
+    l1, l2 = _lum(c1), _lum(c2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _verify_blocked_avatar_contrast(cdp: CdpClient, label: str) -> float:
+    """Assert blocked-user avatar initials on #/overview achieve WCAG AA >= 4.5:1 contrast."""
+    info = cdp.eval_js(
+        """(() => {
+            const face = document.querySelector('.gv-u.is-blocked .gv-u-face');
+            if (!face) return null;
+            const fg = window.getComputedStyle(face).color;
+            const layers = [];
+            for (let el = face; el; el = el.parentElement) {
+                layers.push(window.getComputedStyle(el).backgroundColor);
+            }
+            return { fg, layers, text: (face.innerText || '').trim() };
+        })()"""
+    )
+    if not info:
+        raise AssertionError(f"[{label}] No .gv-u.is-blocked .gv-u-face rendered on #/overview")
+    # Composite background stack bottom-up from opaque root to face.
+    bg = (255.0, 255.0, 255.0)
+    for raw in reversed(info["layers"]):
+        rgba = _parse_rgba(raw)
+        if rgba[3] > 0:
+            bg = _composite(rgba, bg)
+    fg = _composite(_parse_rgba(info["fg"]), bg)
+    ratio = _wcag_contrast(fg, bg)
+    if ratio < 4.5:
+        raise AssertionError(
+            f"[{label}] Blocked avatar initials {info['text']!r} fail WCAG AA contrast: "
+            f"{ratio:.2f}:1 (< 4.5:1) fg={info['fg']} effective_bg={bg} layers={info['layers'][:3]}"
+        )
+    return ratio
+
+
+def _verify_caps_503_degraded(cdp: CdpClient, harness: _SmokeServerHarness, *, verbose: bool = False) -> list[str]:
+    """Verify Caps API HTTP 503 shows actionable error banners (never opaque generic error) on #/wtu & #/chargeback."""
+    checked = []
+    cache = getattr(harness.app, "cache", None)
+    client = getattr(harness.app, "caps_client", None)
+
+    def _clear_all():
+        if cache is not None and hasattr(cache, "clear"):
+            cache.clear()
+        if client is not None and hasattr(client, "invalidate"):
+            client.invalidate()
+
+    try:
+        for locale, expected_title, forbidden_generic in (
+            ("en", "Service temporarily unavailable", "Something went wrong"),
+            ("ko", "서비스를 일시적으로 사용할 수 없습니다", "문제가 발생했습니다"),
+        ):
+            harness.caps_state.faults.clear()
+            _clear_all()
+            _set_viewport_theme_locale(cdp, harness.base_url, width=1440, height=900,
+                                       mobile=False, theme="light", locale=locale)
+            for route in ("#/wtu", "#/chargeback"):
+                _clear_all()
+                harness.caps_state.faults.clear()
+                harness.caps_state.fail(503, times=30)
+                m = _inspect_page(cdp, route)
+                if m["jsErrors"]:
+                    raise AssertionError(f"[caps-503 {locale} {route}] uncaught JS errors: {m['jsErrors']}")
+                if forbidden_generic in m["innerText"]:
+                    raise AssertionError(
+                        f"[caps-503 {locale} {route}] opaque generic error rendered instead of actionable banner: {m['innerText'][:400]!r}"
+                    )
+                if expected_title not in m["innerText"]:
+                    raise AssertionError(
+                        f"[caps-503 {locale} {route}] missing actionable unavailable copy {expected_title!r} in {m['innerText'][:400]!r}"
+                    )
+                checked.append(f"{locale}:{route}")
+                if verbose:
+                    print(f"  PASS [caps-503 {locale}] {route} -> actionable unavailable banner")
+    finally:
+        harness.caps_state.faults.clear()
+        _clear_all()
+    return checked
 
 
 def run_smoke(*, verbose: bool = False) -> dict:
@@ -822,7 +988,14 @@ def run_smoke(*, verbose: bool = False) -> dict:
     chrome_dir = tempfile.TemporaryDirectory(prefix="acp-chrome-profile-")
     proc = None
     cdp = None
-    summary = {"checks": 0, "profiles": [], "drawerVerified": [], "viewerChecked": []}
+    summary = {
+        "checks": 0,
+        "profiles": [],
+        "drawerVerified": [],
+        "contrastChecked": {},
+        "caps503Verified": [],
+        "viewerChecked": [],
+    }
     try:
         debug_port = _free_port()
         proc, ws_url = _launch_chrome(chrome_bin, chrome_dir.name, debug_port)
@@ -832,12 +1005,14 @@ def run_smoke(*, verbose: bool = False) -> dict:
         cdp.call("Network.enable")
         cdp.call("Log.enable")
 
-        # 1. Admin login and 3-profile x 9-route sweep
+        # 1. Admin login and 5-profile x 17-route sweep (1440px, 1024px, 390px; Light & Dark; EN & KO)
         _login_ui(cdp, harness.base_url, ADMIN_EMAIL, ADMIN_PASS)
         profiles = (
             ("desktop-light-en", 1440, 900, False, "light", "en"),
             ("desktop-dark-ko", 1440, 900, False, "dark", "ko"),
-            ("mobile-light-ko", 390, 844, True, "light", "ko"),
+            ("tablet-light-en", 1024, 768, False, "light", "en"),
+            ("mobile-light-en", 390, 844, True, "light", "en"),
+            ("mobile-dark-ko", 390, 844, True, "dark", "ko"),
         )
         for label, w, h, mobile, theme, locale in profiles:
             _set_viewport_theme_locale(cdp, harness.base_url, width=w, height=h,
@@ -863,6 +1038,19 @@ def run_smoke(*, verbose: bool = False) -> dict:
                 emojis = find_emojis(m["innerText"])
                 if emojis:
                     raise AssertionError(f"[{label} {route}] emoji rendered in DOM: {emojis}")
+                if route == "#/overview" and label in ("desktop-light-en", "desktop-dark-ko", "mobile-dark-ko"):
+                    ratio = _verify_blocked_avatar_contrast(cdp, label)
+                    summary["contrastChecked"][label] = round(ratio, 2)
+                for item in (m.get("allKpiLabels") or []):
+                    if item["text"] and item["scrollWidth"] > item["clientWidth"] + 2:
+                        raise AssertionError(
+                            f"[{label} {route}] KPI/stat label clipped: {item}"
+                        )
+                for item in (m.get("allKpiValues") or []):
+                    if item["text"] and item["scrollWidth"] > item["clientWidth"] + 2:
+                        raise AssertionError(
+                            f"[{label} {route}] KPI/stat value clipped: {item}"
+                        )
                 if mobile and route == "#/users":
                     kpi_labels = m.get("kpiLabels") or []
                     if len(kpi_labels) < 5:
@@ -887,9 +1075,12 @@ def run_smoke(*, verbose: bool = False) -> dict:
                 _verify_blocking_layers_drawer(cdp, locale=locale)
                 summary["drawerVerified"].append(locale)
                 if verbose:
-                    print(f"  PASS [{label}] Active Blocking Layers drawer verified ({locale})")
+                    print(f"  PASS [{label}] Active Blocking Layers drawer + CDP Escape verified ({locale})")
 
-        # 2. Viewer login & DOM leak check (0 JS errors, 0 raw .gserviceaccount.com in DOM)
+        # 2. Caps API HTTP 503 degraded-state UX check on #/wtu & #/chargeback (EN & KO)
+        summary["caps503Verified"] = _verify_caps_503_degraded(cdp, harness, verbose=verbose)
+
+        # 3. Viewer login & DOM leak check across ALL 17 routes (0 JS errors, 0 raw .gserviceaccount.com in DOM)
         _login_ui(cdp, harness.base_url, VIEWER_EMAIL, VIEWER_PASS)
         _set_viewport_theme_locale(cdp, harness.base_url, width=1440, height=900,
                                    mobile=False, theme="light", locale="en")
@@ -936,7 +1127,9 @@ def main(argv=None) -> int:
     elapsed = time.monotonic() - t0
     print(
         f"UI SMOKE PASS: {summary['checks']} route checks across {len(summary['profiles'])} profiles "
-        f"+ blocking-layers drawer ({','.join(summary['drawerVerified'])}) "
+        f"+ blocking-layers drawer & CDP Escape ({','.join(summary['drawerVerified'])}) "
+        f"+ avatar contrast ({summary['contrastChecked']}) "
+        f"+ caps-503 ({len(summary['caps503Verified'])}) "
         f"+ viewer RBAC ({len(summary['viewerChecked'])} routes) in {elapsed:.1f}s"
     )
     return 0

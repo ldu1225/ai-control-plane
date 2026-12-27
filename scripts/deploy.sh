@@ -46,6 +46,11 @@
 #                           when the secret SERVICE_NAME-caps-api-key holds no key yet
 #   --rotate-caps-api-key   Issue a new key (needs --caps-api-project) instead of reusing the stored one. The key is
 #                           never a flag: export CAPS_API_KEY in the shell once to store a key you already have
+#   --skip-caps-probe       Skip live curl probes to CAPS_API_BASE_URL from this operator host (for internal-ingress
+#                           or VPC-only Caps API deployments when CAPS_API_KEY is already stored or exported)
+#   --reset-admin-password  Break-glass recovery: store a new one-time reset token (acp-reset-...) in Secret Manager
+#                           for the built-in 'admin' account (works even after a password was already set; forces
+#                           password change on sign-in and revokes all prior 'admin' sessions)
 #   --maintenance-schedule CRON  Cloud Scheduler tick for the daily price check, the telemetry route budget guard,
 #                           Caps credit runs and the release of leftover marker roles (default */15 * * * *; not
 #                           created in IAP mode)
@@ -66,6 +71,8 @@
 #                           private-ranges-only
 #   --ingress MODE          Cloud Run ingress: all | internal-and-cloud-load-balancing | internal (auto-adapted under
 #                           run.allowedIngress when omitted)
+#   --public-base-url URL   Public https:// URL of this dashboard (for a custom domain or HTTPS Load Balancer, e.g.
+#                           https://ai-cp.example.com; saved as PUBLIC_BASE_URL so OAuth callbacks trust that host)
 #   --kms-key auto|KEY      CMEK key for GCS buckets, Artifact Registry, secrets, BigQuery dataset, Cloud Run and
 #                           Cloud Scheduler (auto creates ai-control-plane/ai-control-plane-cmek in --region)
 #   --dataset-kms-key KEY   explicit CMEK key for the BigQuery dataset when --dataset-location differs from --region
@@ -141,12 +148,15 @@ CLI_GE_LOCATIONS=""
 CLI_CAPS_API_URL=""
 CLI_CAPS_API_PROJECT=""
 CLI_ROTATE_CAPS_KEY=""
+CLI_SKIP_CAPS_PROBE=""
+CLI_RESET_ADMIN_PASSWORD=0
 IGNORED_FLAGS=()   # flags of the retired local enforcement engine: accepted, warned about, ignored
 CLI_MAINTENANCE_SCHEDULE=""
 CLI_VPC_NETWORK=""
 CLI_VPC_SUBNET=""
 CLI_VPC_EGRESS=""
 CLI_INGRESS=""
+CLI_PUBLIC_BASE_URL=""
 CLI_KMS_KEY=""
 CLI_DATASET_KMS_KEY=""
 CLI_PREFLIGHT_STRICT=""
@@ -200,6 +210,8 @@ while [[ $# -gt 0 ]]; do
     --caps-api-url) need_arg "$@"; CLI_CAPS_API_URL="$2"; shift 2 ;;
     --caps-api-project) need_arg "$@"; CLI_CAPS_API_PROJECT="$2"; shift 2 ;;
     --rotate-caps-api-key) CLI_ROTATE_CAPS_KEY="1"; shift ;;
+    --skip-caps-probe) CLI_SKIP_CAPS_PROBE="true"; shift ;;
+    --reset-admin-password) CLI_RESET_ADMIN_PASSWORD=1; shift ;;
     # Retired local enforcement engine (enforcement runs in the Caps API): accepted and ignored with a warning.
     --enforcement-schedule|--enforcement-backend|--deny-attachment|--enforcement-job-region)
       need_arg "$@"; IGNORED_FLAGS+=("$1"); shift 2 ;;
@@ -218,6 +230,7 @@ while [[ $# -gt 0 ]]; do
     --vpc-subnet) need_arg "$@"; CLI_VPC_SUBNET="$2"; shift 2 ;;
     --vpc-egress) need_arg "$@"; CLI_VPC_EGRESS="$2"; shift 2 ;;
     --ingress) need_arg "$@"; CLI_INGRESS="$2"; shift 2 ;;
+    --public-base-url) need_arg "$@"; CLI_PUBLIC_BASE_URL="$2"; shift 2 ;;
     --kms-key) need_arg "$@"; CLI_KMS_KEY="$2"; shift 2 ;;
     --dataset-kms-key) need_arg "$@"; CLI_DATASET_KMS_KEY="$2"; shift 2 ;;
     --image) need_arg "$@"; CLI_IMAGE="$2"; shift 2 ;;
@@ -349,6 +362,7 @@ fi
 [[ -n "$CLI_CAPS_API_URL" ]] && CAPS_API_BASE_URL="$CLI_CAPS_API_URL"
 [[ -n "$CLI_CAPS_API_PROJECT" ]] && CAPS_API_PROJECT="$CLI_CAPS_API_PROJECT"
 [[ -n "$CLI_ROTATE_CAPS_KEY" ]] && ROTATE_CAPS_API_KEY="1"
+[[ -n "$CLI_SKIP_CAPS_PROBE" ]] && SKIP_CAPS_PROBE="$CLI_SKIP_CAPS_PROBE"
 # Flags the one-command installer forwards (install.sh); the installer's env snapshot cannot override them.
 [[ -n "$CLI_DATASET" ]] && AUDIT_DATASET="$CLI_DATASET"
 [[ -n "$CLI_DATASET_LOCATION" ]] && DATASET_LOCATION="$CLI_DATASET_LOCATION"
@@ -358,6 +372,7 @@ fi
 [[ -n "$CLI_VPC_SUBNET" ]] && VPC_SUBNET="$CLI_VPC_SUBNET"
 [[ -n "$CLI_VPC_EGRESS" ]] && VPC_EGRESS="$CLI_VPC_EGRESS"
 [[ -n "$CLI_INGRESS" ]] && INGRESS="$CLI_INGRESS"
+[[ -n "$CLI_PUBLIC_BASE_URL" ]] && PUBLIC_BASE_URL="$CLI_PUBLIC_BASE_URL"
 [[ -n "$CLI_KMS_KEY" ]] && KMS_KEY="$CLI_KMS_KEY"
 [[ -n "$CLI_DATASET_KMS_KEY" ]] && DATASET_KMS_KEY="$CLI_DATASET_KMS_KEY"
 [[ -n "$CLI_IMAGE" ]] && IMAGE="$CLI_IMAGE"
@@ -463,6 +478,7 @@ elif [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
     warn "could not check for a running ${_lookup_service} in ${PROJECT_ID} (${EXISTING_ERROR}): settings that are not saved on this machine fall back to the defaults. [한국어] 실행 중인 기존 대시보드를 확인하지 못했습니다. 이 PC에 저장되지 않은 설정은 기본값이 됩니다. 기존 배포를 업그레이드하는 중이라면 --region / --settings-bucket / --session-secret 를 기존 값으로 지정하세요."
   elif [[ "$EXISTING_STATUS" == "found" && -n "$EXISTING_REGION" ]]; then
     info "existing deployment: ${_lookup_service} in ${EXISTING_REGION} (settings that no flag or saved file gives are inherited from it)"
+    ACP_KMS_KEY_INHERITED=0
     for _i in ${EXISTING_KEYS[@]+"${!EXISTING_KEYS[@]}"}; do
       _key="${EXISTING_KEYS[$_i]}"
       # A value a flag, the environment or the settings file gives wins. An empty value there means "the default"
@@ -472,11 +488,15 @@ elif [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
         SCAN_PROJECTS) [[ -n "$CLI_LINK_PROJECTS" || "$ACP_PRESET_VARS" =~ \ (SCAN_PROJECTS|LINKED_PROJECTS|WORKSPACE_PROJECTS)\  ]] && continue ;;
         SCAN_ALL_PROJECTS) [[ "$ACP_PRESET_VARS" =~ \ (SCAN_ALL_PROJECTS|AUTO_DISCOVER_PROJECTS)\  ]] && continue ;;
         VPC_NETWORK|VPC_SUBNET|VPC_EGRESS) [[ -n "$CLI_VPC_NETWORK$CLI_VPC_SUBNET" || "$ACP_PRESET_VARS" == *" ${_key} "* ]] && continue ;;
+        KMS_KEY) [[ -n "$CLI_KMS_KEY" || "$ACP_PRESET_VARS" == *" KMS_KEY "* ]] && continue ;;
+        DATASET_KMS_KEY) [[ -n "$CLI_DATASET_KMS_KEY" || "$ACP_PRESET_VARS" == *" DATASET_KMS_KEY "* ]] && continue ;;
+        INGRESS) [[ -n "$CLI_INGRESS" || "$ACP_PRESET_VARS" == *" INGRESS "* ]] && continue ;;
         BILLING_PROJECT_ID|BILLING_DATASET|BILLING_TABLE) [[ -n "$CLI_BILLING_EXPORT" ]] && continue ;;
       esac
       [[ -z "${!_key:-}" ]] || continue
       printf -v "$_key" '%s' "${EXISTING_VALS[$_i]}"
       INHERITED_KEYS+=("$_key")
+      [[ "$_key" == "KMS_KEY" ]] && ACP_KMS_KEY_INHERITED=1
     done
     if [[ ${#INHERITED_KEYS[@]} -gt 0 ]]; then
       for _key in "${INHERITED_KEYS[@]}"; do
@@ -501,7 +521,11 @@ IAP_OAUTH_CLIENT_JSON="${IAP_OAUTH_CLIENT_JSON:-}"
 GOOGLE_OAUTH_CLIENT_ID="${GOOGLE_OAUTH_CLIENT_ID:-}"
 GOOGLE_OAUTH_REDIRECT_URI="${GOOGLE_OAUTH_REDIRECT_URI:-}"
 GOOGLE_OAUTH_START_URL="${GOOGLE_OAUTH_START_URL:-}"
-PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
+PUBLIC_BASE_URL="$(trim_ws "${PUBLIC_BASE_URL:-}")"
+PUBLIC_BASE_URL="${PUBLIC_BASE_URL%/}"
+if [[ -n "$PUBLIC_BASE_URL" ]] && ! valid_caps_api_url "$PUBLIC_BASE_URL"; then
+  die "PUBLIC_BASE_URL '${PUBLIC_BASE_URL}' must be an https:// URL without credentials, query or fragment (for example https://ai-cp.example.com)"
+fi
 ORGANIZATION_NAME="${ORGANIZATION_NAME:-Your Organization}"
 PRODUCT_NAME="${PRODUCT_NAME:-}"
 DEFAULT_LOCALE="${DEFAULT_LOCALE:-ko}"
@@ -544,12 +568,17 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.11.1"
-readonly CAPS_UPGRADE_COMMIT="650f807cd53a85f69842824c23af00ac08137656"
+readonly CAPS_UPGRADE_TAG="v1.12.0"
+readonly CAPS_UPGRADE_COMMIT="7b297e9c79ffed658ac1f10fc1301bb51ed1e011"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
 esac
+case "$(trim_ws "${SKIP_CAPS_PROBE-false}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes) SKIP_CAPS_PROBE="true" ;;
+  *) SKIP_CAPS_PROBE="false" ;;
+esac
+CAPS_INTERNAL_UNREACHABLE=0
 CAPS_KEY_SECRET_NAME="$(trim_ws "${CAPS_KEY_SECRET_NAME:-${SERVICE_NAME}-caps-api-key}")"
 CAPS_BOOTSTRAP_SECRET="${CAPS_API_SERVICE}-bootstrap-key"
 # Settings of the retired local enforcement engine (older deploy.env files and saved deploy.PROJECT_ID.env snapshots):
@@ -646,6 +675,9 @@ if [[ -n "$INGRESS" ]]; then
     all|internal-and-cloud-load-balancing|internal) ;;
     *) die "--ingress must be all, internal-and-cloud-load-balancing or internal (got '${INGRESS}')" ;;
   esac
+fi
+if [[ "$CLI_RESET_ADMIN_PASSWORD" == "1" && "$ACCESS_MODE" == "iap" ]]; then
+  die "--reset-admin-password cannot be used with --access-mode iap because built-in 'admin' password sign-in is disabled in IAP mode. Recover admin access by either (1) switching temporarily to --access-mode password --reset-admin-password, or (2) keeping IAP and appending a break-glass Google account to ADMIN_EMAILS plus roles/iap.httpsResourceAccessor (see README 14.6). [한국어 안내] IAP 모드(--access-mode iap)에서는 내장 'admin' 비밀번호 로그인이 비활성화되어 있어 --reset-admin-password를 사용할 수 없습니다. 복구하려면 (1) --access-mode password --reset-admin-password로 전환하거나, (2) 기존 ADMIN_EMAILS에 비상 Google 계정을 추가하고 roles/iap.httpsResourceAccessor를 부여하세요(README 14.6 참고)."
 fi
 validate_cmek_flags 0
 
@@ -861,6 +893,9 @@ BRIDGE_NAME="${SERVICE_NAME}-signin"
 RUN_URL="https://${SERVICE_NAME}-${PROJECT_NUMBER}.${REGION}.run.app"
 BASE_URL="${PUBLIC_BASE_URL:-$RUN_URL}"
 BASE_URL="${BASE_URL%/}"
+if [[ -z "$PUBLIC_BASE_URL" && "$INGRESS" == "internal-and-cloud-load-balancing" ]]; then
+  warn "PUBLIC_BASE_URL is not set while --ingress=internal-and-cloud-load-balancing. If users access the dashboard through a custom domain or HTTPS Load Balancer, pass --public-base-url https://<your-domain> (or set PUBLIC_BASE_URL / ALLOWED_OAUTH_HOSTS); otherwise Google OAuth sign-in on that host returns HTTP 400. [한국어 안내] --ingress=internal-and-cloud-load-balancing 환경에서 PUBLIC_BASE_URL이 비어 있습니다. 커스텀 도메인이나 HTTPS Load Balancer로 접속하는 경우 --public-base-url https://<도메인> (또는 PUBLIC_BASE_URL / ALLOWED_OAUTH_HOSTS)을 지정하세요. 미지정 시 해당 호스트의 Google OAuth 로그인이 HTTP 400으로 거부됩니다."
+fi
 BRIDGE_URL="https://${BRIDGE_NAME}-${PROJECT_NUMBER}.${REGION}.run.app"
 IAP_AGENT="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
 BRIDGE_SA_ID="${SERVICE_NAME:0:23}-signin"
@@ -1035,16 +1070,36 @@ PREFLIGHT_COLLECT=1
 # runs there): read-only, before anything else is asked of the project.
 preflight_project_state "$PROJECT_ID"
 [[ "$EXISTING_IN_REGION" == "1" ]] || preflight_region "$PROJECT_ID" "$REGION"
+_caps_service_ingress() {
+  local cproj="${CAPS_API_PROJECT:-$PROJECT_ID}" creg="$REGION"
+  if [[ "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
+    creg="${BASH_REMATCH[1]}"
+  fi
+  gcloud run services describe "$CAPS_API_SERVICE" --project "$cproj" --region "$creg" \
+    --format='value(metadata.annotations["run.googleapis.com/ingress"])' </dev/null 2>/dev/null \
+    | head -n 1 | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true
+}
+
 if [[ "$DRY_RUN" == "1" && "$PREFLIGHT_ONLY" != "1" ]]; then
   info "[dry-run] Caps API preflight skipped (a real run checks GET ${CAPS_API_BASE_URL}/v1/health and GET /v1/caps/policy with the key)"
+elif [[ "$SKIP_CAPS_PROBE" == "true" ]]; then
+  warn "Caps API health not verified (--skip-caps-probe; runtime will reach ${CAPS_API_BASE_URL} from inside the VPC)"
 else
   preflight_environment curl
   CAPS_HEALTH_CODE="$(caps_api_get /v1/health)"
-  [[ "$CAPS_HEALTH_CODE" == "200" ]] \
-    || guide_block caps_api_unhealthy "GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}" "code=${CAPS_HEALTH_CODE}"
-  [[ "$CAPS_HEALTH_CODE" == "200" ]] \
-    || preflight_stop "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )$( [[ "$CAPS_HEALTH_CODE" == "401" || "$CAPS_HEALTH_CODE" == "403" ]] && printf ' - if Cloud Run invoker IAM is enforced, ensure the caller has roles/run.invoker on the Caps API service' )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
-  _CAPS_HEALTH_META="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYHEALTH'
+  _caps_ing=""
+  if [[ "$CAPS_HEALTH_CODE" == "404" ]]; then
+    _caps_ing="$(_caps_service_ingress)"
+  fi
+  if [[ "$CAPS_HEALTH_CODE" == "404" && ( "$_caps_ing" == "internal" || "$_caps_ing" == "internal-and-cloud-load-balancing" ) ]]; then
+    CAPS_INTERNAL_UNREACHABLE=1
+    warn "Caps API health not verified from this host (GET ${CAPS_API_BASE_URL}/v1/health returned HTTP 404; Caps API service '${CAPS_API_SERVICE}' has ingress=${_caps_ing}); skipping direct operator-host Caps probes — verify connectivity from inside the VPC"
+  else
+    [[ "$CAPS_HEALTH_CODE" == "200" ]] \
+      || guide_block caps_api_unhealthy "GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}" "code=${CAPS_HEALTH_CODE}"
+    [[ "$CAPS_HEALTH_CODE" == "200" ]] \
+      || preflight_stop "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )$( [[ "$CAPS_HEALTH_CODE" == "401" || "$CAPS_HEALTH_CODE" == "403" ]] && printf ' - if Cloud Run invoker IAM is enforced, ensure the caller has roles/run.invoker on the Caps API service' )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
+    _CAPS_HEALTH_META="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYHEALTH'
 import json, sys
 try:
     doc = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -1060,12 +1115,13 @@ else:
     print("%s|%s|%s|%s" % (_clean("status")[:40], _clean("service")[:40], _clean("version")[:40], tz))
 PYHEALTH
 )"
-  IFS='|' read -r CAPS_HEALTH_STATUS CAPS_HEALTH_SERVICE CAPS_HEALTH_VERSION CAPS_HEALTH_TIMEZONE <<<"$_CAPS_HEALTH_META"
-  [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
-    || guide_block caps_api_unhealthy "GET /v1/health status ${CAPS_HEALTH_STATUS}" "code=200 status ${CAPS_HEALTH_STATUS}"
-  [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
-    || preflight_stop "Caps API ${CAPS_API_BASE_URL} reports status '${CAPS_HEALTH_STATUS}' on GET /v1/health (expected ok); fix the Caps API first, then re-run"
-  info "Caps API healthy (GET /v1/health: HTTP 200)${CAPS_HEALTH_VERSION:+ [v${CAPS_HEALTH_VERSION}]}"
+    IFS='|' read -r CAPS_HEALTH_STATUS CAPS_HEALTH_SERVICE CAPS_HEALTH_VERSION CAPS_HEALTH_TIMEZONE <<<"$_CAPS_HEALTH_META"
+    [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
+      || guide_block caps_api_unhealthy "GET /v1/health status ${CAPS_HEALTH_STATUS}" "code=200 status ${CAPS_HEALTH_STATUS}"
+    [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
+      || preflight_stop "Caps API ${CAPS_API_BASE_URL} reports status '${CAPS_HEALTH_STATUS}' on GET /v1/health (expected ok); fix the Caps API first, then re-run"
+    info "Caps API healthy (GET /v1/health: HTTP 200)${CAPS_HEALTH_VERSION:+ [v${CAPS_HEALTH_VERSION}]}"
+  fi
 fi
 
 # Verify caller IAM permissions upfront (and auto-grant missing deployment roles when caller has IAM Admin).
@@ -1213,6 +1269,10 @@ caps_store_key() {  # adds the key file as a new version of the secret (the file
   die "could not add a version to ${CAPS_KEY_SECRET_NAME}: $(tail -n 2 "$GCLOUD_ERR")"
 }
 caps_check_key() {  # caps_check_key [fresh]: GET /v1/caps/policy with the key: 200, or stop with the reason
+  if [[ "$SKIP_CAPS_PROBE" == "true" || "$CAPS_INTERNAL_UNREACHABLE" == "1" ]]; then
+    info "Caps API key live check skipped (internal ingress or --skip-caps-probe; runtime verifies from inside the VPC)"
+    return 0
+  fi
   local fresh="${1:-}" code attempt wait_s
   local -a waits=(5 10)
   for attempt in 1 2 3; do
@@ -1437,12 +1497,12 @@ fi
 
 # ------------------------------------------------------------------------------- 2. settings bucket
 log "2/8 Settings bucket gs://${SETTINGS_BUCKET}"
+_SB_CREATED=0
 if ! gcloud storage buckets describe "gs://${SETTINGS_BUCKET}" --project "$PROJECT_ID" >/dev/null 2>&1; then
+  _SB_CREATED=1
   if [[ "$DRY_RUN" == "1" ]]; then
     run gcloud storage buckets create "gs://${SETTINGS_BUCKET}" --project "$PROJECT_ID" --location "$REGION" \
       --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"}
-    run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --versioning
-    info "[dry-run] set 50-version noncurrent lifecycle rule on gs://${SETTINGS_BUCKET}"
   else
     _sb_ok=0
     for _sb_try in 1 2 3 4 5; do
@@ -1463,13 +1523,132 @@ if ! gcloud storage buckets describe "gs://${SETTINGS_BUCKET}" --project "$PROJE
       break
     done
     [[ "$_sb_ok" == "1" ]] || die "could not create settings bucket gs://${SETTINGS_BUCKET}: $(tail -n 3 "$GCLOUD_ERR")"
-    run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --versioning
-    _sb_lc="$(mktemp)"
-    printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"numNewerVersions":50,"isLive":false}}]}' >"$_sb_lc"
-    run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --lifecycle-file="$_sb_lc" >/dev/null 2>&1 \
-      || warn "could not set 50-version noncurrent lifecycle rule on gs://${SETTINGS_BUCKET}"
-    rm -f "$_sb_lc"
   fi
+fi
+# Ensure versioning and retention lifecycle on BOTH newly created and pre-existing buckets (200 noncurrent versions
+# + 30-day minimum age for durable RPO, plus 2-day expiry on control-plane/aux/rs_ route snapshots). For pre-existing
+# buckets, inspect existing lifecycle rules first and merge so customer-defined retention rules are never shortened.
+if [[ "$DRY_RUN" == "1" ]]; then
+  run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --versioning
+  if [[ "$_SB_CREATED" == "1" ]]; then
+    info "[dry-run] set 200-version/30-day noncurrent + 2-day control-plane/aux/rs_ lifecycle rules on gs://${SETTINGS_BUCKET}"
+  else
+    info "[dry-run] merge 200-version/30-day noncurrent + 2-day control-plane/aux/rs_ lifecycle rules into gs://${SETTINGS_BUCKET} (preserving any existing customer rules)"
+  fi
+else
+  run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --versioning >/dev/null 2>&1 \
+    || warn "could not enable object versioning on gs://${SETTINGS_BUCKET} (verify roles/storage.admin if pre-existing)"
+  _sb_lc="$(mktemp)"
+  _sb_apply=1
+  if [[ "$_SB_CREATED" == "1" ]]; then
+    printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"numNewerVersions":200,"age":30,"isLive":false}},{"action":{"type":"Delete"},"condition":{"age":2,"matchesPrefix":["control-plane/aux/rs_"]}}]}' >"$_sb_lc"
+  else
+    _sb_meta="$(mktemp)"
+    _sb_status="$(mktemp)"
+    if gcloud storage buckets describe "gs://${SETTINGS_BUCKET}" --project "$PROJECT_ID" --format=json >"$_sb_meta" 2>/dev/null; then
+      if python3 - "$_sb_meta" "$_sb_lc" "$_sb_status" <<'PYLC'
+import json, sys
+meta_path, out_path, status_path = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    doc = json.load(open(meta_path, encoding="utf-8"))
+except Exception:
+    sys.exit(2)
+if not isinstance(doc, dict):
+    sys.exit(2)
+lc = doc.get("lifecycle_config") or doc.get("lifecycle") or {}
+raw_rules = lc.get("rule") if isinstance(lc, dict) else []
+if raw_rules is None:
+    raw_rules = []
+if not isinstance(raw_rules, list):
+    sys.exit(2)
+
+acp_nc = {"action": {"type": "Delete"}, "condition": {"numNewerVersions": 200, "age": 30, "isLive": False}}
+acp_rs = {"action": {"type": "Delete"}, "condition": {"age": 2, "matchesPrefix": ["control-plane/aux/rs_"]}}
+
+def is_acp_nc(r):
+    # Match ONLY the exact rules ACP itself has ever written (legacy 50-version or current 200-version/30-day).
+    if not isinstance(r, dict) or r.get("action") != {"type": "Delete"}:
+        return False
+    c = r.get("condition")
+    if not isinstance(c, dict):
+        return False
+    return c == {"numNewerVersions": 50, "isLive": False} or c == {"numNewerVersions": 200, "age": 30, "isLive": False}
+
+def is_acp_rs(r):
+    if not isinstance(r, dict) or r.get("action") != {"type": "Delete"}:
+        return False
+    c = r.get("condition")
+    if not isinstance(c, dict):
+        return False
+    return set(c.keys()) <= {"age", "matchesPrefix"} and c.get("matchesPrefix") in (["control-plane/aux/rs_"], ["aux/rs_"])
+
+def is_customer_delete(r):
+    return isinstance(r, dict) and (r.get("action") or {}).get("type") == "Delete"
+
+def is_noncurrent_only_delete(r):
+    c = (r.get("condition") or {}) if isinstance(r, dict) else {}
+    return bool(
+        c.get("isLive") is False
+        or any(k in c for k in ("numNewerVersions", "daysSinceNoncurrentTime", "noncurrentTimeBefore"))
+    )
+
+def overlaps_rs_prefix(r):
+    c = (r.get("condition") or {}) if isinstance(r, dict) else {}
+    prefixes = c.get("matchesPrefix")
+    if not prefixes:
+        return True
+    if not isinstance(prefixes, list):
+        return True
+    target = "control-plane/aux/rs_"
+    return any(isinstance(p, str) and (target.startswith(p) or p.startswith(target)) for p in prefixes)
+
+customer_rules = [r for r in raw_rules if not is_acp_nc(r) and not is_acp_rs(r)]
+customer_deletes = [r for r in customer_rules if is_customer_delete(r)]
+# acp_nc has no matchesPrefix (bucket-wide), so ANY customer Delete rule (with or without a prefix) overlaps it -> never shorten!
+skip_acp_nc = bool(customer_deletes)
+# acp_rs targets control-plane/aux/rs_; skip it too if any customer Delete rule overlaps that prefix (other than noncurrent-only rules).
+skip_acp_rs = any(overlaps_rs_prefix(r) and not is_noncurrent_only_delete(r) for r in customer_deletes)
+merged = list(customer_rules)
+if not skip_acp_nc:
+    merged.append(acp_nc)
+if not skip_acp_rs:
+    merged.append(acp_rs)
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"rule": merged}, fh, separators=(",", ":"))
+with open(status_path, "w", encoding="utf-8") as fh:
+    if skip_acp_nc and skip_acp_rs:
+        fh.write("custom_all:%d" % len(customer_rules))
+    elif skip_acp_nc:
+        fh.write("custom_nc:%d" % len(customer_rules))
+    elif customer_rules:
+        fh.write("merged:%d" % len(customer_rules))
+    else:
+        fh.write("applied:0")
+PYLC
+      then
+        _sb_merge_msg="$(cat "$_sb_status" 2>/dev/null || true)"
+        if [[ "$_sb_merge_msg" == custom_all:* ]]; then
+          warn "pre-existing gs://${SETTINGS_BUCKET} defines overlapping customer Delete lifecycle rule(s) (${_sb_merge_msg#custom_all:} customer rule(s)); preserving customer retention untouched without adding shorter ACP Delete rules"
+        elif [[ "$_sb_merge_msg" == custom_nc:* ]]; then
+          warn "pre-existing gs://${SETTINGS_BUCKET} defines custom Delete lifecycle rule(s) (${_sb_merge_msg#custom_nc:} customer rule(s)); preserving customer noncurrent retention untouched and adding only control-plane/aux/rs_ cleanup"
+        elif [[ "$_sb_merge_msg" == merged:* ]]; then
+          info "preserving ${_sb_merge_msg#merged:} existing customer lifecycle rule(s) on gs://${SETTINGS_BUCKET} while merging ACP retention rules"
+        fi
+      else
+        _sb_apply=0
+        warn "could not parse existing lifecycle rules on pre-existing gs://${SETTINGS_BUCKET}; skipping lifecycle update to avoid overwriting customer rules"
+      fi
+    else
+      _sb_apply=0
+      warn "could not read existing lifecycle rules on pre-existing gs://${SETTINGS_BUCKET}; skipping lifecycle update to avoid overwriting customer rules"
+    fi
+    rm -f "$_sb_meta" "$_sb_status"
+  fi
+  if [[ "$_sb_apply" == "1" ]]; then
+    run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --lifecycle-file="$_sb_lc" >/dev/null 2>&1 \
+      || warn "could not set 200-version/30-day noncurrent + control-plane/aux/rs_ lifecycle rules on gs://${SETTINGS_BUCKET}"
+  fi
+  rm -f "$_sb_lc"
 fi
 
 # ------------------------------------------------------------------------------- 3. identity & IAM
@@ -2078,7 +2257,7 @@ if [[ -z "$IMAGE" ]]; then
 
     # Tier 2 fallback: regional Cloud Build can be unavailable (quota 0, region not served); retry once without --region
     # unless VPC Service Controls or resource locations decided the outcome.
-    if [[ "$BUILD_OK" != "1" && "$BUILD_VPCSC" != "1" && -z "$CLOUD_BUILD_WORKER_POOL" && ${#BUILD_PLAN[@]} -gt 0 ]] \
+    if [[ "$BUILD_OK" != "1" && "$BUILD_VPCSC" != "1" && "${ORGPOL_LOCATIONS_RESTRICTED-0}" != "1" && -z "$CLOUD_BUILD_WORKER_POOL" && ${#BUILD_PLAN[@]} -gt 0 ]] \
         && ! grep -Eiq 'resourceLocations' "$BUILD_LOG"; then
       warn "regional Cloud Build (${REGION}) did not succeed; retrying with global Cloud Build..."
       _first="${BUILD_PLAN[0]}"
@@ -2630,9 +2809,19 @@ fi
 # Existing deployments keep their secret untouched. Only the dashboard service reads it (not the sign-in bridge).
 ensure_secret_created "$ADMIN_SECRET_NAME" "$PROJECT_ID" "$REGION"
 if [[ "$DRY_RUN" == "1" ]]; then
-  info "[dry-run] ensure ${ADMIN_SECRET_NAME} holds an initial admin password (fresh installs get a random one-time password, changed on first sign-in)"
+  if [[ "$CLI_RESET_ADMIN_PASSWORD" == "1" ]]; then
+    info "[dry-run] rotate built-in 'admin' password in ${ADMIN_SECRET_NAME} with a one-time break-glass reset token (acp-reset-...) and force password change on next sign-in"
+  else
+    info "[dry-run] ensure ${ADMIN_SECRET_NAME} holds an initial admin password (fresh installs get a random one-time password, changed on first sign-in)"
+  fi
 else
-  if [[ -z "$(gcloud secrets versions list "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" --filter='state=ENABLED' --limit 1 --format='value(name)' 2>/dev/null || true)" ]]; then
+  if [[ "$CLI_RESET_ADMIN_PASSWORD" == "1" ]]; then
+    _ADMIN_PW_VAL="acp-reset-$(python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(24))')"
+    [[ ${#_ADMIN_PW_VAL} -ge 42 ]] || die "could not generate a break-glass admin reset token (python3 secrets)"
+    add_secret_version "$ADMIN_SECRET_NAME" "$_ADMIN_PW_VAL" || die "could not store the break-glass reset token in ${ADMIN_SECRET_NAME}"
+    unset _ADMIN_PW_VAL
+    info "break-glass: stored a new one-time reset token (acp-reset-...) for built-in 'admin' in ${ADMIN_SECRET_NAME} (not shown; mandatory password change on sign-in, revokes prior 'admin' sessions)"
+  elif [[ -z "$(gcloud secrets versions list "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" --filter='state=ENABLED' --limit 1 --format='value(name)' 2>/dev/null || true)" ]]; then
     _ADMIN_PW_VAL="acp-init-$(python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(24))')"
     [[ ${#_ADMIN_PW_VAL} -ge 41 ]] || die "could not generate a random initial admin password (python3 secrets)"
     add_secret_version "$ADMIN_SECRET_NAME" "$_ADMIN_PW_VAL" || die "could not store the initial admin password in ${ADMIN_SECRET_NAME}"
@@ -2809,6 +2998,43 @@ add_env PRICING_CURRENCY "$PRICING_CURRENCY"
 add_env TELEMETRY_AI_MODEL "$TELEMETRY_AI_MODEL"
 add_env TELEMETRY_DATASET "$TELEMETRY_DATASET"
 add_env TELEMETRY_DATASET_LOCATION "$DATASET_LOCATION"   # routed telemetry stays in the allowed region
+add_env DATASET_LOCATION "$DATASET_LOCATION"
+add_env KMS_KEY "${REGION_KMS_KEY-}"
+_bq_kms_val="${DATASET_KMS_KEY_EFFECTIVE-}"
+if [[ -z "$_bq_kms_val" && -n "${REGION_KMS_KEY-}" && "${ACP_KMS_KEY_INHERITED-0}" != "1" && "${EXISTING_IN_REGION-0}" != "1" ]]; then
+  bq_kms_location_matches "$REGION_KMS_KEY" "$DATASET_LOCATION" && _bq_kms_val="$REGION_KMS_KEY"
+fi
+add_env BIGQUERY_KMS_KEY "$_bq_kms_val"
+# Behind an External/Internal HTTPS Load Balancer -> Cloud Run Serverless NEG, X-Forwarded-For has 2 trusted hops.
+# Auto-derived values carry TRUST_PROXY_HOPS_AUTO=1 so they are recomputed when ingress changes, while any hand-set
+# TRUST_PROXY_HOPS (including values from v2.12.1 or operator edits like 3 behind a CDN) is preserved in EXTRA_ENV
+# on in-region updates.
+_manual_tph_val=""
+if [[ "$EXISTING_IN_REGION" == "1" ]]; then
+  for _pair in ${EXISTING_EXTRA_ENV[@]+"${EXISTING_EXTRA_ENV[@]}"}; do
+    if [[ "${_pair%%=*}" == "TRUST_PROXY_HOPS" ]]; then
+      _manual_tph_val="${_pair#*=}"
+    fi
+  done
+fi
+if [[ -n "${TRUST_PROXY_HOPS-}" ]]; then
+  add_env TRUST_PROXY_HOPS "${TRUST_PROXY_HOPS-}"
+  if [[ -n "$_manual_tph_val" ]]; then
+    _filtered_extra=()
+    for _pair in ${EXISTING_EXTRA_ENV[@]+"${EXISTING_EXTRA_ENV[@]}"}; do
+      [[ "${_pair%%=*}" == "TRUST_PROXY_HOPS" ]] || _filtered_extra+=("$_pair")
+    done
+    EXISTING_EXTRA_ENV=(${_filtered_extra[@]+"${_filtered_extra[@]}"})
+  fi
+elif [[ -n "$_manual_tph_val" ]]; then
+  # Kept via EXISTING_EXTRA_ENV (logged below as a hand-set variable). Warn if > 1 when ingress is not LB-only.
+  if [[ "$_manual_tph_val" =~ ^[0-9]+$ && "$_manual_tph_val" -gt 1 && "$INGRESS" != "internal-and-cloud-load-balancing" ]]; then
+    warn "keeping hand-set TRUST_PROXY_HOPS=${_manual_tph_val} while ingress is ${INGRESS:-all}; if no reverse proxy or CDN sits in front of Cloud Run, callers could spoof X-Forwarded-For (redeploy with TRUST_PROXY_HOPS=1 to reset)"
+  fi
+elif [[ "$INGRESS" == "internal-and-cloud-load-balancing" ]]; then
+  add_env TRUST_PROXY_HOPS "2"
+  add_env TRUST_PROXY_HOPS_AUTO "1"
+fi
 # Primary domain of the project's organization: IAP's Google-managed OAuth client admits only its accounts, so the
 # sign-in bridge allows it and the sign-in page names it. Empty when the organization cannot be read.
 [[ -n "$IAP_ORG_DOMAIN" ]] || IAP_ORG_DOMAIN="$(iap_org_domain "$PROJECT_ID")"
@@ -2847,6 +3073,24 @@ if [[ "$EXISTING_IN_REGION" == "1" ]]; then
   if [[ ${#EXISTING_RETIRED[@]} -gt 0 ]]; then
     info "removed variables of earlier releases: ${EXISTING_RETIRED[*]}"
     guide_auto "이전 버전의 폐기된 환경 변수 정리: ${EXISTING_RETIRED[*]}"
+  fi
+elif [[ "$EXISTING_STATUS" == "found" && -n "$EXISTING_REGION" ]]; then
+  _not_carried_env=()
+  _not_carried_sec=()
+  for _pair in ${EXISTING_EXTRA_ENV[@]+"${EXISTING_EXTRA_ENV[@]}"}; do
+    _name="${_pair%%=*}"
+    [[ "$_name" == "TRUST_PROXY_HOPS" && -n "${TRUST_PROXY_HOPS-}" ]] && continue
+    _not_carried_env+=("$_name")
+  done
+  for _pair in ${EXISTING_EXTRA_SECRETS[@]+"${EXISTING_EXTRA_SECRETS[@]}"}; do
+    _not_carried_sec+=("${_pair%%=*}")
+  done
+  _not_carried=(${_not_carried_env[@]+"${_not_carried_env[@]}"} ${_not_carried_sec[@]+"${_not_carried_sec[@]}"})
+  if [[ ${#_not_carried[@]} -gt 0 ]]; then
+    _reapply_flags=""
+    [[ ${#_not_carried_env[@]} -gt 0 ]] && _reapply_flags="--update-env-vars ..."
+    [[ ${#_not_carried_sec[@]} -gt 0 ]] && _reapply_flags="${_reapply_flags:+${_reapply_flags} }--update-secrets ..."
+    warn "these variables set on ${SERVICE_NAME} in ${EXISTING_REGION} by hand are not carried over when deploying to ${REGION}: ${_not_carried[*]} (set them again after the deploy with gcloud run services update ${SERVICE_NAME} --region ${REGION} ${_reapply_flags}) [한국어] 리전 이동(${EXISTING_REGION} -> ${REGION}) 시 기존 서비스의 수동 추가 변수는 자동 이관되지 않습니다: ${_not_carried[*]}"
   fi
 fi
 MAIN_SECRETS+="${EXTRA_SECRETS}"
@@ -3169,6 +3413,7 @@ case "$ACCESS_MODE" in
     ;;
   iap)
     IAP_ENV="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}##CLOUD_RUN_INVOKER_IAM=false"
+    [[ -n "$PUBLIC_BASE_URL" ]] && IAP_ENV+="##PUBLIC_BASE_URL=${PUBLIC_BASE_URL}"
     if [[ "$DRY_RUN" == "1" ]]; then
       run retry gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
         --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
@@ -3233,7 +3478,7 @@ remove_scheduler_job() {  # remove_scheduler_job NAME LOCATION WHY: deletes a sc
 # telemetry route budget guard, Caps credit runs and (one more release) the release of leftover marker roles. It
 # replaces the earlier fixed-time pricing job, which is removed when found.
 MAINT_JOB="${SERVICE_NAME}-maintenance"
-MAINT_URL="${BASE_URL}/api/v1/system/maintenance"
+MAINT_URL="${RUN_URL}/api/v1/system/maintenance"
 LEGACY_PRICING_JOB="${SERVICE_NAME}-pricing-sync"
 if [[ "$MAINTENANCE_SCHEDULE" != "off" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
   if [[ "$DRY_RUN" == "1" ]]; then
@@ -3292,8 +3537,10 @@ PYPROBE
   done
   if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "302" || "$HTTP_CODE" == "401" ]]; then
     info "live readiness verified (${BASE_URL} responded HTTP ${HTTP_CODE})"
-  elif [[ "$HTTP_CODE" == "404" && -n "${INGRESS:-}" && "$INGRESS" != "all" ]]; then
-    info "readiness probe from this environment returned HTTP 404 (expected with --ingress=${INGRESS}; reach ${BASE_URL} via your HTTPS Load Balancer or internal VPC)"
+  elif [[ "$HTTP_CODE" == "403" && ( "$EFFECTIVE_ACCESS_MODE" == "iap" || "$IAP_FALLBACK" == "1" ) ]]; then
+    info "${BASE_URL} is reachable behind IAP (HTTP 403; live readiness not verified without an IAP session)"
+  elif [[ "$HTTP_CODE" == "404" && ( "$INGRESS" == "internal" || "$INGRESS" == "internal-and-cloud-load-balancing" ) ]]; then
+    info "readiness not verified from this environment (${BASE_URL} returned HTTP 404, expected with --ingress=${INGRESS}; verify via your HTTPS Load Balancer or internal VPC)"
   else
     warn "readiness probe ${BASE_URL}/api/v1/auth/state returned HTTP ${HTTP_CODE}; if the dashboard does not open, inspect Cloud Run logs: gcloud run services logs read ${SERVICE_NAME} --project ${PROJECT_ID} --region ${REGION} --limit 50"
   fi
@@ -3337,7 +3584,9 @@ case "$EFFECTIVE_ACCESS_MODE" in
   *) info "Dashboard URL : ${BASE_URL}/login (${ADMIN_EMAILS})" ;;
 esac
 if [[ "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
-  if [[ "$EXISTING_STATUS" == "found" ]]; then
+  if [[ "$CLI_RESET_ADMIN_PASSWORD" == "1" ]]; then
+    info "Break-glass   : one-time 'admin' reset token stored in Secret Manager, read it with: ${ADMIN_PW_CMD} (mandatory password change on sign-in; revokes prior 'admin' sessions)"
+  elif [[ "$EXISTING_STATUS" == "found" ]]; then
     info "Admin login   : existing dashboard accounts and passwords were preserved (unchanged on upgrade; manage accounts in Settings > Access control)"
   else
     info "Initial login : ID 'admin' / one-time password stored in Secret Manager, read it with: ${ADMIN_PW_CMD} (mandatory password change on first sign-in; the value is not printed here)"
@@ -3350,6 +3599,9 @@ iap_access_report
 if [[ "$IAP_FALLBACK" == "1" ]]; then
   warn "Organization policies block a public entry, so the dashboard itself runs behind IAP: only accounts IAP admits can open it, and ID/password sign-in is not available. Add people under Settings > Access control or with the gcloud command above."
   warn "[한국어 안내] 조직 정책(도메인 제한 공유 + run.managed.requireInvokerIam) 때문에 대시보드 자체를 IAP 뒤에 배포했습니다. IAP가 허용한 Google 계정만 대시보드를 열 수 있고 ID/비밀번호 로그인은 쓸 수 없습니다. 사람 추가: 설정 > 접근 제어, 또는 위 gcloud 명령."
+  if [[ "$CLI_RESET_ADMIN_PASSWORD" == "1" ]]; then
+    warn "--reset-admin-password token was stored, but built-in 'admin' password sign-in is disabled under IAP fallback; add a break-glass Google account to ADMIN_EMAILS and roles/iap.httpsResourceAccessor instead (README 14.6)."
+  fi
 fi
 info "Audit dataset : ${PROJECT_ID}:${AUDIT_DATASET} (${AUDIT_DATASET_DISPLAY_LOC}, Data Access=${ENABLE_DATA_ACCESS_LOGS}, GE Prompt Logging=${GE_PROMPT_LOGGING})"
 [[ -n "$NORMALIZED_SCAN_PROJECTS" ]] && info "Linked scan   : ${NORMALIZED_SCAN_PROJECTS}"
@@ -3368,7 +3620,11 @@ if [[ ${#CLEAN_LINKED[@]} -eq 0 && ",$DISABLED_MODULES," != *",gemini_enterprise
     warn "No Gemini Enterprise app or seats found in ${PROJECT_ID}. If Gemini Enterprise runs in another project, install into that project (recommended: governance acts on the primary project) or re-run with --link-projects <GE project>. [한국어 안내] ${PROJECT_ID}에서 Gemini Enterprise 앱이나 라이선스 좌석을 찾지 못했습니다. Gemini Enterprise가 다른 프로젝트에서 운영 중이면 그 프로젝트에 설치하거나(권장: 거버넌스는 대표 프로젝트를 기준으로 적용됩니다) --link-projects <GE 프로젝트>로 다시 실행하세요."
   fi
 fi
-info "Caps API      : ${CAPS_API_BASE_URL} (usage, caps and enforcement; API key in Secret Manager ${CAPS_KEY_SECRET_NAME})"
+if [[ "$SKIP_CAPS_PROBE" == "true" || "$CAPS_INTERNAL_UNREACHABLE" == "1" ]]; then
+  warn "Caps API      : ${CAPS_API_BASE_URL} (health/key NOT VERIFIED from this host; verify from inside the VPC)"
+else
+  info "Caps API      : ${CAPS_API_BASE_URL} (usage, caps and enforcement; API key in Secret Manager ${CAPS_KEY_SECRET_NAME})"
+fi
 
 # Leftovers of the retired local enforcement engine (earlier releases). Read-only lookups after a real deployment;
 # nothing is deleted. The notice names the cleanup script and the IAM bindings an administrator removes by hand.

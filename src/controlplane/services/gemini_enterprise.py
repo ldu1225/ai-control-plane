@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 import re
 
-from .. import timeutil
+from .. import config, identity, timeutil
 from ..gcp import GcpError
-from ..schema import expr, quote_ident
+from ..schema import (dedup_qualify_sql, expr, project_exclude_sql, project_filter_sql, quote_ident,
+                      _partitiontime_clause)
 from ..security import uid_for
 from . import base as _base
 from .base import (GE_ACTIVITY, GE_INFERENCE, GE_MESSAGE, bucket_or_sentinel, bucket_sql, bucket_values, discovery_host,
@@ -25,12 +27,241 @@ ASSIST_METHODS = r"(?i)^(StreamAssist|Assist|AnswerQuery|ConverseConversation)$"
 UPLOAD_METHODS = r"(?i)^UploadSessionFile$"
 
 
+DEFAULT_MAX_BYTES_BILLED = int(config.DEFAULTS["bigquery"]["max_bytes_billed"])
+
+
+def _effective_max_bytes(ctx):
+    """Positive maximum_bytes_billed guardrail for Gemini Enterprise BigQuery queries.
+
+    Honors any operator-configured bigquery.max_bytes_billed / BIGQUERY_MAX_BYTES_BILLED value without imposing a
+    lower ceiling, so upgrading customers with larger datasets never hit new failures."""
+    try:
+        val = int(getattr(ctx, "max_bytes", 0) or 0)
+    except (TypeError, ValueError):
+        val = 0
+    if val <= 0:
+        try:
+            val = int((((getattr(ctx, "settings", None) or {}).get("bigquery") or {}).get("max_bytes_billed")) or 0)
+        except (TypeError, ValueError):
+            val = 0
+    if val <= 0:
+        env = getattr(getattr(ctx, "app", None), "environ", None)
+        for src in (env, os.environ):
+            if src is None or not hasattr(src, "get"):
+                continue
+            raw = src.get("BIGQUERY_MAX_BYTES_BILLED")
+            if raw is not None and str(raw).strip():
+                try:
+                    ev = int(str(raw).strip())
+                    if ev > 0:
+                        val = ev
+                        break
+                except ValueError:
+                    pass
+    return val if val > 0 else DEFAULT_MAX_BYTES_BILLED
+
+
+def _is_bytes_billed_limit_error(err):
+    if not isinstance(err, GcpError):
+        return False
+    if err.kind == "cost_limit":
+        return True
+    reason = str(getattr(err, "reason", "") or "")
+    msg = str(getattr(err, "message", "") or "").lower()
+    return "bytesBilledLimitExceeded" in reason or "bytes billed" in msg or "maximum_bytes_billed" in msg
+
+
+def _run_bq_query(ctx, sql, params, module="gemini_enterprise"):
+    """Executes a BigQuery query enforcing maximum_bytes_billed while staying compatible with 3-arg test stubs.
+
+    On BigQuery bytesBilledLimitExceeded, records a clear warning naming `bigquery.max_bytes_billed` /
+    `BIGQUERY_MAX_BYTES_BILLED` so operators know which setting to adjust."""
+    limit = _effective_max_bytes(ctx)
+    try:
+        try:
+            return ctx.query(sql, params, module, max_bytes=limit)
+        except TypeError:
+            return ctx.query(sql, params, module)
+    except GcpError as err:
+        if _is_bytes_billed_limit_error(err):
+            gb = round(limit / 1_000_000_000.0, 2)
+            actionable = (
+                "BigQuery query exceeded the maximum_bytes_billed limit (%.2f GB). Narrow the date range or raise "
+                "bigquery.max_bytes_billed in Settings (config.yaml) / BIGQUERY_MAX_BYTES_BILLED." % gb
+            )
+            if hasattr(ctx, "warn"):
+                ctx.warn("bigquery:%s" % module, "bytes_billed_limit_exceeded", actionable)
+            raise GcpError("cost_limit", status=err.status, message=actionable,
+                           reason=getattr(err, "reason", None) or "bytesBilledLimitExceeded") from err
+        raise
+
+
+def partition_field_clause(schema, time_col, start="start_ts", end="end_ts"):
+    """Partition pruning predicate for column-partitioned BigQuery tables (`schema.partition_field`).
+
+    Returns None when the table is not column-partitioned or is already partitioned directly on `time_col`
+    (whose `@start..@end` predicate already prunes partitions). Pads by -1/+3 days (matching `_PARTITIONTIME`)
+    when the partition column differs from `time_col` (e.g. `receiveTimestamp`, `export_time`, or a DATE column)."""
+    if schema is None:
+        return None
+    pfield = getattr(schema, "partition_field", None)
+    if not isinstance(pfield, str) or not pfield.strip():
+        return None
+    pfield = pfield.strip()
+    if time_col and pfield.lower() == str(time_col).lower():
+        return None
+    node = schema.node(pfield) if hasattr(schema, "node") else None
+    if node is None or node.mode == "REPEATED":
+        return None
+    q_col = quote_ident(node.name)
+    ftype = (node.type or "").upper()
+    if ftype == "DATE":
+        return ("(%s IS NULL OR (%s >= DATE_SUB(DATE(@%s), INTERVAL 1 DAY) "
+                "AND %s <= DATE_ADD(DATE(@%s), INTERVAL 3 DAY)))" % (q_col, q_col, start, q_col, end))
+    if ftype == "DATETIME":
+        return ("(%s IS NULL OR (%s >= DATETIME(TIMESTAMP_SUB(@%s, INTERVAL 1 DAY)) "
+                "AND %s < DATETIME(TIMESTAMP_ADD(@%s, INTERVAL 3 DAY))))" % (q_col, q_col, start, q_col, end))
+    if ftype == "TIMESTAMP":
+        return ("(%s IS NULL OR (%s >= TIMESTAMP_SUB(@%s, INTERVAL 1 DAY) "
+                "AND %s < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)))" % (q_col, q_col, start, q_col, end))
+    return None
+
+
+def _single_dedup_qualify(schema, time_col):
+    """Single deduplication QUALIFY clause: uses schema.dedup_qualify_sql when insertId+logName exist,
+    falling back to (insertId, time_col) when logName is absent in minimal schemas."""
+    qualify = dedup_qualify_sql(schema, time_col)
+    if qualify:
+        return qualify
+    tree = getattr(schema, "tree", None) or {}
+    ins = tree.get("insertid")
+    if ins is None or ins.type != "STRING" or ins.mode == "REPEATED":
+        return ""
+    q_ins = quote_ident(ins.name)
+    q_ts = quote_ident(time_col)
+    recv = tree.get("receivetimestamp")
+    q_ord = quote_ident(recv.name) if (recv is not None and recv.type == "TIMESTAMP" and recv.mode != "REPEATED") else q_ts
+    return (" QUALIFY %s IS NULL OR %s = '' OR ROW_NUMBER() OVER (PARTITION BY %s, %s ORDER BY %s) = 1"
+            % (q_ins, q_ins, q_ins, q_ts, q_ord))
+
+
+def _projected_columns(schema, wanted_cols):
+    """Resolves distinct existing top-level column names from `wanted_cols` (avoiding SELECT *)."""
+    tree = getattr(schema, "tree", None) or {}
+    picked, seen = [], set()
+    for raw in wanted_cols:
+        if not raw:
+            continue
+        low = str(raw).lower()
+        if low in seen:
+            continue
+        node = tree.get(low)
+        if node is not None:
+            seen.add(low)
+            picked.append(node.name)
+    return picked
+
+
+def source_cte(src, cte_name, columns, start="start_ts", end="end_ts", time_col=None,
+               sfx=("sfx_start", "sfx_end"), extra_where=None):
+    """Column-pruned, partition-pruned, single-deduplicated CTE for a Source or UnionSource.
+
+    - Avoids `SELECT *` by projecting only the required top-level columns (plus dedup keys).
+    - Emits `partition_field` pruning on column-partitioned tables (in addition to `_TABLE_SUFFIX` and `_PARTITIONTIME`).
+    - Pushes time, project, and `extra_where` predicates BEFORE `QUALIFY ROW_NUMBER()` so BigQuery prunes and filters
+      before shuffling.
+    - Deduplicates once (never double-dedups)."""
+    if not config.COLUMN_SEGMENT_RE.match(cte_name or ""):
+        raise ValueError("invalid CTE name")
+    dedup_cols = ("insertId", "logName", "receiveTimestamp")
+    extra_list = [w for w in (extra_where or ()) if isinstance(w, str) and w.strip()]
+
+    if hasattr(src, "sources") and hasattr(src, "_col_specs"):
+        wanted_keys = {str(c).lower() for c in list(columns or ()) + list(dedup_cols) if c}
+        tcol_union = time_col if (time_col and src.schema and src.schema.node(time_col)) else src.time_column()
+        if tcol_union:
+            wanted_keys.add(tcol_union.lower())
+        specs = [spec for spec in src._col_specs if spec[0] in wanted_keys]  # pylint: disable=protected-access
+        if not specs:
+            specs = list(src._col_specs)  # pylint: disable=protected-access
+        branches = []
+        for sub in src.sources:
+            col = time_col if (time_col and sub.schema and sub.schema.node(time_col)) else sub.time_column()
+            if col is None:
+                continue
+            selects = []
+            for k, canonical, mode, stype in specs:
+                snode = sub.schema.tree.get(k) if sub.schema else None
+                q_out = quote_ident(canonical)
+                if snode is None:
+                    selects.append("CAST(NULL AS %s) AS %s" % (stype, q_out))
+                elif mode == "scalar":
+                    selects.append("%s AS %s" % (quote_ident(snode.name), q_out))
+                elif snode.type == "JSON" and snode.mode != "REPEATED":
+                    selects.append("%s AS %s" % (quote_ident(snode.name), q_out))
+                elif snode.type == "STRING" and snode.mode != "REPEATED":
+                    selects.append("SAFE.PARSE_JSON(%s) AS %s" % (quote_ident(snode.name), q_out))
+                else:
+                    selects.append("TO_JSON(%s) AS %s" % (quote_ident(snode.name), q_out))
+            where = []
+            if sub.sharded:
+                where.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % sfx)
+            if sub.schema is not None and sub.schema.ingestion_partitioned:
+                where.append(_partitiontime_clause(start, end))
+            pf = partition_field_clause(sub.schema, col, start, end)
+            if pf:
+                where.append(pf)
+            where.append("%s >= @%s" % (quote_ident(col), start))
+            where.append("%s < @%s" % (quote_ident(col), end))
+            scoped = project_filter_sql(sub.schema, getattr(sub, "project_filter", None))
+            if scoped:
+                where.append(scoped)
+            excl = project_exclude_sql(sub.schema, getattr(sub, "exclude_projects", None))
+            if excl:
+                where.append(excl)
+            where.extend(extra_list)
+            branches.append("SELECT %s FROM %s WHERE %s" % (", ".join(selects), sub.fq(), " AND ".join(where)))
+        if not branches:
+            raise ValueError("no time column")
+        union_sql = " UNION ALL ".join(branches)
+        qualify = _single_dedup_qualify(src.schema, tcol_union) if tcol_union else ""
+        if qualify:
+            proj = ", ".join(quote_ident(canonical) for _, canonical, _, _ in specs)
+            return "%s AS (SELECT %s FROM (%s)%s)" % (cte_name, proj, union_sql, qualify)
+        return "%s AS (%s)" % (cte_name, union_sql)
+
+    col = time_col or src.time_column()
+    if col is None:
+        raise ValueError("no time column")
+    proj_cols = _projected_columns(src.schema, [col] + list(columns or ()) + list(dedup_cols))
+    select_list = ", ".join(quote_ident(c) for c in proj_cols) if proj_cols else quote_ident(col)
+    where = []
+    if getattr(src, "sharded", False):
+        where.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % sfx)
+    if src.schema is not None and getattr(src.schema, "ingestion_partitioned", False):
+        where.append(_partitiontime_clause(start, end))
+    pf = partition_field_clause(src.schema, col, start, end)
+    if pf:
+        where.append(pf)
+    where.append("%s >= @%s" % (quote_ident(col), start))
+    where.append("%s < @%s" % (quote_ident(col), end))
+    scoped = project_filter_sql(src.schema, getattr(src, "project_filter", None))
+    if scoped:
+        where.append(scoped)
+    excl = project_exclude_sql(src.schema, getattr(src, "exclude_projects", None))
+    if excl:
+        where.append(excl)
+    where.extend(extra_list)
+    qualify = _single_dedup_qualify(src.schema, col)
+    return "%s AS (SELECT %s FROM %s WHERE %s%s)" % (cte_name, select_list, src.fq(), " AND ".join(where), qualify)
+
+
 # ---------------------------------------------------------------------------
 # Shared CTE builders (also used by users and overview)
 # ---------------------------------------------------------------------------
 
 def _dedupe(alias, src, insert_id):
-    """Log sinks deliver at least once: entries with the same insertId, timestamp and logName are one entry."""
+    """Kept for backwards compatibility; deduplication now runs once inside source_cte()."""
     if not insert_id:
         return ""
     part = [insert_id, "%s.%s" % (alias, quote_ident(src.time_column()))]
@@ -46,7 +277,7 @@ def _system_text(col):
     return "IFNULL(%s LIKE '%%session_to_summarize%%' OR %s LIKE '%%For context:%%', FALSE)" % (col, col)
 
 
-def msg_ctes(src, start_param="prev_start_ts"):
+def msg_ctes(src, start_param="prev_start_ts", end_param="end_ts"):
     """CTEs over gen_ai_user_message. Returns (ctes, caps)."""
     s = src.schema
     user = expr("m", s, "jsonPayload.user", cast="STRING")
@@ -55,7 +286,6 @@ def msg_ctes(src, start_param="prev_start_ts"):
     t1 = expr("m", s, "jsonPayload.content.parts[1].text", cast="STRING")
     t2 = expr("m", s, "jsonPayload.content.parts[2].text", cast="STRING")
     trace = expr("m", s, "trace", cast="STRING")
-    insert_id = expr("m", s, "insertId", cast="STRING")
     ts = "m.%s" % quote_ident(src.time_column())
     if role and t0:
         prompt = "IFNULL((%s) = 'user' AND (%s) IS NOT NULL AND NOT %s, FALSE)" % (role, t0, _system_text("(%s)" % t0))
@@ -64,17 +294,16 @@ def msg_ctes(src, start_param="prev_start_ts"):
     upload = "IFNULL((%s) LIKE %s, FALSE)" % (t1, UPLOAD_LIKE) if t1 else "FALSE"
     auto = _system_text("(%s)" % t0) if t0 else "FALSE"
     ctes = [
-        src.cte("m_src", start=start_param),
+        source_cte(src, "m_src", ("jsonPayload", "trace"), start=start_param, end=end_param),
         ("msg AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS is_prompt, %s AS is_upload, %s AS is_auto, %s AS trace, "
-         "%s AS file_tag, %s AS file_info FROM m_src m%s)"
-         % (ts, user or NULL_STR, prompt, upload, auto, trace or NULL_STR, t1 or NULL_STR, t2 or NULL_STR,
-            _dedupe("m", src, insert_id))),
+         "%s AS file_tag, %s AS file_info FROM m_src m)"
+         % (ts, user or NULL_STR, prompt, upload, auto, trace or NULL_STR, t1 or NULL_STR, t2 or NULL_STR)),
     ]
     caps = {"user": bool(user), "prompt": bool(role and t0), "upload": bool(t1), "trace": bool(trace)}
     return ctes, caps
 
 
-def act_ctes(src, start_param="prev_start_ts"):
+def act_ctes(src, start_param="prev_start_ts", end_param="end_ts"):
     """CTEs over gemini_enterprise_user_activity. Returns (ctes, caps).
 
     One row per log entry. Semantics (verified against real activity logs):
@@ -106,7 +335,6 @@ def act_ctes(src, start_param="prev_start_ts"):
     method = expr("a", s, "jsonPayload.logmetadata.methodname", "jsonPayload.logMetadata.methodName",
                   "resource.labels.method", cast="STRING")
     file_id = expr("a", s, "jsonPayload.response.fileid", "jsonPayload.response.fileId", cast="STRING")
-    insert_id = expr("a", s, "insertId", cast="STRING")
     refs = [p for p in (spec_agent, ue_agent, "REGEXP_EXTRACT(%s, r'agents/([^/]+)')" % resp_name if resp_name else None)
             if p]
     names = [p for p in (ue_name, resp_display) if p]
@@ -122,12 +350,11 @@ def act_ctes(src, start_param="prev_start_ts"):
     upload = ("IFNULL(REGEXP_CONTAINS(method, r'%s'), FALSE) AND file_id IS NOT NULL" % UPLOAD_METHODS
               if method and file_id else "FALSE")
     ctes = [
-        src.cte("a_src", start=start_param),
+        source_cte(src, "a_src", ("jsonPayload", "trace", "resource"), start=start_param, end=end_param),
         ("act_raw AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS method, %s AS q_text, %s AS spec_agent, "
-         "%s AS schedule_id, %s AS agent_ref, %s AS agent_name, %s AS token, %s AS trace, %s AS file_id FROM a_src a%s)"
+         "%s AS schedule_id, %s AS agent_ref, %s AS agent_name, %s AS token, %s AS trace, %s AS file_id FROM a_src a)"
          % (ts, user or NULL_STR, method or NULL_STR, text_sql, spec_agent or NULL_STR, schedule or NULL_STR,
-            coalesce(refs), coalesce(names), token or NULL_STR, trace or NULL_STR, file_id or NULL_STR,
-            _dedupe("a", src, insert_id))),
+            coalesce(refs), coalesce(names), token or NULL_STR, trace or NULL_STR, file_id or NULL_STR)),
         ("act AS (SELECT ts, email, agent_ref, agent_name, token, trace, file_id, %s AS is_assist, "
          "IF(%s, spec_agent, NULL) AS agent_id, %s AS is_upload, "
          "(%s AND %s) OR schedule_id IS NOT NULL AS is_auto FROM act_raw)"
@@ -212,9 +439,10 @@ def ge_kpis(ctx, msrc, asrc, rng, with_series=True):
     ctes.append(ev_cte(bool(msrc), bool(asrc)))
     sql = ("WITH %s\nSELECT period, bucket, SUM(prompt) AS prompts, SUM(upload) AS uploads, "
            "SUM(agent_call) AS agent_calls, COUNT(DISTINCT IF(human = 1 AND %s, email, NULL)) AS users\n"
-           "FROM (SELECT ev.*, %s AS period, %s AS bucket FROM ev)\nGROUP BY ROLLUP(period, bucket)"
+           "FROM (SELECT ts, email, prompt, upload, agent_call, human, %s AS period, %s AS bucket FROM ev)\n"
+           "GROUP BY ROLLUP(period, bucket)"
            % (",\n".join(ctes), human_sql("email"), period_sql("ts"), bucket_or_sentinel("ts")))
-    rows = ctx.query(sql, range_params(rng), "gemini_enterprise")
+    rows = _run_bq_query(ctx, sql, range_params(rng), "gemini_enterprise")
     totals, buckets = split_rollup(rows)
     return {"totals": totals, "buckets": buckets, "caps_m": caps_m, "caps_a": caps_a}
 
@@ -326,7 +554,7 @@ def _agent_usage(ctx, asrc, rng):
            "FROM (SELECT agent_id, %s AS bucket FROM act WHERE agent_id IS NOT NULL) c\n"
            "LEFT JOIN act_names n ON n.agent_ref = c.agent_id\nGROUP BY c.bucket, c.agent_id"
            % (",\n".join(ctes), AGENT_NAMES_CTE, bucket_sql("ts")))
-    return ctx.query(sql, range_params(rng, with_prev=False), "gemini_enterprise")
+    return _run_bq_query(ctx, sql, range_params(rng, with_prev=False), "gemini_enterprise")
 
 
 def directory_for(ctx, rows):
@@ -372,7 +600,7 @@ def _top_users(ctx, msrc, asrc, rng):
     sql = ("WITH %s\nSELECT email, SUM(prompt) AS prompts, SUM(agent_call) AS agent_calls, SUM(upload) AS uploads, "
            "MAX(IF(human = 1, ts, NULL)) AS last_active\nFROM ev WHERE %s AND human = 1\nGROUP BY email\n"
            "ORDER BY prompts DESC, agent_calls DESC, email\nLIMIT 25" % (",\n".join(ctes), human_sql("email")))
-    rows = ctx.query(sql, range_params(rng, with_prev=False), "gemini_enterprise")
+    rows = _run_bq_query(ctx, sql, range_params(rng, with_prev=False), "gemini_enterprise")
     return [{"uid": uid_for(r["email"]), "email": r["email"], "prompts": to_int(r.get("prompts")),
              "agentCalls": to_int(r.get("agent_calls")), "fileUploads": to_int(r.get("uploads")),
              "lastActive": iso(r.get("last_active"))} for r in rows if r.get("email")]
@@ -637,9 +865,10 @@ def licenses(ctx):
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                email = (item.get("userPrincipal") or "").strip().lower()
-                if not email:
+                raw_up = (item.get("userPrincipal") or "").strip()
+                if not raw_up:
                     continue
+                email = (identity.deny_principal(raw_up) or raw_up) if identity.is_workforce_key(raw_up) else raw_up.lower()
                 ukey = (proj, email, loc)
                 last = parse_rfc3339(item.get("lastLoginTime"))
                 idle = (today - last.astimezone(tz).date()).days if last else None
@@ -713,13 +942,13 @@ def file_items_sql(msrc, asrc, email_filter=False, limit=200):
                         "WHERE trace IS NOT NULL AND email IS NOT NULL GROUP BY trace)")
             join = "LEFT JOIN act_users au ON au.trace = up.trace"
             user_expr = "COALESCE(au.a_email, up.email)"
-    ctes.append("up AS (SELECT * FROM msg WHERE is_upload)")
+    ctes.append("up AS (SELECT ts, email, trace, file_tag, file_info FROM msg WHERE is_upload)")
     ctes.append(("files AS (SELECT up.ts, %s AS email, TRIM(REGEXP_EXTRACT(up.file_tag, "
                  "r'<start_of_user_uploaded_file:\\s*([^>]+)>')) AS file_name, "
                  "REGEXP_EXTRACT(up.file_info, r'mime type:\\s*(\\S+)') AS mime FROM up %s)") % (user_expr, join))
     where = "WHERE email = @email" if email_filter else "WHERE TRUE"
     sql = ("WITH %s\nSELECT ts, email, file_name, mime, COUNT(*) OVER () AS total FROM (\n"
-           "  SELECT * FROM files %s\n  QUALIFY ROW_NUMBER() OVER (PARTITION BY IFNULL(email, ''), "
+           "  SELECT ts, email, file_name, mime FROM files %s\n  QUALIFY ROW_NUMBER() OVER (PARTITION BY IFNULL(email, ''), "
            "IFNULL(file_name, '') ORDER BY ts DESC) = 1\n)\nORDER BY ts DESC\nLIMIT %d"
            % (",\n".join(ctes), where, int(limit)))
     return sql
@@ -779,7 +1008,7 @@ def activity_upload_sql(asrc, email_filter=False, limit=200, isrc=None):
             else:
                 user_sql = "LOWER(%s)" % i_user
                 join_au = ""
-            ctes.append(isrc.cte("i_src", start="start_ts"))
+            ctes.append(source_cte(isrc, "i_src", ("jsonPayload", "trace"), start="start_ts"))
             ctes.append(
                 "inf_files AS (SELECT %s AS ts, %s AS email, "
                 "TRIM(COALESCE(REGEXP_EXTRACT(%s, r'original_filename:\\s*([^,>\"\\\\]+)'), "
@@ -790,7 +1019,7 @@ def activity_upload_sql(asrc, email_filter=False, limit=200, isrc=None):
             )
             ctes.append(
                 "act_up AS (SELECT u.ts, u.email, f.file_name, f.mime, u.file_id "
-                "FROM (SELECT * FROM act WHERE %s) u "
+                "FROM (SELECT ts, email, file_id FROM act WHERE %s) u "
                 "LEFT JOIN inf_files f ON f.email = u.email AND f.file_name IS NOT NULL "
                 "AND f.ts BETWEEN TIMESTAMP_SUB(u.ts, INTERVAL 1 MINUTE) AND TIMESTAMP_ADD(u.ts, INTERVAL 30 MINUTE) "
                 "QUALIFY ROW_NUMBER() OVER (PARTITION BY u.file_id, u.ts "
@@ -838,7 +1067,7 @@ def file_uploads(ctx):
                 ctx.warn(msrc.label, "unsupported_schema", "File upload fields were not found in the message log schema.")
         else:
             try:
-                rows = ctx.query(sql, params, "gemini_enterprise")
+                rows = _run_bq_query(ctx, sql, params, "gemini_enterprise")
                 ctx.add_source(msrc.label)
             except GcpError as err:
                 ctx.warn_error(msrc.label, err, "Gemini Enterprise file uploads")
@@ -847,7 +1076,7 @@ def file_uploads(ctx):
         a_sql = activity_upload_sql(asrc, isrc=isrc)
         if a_sql:
             try:
-                a_rows = ctx.query(a_sql, params, "gemini_enterprise")
+                a_rows = _run_bq_query(ctx, a_sql, params, "gemini_enterprise")
             except GcpError as err:
                 ctx.warn_error(asrc.label, err, "Gemini Enterprise activity logs")
             else:

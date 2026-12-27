@@ -337,7 +337,8 @@ def session(ctx, handler):
 
 
 def available_months(ctx):
-    """GET /api/v1/system/available-months: accumulated YYYY-MM months per telemetry scope."""
+    """GET /api/v1/system/available-months: accumulated YYYY-MM months per telemetry scope.
+    Uses activity_months.discover (lightweight /v1/usage/months + short negative error TTL caching)."""
     from . import activity_months
     return activity_months.discover(ctx)
 
@@ -778,6 +779,8 @@ def _apply_policy_change(ctx, keys, out):
         result = {"via": None, "started": False, "error": "internal"}
     if result is not None:
         out["enforcement"] = result
+        if result.get("error"):
+            LOG.warning("policy change enforcement returned error=%s via=%s", result.get("error"), result.get("via"))
 
 
 # ---------------------------------------------------------------------------

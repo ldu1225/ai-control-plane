@@ -577,8 +577,9 @@ class ActivitySemanticsTest(unittest.TestCase):
 
     def test_duplicate_deliveries_are_dropped(self):
         sql, _ = self._sql()
+        self.assertEqual(sql.count("QUALIFY "), 1)
         self.assertIn(
-            "QUALIFY a.`insertId` IS NULL OR a.`insertId` = '' OR ROW_NUMBER() OVER (PARTITION BY a.`insertId`, a.`timestamp`) = 1",
+            "QUALIFY `insertId` IS NULL OR `insertId` = '' OR ROW_NUMBER() OVER (PARTITION BY `insertId`, `timestamp` ORDER BY `timestamp`) = 1",
             sql,
         )
 
@@ -592,8 +593,9 @@ class ActivitySemanticsTest(unittest.TestCase):
                 {"name": "logmetadata", "type": "RECORD", "fields": [{"name": "methodname", "type": "STRING"}]}]},
         ])
         sql, _ = self._sql(with_log)
+        self.assertEqual(sql.count("QUALIFY "), 1)
         self.assertIn(
-            "QUALIFY a.`insertId` IS NULL OR a.`insertId` = '' OR ROW_NUMBER() OVER (PARTITION BY a.`insertId`, a.`timestamp`, a.`logName`) = 1",
+            "QUALIFY `insertId` IS NULL OR `insertId` = '' OR ROW_NUMBER() OVER (PARTITION BY `insertId`, `timestamp`, `logName` ORDER BY `timestamp`) = 1",
             sql,
         )
 

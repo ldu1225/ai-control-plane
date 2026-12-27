@@ -263,7 +263,7 @@ class DeployModulesTest(unittest.TestCase):
         self.assertNotIn('PRICING_TZ="Asia/Seoul"', deploy)
         self.assertNotIn("04:00 KST", deploy)
         self.assertIn('add_env RUNTIME_SERVICE_ACCOUNT "$SA_EMAIL"', deploy)
-        self.assertIn('MAINT_URL="${BASE_URL}/api/v1/system/maintenance"', deploy)
+        self.assertIn('MAINT_URL="${RUN_URL}/api/v1/system/maintenance"', deploy)
 
 
 def ge_script():
@@ -2385,7 +2385,7 @@ class TerraformAndTutorialTest(unittest.TestCase):
     def test_terraform_reads_the_caps_api_and_forgets_the_retired_engine(self):
         tf, variables = read("terraform/main.tf"), read("terraform/variables.tf")
         example = read("terraform/terraform.tfvars.example")
-        self.assertIn('PUBLIC_BASE_URL = var.public_base_url != "" ? local.public_base_url : ""', tf)
+        self.assertIn('PUBLIC_BASE_URL = local.public_base_url', tf)
         for role in ("roles/logging.privateLogViewer", "roles/cloudtrace.user", "roles/modelarmor.viewer",
                      "roles/networkservices.viewer", "roles/networksecurity.viewer"):
             self.assertIn('"%s"' % role, tf[tf.index("read_roles = ["):tf.index("]", tf.index("read_roles = ["))])
@@ -2394,8 +2394,8 @@ class TerraformAndTutorialTest(unittest.TestCase):
         for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
             self.assertRegex(example, r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.12.1", variables)
-        self.assertIn("ai-control-plane:2.12.1", example)
+        self.assertIn("ai-control-plane:2.13.0", variables)
+        self.assertIn("ai-control-plane:2.13.0", example)
         self.assertIn("Not created by this module", tf)
         # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
         caps_var = variables[variables.index('variable "caps_api_base_url"'):]

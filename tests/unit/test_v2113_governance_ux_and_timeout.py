@@ -17,10 +17,10 @@ CSS_PATH = ROOT / "src" / "web" / "assets" / "css" / "app.css"
 
 class V2113GovernanceUxAndTimeoutTest(unittest.TestCase):
     def test_caps_client_default_read_timeout_is_35s(self):
-        self.assertEqual(caps_client.READ_TIMEOUT, 35)
-        self.assertEqual(config.DEFAULTS["caps_api"]["read_timeout_seconds"], 35)
+        self.assertEqual(caps_client.READ_TIMEOUT, 45)
+        self.assertEqual(config.DEFAULTS["caps_api"]["read_timeout_seconds"], 45)
         cfg_yaml = (ROOT / "config.yaml").read_text(encoding="utf-8")
-        self.assertIn("read_timeout_seconds: 35", cfg_yaml)
+        self.assertIn("read_timeout_seconds: 45", cfg_yaml)
 
     def test_governance_sidebar_exposes_ai_caps_and_first_class_project_caps_route(self):
         main_js = (JS_ROOT / "main.js").read_text(encoding="utf-8")

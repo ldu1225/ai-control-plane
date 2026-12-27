@@ -17,7 +17,7 @@ import re
 import time
 
 from .. import config
-from ..auth import check_password_policy, hash_password
+from ..auth import check_password_policy, hash_password, hash_reset_token
 from ..httpkit import ApiError, now_iso
 from ..security import admin_guard, is_admin_email, uid_for
 from ..settings_store import ACCOUNT_ID_RE
@@ -98,13 +98,27 @@ def summary(ctx):
     state = mgr.auth_state()
     last = state.get("lastLogin") or {}
     accounts = state.get("accounts") or {}
+    blocked = state.get("blocked") or {}
     users = []
     seen = set()
+    bypassed_admins = []
+    bg_fn = getattr(mgr, "is_break_glass_admin", None)
+
+    def _apply_block_metadata(entry, member, is_bg):
+        entry["breakGlassAdmin"] = bool(is_bg)
+        if member in blocked:
+            entry["blockedInStore"] = True
+            if is_bg:
+                entry["blockBypassedByBreakGlass"] = True
+                entry["blockNotice"] = (
+                    "This administrator is configured in deployment ADMIN_EMAILS (or built-in 'admin') and "
+                    "bypasses auth.blocked. Remove them from ADMIN_EMAILS or clear the stale block."
+                )
+                bypassed_admins.append(member)
 
     # 1. Built-in default administrator account ('admin')
-    admin_meta = accounts.get("admin") or {}
     seen.add("admin")
-    users.append({
+    admin_entry = {
         "email": "admin",
         "role": "admin",
         "source": "builtin",
@@ -119,7 +133,9 @@ def summary(ctx):
         "self": actor == "admin",
         "canRemove": False,
         "canChangeRole": False,
-    })
+    }
+    _apply_block_metadata(admin_entry, "admin", True)
+    users.append(admin_entry)
 
     def add(member, role, base_list):
         if member in seen:
@@ -128,12 +144,15 @@ def summary(ctx):
         in_config = member in base_admins or member in base_allowed
         is_pattern = member == "*" or member.startswith("*@")
         acct_meta = accounts.get(member) or {}
-        users.append({"email": member, "role": role, "source": "config" if member in base_list else "ui",
-                      "pattern": is_pattern, "hasPassword": bool(acct_meta.get("passwordHash")),
-                      "defaultPassword": False, "lastLogin": last.get(member),
-                      "self": member == actor,
-                      "canRemove": not in_config and member != actor,
-                      "canChangeRole": member != actor and member not in base_admins and member != "*"})
+        is_bg = bool(role == "admin" and not is_pattern and callable(bg_fn) and bg_fn(member))
+        entry = {"email": member, "role": role, "source": "config" if member in base_list else "ui",
+                 "pattern": is_pattern, "hasPassword": bool(acct_meta.get("passwordHash")),
+                 "defaultPassword": False, "lastLogin": last.get(member),
+                 "self": member == actor,
+                 "canRemove": not in_config and member != actor,
+                 "canChangeRole": member != actor and member not in base_admins and member != "*"}
+        _apply_block_metadata(entry, member, is_bg)
+        users.append(entry)
 
     for member in sec.get("admins") or []:
         add(member, "admin", base_admins)
@@ -146,7 +165,7 @@ def summary(ctx):
             continue
         seen.add(acct_id)
         role = "admin" if meta.get("role") == "admin" else "viewer"
-        users.append({
+        entry = {
             "email": acct_id,
             "role": role,
             "source": "ui",
@@ -157,7 +176,17 @@ def summary(ctx):
             "self": acct_id == actor,
             "canRemove": acct_id != actor,
             "canChangeRole": acct_id != actor,
-        })
+        }
+        _apply_block_metadata(entry, acct_id, False)
+        users.append(entry)
+
+    if bypassed_admins and callable(getattr(ctx, "warn", None)):
+        ctx.warn(
+            "settings:auth.blocked",
+            "break_glass_block_bypass",
+            "Stale auth.blocked entries exist for deployment break-glass administrator(s) (%s); those blocks have "
+            "no effect while listed in ADMIN_EMAILS." % ", ".join(sorted(bypassed_admins)),
+        )
 
     users.sort(key=lambda u: (u["email"] != "admin", u["role"] != "admin", u["pattern"], u["email"]))
     requests = [r for r in reversed(state.get("requests") or []) if not _approved(r["email"], sec)]
@@ -174,7 +203,8 @@ def summary(ctx):
                 user["iapLast"] = last
     return {"authMode": ctx.identity.auth_mode, "users": users, "requests": requests,
             "sessionHours": sec.get("session_hours"), "self": actor, "google": google,
-            "oauth": oauth_client.summary(ctx.app, oauth_client.redirect_uri(ctx.app))}
+            "oauth": oauth_client.summary(ctx.app, oauth_client.redirect_uri(ctx.app)),
+            "breakGlassBlockBypasses": sorted(bypassed_admins)}
 
 
 def _save_lists(ctx, admins, allowed):
@@ -231,6 +261,8 @@ def save_user(ctx, handler=None):
     else:
         has_password = False
     existing_accounts = (ctx.app.settings.auth_state() or {}).get("accounts") or {}
+    before_sec = ctx.app.settings.snapshot()[0].get("security") or {}
+    before_admins = list(before_sec.get("admins") or [])
     members = _norm_members(ctx.body, allow_wildcard=(role == "viewer" and not has_password),
                             allow_account_id=has_password, existing_accounts=existing_accounts.keys())
     base = ctx.app.settings.base["security"]
@@ -269,11 +301,25 @@ def save_user(ctx, handler=None):
 
     id_or_pw_members = [m for m in members if has_password or "@" not in m or m in existing_accounts]
     explicit_members = [m for m in members if m != "*" and not m.startswith("*@")]
+    downgraded_members = set()
+    if role != "admin":
+        for member in explicit_members:
+            meta = existing_accounts.get(member)
+            was_admin = (
+                ("@" in member and is_admin_email(member, before_admins))
+                or (isinstance(meta, dict) and meta.get("role") == "admin")
+            )
+            if was_admin:
+                downgraded_members.add(member)
     caller_email = str(getattr(ctx.identity, "email", "") or "").strip().lower()
     rotated_self_ims = {"value": 0}
     sign_in = getattr(ctx.app, "auth", None)
     retire_initial_admin = bool(has_password and "admin" in id_or_pw_members and sign_in is not None and
                                 sign_in.default_admin_password_active())
+    active_reset_token = (sign_in.admin_reset_password()
+                          if (has_password and "admin" in id_or_pw_members and sign_in is not None
+                              and callable(getattr(sign_in, "admin_reset_password", None)))
+                          else "")
     pw_hashes = {m: hash_password(raw_password) for m in id_or_pw_members
                  if has_password and m != "*" and not m.startswith("*@")}
     if id_or_pw_members or explicit_members:
@@ -286,6 +332,9 @@ def save_user(ctx, handler=None):
             accts = auth.setdefault("accounts", {})
             revoked = auth.setdefault("revoked", {})
             now_ms = int(time.time() * 1000)
+            for member in downgraded_members:
+                prev_rev = int(revoked.get(member, 0))
+                revoked[member] = max(now_ms, prev_rev + 1)
             for member in id_or_pw_members:
                 if member == "*" or member.startswith("*@"):
                     continue
@@ -294,6 +343,8 @@ def save_user(ctx, handler=None):
                 member_hash = pw_hashes.get(member)
                 if member_hash:
                     cur["passwordHash"] = member_hash
+                    if member == "admin" and active_reset_token:
+                        cur["consumedResetHash"] = hash_reset_token(active_reset_token)
                     prev_rev = int(revoked.get(member, 0))
                     if member == caller_email:
                         new_ims = max(now_ms + 1, prev_rev + 2)

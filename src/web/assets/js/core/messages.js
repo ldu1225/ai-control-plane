@@ -13,6 +13,10 @@ import { t, getLocale, hasTranslation } from './i18n.js';
 const TEMPLATES = [
   [/^(\S+) is a protected service account, so it cannot be capped or blocked\.$/, '{a} is a protected service account, so it cannot be capped or blocked.'],
   [/^The Caps API received too many requests, so nothing was saved\. Try again in (\d+) seconds\.$/, 'The Caps API received too many requests, so nothing was saved. Try again in {a} seconds.'],
+  [/^The Caps API received too many requests\. Try again in (\d+) seconds\.$/, 'The Caps API received too many requests. Try again in {a} seconds.'],
+  [/^Project hard cap enforced on (\S+) \(([^)]+)\)$/, 'Project hard cap enforced on {a} ({b})'],
+  [/^Project hard cap enforced on (\S+)$/, 'Project hard cap enforced on {a}'],
+  [/^Group block \((.+)\)$/, 'Group block ({a})'],
   [/^Set the hard cap of (\S+) under Antigravity Controls > Project caps first\. That page asks whether the cap also stops service accounts\.$/, 'Set the hard cap of {a} under Antigravity Controls > Project caps first. That page asks whether the cap also stops service accounts.'],
   [/^The hard cap of (\S+) would stop the project now, or its impact cannot be determined\. Change it under Antigravity Controls > Project caps, where the impact is shown first\.$/, 'The hard cap of {a} would stop the project now, or its impact cannot be determined. Change it under Antigravity Controls > Project caps, where the impact is shown first.'],
   // Data source notices

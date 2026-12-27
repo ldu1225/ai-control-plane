@@ -33,14 +33,12 @@ const consoleUrl = (project) => `https://console.cloud.google.com/gemini-enterpr
 
 /* Verified Antigravity supported models (official Gemini Enterprise AI developer tools documentation). */
 const AGY_GOOGLE_MODELS = [
+  ['gemini-helium', 'Gemini Helium', false],
   ['gemini-4-neon', 'Gemini 4 Neon', false],
   ['gemini-4-hydrogen', 'Gemini 4 Hydrogen', false],
+  ['gemini-4-hydrogen-fast', 'Gemini 4 Hydrogen Fast', false],
   ['gemini-4-carbon', 'Gemini 4 Carbon', false],
   ['gemini-4-argon', 'Gemini 4 Argon', false],
-  ['gemini-3.8-flash', 'Gemini 3.8 Flash', false],
-  ['gemini-3.7-flash', 'Gemini 3.7 Flash', false],
-  ['gemini-3.6-flash', 'Gemini 3.6 Flash', false],
-  ['gemini-3.1-pro-preview', 'Gemini 3.1 Pro (Preview)', true],
 ];
 
 const AGY_THIRD_PARTY_MODELS = [
@@ -50,12 +48,7 @@ const AGY_THIRD_PARTY_MODELS = [
 
 const AGY_MODEL_LABELS = Object.fromEntries(
   AGY_GOOGLE_MODELS.map(([id, label]) => [id, label])
-    .concat(AGY_THIRD_PARTY_MODELS.map(([id, label]) => [id, label]))
-    .concat([
-      ['gemini-3.5-flash', 'Gemini 3.5 Flash'],
-      ['gemini-3.5-flash-lite', 'Gemini 3.5 Flash-Lite'],
-      ['gemini-2.5-pro', 'Gemini 2.5 Pro'],
-    ]),
+    .concat(AGY_THIRD_PARTY_MODELS.map(([id, label]) => [id, label])),
 );
 
 const SETTING_GROUPS = [

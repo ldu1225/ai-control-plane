@@ -198,7 +198,10 @@ class GoogleSignInFlowTest(unittest.TestCase):
         self.assertIn("cp_oauth", spoofed.cookies())
         self.assertNotIn("__Host-cp_oauth", spoofed.cookies())
         with mock.patch.dict(self.app.environ, {"K_SERVICE": "acp-test"}):
-            https = self.request("GET", "/auth/google/start", headers={"X-Forwarded-Proto": "https"})
+            https = self.request(
+                "GET", "/auth/google/start",
+                headers={"X-Forwarded-Proto": "https", "Host": "acp-test-123456789012.us-central1.run.app"},
+            )
         secure = https.cookies()["__Host-cp_oauth"][1]
         self.assertIn("Secure", secure)
 

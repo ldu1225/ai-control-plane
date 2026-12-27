@@ -6,7 +6,7 @@
 #
 # Usage:
 #   # Zero-clone one-liner (recommended; pin a release tag via ACP_REF):
-#   ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+#   ACP_REF=v2.13.0 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.0/scripts/install_all.sh) \
 #     --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
 #
 #   # Or from an existing local checkout:
@@ -31,7 +31,7 @@ AI Control Plane + Caps API: One-Command Unified Installer
 
 Usage:
   # Zero-clone one-liner (pin a release tag via ACP_REF):
-  ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+  ACP_REF=v2.13.0 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.0/scripts/install_all.sh) \
     --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
 
   # Local checkout:
@@ -49,6 +49,23 @@ Options:
   --deny-attachment MODE            Caps API IAM Deny attachment mode: projects | scope | auto
   --mode MODE                       Caps API default enforcement mode: manual | auto
   --grant-org-roles                 Grant organization-level IAM Deny roles during Caps API deploy
+  --scope-type TYPE                 Caps API workspace scope: projects | folder | organization
+  --scope-ids IDS                   Comma-separated folder/organization IDs for --scope-type
+  --invoker-members MEMBERS         Comma-separated IAM members granted roles/run.invoker on Caps API
+  --kms-key auto|KEY                CMEK Cloud KMS key for buckets, secrets, AR, BigQuery, Cloud Run & Scheduler
+  --dataset-kms-key KEY             Separate Cloud KMS key for BigQuery dataset when location differs
+  --vpc-network NAME                Direct VPC egress network (paired with --vpc-subnet)
+  --vpc-subnet NAME                 Direct VPC egress subnet (Private Google Access enabled)
+  --vpc-egress MODE                 Direct VPC egress mode: all-traffic | private-ranges-only
+  --ingress MODE                    Cloud Run ingress for ACP: all | internal-and-cloud-load-balancing | internal
+  --public-base-url URL             Public https:// URL for ACP custom domain or HTTPS Load Balancer (PUBLIC_BASE_URL)
+  --worker-pool POOL                Cloud Build private worker pool (projects/P/locations/R/workerPools/NAME)
+  --image IMAGE                     Prebuilt AI Control Plane container image (skips ACP image build)
+  --caps-image IMAGE                Prebuilt Caps API container image (skips Caps API image build)
+  --oauth-client-json FILE          Web application OAuth client JSON for ACP direct Google OAuth (google_oauth)
+  --iap-oauth-client-json FILE      Web application OAuth client JSON wired into Cloud Run IAP
+  --skip-caps-probe                 Skip direct operator-host Caps API curl probes (for internal ingress)
+  --reset-admin-password            Break-glass: rotate ACP built-in 'admin' one-time reset token (acp-reset-...)
   --no-auto-discover-projects       Disable ACP automatic organization project discovery
   --caps-api-dir PATH               Use an existing local gcp-ai-usage-caps-api checkout instead of downloading
   --caps-service-name NAME          Caps API Cloud Run service name (default: gcp-ai-usage-caps-api)
@@ -71,7 +88,7 @@ for _arg in "$@"; do
 done
 
 [[ "$REPO_REF" =~ ^[A-Za-z0-9._/-]{1,80}$ && "$REPO_REF" != -* && "$REPO_REF" != *".."* ]] \
-  || die "ACP_REF must be a branch or tag name such as v2.12.1 (got '${REPO_REF}')"
+  || die "ACP_REF must be a branch or tag name such as v2.13.0 (got '${REPO_REF}')"
 export ACP_REF="$REPO_REF"
 [[ "$REPO_URL" =~ ^(https://|file://|/)[^[:space:]\'\"\`\;\&\|\$\\]+$ && "$REPO_URL" != -* ]] \
   || die "ACP_REPO_URL must be an https://, file://, or absolute local path without spaces or shell metacharacters (got '${REPO_URL}')"
@@ -254,6 +271,23 @@ DENY_ATTACHMENT=""
 ENFORCEMENT_MODE=""
 GRANT_ORG_ROLES=0
 NO_AUTO_DISCOVER=0
+SCOPE_TYPE=""
+SCOPE_IDS=""
+INVOKER_MEMBERS=""
+KMS_KEY=""
+DATASET_KMS_KEY=""
+VPC_NETWORK=""
+VPC_SUBNET=""
+VPC_EGRESS=""
+INGRESS=""
+PUBLIC_BASE_URL=""
+WORKER_POOL=""
+ACP_IMAGE=""
+CAPS_IMAGE=""
+OAUTH_CLIENT_JSON=""
+IAP_OAUTH_CLIENT_JSON=""
+SKIP_CAPS_PROBE=0
+RESET_ADMIN_PASSWORD=0
 CAPS_API_DIR=""
 CAPS_SERVICE_NAME="gcp-ai-usage-caps-api"
 ACP_SERVICE_NAME="ai-control-plane"
@@ -322,6 +356,85 @@ while [[ $# -gt 0 ]]; do
       ENFORCEMENT_MODE="${1#*=}"; shift ;;
     --grant-org-roles)
       GRANT_ORG_ROLES=1; shift ;;
+    --scope-type)
+      require_opt_val "$1" "${2-}"
+      SCOPE_TYPE="$2"; shift 2 ;;
+    --scope-type=*)
+      SCOPE_TYPE="${1#*=}"; shift ;;
+    --scope-ids)
+      require_opt_val "$1" "${2-}"
+      SCOPE_IDS="$2"; shift 2 ;;
+    --scope-ids=*)
+      SCOPE_IDS="${1#*=}"; shift ;;
+    --invoker-members)
+      require_opt_val "$1" "${2-}"
+      INVOKER_MEMBERS="$2"; shift 2 ;;
+    --invoker-members=*)
+      INVOKER_MEMBERS="${1#*=}"; shift ;;
+    --kms-key)
+      require_opt_val "$1" "${2-}"
+      KMS_KEY="$2"; shift 2 ;;
+    --kms-key=*)
+      KMS_KEY="${1#*=}"; shift ;;
+    --dataset-kms-key)
+      require_opt_val "$1" "${2-}"
+      DATASET_KMS_KEY="$2"; shift 2 ;;
+    --dataset-kms-key=*)
+      DATASET_KMS_KEY="${1#*=}"; shift ;;
+    --vpc-network)
+      require_opt_val "$1" "${2-}"
+      VPC_NETWORK="$2"; shift 2 ;;
+    --vpc-network=*)
+      VPC_NETWORK="${1#*=}"; shift ;;
+    --vpc-subnet)
+      require_opt_val "$1" "${2-}"
+      VPC_SUBNET="$2"; shift 2 ;;
+    --vpc-subnet=*)
+      VPC_SUBNET="${1#*=}"; shift ;;
+    --vpc-egress)
+      require_opt_val "$1" "${2-}"
+      VPC_EGRESS="$2"; shift 2 ;;
+    --vpc-egress=*)
+      VPC_EGRESS="${1#*=}"; shift ;;
+    --ingress)
+      require_opt_val "$1" "${2-}"
+      INGRESS="$2"; shift 2 ;;
+    --ingress=*)
+      INGRESS="${1#*=}"; shift ;;
+    --public-base-url)
+      require_opt_val "$1" "${2-}"
+      PUBLIC_BASE_URL="$2"; shift 2 ;;
+    --public-base-url=*)
+      PUBLIC_BASE_URL="${1#*=}"; shift ;;
+    --worker-pool)
+      require_opt_val "$1" "${2-}"
+      WORKER_POOL="$2"; shift 2 ;;
+    --worker-pool=*)
+      WORKER_POOL="${1#*=}"; shift ;;
+    --image)
+      require_opt_val "$1" "${2-}"
+      ACP_IMAGE="$2"; shift 2 ;;
+    --image=*)
+      ACP_IMAGE="${1#*=}"; shift ;;
+    --caps-image)
+      require_opt_val "$1" "${2-}"
+      CAPS_IMAGE="$2"; shift 2 ;;
+    --caps-image=*)
+      CAPS_IMAGE="${1#*=}"; shift ;;
+    --oauth-client-json)
+      require_opt_val "$1" "${2-}"
+      OAUTH_CLIENT_JSON="$2"; shift 2 ;;
+    --oauth-client-json=*)
+      OAUTH_CLIENT_JSON="${1#*=}"; shift ;;
+    --iap-oauth-client-json)
+      require_opt_val "$1" "${2-}"
+      IAP_OAUTH_CLIENT_JSON="$2"; shift 2 ;;
+    --iap-oauth-client-json=*)
+      IAP_OAUTH_CLIENT_JSON="${1#*=}"; shift ;;
+    --skip-caps-probe)
+      SKIP_CAPS_PROBE=1; shift ;;
+    --reset-admin-password)
+      RESET_ADMIN_PASSWORD=1; shift ;;
     --no-auto-discover-projects)
       NO_AUTO_DISCOVER=1; shift ;;
     --caps-api-dir)
@@ -401,6 +514,32 @@ if [[ -n "$ENFORCEMENT_MODE" ]]; then
     *) die "invalid --mode '${ENFORCEMENT_MODE}': must be manual or auto" ;;
   esac
 fi
+if [[ -n "$SCOPE_TYPE" ]]; then
+  case "$SCOPE_TYPE" in
+    projects|folder|organization) ;;
+    *) die "invalid --scope-type '${SCOPE_TYPE}': must be projects, folder, or organization" ;;
+  esac
+fi
+if [[ -n "$VPC_EGRESS" ]]; then
+  case "$VPC_EGRESS" in
+    all-traffic|private-ranges-only) ;;
+    *) die "invalid --vpc-egress '${VPC_EGRESS}': must be all-traffic or private-ranges-only" ;;
+  esac
+fi
+if [[ -n "$INGRESS" ]]; then
+  case "$INGRESS" in
+    all|internal|internal-and-cloud-load-balancing) ;;
+    *) die "invalid --ingress '${INGRESS}': must be all, internal, or internal-and-cloud-load-balancing" ;;
+  esac
+fi
+if [[ -n "$KMS_KEY" && "$KMS_KEY" != "auto" ]]; then
+  [[ "$KMS_KEY" =~ ^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]+/cryptoKeys/[A-Za-z0-9_-]+$ ]] \
+    || die "invalid --kms-key '${KMS_KEY}': expected 'auto' or full Cloud KMS crypto key resource name"
+fi
+if [[ -n "$DATASET_KMS_KEY" ]]; then
+  [[ "$DATASET_KMS_KEY" =~ ^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]+/cryptoKeys/[A-Za-z0-9_-]+$ ]] \
+    || die "invalid --dataset-kms-key '${DATASET_KMS_KEY}': expected full Cloud KMS crypto key resource name"
+fi
 [[ "$CAPS_SERVICE_NAME" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]] \
   || die "invalid --caps-service-name '${CAPS_SERVICE_NAME}'"
 [[ "$ACP_SERVICE_NAME" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]] \
@@ -477,23 +616,91 @@ CAPS_ARGS=(--project "$PROJECT_ID" --service-name "$CAPS_SERVICE_NAME")
 [[ -n "$DENY_ATTACHMENT" ]] && CAPS_ARGS+=(--deny-attachment "$DENY_ATTACHMENT")
 [[ -n "$ENFORCEMENT_MODE" ]] && CAPS_ARGS+=(--mode "$ENFORCEMENT_MODE")
 [[ "$GRANT_ORG_ROLES" == "1" ]] && CAPS_ARGS+=(--grant-org-roles)
+[[ -n "$SCOPE_TYPE" ]] && CAPS_ARGS+=(--scope-type "$SCOPE_TYPE")
+[[ -n "$SCOPE_IDS" ]] && CAPS_ARGS+=(--scope-ids "$SCOPE_IDS")
+[[ -n "$INVOKER_MEMBERS" ]] && CAPS_ARGS+=(--invoker-members "$INVOKER_MEMBERS")
+[[ -n "$KMS_KEY" ]] && CAPS_ARGS+=(--kms-key "$KMS_KEY")
+[[ -n "$DATASET_KMS_KEY" ]] && CAPS_ARGS+=(--dataset-kms-key "$DATASET_KMS_KEY")
+[[ -n "$VPC_NETWORK" ]] && CAPS_ARGS+=(--vpc-network "$VPC_NETWORK")
+[[ -n "$VPC_SUBNET" ]] && CAPS_ARGS+=(--vpc-subnet "$VPC_SUBNET")
+[[ -n "$VPC_EGRESS" ]] && CAPS_ARGS+=(--vpc-egress "$VPC_EGRESS")
+[[ -n "$WORKER_POOL" ]] && CAPS_ARGS+=(--worker-pool "$WORKER_POOL")
+[[ -n "$CAPS_IMAGE" ]] && CAPS_ARGS+=(--image "$CAPS_IMAGE")
 [[ "$REBUILD" == "1" ]] && CAPS_ARGS+=(--rebuild)
 [[ "$DRY_RUN" == "1" ]] && CAPS_ARGS+=(--dry-run)
+
+_probe_service_meta() {
+  local svc="$1" reg="${RESOLVED_REGION:-${REGION:-}}"
+  [[ -n "$svc" && -n "$reg" ]] || return 0
+  gcloud run services describe "$svc" --project "$PROJECT_ID" --region "$reg" \
+    --format='value(metadata.annotations["run.googleapis.com/ingress"],spec.template.metadata.annotations["run.googleapis.com/iap-enabled"],metadata.annotations["run.googleapis.com/iap-enabled"])' \
+    2>/dev/null || true
+}
+
+CAPS_HEALTH_SUMMARY="HTTP 200 (/v1/health)"
+ACP_HEALTH_SUMMARY="HTTP 200 (/health)"
+
+_set_probe_summary() {
+  local label="$1" text="$2"
+  if [[ "$label" == "Caps API" ]]; then
+    CAPS_HEALTH_SUMMARY="$text"
+  else
+    ACP_HEALTH_SUMMARY="$text"
+  fi
+}
 
 http_probe_200() {
   local label="$1"
   local url="$2"
+  local svc_name="${3:-}"
   local attempts="${INSTALL_ALL_HEALTH_ATTEMPTS:-10}"
   local delay="${INSTALL_ALL_HEALTH_DELAY:-3}"
-  local attempt=1 code="" id_tok=""
+  local attempt=1 code="" id_tok="" aud="" meta="" svc_ingress="" svc_iap=""
+  if [[ "$label" == "Caps API" && "$SKIP_CAPS_PROBE" == "1" ]]; then
+    info "${label} health not verified (--skip-caps-probe; skipping external probe)"
+    _set_probe_summary "$label" "not verified (--skip-caps-probe)"
+    return 0
+  fi
+  aud="$(printf '%s' "$url" | sed -E 's#^(https?://[^/]+).*#\1#')"
   while [[ $attempt -le $attempts ]]; do
     code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$url" 2>/dev/null || true)"
     if [[ "$code" == "200" ]]; then
       info "${label} healthy: GET ${url} -> HTTP 200"
+      _set_probe_summary "$label" "HTTP 200 ($( [[ "$label" == "Caps API" ]] && echo "/v1/health" || echo "/health" ))"
       return 0
     fi
+    if [[ "$code" == "404" ]]; then
+      meta=""
+      [[ -n "$svc_name" ]] && meta="$(_probe_service_meta "$svc_name")"
+      svc_ingress="$(printf '%s' "$meta" | awk '{print tolower($1)}')"
+      if [[ "$label" == "Caps API" ]]; then
+        if [[ "$svc_ingress" == "internal" || "$svc_ingress" == "internal-and-cloud-load-balancing" ]]; then
+          info "${label} health not verified from this host (HTTP 404; Caps API '${svc_name}' has ingress=${svc_ingress})"
+          _set_probe_summary "$label" "not verified (internal ingress)"
+          return 0
+        fi
+      else
+        if [[ "$INGRESS" == "internal" || "$INGRESS" == "internal-and-cloud-load-balancing" || "$svc_ingress" == "internal" || "$svc_ingress" == "internal-and-cloud-load-balancing" ]]; then
+          info "${label} readiness not verified from this host (HTTP 404; ingress=${svc_ingress:-$INGRESS}; reach via internal VPC or Load Balancer)"
+          _set_probe_summary "$label" "not verified (internal ingress)"
+          return 0
+        fi
+      fi
+    fi
+    if [[ "$code" == "302" && "$label" == "AI Control Plane" ]]; then
+      meta=""
+      [[ -n "$svc_name" ]] && meta="$(_probe_service_meta "$svc_name")"
+      if [[ "$ACCESS_MODE" == "iap" || "$meta" == *true* ]]; then
+        info "${label} reachable behind IAP (HTTP 302 redirect; live readiness not verified without an IAP session)"
+        _set_probe_summary "$label" "not verified (behind IAP; HTTP 302)"
+        return 0
+      fi
+    fi
     if [[ "$code" == "401" || "$code" == "403" ]]; then
-      id_tok="$(gcloud auth print-identity-token 2>/dev/null || true)"
+      id_tok="$(gcloud auth print-identity-token --audiences="${aud}" 2>/dev/null | tail -n 1 | tr -d '\r\n' || true)"
+      if [[ -z "$id_tok" ]]; then
+        id_tok="$(gcloud auth print-identity-token 2>/dev/null | tail -n 1 | tr -d '\r\n' || true)"
+      fi
       if [[ -n "$id_tok" ]]; then
         TMP_PROBE_HDR="$(umask 077; mktemp "${TMPDIR:-/tmp}/acp-probe-hdr.XXXXXX")"
         (umask 077; printf 'Authorization: Bearer %s\n' "$id_tok" >"$TMP_PROBE_HDR")
@@ -504,6 +711,16 @@ http_probe_200() {
         id_tok=""
         if [[ "$code" == "200" ]]; then
           info "${label} healthy (IAM-authenticated): GET ${url} -> HTTP 200"
+          _set_probe_summary "$label" "HTTP 200 (IAM-authenticated)"
+          return 0
+        fi
+      fi
+      if [[ "$label" == "AI Control Plane" && ( "$code" == "302" || "$code" == "401" || "$code" == "403" ) ]]; then
+        meta=""
+        [[ -n "$svc_name" ]] && meta="$(_probe_service_meta "$svc_name")"
+        if [[ "$ACCESS_MODE" == "iap" || "$meta" == *true* ]]; then
+          info "${label} reachable behind IAP (HTTP ${code}; live readiness not verified without an IAP session)"
+          _set_probe_summary "$label" "not verified (behind IAP; HTTP ${code})"
           return 0
         fi
       fi
@@ -629,7 +846,7 @@ else
   _caps_region="${_caps_resolved%%|*}"
   CAPS_URL="${_caps_resolved#*|}"
   [[ -n "$_caps_region" ]] && RESOLVED_REGION="$_caps_region"
-  http_probe_200 "Caps API" "${CAPS_URL}/v1/health"
+  http_probe_200 "Caps API" "${CAPS_URL}/v1/health" "$CAPS_SERVICE_NAME"
 fi
 
 if [[ "$CAPS_ONLY" == "1" ]]; then
@@ -639,7 +856,7 @@ if [[ "$CAPS_ONLY" == "1" ]]; then
   Managed projects : ${MANAGED_PROJECTS:-none}
   Region           : ${RESOLVED_REGION:-auto (inherit existing or asia-northeast3)}
   Caps API URL     : ${CAPS_URL}
-  Caps API health  : $([[ "$DRY_RUN" == "1" ]] && echo "dry-run" || echo "HTTP 200 (/v1/health)")
+  Caps API health  : $([[ "$DRY_RUN" == "1" ]] && echo "dry-run" || echo "${CAPS_HEALTH_SUMMARY}")
   AI Control Plane : skipped (--caps-only)
 
   Teardown:
@@ -664,6 +881,19 @@ ACP_ARGS=(
 [[ -n "$ADMINS" ]] && ACP_ARGS+=(--admins "$ADMINS")
 [[ -n "$VIEWERS" ]] && ACP_ARGS+=(--viewers "$VIEWERS")
 [[ -n "$BILLING_ACCOUNT" ]] && ACP_ARGS+=(--billing-account "$BILLING_ACCOUNT")
+[[ -n "$KMS_KEY" ]] && ACP_ARGS+=(--kms-key "$KMS_KEY")
+[[ -n "$DATASET_KMS_KEY" ]] && ACP_ARGS+=(--dataset-kms-key "$DATASET_KMS_KEY")
+[[ -n "$VPC_NETWORK" ]] && ACP_ARGS+=(--vpc-network "$VPC_NETWORK")
+[[ -n "$VPC_SUBNET" ]] && ACP_ARGS+=(--vpc-subnet "$VPC_SUBNET")
+[[ -n "$VPC_EGRESS" ]] && ACP_ARGS+=(--vpc-egress "$VPC_EGRESS")
+[[ -n "$INGRESS" ]] && ACP_ARGS+=(--ingress "$INGRESS")
+[[ -n "$PUBLIC_BASE_URL" ]] && ACP_ARGS+=(--public-base-url "$PUBLIC_BASE_URL")
+[[ -n "$WORKER_POOL" ]] && ACP_ARGS+=(--worker-pool "$WORKER_POOL")
+[[ -n "$ACP_IMAGE" ]] && ACP_ARGS+=(--image "$ACP_IMAGE")
+[[ -n "$OAUTH_CLIENT_JSON" ]] && ACP_ARGS+=(--oauth-client-json "$OAUTH_CLIENT_JSON")
+[[ -n "$IAP_OAUTH_CLIENT_JSON" ]] && ACP_ARGS+=(--iap-oauth-client-json "$IAP_OAUTH_CLIENT_JSON")
+[[ "$SKIP_CAPS_PROBE" == "1" ]] && ACP_ARGS+=(--skip-caps-probe)
+[[ "$RESET_ADMIN_PASSWORD" == "1" ]] && ACP_ARGS+=(--reset-admin-password)
 [[ "$NO_AUTO_DISCOVER" == "1" ]] && ACP_ARGS+=(--no-auto-discover-projects)
 [[ "$DRY_RUN" == "1" ]] && ACP_ARGS+=(--dry-run)
 [[ "$AUTO_YES" == "1" ]] && ACP_ARGS+=(--yes)
@@ -696,7 +926,7 @@ else
   _acp_region="${_acp_resolved%%|*}"
   ACP_URL="${_acp_resolved#*|}"
   [[ -n "$_acp_region" && -z "${RESOLVED_REGION:-}" ]] && RESOLVED_REGION="$_acp_region"
-  http_probe_200 "AI Control Plane" "${ACP_URL}/health"
+  http_probe_200 "AI Control Plane" "${ACP_URL}/health" "$ACP_SERVICE_NAME"
 fi
 
 log "Unified install complete"
@@ -706,9 +936,9 @@ cat <<SUMMARY
   Region           : ${RESOLVED_REGION:-auto (inherit existing or asia-northeast3)}
   Timezone         : ${TIMEZONE:-default}
   Caps API URL     : ${CAPS_URL}
-  Caps API health  : $([[ "$DRY_RUN" == "1" ]] && echo "dry-run" || echo "HTTP 200 (/v1/health)")
+  Caps API health  : $([[ "$DRY_RUN" == "1" ]] && echo "dry-run" || echo "${CAPS_HEALTH_SUMMARY}")
   Dashboard URL    : ${ACP_URL}
-  Dashboard health : $([[ "$DRY_RUN" == "1" ]] && echo "dry-run" || echo "HTTP 200 (/health)")
+  Dashboard health : $([[ "$DRY_RUN" == "1" ]] && echo "dry-run" || echo "${ACP_HEALTH_SUMMARY}")
 
   Teardown (both services):
     $(format_acp_teardown_hint)

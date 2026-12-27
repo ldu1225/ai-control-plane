@@ -127,26 +127,30 @@ def _clean_priority(raw, default=100):
 
 
 def _clean_people(raw, field_name, max_items=MAX_GROUP_MEMBERS):
+    """Validates and deduplicates email addresses / Workforce Identity Federation principals.
+
+    Google Accounts deduplicate case-insensitively. Workforce Identity Federation principals
+    (`principal://.../workforcePools/<pool>/subject/<SUBJECT>`) are evaluated case-sensitively by GCP IAM Deny v2,
+    so subjects differing by case are preserved as distinct entries and never collapsed or dropped."""
     if raw is None:
         return []
     if not isinstance(raw, list):
         raise ApiError("bad_request", "Field '%s' must be a list of email addresses." % field_name)
     if len(raw) > max_items:
         raise ApiError("bad_request", "Field '%s' may contain at most %d people." % (field_name, max_items))
-    out = []
-    seen = set()
+    by_wire = {}
     for item in raw:
         if not isinstance(item, str):
             raise ApiError("bad_request", "Every entry in '%s' must be an email address." % field_name)
-        addr = item.strip().lower()
-        if not addr:
+        trimmed = item.strip()
+        if not trimmed:
             continue
-        if not identity.is_person_key(addr) and not config.EMAIL_RE.match(addr):
-            raise ApiError("bad_request", "Invalid email or principal in '%s': %s" % (field_name, addr[:80]))
-        if addr not in seen:
-            seen.add(addr)
-            out.append(addr)
-    return sorted(out)
+        key = caps_governance.principal_key(trimmed)
+        if not identity.is_person_key(key) and not config.EMAIL_RE.match(key):
+            raise ApiError("bad_request", "Invalid email or principal in '%s': %s" % (field_name, trimmed[:80]))
+        wire = caps_governance.preserve_principal(trimmed)
+        by_wire.setdefault(wire, wire)
+    return sorted(by_wire.values(), key=lambda v: (v.lower(), v))
 
 
 def _clean_google_group(raw):
@@ -438,7 +442,9 @@ def _public_group_members(gcap, gid, cap_rule_raw=None, policy=None):
     for item in raw_members:
         if not isinstance(item, dict) or not item.get("email"):
             continue
-        email = str(item["email"]).strip().lower()
+        raw_p = caps_governance.row_raw_principal(item)
+        email = raw_p or caps_governance.preserve_principal(str(item["email"]))
+        key = caps_governance.principal_key(email)
         rs = str(item.get("rule_source") or "").strip()
         eff_src = item.get("effective_source")
         if eff_src not in ("user", "group", "policy"):
@@ -463,8 +469,8 @@ def _public_group_members(gcap, gid, cap_rule_raw=None, policy=None):
                 cmp_def = "same"
         row_out = {
             "email": email,
-            "uid": uid_for(email),
-            "principalType": item.get("principal_type") or caps_governance.principal_type(email),
+            "uid": uid_for(key),
+            "principalType": item.get("principal_type") or caps_governance.principal_type(key),
             "status": item.get("status") or "active",
             "ruleSource": rs or eff_src,
             "effectiveSource": eff_src,
@@ -480,16 +486,33 @@ def _public_group_members(gcap, gid, cap_rule_raw=None, policy=None):
     return out
 
 
+def _dedup_principals(values):
+    """Deduplicates a sequence of emails / WIF URIs.
+
+    Google Accounts deduplicate case-insensitively. Workforce Identity Federation principals
+    (`principal://.../workforcePools/<pool>/subject/<SUBJECT>`) deduplicate by canonical URI with exact
+    case-sensitive subject so two distinct WIF subjects differing only by case are never dropped."""
+    by_wire = {}
+    for m in values or ():
+        if not isinstance(m, str) or not m.strip():
+            continue
+        wire = caps_governance.preserve_principal(m)
+        by_wire.setdefault(wire, wire)
+    return sorted(by_wire.values(), key=lambda v: (v.lower(), v))
+
+
 def _public_group(g, gcap=None, policy=None, mode="caps_api"):
     gid = str(g.get("id") or "")
-    members = sorted({str(m).strip().lower() for m in (g.get("members") or ()) if m})
-    synced = sorted({str(m).strip().lower() for m in (g.get("synced_members") or ()) if m})
-    excluded = sorted({str(m).strip().lower() for m in (g.get("excluded") or ()) if m})
+    members = _dedup_principals(g.get("members"))
+    synced = _dedup_principals(g.get("synced_members"))
+    excluded = _dedup_principals(g.get("excluded"))
+    excl_wires = {caps_governance.preserve_principal(m) for m in excluded}
     eff_raw = g.get("effective_members")
     if isinstance(eff_raw, list):
-        effective = sorted({str(m).strip().lower() for m in eff_raw if m})
+        effective = _dedup_principals(eff_raw)
     else:
-        effective = sorted((set(members) | set(synced)) - set(excluded))
+        combined = _dedup_principals(members + synced)
+        effective = [m for m in combined if caps_governance.preserve_principal(m) not in excl_wires]
     cap_rule_raw = g.get("cap_rule") if isinstance(g.get("cap_rule"), dict) else (
         (gcap or {}).get("rule") if isinstance((gcap or {}).get("rule"), dict) else None
     )
@@ -564,57 +587,98 @@ def _local_mutate(ctx, fn):
 
 
 def _local_effective_members(g):
-    return sorted((set(g.get("members") or ()) | set(g.get("synced_members") or ())) - set(g.get("excluded") or ()))
+    excl_wires = {caps_governance.preserve_principal(m) for m in (g.get("excluded") or ()) if isinstance(m, str) and m.strip()}
+    combined = _dedup_principals(list(g.get("members") or ()) + list(g.get("synced_members") or ()))
+    return [m for m in combined if caps_governance.preserve_principal(m) not in excl_wires]
 
 
 def _local_winning_group(groups_map, email):
     """Returns (gid, group_dict) of the lowest-priority local group that governs `email` with a cap_rule or block."""
+    target_wire = caps_governance.preserve_principal(email)
     ordered = sorted(
         groups_map.values(),
         key=lambda g: (to_int(g.get("priority")) if g.get("priority") is not None else 100, str(g.get("id") or "")),
     )
     for g in ordered:
-        if email in _local_effective_members(g) and (g.get("block") or g.get("cap_rule")):
+        eff_wires = {caps_governance.preserve_principal(m) for m in _local_effective_members(g)}
+        if target_wire in eff_wires and (g.get("block") or g.get("cap_rule")):
             return g.get("id"), g
     return None, None
 
 
 def _reconcile_local_members(ctx, fw, affected_emails, groups_map, mirror, force_unblock=False):
-    """Fans out local fallback group policies onto per-user Caps API rules without overwriting explicit user rules."""
-    for email in sorted({e for e in affected_emails if e}):
-        exc = mirror.get(email)
+    """Fans out local fallback group policies onto per-user Caps API rules without overwriting explicit user rules.
+    Uses POST /v1/caps/users/batch (100 items/request) with paced 429-aware legacy fallback."""
+    batch_items = []
+    extra_unblocks = []
+    for email in _dedup_principals(affected_emails):
+        key = caps_governance.principal_key(email)
+        exc = mirror.get(key)
         if exc and not str(exc.get("note") or "").startswith("[group:"):
             continue   # explicit user-level exception rule always wins over any group
         gid, grp = _local_winning_group(groups_map, email)
         if grp is None:
-            fw.call("DELETE", caps_governance.USER_RULE_PATH, email, ok_statuses=(404,))
-            fw.call("POST", caps_governance.UNBLOCK_PATH, email,
-                    {"reason": "Group rule removed (AI Control Plane)."}, ok_statuses=(404,))
+            batch_items.append({
+                "email": email,
+                "action": "clear_rule",
+                "reason": "Group rule removed (AI Control Plane).",
+            })
             continue
         note_prefix = "[group:%s] " % gid
         block = grp.get("block")
         rule = grp.get("cap_rule")
         if block or (rule and rule.get("type") == "block"):
             note = (note_prefix + str((block or {}).get("reason") or (rule or {}).get("note") or "Blocked by group"))[:200]
-            fw.call("PUT", caps_governance.USER_RULE_PATH, email, {"type": "block", "note": note})
-            fw.call("POST", caps_governance.BLOCK_PATH, email, {"reason": note})
+            batch_items.append({"email": email, "action": "block_with_rule", "type": "block", "note": note, "reason": note})
         elif rule and rule.get("type") == "allow":
             note = (note_prefix + str(rule.get("note") or "Allowed by group"))[:200]
-            body = {"type": "allow", "note": note}
+            item = {"email": email, "action": "allow_with_rule", "type": "allow", "note": note, "reason": note}
             if rule.get("until"):
-                body["until"] = rule["until"]
-            fw.call("PUT", caps_governance.USER_RULE_PATH, email, body)
-            fw.call("POST", caps_governance.UNBLOCK_PATH, email, {"reason": note}, ok_statuses=(404,))
+                item["until"] = rule["until"]
+            batch_items.append(item)
         elif rule and rule.get("type") == "limit":
             note = (note_prefix + str(rule.get("note") or "Group cap"))[:200]
-            body = {"type": "limit", "note": note}
+            item = {"email": email, "action": "put_cap", "type": "limit", "note": note}
             for k in ("cost_cap", "token_cap", "request_cap", "until"):
                 if rule.get(k) is not None:
-                    body[k] = rule[k]
-            fw.call("PUT", caps_governance.USER_RULE_PATH, email, body)
+                    item[k] = rule[k]
+            batch_items.append(item)
             if force_unblock:
-                fw.call("POST", caps_governance.UNBLOCK_PATH, email,
-                        {"reason": "Group block lifted (AI Control Plane)."}, ok_statuses=(404,))
+                extra_unblocks.append({"email": email, "action": "unblock",
+                                       "reason": "Group block lifted (AI Control Plane)."})
+
+    def _legacy_reconcile(it, _gidx, paced):
+        act = it["action"]
+        em = it["email"]
+        if act == "clear_rule":
+            paced(lambda: fw.call("DELETE", caps_governance.USER_RULE_PATH, em, ok_statuses=(404,)))
+            paced(lambda: fw.call("POST", caps_governance.UNBLOCK_PATH, em,
+                                  {"reason": it.get("reason") or "Group rule removed (AI Control Plane)."},
+                                  ok_statuses=(404,)))
+        elif act == "block_with_rule":
+            note = it.get("note") or it.get("reason") or "Blocked by group"
+            paced(lambda: fw.call("PUT", caps_governance.USER_RULE_PATH, em, {"type": "block", "note": note}))
+            paced(lambda: fw.call("POST", caps_governance.BLOCK_PATH, em, {"reason": note}))
+        elif act == "allow_with_rule":
+            note = it.get("note") or it.get("reason") or "Allowed by group"
+            body = {"type": "allow", "note": note}
+            if it.get("until"):
+                body["until"] = it["until"]
+            paced(lambda: fw.call("PUT", caps_governance.USER_RULE_PATH, em, body))
+            paced(lambda: fw.call("POST", caps_governance.UNBLOCK_PATH, em, {"reason": note}, ok_statuses=(404,)))
+        elif act == "put_cap":
+            body = {k: v for k, v in it.items() if k in ("type", "note", "cost_cap", "token_cap", "request_cap", "until")}
+            paced(lambda: fw.call("PUT", caps_governance.USER_RULE_PATH, em, body))
+        elif act == "unblock":
+            paced(lambda: fw.call("POST", caps_governance.UNBLOCK_PATH, em,
+                                  {"reason": it.get("reason") or "Group block lifted (AI Control Plane)."},
+                                  ok_statuses=(404,)))
+        return {"email": em, "action": act, "status": "applied", "message": "Applied."}
+
+    if batch_items:
+        caps_governance.execute_batch_user_actions(ctx, fw, batch_items, fallback_fn=_legacy_reconcile, reconcile=False)
+    if extra_unblocks:
+        caps_governance.execute_batch_user_actions(ctx, fw, extra_unblocks, fallback_fn=_legacy_reconcile, reconcile=False)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -635,9 +699,11 @@ def _group_usage_rows(client, start, end):
     rows = {}
     for row in (reply.data or {}).get("data") or []:
         if isinstance(row, dict):
-            email = str(row.get("email") or "").strip().lower()
-            if identity.is_person_key(email) or caps_governance.is_service_account(email):
-                rows[email] = row
+            raw_p = caps_governance.row_raw_principal(row)
+            key = caps_governance.principal_key(raw_p)
+            if identity.is_person_key(key) or caps_governance.is_service_account(key):
+                wire = caps_governance.preserve_principal(raw_p)
+                rows[wire] = row
     return reply, rows
 
 
@@ -653,26 +719,28 @@ def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_
     if isinstance(usage_rows, dict):
         for email, row in usage_rows.items():
             if isinstance(row, dict):
-                u_map[str(email).strip().lower()] = row
+                wire = caps_governance.preserve_principal(caps_governance.row_raw_principal(row) or str(email))
+                u_map[wire] = row
     c_map = {}
     if isinstance(cap_rows, dict):
         for email, row in cap_rows.items():
             if isinstance(row, dict):
-                c_map[str(email).strip().lower()] = row
+                wire = caps_governance.preserve_principal(caps_governance.row_raw_principal(row) or str(email))
+                c_map[wire] = row
     policy_metered = set(caps_governance._metered(policy or {}))
 
     for g in groups:
         if not isinstance(g, dict):
             continue
         details_by_email = {
-            str(md.get("email") or "").strip().lower(): md
+            caps_governance.preserve_principal(str(md.get("email") or "")): md
             for md in (g.get("memberDetails") or ())
             if isinstance(md, dict) and md.get("email")
         }
         member_emails = []
         seen = set()
         for em in list(g.get("effectiveMembers") or ()) + list(details_by_email.keys()):
-            norm = str(em or "").strip().lower()
+            norm = caps_governance.preserve_principal(str(em or ""))
             if norm and norm not in seen:
                 seen.add(norm)
                 member_emails.append(norm)
@@ -985,9 +1053,24 @@ def groups_snapshot(ctx, client=None, fresh=False, policy=None, include_inherite
 
     by_id = {g["id"]: g for g in public}
     member_groups = {}
+    raw_principals = {}
+    wif_variants = {}
     for g in public:
         for email in g["effectiveMembers"]:
-            member_groups.setdefault(email, []).append({
+            if identity.is_workforce_key(email):
+                wif_variants.setdefault(caps_governance.principal_key(email), set()).add(
+                    caps_governance.preserve_principal(email))
+    colliding_wif = {k for k, vs in wif_variants.items() if len(vs) > 1}
+    for k in colliding_wif:
+        raw_principals[k] = None
+    for g in public:
+        for email in g["effectiveMembers"]:
+            lkey = caps_governance.principal_key(email)
+            is_col = identity.is_workforce_key(email) and lkey in colliding_wif
+            mkey = caps_governance.preserve_principal(email) if is_col else lkey
+            if identity.is_workforce_key(email) and not is_col:
+                raw_principals[lkey] = caps_governance.prefer_principal_case(raw_principals.get(lkey), email)
+            member_groups.setdefault(mkey, []).append({
                 "id": g["id"],
                 "name": g["name"],
                 "priority": g["priority"],
@@ -1004,6 +1087,7 @@ def groups_snapshot(ctx, client=None, fresh=False, policy=None, include_inherite
         "groups": public,
         "byId": by_id,
         "memberGroups": member_groups,
+        "rawPrincipals": raw_principals,
         "readable": readable,
         "discovery": disc,
         "iamEmails": iam_emails,
@@ -1088,8 +1172,9 @@ def list_groups(ctx):
     if ok_cu and isinstance(getattr(cu_reply, "data", None), dict):
         caps_governance._note(ctx, caps_governance.USERS_PATH, cu_reply)
         for row in cu_reply.data.get("data") or ():
-            if isinstance(row, dict) and row.get("email"):
-                cap_rows[str(row["email"]).strip().lower()] = row
+            if isinstance(row, dict) and (row.get("raw_principal") or row.get("email")):
+                wire = caps_governance.preserve_principal(caps_governance.row_raw_principal(row))
+                cap_rows[wire] = row
 
     range_first, range_last = pred_first, pred_today
     usage_rows = {}
@@ -2076,7 +2161,7 @@ def _still_blocked(res):
     for item in res.get("still_blocked_details") or res.get("members_still_blocked") or ():
         row = item if isinstance(item, dict) else {"email": item}
         if isinstance(row.get("email"), str) and row["email"]:
-            email = row["email"].strip().lower()
+            email = caps_governance.preserve_principal(caps_governance.row_raw_principal(row))
             out.append({"email": email, "uid": uid_for(email), "principalType": caps_governance.principal_type(email),
                         "source": str(row.get("source") or "")[:120] or None,
                         "when": "next_run" if row.get("when") == "next_run" else "now"})
@@ -2231,8 +2316,22 @@ def bulk_user_action(ctx):
     # Regular read (cached copies of this process dropped first); fresh=true would re-read every deny policy live.
     payload, internal = caps_governance._require_status(ctx, fresh=False)
     until = caps_governance._until_text(caps_governance._period_end(ctx, internal)) if scope == "period" else None
-    admins = (ctx.settings.get("security") or {}).get("admins") or []
-    fw = caps_governance.Forwarder(ctx)
+    raw_principals = dict(internal.get("rawPrincipals") or {})
+    wif_variants = {}
+    for em in emails:
+        if identity.is_workforce_key(em):
+            k = caps_governance.principal_key(em)
+            wire_em = caps_governance.preserve_principal(em)
+            wif_variants.setdefault(k, set()).add(wire_em)
+            if raw_principals.get(k) and raw_principals.get(k) != wire_em:
+                wif_variants[k].add(raw_principals[k])
+    colliding_wif = {k for k, vs in wif_variants.items() if len(vs) > 1}
+    for k, vs in wif_variants.items():
+        if k in colliding_wif:
+            raw_principals[k] = None
+        else:
+            raw_principals[k] = next(iter(vs))
+    fw = caps_governance.Forwarder(ctx, raw_principals=raw_principals)
     feats = caps_identity.features(ctx)
     if act in ("limit", "clear_rule") and not feats["known"]:
         raise ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
@@ -2241,89 +2340,158 @@ def bulk_user_action(ctx):
     cap_rows = dict(internal.get("capsRows") or {})
     service_rows = internal.get("capsServiceRows") or {}
     all_cap_rows = {**service_rows, **cap_rows}
-    results = []
-    mirrored_put = []
-    mirrored_del = []
-    stopped = None
 
-    for email in emails:
-        uid = uid_for(email)
+    # Phase 1: pre-validate every target and separate skipped entries from executable batch items.
+    results = [None] * len(emails)
+    batch_items = []
+    batch_meta = []   # (result_slot, key, wire_email, uid, mirror_put_item_or_None, mirror_del_key_or_None, ok_msg)
+
+    for idx, raw_target in enumerate(emails):
+        key = caps_governance.principal_key(raw_target)
+        is_wif = identity.is_workforce_key(raw_target)
+        is_colliding = is_wif and key in colliding_wif
+        wire_email = (caps_governance.preserve_principal(raw_target) if is_wif
+                      else (raw_principals.get(key) or caps_governance.preserve_principal(raw_target)))
+        uid = caps_governance.uid_for_principal(key, wire_email, colliding=is_colliding)
+        row_lookup_key = wire_email if (is_colliding and wire_email in all_cap_rows) else key
         if act == "block":
             try:
-                caps_governance._refuse_lockout(ctx, email)
+                caps_governance._refuse_lockout(ctx, key)
             except ApiError as err:
-                results.append({"email": email, "uid": uid, "status": "skipped", "message": err.message})
+                results[idx] = {"email": wire_email, "uid": uid, "status": "skipped", "message": err.message}
                 continue
-        if stopped is not None:
-            results.append({"email": email, "uid": uid, "status": "failed", "message": stopped})
-            continue
-        refusal = _bulk_refusal(ctx, act, email, (internal.get("capsServiceRows") or {}).get(email))
+        refusal = _bulk_refusal(ctx, act, key, service_rows.get(key))
         if refusal:
-            results.append({"email": email, "uid": uid, "status": "skipped", "message": refusal})
+            results[idx] = {"email": wire_email, "uid": uid, "status": "skipped", "message": refusal}
             continue
-        try:
-            if act == "block":
-                reason = note or "Blocked in bulk by an administrator."
-                fw.call("PUT", caps_governance.USER_RULE_PATH, email, caps_governance._rule_body("block", None, reason))
-                fw.call("POST", caps_governance.BLOCK_PATH, email, {"reason": reason})
-                mirrored_put.append(governance._exception_item(ctx, email, "block", None, reason))
-                results.append({"email": email, "uid": uid, "status": "applied", "message": "Blocked."})
-            elif act == "allow":
-                reason = note or "Allowed in bulk by an administrator."
-                fw.call("PUT", caps_governance.USER_RULE_PATH, email, caps_governance._rule_body("allow", until, reason))
-                fw.call("POST", caps_governance.UNBLOCK_PATH, email, {"reason": reason}, ok_statuses=(404,))
-                item = governance._exception_item(ctx, email, "allow", None, reason)
+        if act == "block":
+            reason = note or "Blocked in bulk by an administrator."
+            item = {"email": wire_email, "action": "block_with_rule", "type": "block", "note": reason, "reason": reason}
+            mput = governance._exception_item(ctx, key, "block", None, reason)
+            batch_items.append(item)
+            batch_meta.append((idx, key, wire_email, uid, mput, None, "Blocked."))
+        elif act == "allow":
+            reason = note or "Allowed in bulk by an administrator."
+            item = {"email": wire_email, "action": "allow_with_rule", "type": "allow", "note": reason, "reason": reason}
+            if until is not None:
                 item["until"] = until
-                mirrored_put.append(item)
-                results.append({"email": email, "uid": uid, "status": "applied", "message": "Allowed."})
-            elif act == "limit":
-                reason = note or "Bulk individual cap."
-                if previews and not caps_governance.is_service_account(email) and _over(cap_rows.get(email), caps):
-                    # Saving it would suspend this person at the next run; in bulk nobody sees who that is.
-                    results.append({"email": email, "uid": uid, "status": "skipped", "message": BULK_ALREADY_OVER})
-                    continue
-                rule = caps_governance._rule_body("limit", until, reason, caps)
-                if caps_governance.is_service_account(email):
-                    rule["on_limit"] = "notify"
-                fw.call("PUT", caps_governance.USER_RULE_PATH, email, rule)
-                item = governance._exception_item(ctx, email, "limit", None, reason, caps)
-                item["until"] = until
-                mirrored_put.append(item)
-                results.append({"email": email, "uid": uid, "status": "applied", "message": "Cap saved."})
-            elif act == "clear_rule":
-                if previews and _over_without_rule(email, all_cap_rows.get(email), fallback):
-                    results.append({"email": email, "uid": uid, "status": "skipped", "message": BULK_WOULD_SUSPEND})
-                    continue
-                fw.call("DELETE", caps_governance.USER_RULE_PATH, email, ok_statuses=(404,))
-                row = all_cap_rows.get(email) or {}
-                # Service accounts are not in the person rows, so their manual block was never lifted here (live QA):
-                # their unblock is always sent (404 = nothing to lift).
-                if (row.get("status") == "blocked" and row.get("block_source") in ("manual", "rule")) or \
-                        not identity.is_person_key(email):
-                    fw.call("POST", caps_governance.UNBLOCK_PATH, email,
-                            {"reason": note or "User rule cleared in bulk."}, ok_statuses=(404,))
-                mirrored_del.append(email)
-                results.append({"email": email, "uid": uid, "status": "applied", "message": "User rule removed."})
-        except CapsApiError as err:
-            if err.unavailable and not any(r["status"] == "applied" for r in results):
-                raise fw.fail("bulk_user_action", "%d users" % len(emails), err, {"bulkAction": act})
-            if err.code == "caps_api_timeout" or err.status == 504:
-                stopped = "Not sent: an earlier request timed out, so remaining items were stopped."
-                results.append({
-                    "email": email, "uid": uid, "status": "unknown", "resultUnknown": True,
-                    "message": caps_client.UNKNOWN_RESULT,
-                })
+            mput = governance._exception_item(ctx, key, "allow", None, reason)
+            mput["until"] = until
+            batch_items.append(item)
+            batch_meta.append((idx, key, wire_email, uid, mput, None, "Allowed."))
+        elif act == "limit":
+            reason = note or "Bulk individual cap."
+            if previews and not caps_governance.is_service_account(key) and _over(cap_rows.get(key), caps):
+                # Saving it would suspend this person at the next run; in bulk nobody sees who that is.
+                results[idx] = {"email": wire_email, "uid": uid, "status": "skipped", "message": BULK_ALREADY_OVER}
                 continue
+            rule = caps_governance._rule_body("limit", until, reason, caps)
+            if caps_governance.is_service_account(key):
+                rule["on_limit"] = "notify"
+            item = dict(rule, email=wire_email, action="put_cap")
+            mput = governance._exception_item(ctx, key, "limit", None, reason, caps)
+            mput["until"] = until
+            batch_items.append(item)
+            batch_meta.append((idx, key, wire_email, uid, mput, None, "Cap saved."))
+        elif act == "clear_rule":
+            if previews and _over_without_rule(key, all_cap_rows.get(key), fallback):
+                results[idx] = {"email": wire_email, "uid": uid, "status": "skipped", "message": BULK_WOULD_SUSPEND}
+                continue
+            row = all_cap_rows.get(key) or {}
+            needs_unblock = (row.get("status") == "blocked" and row.get("block_source") in ("manual", "rule")) or \
+                not identity.is_person_key(key)
+            item = {
+                "email": wire_email,
+                "action": "clear_rule" if needs_unblock else "delete_cap",
+                "reason": note or "User rule cleared in bulk.",
+            }
+            batch_items.append(item)
+            batch_meta.append((idx, key, wire_email, uid, None, key, "User rule removed."))
+
+    # Phase 2: execute via POST /v1/caps/users/batch (1 atomic request for up to 100 users!), with automatic
+    # paced 429-aware legacy fallback if connected to an older Caps API returning HTTP 404/405.
+    mirrored_put = []
+    mirrored_del = []
+    legacy_stopped = {"msg": None}
+    legacy_applied = {"count": 0}
+
+    def _legacy_bulk_item(it, gidx, paced):
+        slot, key, wire_email, uid, _mput, _mdel, ok_msg = batch_meta[gidx]
+        if legacy_stopped["msg"] is not None:
+            return {"email": wire_email, "action": it["action"], "status": "failed", "message": legacy_stopped["msg"]}
+        try:
+            if it["action"] == "block_with_rule":
+                reason = it.get("reason") or it.get("note") or "Blocked in bulk by an administrator."
+                paced(lambda: fw.call("PUT", caps_governance.USER_RULE_PATH, wire_email,
+                                      caps_governance._rule_body("block", None, reason)))
+                paced(lambda: fw.call("POST", caps_governance.BLOCK_PATH, wire_email, {"reason": reason}))
+            elif it["action"] == "allow_with_rule":
+                reason = it.get("reason") or it.get("note") or "Allowed in bulk by an administrator."
+                paced(lambda: fw.call("PUT", caps_governance.USER_RULE_PATH, wire_email,
+                                      caps_governance._rule_body("allow", it.get("until"), reason)))
+                paced(lambda: fw.call("POST", caps_governance.UNBLOCK_PATH, wire_email,
+                                      {"reason": reason}, ok_statuses=(404,)))
+            elif it["action"] == "put_cap":
+                rule_payload = {k: v for k, v in it.items() if k not in ("email", "action")}
+                paced(lambda: fw.call("PUT", caps_governance.USER_RULE_PATH, wire_email, rule_payload))
+            elif it["action"] in ("clear_rule", "delete_cap"):
+                paced(lambda: fw.call("DELETE", caps_governance.USER_RULE_PATH, wire_email, ok_statuses=(404,)))
+                if it["action"] == "clear_rule":
+                    paced(lambda: fw.call("POST", caps_governance.UNBLOCK_PATH, wire_email,
+                                          {"reason": it.get("reason") or "User rule cleared in bulk."},
+                                          ok_statuses=(404,)))
+            legacy_applied["count"] += 1
+            return {"email": wire_email, "action": it["action"], "status": "applied", "message": ok_msg}
+        except CapsApiError as err:
+            if err.unavailable and legacy_applied["count"] == 0:
+                raise
+            if err.code == "caps_api_timeout" or err.status == 504:
+                legacy_stopped["msg"] = "Not sent: an earlier request timed out, so remaining items were stopped."
+                return {"email": wire_email, "action": it["action"], "status": "unknown", "resultUnknown": True,
+                        "message": caps_client.UNKNOWN_RESULT}
             msg = "The Caps API refused the change: %s" % err.message
             if err.unavailable:
-                stopped = "Not applied: the Caps API became unavailable."
-                msg = stopped
-            results.append({"email": email, "uid": uid, "status": "failed", "message": msg})
+                legacy_stopped["msg"] = "Not applied: the Caps API became unavailable."
+                msg = legacy_stopped["msg"]
+            return {"email": wire_email, "action": it["action"], "status": "failed", "message": msg}
 
-    for item in mirrored_put:
-        caps_governance._mirror_put(ctx, item)
-    for email in mirrored_del:
-        caps_governance._mirror_remove(ctx, email)
+    if batch_items:
+        try:
+            batch_out = caps_governance.execute_batch_user_actions(
+                ctx, fw, batch_items, fallback_fn=_legacy_bulk_item, reconcile=True, dry_run=False
+            )
+        except CapsApiError as err:
+            raise fw.fail("bulk_user_action", "%d users" % len(emails), err, {"bulkAction": act})
+        for r in batch_out["results"]:
+            gidx = r.get("global_index", 0)
+            if not (0 <= gidx < len(batch_meta)):
+                continue
+            slot, key, wire_email, uid, mput, mdel, ok_msg = batch_meta[gidx]
+            status_val = r.get("status") or "failed"
+            # G2-05: For clear_rule/delete_cap, Caps API returns status="skipped" when Caps itself has no rule
+            # (whereas ACP-only credit terms like paidBudget/creditMonth live only in ACP's settings.json mirror).
+            # Always clear the ACP mirror and report cleared/applied so credit rules cannot get stuck!
+            clear_no_caps_rule = (act == "clear_rule" and status_val == "skipped")
+            effective_status = "applied" if clear_no_caps_rule else status_val
+            entry = {
+                "email": wire_email,
+                "uid": uid,
+                "status": effective_status,
+                "message": ok_msg if effective_status == "applied" else (r.get("message") or "Failed."),
+            }
+            if r.get("resultUnknown"):
+                entry["resultUnknown"] = True
+            results[slot] = entry
+            if effective_status == "applied":
+                if mput is not None:
+                    mirrored_put.append(mput)
+                if mdel is not None:
+                    mirrored_del.append(mdel)
+
+    results = [r for r in results if r is not None]
+    # Coalesce ALL mirrored rule updates into ONE single GCS CAS write to control-plane/settings.json!
+    if mirrored_put or mirrored_del:
+        caps_governance._mirror_batch(ctx, puts=mirrored_put, removes=mirrored_del)
     if fw.calls:
         caps_governance.after_write(ctx)
     done = [r for r in results if r["status"] == "applied"]

@@ -3,7 +3,7 @@
 이 문서는 **설치 전에** 고객 환경이 준비되어 있는지 확인하고, 조직 정책·VPC Service Controls·권한·네트워크 제약이 있는
 환경에서 무엇이 자동으로 처리되고 무엇을 누구에게 요청해야 하는지를 정리합니다. 여기 적힌 내용은 설치 스크립트
 (`scripts/install.sh`, `scripts/deploy.sh`, `scripts/teardown.sh`, `scripts/lib/common.sh`)의 실제 동작만 옮긴 것입니다.
-실환경에서 아직 확인하지 못한 동작은 [12. 실환경 검증이 남은 항목](#12-실환경-검증이-남은-항목)에 따로 적었습니다.
+실환경에서 아직 확인하지 못한 동작은 [12. 실환경 검증이 남은 항목](#실환경-검증이-남은-항목)에 따로 적었습니다.
 
 - 설치 명령과 리포트 형식: [README 3장](../README.md#3-빠른-시작-명령-한-번으로-배포)
 - Caps API(먼저 설치)의 요구사항: Caps API 저장소의 `docs/install-environment-guide.md`
@@ -19,7 +19,7 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
   --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID
 ```
 
-`<릴리스 태그>` 는 설치할 릴리스(예: `v2.12.1`)입니다. `ACP_REF` 를 주면 그 태그의 소스를 내려받아 실행하고, 리포트의
+`<릴리스 태그>` 는 설치할 릴리스(예: `v2.13.0`)입니다. `ACP_REF` 를 주면 그 태그의 소스를 내려받아 실행하고, 리포트의
 재실행 명령도 같은 릴리스로 적힙니다. 주지 않으면 `main` 을 내려받습니다(리포트의 재실행 명령은 내려받은 소스의 버전
 태그로 고정해서 적습니다).
 
@@ -65,7 +65,7 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
 | macOS / Linux 터미널 | 지원 | 위 도구가 있어야 함 |
 | 비대화형(CI, 파이프) | 지원 | `--project` 를 주면 질문 없이 진행. 로그인 세션이 만료되어 있으면 재로그인을 띄우지 않고 원인과 함께 중단. `teardown.sh` 는 터미널이 없으면 `--yes` 가 있어야 하며, 없으면 아무것도 지우지 않고 이유를 출력하고 멈춤 |
 | 서비스 계정으로 실행 | 지원 | 서비스 계정은 대시보드 관리자(`ADMIN_EMAILS`)로 등록하지 않음. `--admins <이메일>` 로 지정하거나 내장 `admin` 계정으로 로그인 |
-| 서비스 계정 사칭 (`gcloud config set auth/impersonate_service_account SA` 또는 `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`) | 권한 점검·안내는 사칭한 서비스 계정 기준 | `bq` 호출이 사칭 설정을 따르는지는 실환경 검증이 남아 있음([12장](#12-실환경-검증이-남은-항목)) |
+| 서비스 계정 사칭 (`gcloud config set auth/impersonate_service_account SA` 또는 `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`) | 권한 점검·안내는 사칭한 서비스 계정 기준 | `bq` 호출이 사칭 설정을 따르는지는 실환경 검증이 남아 있음([12장](#실환경-검증이-남은-항목)) |
 | Windows (PowerShell/cmd) | 미지원 | Cloud Shell 사용 |
 
 ---
@@ -205,7 +205,7 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
 추가해야 합니다(리포트의 YAML 은 `accessLevel: "*"` + 설치 계정 ID 로 작성되어 접근 수준 없이도 적용할 수 있습니다).
 
 감사 로그 싱크의 작성자 ID(writer identity)가 경계를 통과하는지는 사전 점검이 확인하지 못합니다. 싱크와 대상 데이터세트가
-같은 프로젝트에 있으므로 같은 경계 안이지만, 실환경 확인이 남아 있습니다([12장](#12-실환경-검증이-남은-항목)).
+같은 프로젝트에 있으므로 같은 경계 안이지만, 실환경 확인이 남아 있습니다([12장](#실환경-검증이-남은-항목)).
 
 ---
 

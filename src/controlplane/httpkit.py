@@ -72,6 +72,22 @@ MAX_BODY_BYTES = 64 * 1024
 MAX_DRAIN_BYTES = 32 * 1024 * 1024
 DRAIN_CHUNK = 64 * 1024
 MAX_QUERY_FIELDS = 64
+MAX_QUERY_VALUE_LEN = 700
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_LOG_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def sanitize_log_value(value, limit=200, *, replace_ctrl=" ", escape_quotes=True):
+    """Neutralizes CRLF, C0/C1 control chars, Unicode line separators, ANSI escape sequences, and double quotes
+    so untrusted values cannot forge structured stdout log lines or break key=value parsers."""
+    text = _ANSI_CSI_RE.sub("", str(value or ""))
+    text = _ANSI_OSC_RE.sub("", text)
+    text = text.replace("\x1b", "")
+    text = _LOG_UNSAFE_RE.sub(replace_ctrl, text)
+    if escape_quotes:
+        text = text.replace("\\", "\\\\").replace('"', '\\"')
+    return text[:limit]
 
 
 class ApiError(Exception):
@@ -385,7 +401,7 @@ def parse_query(query):
         raise ApiError("bad_request", "Too many query parameters.")
     out = {}
     for key, value in pairs:
-        if len(key) > 64 or len(value) > 512:
+        if len(key) > 64 or len(value) > MAX_QUERY_VALUE_LEN:
             raise ApiError("bad_request", "Query parameter is too long.")
         out.setdefault(key, value)
     return out
@@ -642,6 +658,8 @@ class BaseHandler(BaseHTTPRequestHandler):
             # uptime checks on Cloud Run use /health; /healthz stays for local and container checks.
             if path in ("/health", "/healthz"):
                 self.send_json(200, {"status": "ok"})
+            elif path == "/readyz":
+                self.handle_readyz()
             elif path == "/api" or path.startswith("/api/"):
                 self.handle_api(method, path, split.query)
             elif self.handle_page(method, path, split.query):
@@ -657,12 +675,21 @@ class BaseHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception:  # pylint: disable=broad-except
-            LOG.exception("unhandled error method=%s path=%s", method, self._safe_path())
+            LOG.exception("unhandled error method=%s path=%s",
+                          sanitize_log_value(method, limit=32, replace_ctrl=""), self._safe_path())
             self.send_error_json(ApiError("internal", "An internal error occurred."))
         finally:
             self._request_identity = None
             self._request_settings = None
             self._log_access(method)
+
+    def handle_readyz(self):
+        """Readiness probe: fails closed (503) if the backing settings store has never loaded cleanly."""
+        mgr = getattr(getattr(self, "app", None), "settings", None)
+        if mgr is not None and not getattr(mgr, "loaded_once", True):
+            self.send_json(503, {"status": "unavailable", "reason": "settings_store_unready"})
+            return
+        self.send_json(200, {"status": "ok"})
 
     def handle_api(self, method, path, query):  # pragma: no cover - abstract
         raise ApiError("not_found", "Endpoint not found.")
@@ -685,7 +712,8 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     def _safe_path(self):
         try:
-            return urllib.parse.urlsplit(self.path).path[:200]
+            raw = urllib.parse.urlsplit(self.path).path
+            return sanitize_log_value(raw, limit=200, replace_ctrl="")
         except Exception:  # pylint: disable=broad-except
             return "-"
 
@@ -694,7 +722,8 @@ class BaseHandler(BaseHTTPRequestHandler):
             elapsed = int((time.monotonic() - (self._t0 or time.monotonic())) * 1000)
         except Exception:  # pylint: disable=broad-except
             elapsed = 0
-        LOG.info("%s %s status=%s ms=%d", method, self._safe_path(), getattr(self, "_status", 0),
+        safe_method = sanitize_log_value(method, limit=32, replace_ctrl="")
+        LOG.info("%s %s status=%s ms=%d", safe_method, self._safe_path(), getattr(self, "_status", 0),
                  elapsed)
 
     def _write(self, status, body, content_type, cache_control, extra_headers=(), nonce=None):

@@ -237,8 +237,25 @@ export function blockingLayersCallout(iam) {
     layers.length ? h('ul', { class: 'blc-list' }, layers.map((item) => {
       const svcs = Array.isArray(item.services) && item.services.length ? serviceNames(item.services) : null;
       const until = item.until ? t('Until {time}', { time: fmt.dateTimeDay(item.until, tz) }) : null;
-      const projs = Array.isArray(item.projects) && item.projects.length ? item.projects.join(', ') : null;
-      const metaParts = [until, item.source || null, projs, item.reason || null].filter(Boolean);
+      const rawProjects = Array.isArray(item.projects) ? item.projects.map((p) => String(p || '').trim()).filter(Boolean) : [];
+      const rawSource = String(item.source || '').trim();
+      let sourceText = null;
+      let dedupProject = null;
+      if (rawSource) {
+        if (/^group:/i.test(rawSource)) {
+          sourceText = t('Group: {name}', { name: rawSource.slice(rawSource.indexOf(':') + 1).trim() });
+        } else if (/^(?:project|project_cap):/i.test(rawSource)) {
+          const pid = rawSource.slice(rawSource.indexOf(':') + 1).trim();
+          sourceText = t('Project: {id}', { id: pid });
+          dedupProject = pid;
+        } else {
+          sourceText = serverText(rawSource);
+        }
+      }
+      const extraProjects = dedupProject ? rawProjects.filter((p) => p !== dedupProject) : rawProjects;
+      const projs = extraProjects.length ? extraProjects.join(', ') : null;
+      const reason = item.reason ? serverText(item.reason) : null;
+      const metaParts = [until, sourceText, projs, reason].filter(Boolean);
       return h('li', { class: 'blc-item', 'data-layer': String(item.layer || '') },
         h('div', { class: 'blc-item-main' },
           h('span', { class: 'blc-item-label' }, blockingLayerLabel(item.layer)),

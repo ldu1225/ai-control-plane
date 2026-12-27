@@ -622,6 +622,9 @@ def owner_label(owner: str, lang: str = "ko") -> str:
 # ---------------------------------------------------------------------------------------------------- masking
 _SECRET_RES = [
     (re.compile(r"gcpai_[A-Za-z0-9_\-]{6,}"), "gcpai_****"),
+    (re.compile(r"whsec_[A-Za-z0-9_\-]{12,}"), "whsec_****"),
+    (re.compile(r"acp-init-[A-Za-z0-9_\-]{8,}"), "acp-init-****"),
+    (re.compile(r"acp-reset-[A-Za-z0-9_\-]{8,}"), "acp-reset-****"),
     (re.compile(r"GOCSPX-[0-9A-Za-z_\-]{10,}"), "GOCSPX-****"),
     (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "AIza****"),
     (re.compile(r"ya29\.[0-9A-Za-z_\-.]+"), "ya29.****"),
@@ -641,7 +644,7 @@ _SECRET_FLAG_RE = re.compile(
     r"^--?[a-z0-9-]*(password|passwd|secret|token|api-key|apikey|admin-key|bootstrap-key)[a-z0-9-]*$",
     re.I,
 )
-_SECRET_SWITCHES = {"--rotate-caps-api-key"}
+_SECRET_SWITCHES = {"--rotate-caps-api-key", "--reset-admin-password"}
 # Flags whose values are Secret Manager resource names (not secret payloads) and should remain intact in re-run commands.
 _SECRET_RESOURCE_NAME_FLAGS = {"--session-secret"}
 

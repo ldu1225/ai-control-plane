@@ -6,9 +6,10 @@ The control plane is a backend-for-frontend here: the browser never talks to the
   another host). http is accepted only for a loopback host outside Cloud Run (local tests).
 - The API key comes only from the environment (CAPS_API_KEY, mounted from Secret Manager on Cloud Run). It is never
   logged, never put in an error message and never stored in the settings.
-- Reads: 35 s timeout (never retried after a timeout), at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504
-  and connection errors, with backoff that honours Retry-After. Writes: 180 s timeout, never retried, and they fail closed (CapsApiError, which
-  callers turn into HTTP 503). After a successful write the read cache is invalidated.
+- Reads: 45 s timeout (strictly > Caps API's 25 s interactive BQ timeout and < browser's 60 s timeout; never retried
+  after a timeout), at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504 and connection errors, with backoff
+  that honours Retry-After. Writes: 180 s timeout, never retried, and they fail closed (CapsApiError, which callers
+  turn into HTTP 503). After a successful write the read cache is invalidated.
 - One in-process cache per client (shared by every request of the process): identical GETs within 60 s are served from
   memory, and concurrent identical GETs are coalesced into one upstream call. When the Caps API is unreachable, the
   last good response up to an hour old is served with stale=True (degraded mode); there is no local fallback
@@ -42,7 +43,7 @@ from .cache import is_revalidating
 
 LOG = logging.getLogger("controlplane.caps_client")
 
-READ_TIMEOUT = 35    # covers cold multi-surface BigQuery reads across regions without false timeouts; stale cache still backs outages
+READ_TIMEOUT = 45    # strictly > Caps API interactive BQ timeout (25s) and < browser timeout (60s); stale cache still backs outages
 WRITE_TIMEOUT = 180   # a write that enforces reads deny policies first, which Google Cloud limits per minute
 MAX_RETRIES = 2
 CACHE_TTL = 60
@@ -577,6 +578,7 @@ class CapsClient:
         if read and max_attempts is not None:
             attempts = max(1, min(attempts, int(max_attempts)))
         timeout = self.read_timeout if read else self.write_timeout
+        req_headers.setdefault("X-Caps-Timeout-Seconds", str(max(1, int(timeout))))
         last = None
         invoker_retried = False
         attempt = 0
@@ -731,10 +733,15 @@ PASSED_CODES = {
 }
 
 
-def api_error_for(err, saving=False):
-    """The ACP API error for a failed Caps call made on behalf of a write route (fail closed): HTTP 503 when the Caps
-    API is unreachable, rate limited, failing, not configured or refuses the control plane's own key (401/403); the
-    caller's mistakes (400 / 404 / 409) keep their meaning. Messages never include the key."""
+def api_error_for(err, saving=False, preview=False):
+    """The ACP API error for a failed Caps call (fail closed): HTTP 503 when the Caps API is unreachable, rate
+    limited, failing, not configured or refuses the control plane's own key (401/403); the caller's mistakes
+    (400 / 404 / 409) keep their meaning. Messages never include the key.
+
+    - saving=True: a mutating write was sent; a timeout/504 reports resultUnknown=True.
+    - preview=True (saving=False): a pre-write preview/check failed before any write was sent; reports
+      "so nothing was saved" / "so the change was not applied" without resultUnknown.
+    - saving=False, preview=False (default): a read-only GET call failed; reports read-appropriate copy."""
     from .httpkit import ApiError  # local import keeps this module free of server dependencies
     # 412 (stale etag) and 422 (unprocessable, lockout_prevented, outside the workspace scope) are the caller's to
     # fix as well: answering them with "unavailable, try again later" sent administrators into pointless retries.
@@ -763,10 +770,16 @@ def api_error_for(err, saving=False):
     if saving and isinstance(err, CapsApiError) and (err.code == "caps_api_timeout" or err.status == 504):
         # The Caps API may have finished the write after the wait ended, so "not applied" would be a guess.
         return ApiError("unavailable", UNKNOWN_RESULT, details={"resultUnknown": True})
+    write_path = bool(saving or preview)
     if isinstance(err, CapsApiError) and err.status == 429:
-        return ApiError("unavailable", "The Caps API received too many requests, so nothing was saved. Try again in "
-                                       "%d seconds." % (err.retry_after or 60))
-    return ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
+        if write_path:
+            return ApiError("unavailable", "The Caps API received too many requests, so nothing was saved. Try again in "
+                                           "%d seconds." % (err.retry_after or 60))
+        return ApiError("unavailable", "The Caps API received too many requests. Try again in %d seconds." % (
+            err.retry_after or 60))
+    if write_path:
+        return ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
+    return ApiError("unavailable", "The Caps API is temporarily unavailable. Try again later.")
 
 
 def from_settings(settings, environ=None):

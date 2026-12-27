@@ -49,12 +49,39 @@ ENDPOINTS = (
 # Caps surface id -> the surface id of the control plane's pages (users.js filters on agent_platform).
 SURFACES = {"antigravity": "antigravity", "gemini_platform": "agent_platform", "vertex_ai": "agent_platform"}
 USERS_PAGE = 1000
-USERS_MAX_PAGES = 3          # 3,000 people (the local path lists at most 2,000)
+USERS_MAX_PAGES = 20         # up to 20,000 people (eliminates silent 3,000-user truncation on Overview/Users)
 FACTS_PAGE = 1000
 FACTS_MAX_PAGES = 20
 HOURLY_DAYS = 31             # Caps limit for granularity=hour
 HOURLY_MAX_CHUNKS = 3        # up to 93 days in local-time buckets
 UTC = dt.timezone.utc
+
+
+def _wire_principal(email):
+    """Preserves original casing of Workforce Identity Federation subjects on outbound Caps API calls."""
+    raw = str(email or "").strip()
+    if not raw:
+        return ""
+    if identity.is_workforce_key(raw):
+        return identity.deny_principal(raw) or raw
+    return raw.lower()
+
+
+def _prefer_wif(a, b):
+    """Between two representations of the same WIF principal, prefers the one with mixed-case subject."""
+    if not b:
+        return a
+    if not a:
+        return b
+    pa = identity.parse(a)
+    pb = identity.parse(b)
+    if pa and pa.kind == identity.WORKFORCE and pb and pb.kind == identity.WORKFORCE:
+        a_mixed = pa.display != pa.display.lower()
+        b_mixed = pb.display != pb.display.lower()
+        if b_mixed and not a_mixed:
+            return identity.deny_principal(b) or b
+        return identity.deny_principal(a) or a
+    return a
 
 
 NOT_CONFIGURED_SOURCE = "caps_api"
@@ -121,35 +148,79 @@ def _iso_z(value):
 # Per-user usage (GET /v1/usage/users)
 # ---------------------------------------------------------------------------------------------------------------
 
-def user_rows(ctx, rng, email=None):
-    """{"rows": {email: Caps UserUsage row}, "currency": str|None, "timezone": str|None} for the range (dates in the
-    workspace time zone), or None after a warning when the Caps API cannot be read."""
+def user_rows(ctx, rng, email=None, *, max_pages=None):
+    """{"rows": {email: Caps UserUsage row}, "rawPrincipals": {key: wire}, "currency": str|None,
+    "timezone": str|None, "truncated": bool, "total_count": int, "summary": dict|None} for the range
+    (dates in the workspace time zone), or None after a warning when the Caps API cannot be read."""
     client = caps_client.client_for(ctx)
     if client is None:
         return None
     params = {"start": rng.start.isoformat(), "end": rng.end.isoformat(), "limit": USERS_PAGE}
     if ctx.selected_project != "all":
         params["project"] = ctx.selected_project
+    target_key = None
     if email:
-        params["email"] = email
+        wire_email = _wire_principal(email)
+        params["email"] = wire_email
+        target_key = identity.person_key(wire_email) or wire_email.lower()
+    pages = USERS_MAX_PAGES if max_pages is None else max(1, int(max_pages))
     try:
-        reply = client.get_all(USERS_PATH, params, max_pages=USERS_MAX_PAGES)
+        reply = client.get_all(USERS_PATH, params, max_pages=pages)
     except CapsApiError as err:
         _failed(ctx, USERS_PATH, err)
         return None
     _note(ctx, USERS_PATH, reply)
-    data = reply.data
+    data = reply.data if isinstance(reply.data, dict) else {}
     caps_tz = ((data.get("range") or {}).get("timezone") or "").strip()
     note_timezone(client, caps_tz)
     rows = {}
-    for row in data.get("data") or []:
-        if not isinstance(row, dict):
-            continue
+    raw_principals = {}
+    raw_items = [row for row in (data.get("data") or []) if isinstance(row, dict)]
+    wif_variants_by_lower = {}
+    for row in raw_items:
+        raw_val = str(row.get("raw_principal") or row.get("email") or "").strip()
+        if raw_val and identity.is_workforce_key(raw_val):
+            lkey = identity.person_key(raw_val) or raw_val.lower()
+            wif_variants_by_lower.setdefault(lkey, set()).add(_wire_principal(raw_val))
+    colliding_wif = {k for k, wires in wif_variants_by_lower.items() if len(wires) > 1}
+    target_wire = _wire_principal(email) if (email and identity.is_workforce_key(email)) else None
+    for row in raw_items:
+        raw_val = str(row.get("raw_principal") or row.get("email") or "").strip()
         mail = str(row.get("email") or "").strip().lower()
-        if mail and (email is None or mail == email):
+        if not mail and raw_val:
+            mail = (identity.person_key(raw_val) or raw_val.lower())
+        if not mail:
+            continue
+        is_wif = bool(raw_val and identity.is_workforce_key(raw_val))
+        wire = _wire_principal(raw_val) if is_wif else mail
+        if is_wif and mail in colliding_wif:
+            # Two WIF subjects differing only by case are distinct IAM Deny principals: never merge/overwrite spend!
+            if target_wire is not None and wire != target_wire:
+                continue
+            if target_wire is None and target_key is not None and mail != target_key:
+                continue
+            rows[wire] = row
+            raw_principals[wire] = wire
+        elif target_key is None or mail == target_key:
             rows[mail] = row
-    return {"rows": rows, "currency": data.get("currency"), "timezone": caps_tz or None,
-            "noIdentity": unattributed_usage(data.get("summary"))}
+            if is_wif:
+                raw_principals[mail] = _prefer_wif(raw_principals.get(mail), wire)
+    raw_total = data.get("total")
+    if raw_total is None:
+        raw_total = data.get("total_count")
+    total_count = to_int(raw_total) if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool) else len(rows)
+    if total_count < len(rows):
+        total_count = len(rows)
+    truncated = bool(
+        data.get("truncated")
+        or data.get("has_more")
+        or ((data.get("telemetry") or {}).get("truncated"))
+        or total_count > len(rows)
+    )
+    summary_obj = data.get("summary") if isinstance(data.get("summary"), dict) else None
+    return {"rows": rows, "rawPrincipals": raw_principals, "currency": data.get("currency"),
+            "timezone": caps_tz or None, "noIdentity": unattributed_usage(summary_obj),
+            "truncated": truncated, "total_count": total_count, "summary": summary_obj}
 
 
 def unattributed_usage(summary):
@@ -168,8 +239,9 @@ def user_detail_row(ctx, rng, email, surface=None):
     client = caps_client.client_for(ctx)
     if client is None or not email:
         return None
-    norm = str(email).strip().lower()
-    path = USER_USAGE_PATH.replace("{email}", CapsClient.quote(norm))
+    wire = _wire_principal(email)
+    norm = identity.person_key(wire) or wire.lower()
+    path = USER_USAGE_PATH.replace("{email}", CapsClient.quote(wire))
     params = {"start": rng.start.isoformat(), "end": rng.end.isoformat()}
     if ctx.selected_project != "all":
         params["project"] = ctx.selected_project
@@ -248,8 +320,8 @@ def user_projects(ctx, rng, email, price_map=None):
     client = caps_client.client_for(ctx)
     if client is None or not email:
         return None
-    norm = str(email).strip().lower()
-    path = USER_PROJECTS_PATH.replace("{email}", CapsClient.quote(norm))
+    wire = _wire_principal(email)
+    path = USER_PROJECTS_PATH.replace("{email}", CapsClient.quote(wire))
     params = {"start": rng.start.isoformat(), "end": rng.end.isoformat()}
     selected = ctx.selected_project if ctx.selected_project != "all" else None
     if selected:
@@ -324,8 +396,8 @@ def user_groups(ctx, email):
     client = caps_client.client_for(ctx)
     if client is None or not email:
         return None
-    norm = str(email).strip().lower()
-    path = USER_GROUPS_PATH.replace("{email}", CapsClient.quote(norm))
+    wire = _wire_principal(email)
+    path = USER_GROUPS_PATH.replace("{email}", CapsClient.quote(wire))
     try:
         reply = client.get(path)
     except CapsApiError:
@@ -1041,13 +1113,20 @@ def merge_quota_breakdowns(items, exclude_included_quota=None):
 
 def usage_object(ctx, rng, surface="antigravity"):
     """A usage object (governance.Usage) built from Caps per-user rows of one surface (the object overview.summary reads: .ok,
-    .users[email]["requests" / "tokens" / "last"]). ok=False after a warning when the Caps API cannot be read."""
+    .users[email]["requests" / "tokens" / "last"], plus .truncated / .total_count / .summary metadata). ok=False after
+    a warning when the Caps API cannot be read."""
     from .governance import Usage
     usage = Usage("caps_api")
+    usage.truncated = False
+    usage.total_count = 0
+    usage.summary = None
     caps = user_rows(ctx, rng)
     if caps is None:
         return usage
     usage.ok = True
+    usage.truncated = bool(caps.get("truncated"))
+    usage.total_count = int(caps.get("total_count") or len(caps["rows"]))
+    usage.summary = caps.get("summary") if isinstance(caps.get("summary"), dict) else None
     for email, row in caps["rows"].items():
         low_email = email.lower()
         parsed_id = identity.parse(email)
@@ -1184,7 +1263,8 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
         if not pid:
             continue
         used_facts = True
-        email = str(item.get("email") or "").strip().lower()
+        raw_e = str(item.get("raw_principal") or item.get("email") or "").strip()
+        email = _wire_principal(raw_e) if raw_e else ""
         model = str(item.get("model") or "").strip()
         reqs = to_int(item.get("requests"))
         toks = to_int(item.get("total_tokens"))
@@ -1196,7 +1276,8 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
         for row in iter_rows or ():
             if not isinstance(row, dict):
                 continue
-            email = str(row.get("email") or "").strip().lower()
+            raw_e = str(row.get("raw_principal") or row.get("email") or "").strip()
+            email = _wire_principal(raw_e) if raw_e else ""
             raw_models = [
                 m for m in (row.get("by_model") or ())
                 if isinstance(m, dict)
@@ -1277,7 +1358,8 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
         for row in iter_caps or ():
             if not isinstance(row, dict):
                 continue
-            email = str(row.get("email") or "").strip().lower()
+            raw_e = str(row.get("raw_principal") or row.get("email") or "").strip()
+            email = _wire_principal(raw_e) if raw_e else ""
             for pr in row.get("projects") or ():
                 if not isinstance(pr, dict):
                     continue

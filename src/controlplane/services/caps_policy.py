@@ -142,7 +142,8 @@ def _rows(items):
     out = []
     for item in items or ():
         row = item if isinstance(item, dict) else {"email": item}
-        email = str(row.get("email") or "").strip().lower()
+        raw_p = caps_governance.row_raw_principal(row)
+        email = caps_governance.preserve_principal(raw_p)
         if not email:
             continue
         out.append({"uid": uid_for(email), "email": email, "principalType": row["principal_type"]
@@ -513,7 +514,7 @@ def preview(ctx, body):
         try:
             answer = change.run()
         except CapsApiError as err:
-            raise api_error_for(err)
+            raise api_error_for(err, preview=True)
         out.update(_public(answer))
         out["enforcementMode"] = answer["enforcementMode"] or dict(change.current, **body).get("enforcement_mode")
         if not change.blockers:
@@ -538,7 +539,7 @@ def authorize(ctx, body, token=None):
     try:
         answer = change.run()
     except CapsApiError as err:
-        raise api_error_for(err)
+        raise api_error_for(err, preview=True)
     if change.blockers:
         raise _error(change.blockers[0])
     if not isinstance(token, str) or not _covered(token, body, change.current, answer, ctx=ctx):
@@ -598,7 +599,7 @@ def confirm_change(ctx, target, ident, method, rule=None, stored=None):
         answer = _ask(caps_governance._require_client(ctx), {"change": change},  # pylint: disable=protected-access
                       caused_only=True)
     except CapsApiError as err:
-        raise api_error_for(err)
+        raise api_error_for(err, preview=True)
     # The confirmation the Caps API wants before it lets a service account be blocked is part of the same dialog.
     asks = answer["confirmation"] is not None
     given = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}

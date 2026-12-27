@@ -150,7 +150,7 @@ function renderPage(ctx, body, raw) {
   const originToggle = segmented([{ value: 'all', label: t('All') }, { value: 'user', label: t('People') }, { value: 'automatic', label: t('Automatic runs') }], state.origin, (v) => { state.origin = v; renderEvents(); }, { label: t('Caused by') });
   const verdictToggle = segmented([{ value: 'blocked', label: t('Blocked') }, { value: 'all', label: t('All verdicts') }], state.verdict, (v) => { state.verdict = v; fetchEvents(); }, { label: t('Verdict') });
   body.append(card({
-    title: t('Screening events'), subtitle: t('Latest sanitize operations with verdict details'), flush: true, actions: h('div', { class: 'row' }, originToggle, verdictToggle),
+    title: t('Screening events'), subtitle: t('Latest sanitize operations with verdict details'), flush: true, actions: h('div', { class: 'row wrap' }, originToggle, verdictToggle),
     body: h('div', null, h('div', { class: 'table-toolbar' }, h('div', { class: 'left' }, filterChips)), eventsHost),
     source: 'modelarmor_googleapis_com_sanitize_operations LEFT JOIN gemini_enterprise_user_activity',
   }));

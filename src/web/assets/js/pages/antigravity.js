@@ -4110,8 +4110,8 @@ async function editPolicy(ctx, policy) {
   /* ---- GE weekly quota alignment (period = wtu_cycle) ---- */
   const wtuEditionSel = selectInput([
     { value: 'auto', label: t('Automatic (the pool developers use)') },
-    { value: 'plus', label: 'Enterprise Plus' },
-    { value: 'standard', label: 'Enterprise Standard' },
+    { value: 'plus', label: t('Enterprise Plus') },
+    { value: 'standard', label: t('Enterprise Standard') },
   ], state.wtuEdition, (v) => { state.wtuEdition = v; schedulePreview(); }, { 'aria-label': t('License edition') });
   const wtuAnchorIn = textInput({
     value: state.wtuAnchor,
@@ -5917,7 +5917,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
   const initServices = (initRule && Array.isArray(initRule.services)) ? initRule.services.filter(Boolean) : [];
   const servicesNote = h('div', { class: 'cell-sub', 'data-testid': 'group-rule-services' },
     initServices.length
-      ? t('Service scope: {services} (kept on save)', { services: initServices.map((sv) => (PROJECT_CAP_SERVICE_META[sv] && PROJECT_CAP_SERVICE_META[sv].label) || sv).join(', ') })
+      ? t('Service scope: {services} (kept on save)', { services: initServices.map((sv) => (PROJECT_CAP_SERVICE_META[sv] && t(PROJECT_CAP_SERVICE_META[sv].label)) || sv).join(', ') })
       : '');
   const ruleModeSel = selectInput([
     { value: 'none', label: t('No cap rule (grouping only — inherits default)') },
@@ -7150,14 +7150,14 @@ function projectCapStatusPill(p) {
 
 function shortServiceName(svc) {
   const key = normalizeProjectCapService(svc);
-  if (PROJECT_CAP_SERVICE_META[key]) return PROJECT_CAP_SERVICE_META[key].label;
+  if (PROJECT_CAP_SERVICE_META[key]) return t(PROJECT_CAP_SERVICE_META[key].label);
   return String(svc || '').replace(/\.googleapis\.com$/i, '');
 }
 
 function projectCapServiceTooltip(svc) {
   const key = normalizeProjectCapService(svc);
   const meta = PROJECT_CAP_SERVICE_META[key];
-  return meta ? `${meta.label} (${meta.api})` : String(svc || '');
+  return meta ? `${t(meta.label)} (${meta.api})` : String(svc || '');
 }
 
 export function projectCapsTabSection(ctx, s) {
@@ -7527,7 +7527,7 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone, { accountChoice = fa
     const cb = h('input', { type: 'checkbox', class: 'agy-row-check', checked: initialSvcs.has(svc) ? true : null });
     svcBoxes.set(svc, cb);
     return h('label', { class: 'ag-model-opt' },
-      h('span', { class: 'ag-model-opt-left' }, cb, h('span', { class: 'fw-600' }, meta.label)),
+      h('span', { class: 'ag-model-opt-left' }, cb, h('span', { class: 'fw-600' }, t(meta.label))),
       meta.api ? h('span', { class: 'cell-sub cell-mono' }, meta.api) : null);
   }));
 

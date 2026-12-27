@@ -371,13 +371,13 @@ class GcsStoreAndAiFallbackTest(unittest.TestCase):
         settings = copy.deepcopy(config.DEFAULTS)
         settings["workspace"]["project_id"] = "demo-project"
         settings["ai_engine"]["discover_models"] = False
-        settings["ai_engine"]["default_model"] = "gemini-3.8-flash"
-        settings["ai_engine"]["fallback_models"] = ["gemini-2.5-flash", "gemini-2.5-pro"]
+        settings["ai_engine"]["default_model"] = "gemini-helium"
+        settings["ai_engine"]["fallback_models"] = ["gemini-4-hydrogen", "gemini-4-neon"]
 
         with mock.patch.dict(sys.modules, {"google": fake_google, "google.genai": fake_genai}):
             with self.assertRaises(GcpError) as cm:
-                engine.generate(settings, "gemini-3.8-flash", "hello")
-        self.assertEqual(called_models, ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro"])
+                engine.generate(settings, "gemini-helium", "hello")
+        self.assertEqual(called_models, ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon"])
         self.assertEqual(cm.exception.kind, "unavailable")
         self.assertEqual(cm.exception.status, 503)
 
