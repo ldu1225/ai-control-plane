@@ -25,7 +25,7 @@ variable "service_account_id" {
 
 variable "container_image" {
   type        = string
-  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.12.0."
+  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.12.1."
 }
 
 variable "audit_dataset_id" {
@@ -142,7 +142,7 @@ variable "admin_emails" {
 
 variable "ai_default_model" {
   type        = string
-  default     = "gemini-3.8-flash"
+  default     = "gemini-helium"
   description = "Default Gemini model for the AI analyst and spike analysis."
 }
 
@@ -180,6 +180,12 @@ variable "settings_bucket_location" {
   type        = string
   default     = ""
   description = "Location of the settings bucket. Empty means region."
+}
+
+variable "settings_bucket_force_destroy" {
+  type        = bool
+  default     = false
+  description = "Allow Terraform to destroy the settings bucket even when it contains objects (such as startup maintenance state). Keep false in production; set true for ephemeral, PoC, or CI deployments."
 }
 
 variable "cpu" {

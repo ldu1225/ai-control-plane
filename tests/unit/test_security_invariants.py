@@ -981,6 +981,39 @@ storage:
             st, payload, _ = self._raw_request(method, path, headers=plain, body=body, ident=ADMIN)
             self.assertEqual(st, 403, f"{method} {path} accepted text/plain: {payload}")
 
+            # 5. Cross-origin Origin header -> 403 even with valid CSRF cookie + header + JSON
+            evil_origin = dict(base_hdrs, **{"Origin": "https://evil.example"})
+            st, payload, _ = self._raw_request(method, path, headers=evil_origin, body=body, ident=ADMIN)
+            self.assertEqual(st, 403, f"{method} {path} accepted evil Origin: {payload}")
+
+            # 6. Origin: null -> 403 even with valid CSRF cookie + header + JSON
+            null_origin = dict(base_hdrs, **{"Origin": "null"})
+            st, payload, _ = self._raw_request(method, path, headers=null_origin, body=body, ident=ADMIN)
+            self.assertEqual(st, 403, f"{method} {path} accepted null Origin: {payload}")
+
+    def test_02b_same_origin_write_succeeds_while_evil_and_null_origin_fail_csrf(self):
+        """HO-FS-P2-02: Same-origin Origin succeeds on live HTTP POST; evil/null/wrong-port Origins fail with 403 csrf_failed."""
+        base_hdrs = self._csrf_headers()
+        body = json.dumps({"page": "overview", "widgets": []}).encode("utf-8")
+
+        # Same-origin Origin: http://127.0.0.1:<port> succeeds
+        good_hdrs = dict(base_hdrs, Origin=f"http://127.0.0.1:{self.port}")
+        st, payload, _ = self._raw_request("POST", "/api/v1/layouts", headers=good_hdrs, body=body, ident=ADMIN)
+        self.assertEqual(st, 200, f"Same-origin POST failed: {payload}")
+
+        # Evil, null, malformed, and port-mismatched Origins are rejected with 403 csrf_failed
+        for bad_origin in (
+            "https://evil.example",
+            "null",
+            "http://127.0.0.1:9",
+            "https://127.0.0.1/path",
+            "not-a-valid-origin",
+        ):
+            bad_hdrs = dict(base_hdrs, Origin=bad_origin)
+            st, payload, _ = self._raw_request("POST", "/api/v1/layouts", headers=bad_hdrs, body=body, ident=ADMIN)
+            self.assertEqual(st, 403, f"Origin={bad_origin!r} was not rejected: {payload}")
+            self.assertEqual(payload["error"]["code"], "csrf_failed", f"Origin={bad_origin!r}: {payload}")
+
     def test_03_every_json_write_route_rejects_nan_and_infinity(self):
         hdrs = self._csrf_headers()
         write_routes = sorted(

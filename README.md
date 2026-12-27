@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.12.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.12.1-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -56,16 +56,25 @@ AI Control Plane은 사용자별 사용량, 한도, 차단, 집행을 **Caps API
 ### 방법 A: 원커맨드 통합 설치 (Caps API + AI Control Plane 일괄 배포)
 
 ```bash
+# 1) 클론 없이 원라이너 실행 (권장, ACP_REF로 릴리스 태그 고정):
 # 검증된 고정 릴리스의 Caps API를 먼저 배포하고 GET /v1/health(HTTP 200)를 확인한 뒤,
 # AI Control Plane을 자동 연결해 배포하고 GET /health(HTTP 200)까지 검증합니다.
-bash scripts/install_all.sh \
+ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID \
   --managed-projects SPOKE_A,SPOKE_B \
   --region asia-northeast3 \
   --grant-org-roles
 
 # Caps API 단독 설치 (AI Control Plane 생략):
-bash scripts/install_all.sh --project YOUR_PROJECT_ID --caps-only --grant-org-roles
+ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+  --project YOUR_PROJECT_ID --caps-only --grant-org-roles
+
+# 2) 로컬 체크아웃에서 직접 실행 (사내망·오프라인 환경은 --caps-api-dir PATH 함께 지정):
+bash scripts/install_all.sh \
+  --project YOUR_PROJECT_ID \
+  --managed-projects SPOKE_A,SPOKE_B \
+  --region asia-northeast3 \
+  --grant-org-roles
 ```
 
 사내망·로컬 체크아웃 환경에서는 `--caps-api-dir PATH`를 넘겨 내려받기 없이 설치할 수 있으며, `--dry-run`으로 변경 없이 실행 계획을 먼저 확인할 수 있습니다.
@@ -1136,7 +1145,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
 
-**안정성·보안 강화 (v2.12.0, Caps API 1.11.0 권장)**: 글로벌 비관리자 출력 가드 미들웨어(200 및 4xx/5xx/인증 전 에러 응답 전수 보호, 운영 fail-closed + CI `ACP_STRICT_VIEWER_GUARD=1`), 전체 GET 경로 명시적 뷰어 마스킹, 다중 차단 사유(`Active Blocking Layers` / `활성 차단 사유`, `N중 차단` 배지) 설명 UI, 원커맨드 통합 설치기(`scripts/install_all.sh`, `--caps-only` 포함), 138개 라우트 자동 탐색 보안 메타테스트 및 헤드리스 Chrome CDP UI 스모크 러너를 추가했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.11.0`으로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
+**안정성·보안 강화 (v2.12.1, Caps API 1.11.1 권장)**: 글로벌 비관리자 출력 가드 미들웨어(200 및 4xx/5xx/인증 전 에러 응답 전수 보호, 운영 fail-closed + CI `ACP_STRICT_VIEWER_GUARD=1`), 전체 GET 경로 명시적 뷰어 마스킹, `Origin` 교차 출처 방어, 다중 차단 사유(`Active Blocking Layers` / `활성 차단 사유`, `N중 차단` 배지) 설명 UI, 모바일 `390px` KPI 레이아웃 개선, 원커맨드 통합 설치기(`scripts/install_all.sh`, `curl` 직접 실행 부트스트랩 및 `--caps-only` 포함), Terraform `settings_bucket_force_destroy` 옵트인 및 `gemini-helium` 기본 모델, 138개 라우트 자동 탐색 보안 메타테스트 및 헤드리스 Chrome CDP UI 스모크 러너를 추가했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.11.1`로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
 
 ---
 
@@ -1245,7 +1254,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.1 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
@@ -1264,14 +1273,14 @@ terraform apply
 | `discovery_engine_locations`, `agent_engine_regions` | `["global"]`, `["us-central1"]` | API 위치 |
 | `auth_mode`, `enable_iap`, `iap_members`, `iap_audience` | `iap`(`iap` 또는 `auto`만 허용), `true`, `[]`, 자동 계산 | 인증 |
 | `admin_emails` | `[]` | 관리자 |
-| `ai_default_model`, `ai_location` | `gemini-3.8-flash`, `global` | AI 엔진 |
+| `ai_default_model`, `ai_location` | `gemini-helium`, `global` | AI 엔진 |
 | `grant_project_iam_admin` | `false` | 런타임 서비스 계정에 `roles/resourcemanager.projectIamAdmin` 부여(스크립트의 `GRANT_PROJECT_IAM_ADMIN`과 같은 기본값) |
 | `enable_governance_actions` | `false` | `grant_project_iam_admin`의 이전 이름. `true`이면 계속 같은 역할을 부여합니다 |
 | `caps_api_base_url` | - | 먼저 설치한 Caps API 주소(`CAPS_API_BASE_URL`) |
 | `caps_api_key_secret` | - | Caps API 키를 담은 Secret Manager 시크릿 이름. 런타임 서비스 계정이 이 시크릿만 읽고 `CAPS_API_KEY`로 마운트됩니다. |
 | `public_base_url` | `""`(run.app 주소) | 부하 분산기 주소 등 대시보드 공개 주소. 지정하면 `PUBLIC_BASE_URL`로 설정됩니다. |
 | `enable_optional_apis` | `true` | Cloud Trace, Model Armor, Network Services, Network Security, Cloud Billing Budget API도 켜기. 조직 정책이 막으면 `false` |
-| `settings_bucket_name`, `settings_bucket_location` | `""`(`PROJECT_ID-control-plane-settings`), `""`(`region`) | 설정 버킷. 기본 이름이 `scripts/deploy.sh`(`PROJECT_ID-SERVICE_NAME-settings`)와 다릅니다. |
+| `settings_bucket_name`, `settings_bucket_location`, `settings_bucket_force_destroy` | `""`(`PROJECT_ID-SERVICE_NAME-settings`), `""`(`region`), `false` | 설정 버킷. 운영 환경에서는 `settings_bucket_force_destroy`를 `false`로 유지하고, 임시/PoC/CI 환경에서만 `true`로 설정해 `terraform destroy` 시 버킷 내 초기 상태 파일까지 함께 정리할 수 있습니다. |
 | `cpu`, `memory`, `min_instances`, `max_instances`, `ingress` | `1`, `1Gi`, `0`, `3`, `INGRESS_TRAFFIC_ALL` | 런타임 리소스 |
 
 출력값: `service_url`, `service_account_email`, `settings_bucket`, `iap_audience`. 제거된 변수(`enforcement_backend`, `deny_attachment`, `enforcement_job_region`, `enforcement_schedule`, `grant_org_roles`, `realtime_enforcement`)와 출력(`enforcement_job`, `enforcer_service_account_email`, `usage_events_subscription`, `organization_role_commands`)은 `terraform.tfvars`와 참조에서 지웁니다. 조직이 없는 프로젝트는 OAuth 클라이언트를 코드로 만들 수 없으므로 처음 한 번 Cloud Run 콘솔의 보안 탭에서 IAP를 켠 뒤 적용합니다.

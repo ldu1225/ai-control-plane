@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.12.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.12.1-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -56,16 +56,25 @@ AI Control Plane leaves per-user usage, caps, blocks and enforcement to the **Ca
 ### Option A: One-command unified install (Caps API + AI Control Plane together)
 
 ```bash
+# 1) Zero-clone one-liner (recommended; pin a release tag via ACP_REF):
 # Deploys the pinned Caps API release first, verifies GET /v1/health (HTTP 200),
 # then deploys AI Control Plane wired to it and verifies GET /health (HTTP 200).
-bash scripts/install_all.sh \
+ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID \
   --managed-projects SPOKE_A,SPOKE_B \
   --region asia-northeast3 \
   --grant-org-roles
 
 # Caps API standalone only (skip AI Control Plane):
-bash scripts/install_all.sh --project YOUR_PROJECT_ID --caps-only --grant-org-roles
+ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+  --project YOUR_PROJECT_ID --caps-only --grant-org-roles
+
+# 2) From an existing local checkout (add --caps-api-dir PATH for air-gapped installs):
+bash scripts/install_all.sh \
+  --project YOUR_PROJECT_ID \
+  --managed-projects SPOKE_A,SPOKE_B \
+  --region asia-northeast3 \
+  --grant-org-roles
 ```
 
 Pass `--caps-api-dir PATH` for air-gapped or local-checkout installs, or `--dry-run` to preview the exact plan without modifying cloud resources.
@@ -1131,7 +1140,7 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
 
-**Permanent safety nets, multi-layer explainer UI & one-command installer (v2.12.0, Caps API 1.11.0 recommended)**: adds Global Non-Admin Output Guard middleware (protecting all non-admin `200` and `4xx`/`5xx`/pre-auth JSON envelopes in production fail-closed and CI strict modes), explicit `viewer_view` redaction across all non-admin GET routes, the `Active Blocking Layers` (`N layers`) multi-layer block explainer UI powered by Caps API v1.11.0 `blocking_layers`, the one-command unified installer (`scripts/install_all.sh`, including `--caps-only`), auto-discovery 138-route security invariant meta-tests, and a stdlib-only headless Chrome CDP UI smoke runner, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.11.0`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
+**Permanent safety nets, multi-layer explainer UI & one-command installer (v2.12.1, Caps API 1.11.1 recommended)**: adds Global Non-Admin Output Guard middleware (protecting all non-admin `200` and `4xx`/`5xx`/pre-auth JSON envelopes in production fail-closed and CI strict modes), explicit `viewer_view` redaction across all non-admin GET routes, defense-in-depth `Origin` host validation, the `Active Blocking Layers` (`N layers`) multi-layer block explainer UI powered by Caps API v1.11.x `blocking_layers`, mobile `390px` KPI layout polish, the one-command unified installer (`scripts/install_all.sh`, with `curl` self-bootstrap and `--caps-only`), Terraform `settings_bucket_force_destroy` opt-in & `gemini-helium` default, auto-discovery 138-route security invariant meta-tests, and a stdlib-only headless Chrome CDP UI smoke runner, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.11.1`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
 
 ---
 
@@ -1240,7 +1249,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.1 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1259,14 +1268,14 @@ terraform apply
 | `discovery_engine_locations`, `agent_engine_regions` | `["global"]`, `["us-central1"]` | API locations |
 | `auth_mode`, `enable_iap`, `iap_members`, `iap_audience` | `iap` (only `iap` or `auto` are accepted), `true`, `[]`, computed automatically | Authentication |
 | `admin_emails` | `[]` | Administrators |
-| `ai_default_model`, `ai_location` | `gemini-3.8-flash`, `global` | AI engine |
+| `ai_default_model`, `ai_location` | `gemini-helium`, `global` | AI engine |
 | `grant_project_iam_admin` | `false` | Grants `roles/resourcemanager.projectIamAdmin` to the runtime service account (same default as `GRANT_PROJECT_IAM_ADMIN` of the scripts) |
 | `enable_governance_actions` | `false` | Earlier name of `grant_project_iam_admin`; `true` still grants the same role |
 | `caps_api_base_url` | - | URL of the Caps API installed first (`CAPS_API_BASE_URL`) |
 | `caps_api_key_secret` | - | Name of the Secret Manager secret that holds the Caps API key. The runtime service account reads only this secret, mounted as `CAPS_API_KEY`. |
 | `public_base_url` | `""` (the run.app URL) | Public URL of the dashboard, for example the load balancer's. When set, it becomes `PUBLIC_BASE_URL`. |
 | `enable_optional_apis` | `true` | Also enables the Cloud Trace, Model Armor, Network Services, Network Security and Cloud Billing Budget APIs. `false` when an organization policy blocks one of them |
-| `settings_bucket_name`, `settings_bucket_location` | `""` (`PROJECT_ID-control-plane-settings`), `""` (`region`) | Settings bucket. The default name differs from `scripts/deploy.sh` (`PROJECT_ID-SERVICE_NAME-settings`). |
+| `settings_bucket_name`, `settings_bucket_location`, `settings_bucket_force_destroy` | `""` (`PROJECT_ID-SERVICE_NAME-settings`), `""` (`region`), `false` | Settings bucket. Keep `settings_bucket_force_destroy = false` in production; set `true` for ephemeral/PoC/CI deployments so `terraform destroy` cleans up startup maintenance objects automatically. |
 | `cpu`, `memory`, `min_instances`, `max_instances`, `ingress` | `1`, `1Gi`, `0`, `3`, `INGRESS_TRAFFIC_ALL` | Runtime resources |
 
 Outputs: `service_url`, `service_account_email`, `settings_bucket`, `iap_audience`. Remove the deleted variables (`enforcement_backend`, `deny_attachment`, `enforcement_job_region`, `enforcement_schedule`, `grant_org_roles`, `realtime_enforcement`) and outputs (`enforcement_job`, `enforcer_service_account_email`, `usage_events_subscription`, `organization_role_commands`) from `terraform.tfvars` and from anything that references them. A project without an organization cannot create the OAuth client in code. For such a project, turn on IAP once in the Security tab of the Cloud Run console first, then apply.

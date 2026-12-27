@@ -496,6 +496,269 @@ exit 0
             self.assertIn('"new_deleted_sa_tombstones": 1', proc.stdout)
             self.assertIn('"clean": false', proc.stdout)
 
+    def _make_local_acp_git_repo(self, root: pathlib.Path, *, deploy_body: str | None = None, tag: str = "v2.12.1") -> pathlib.Path:
+        work = root / "work-acp"
+        bare = root / "acp-origin.git"
+        (work / "scripts").mkdir(parents=True, exist_ok=True)
+        _write_exe(work / "scripts" / "install_all.sh", INSTALL_ALL.read_text(encoding="utf-8"))
+        _write_exe(
+            work / "scripts" / "deploy.sh",
+            deploy_body or (
+                '#!/usr/bin/env bash\n'
+                'readonly CAPS_UPGRADE_TAG="v1.11.0"\n'
+                'readonly CAPS_UPGRADE_COMMIT="0123456789abcdef0123456789abcdef01234567"\n'
+                'exit 0\n'
+            ),
+        )
+        git_env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="Test",
+            GIT_AUTHOR_EMAIL="test@example.com",
+            GIT_COMMITTER_NAME="Test",
+            GIT_COMMITTER_EMAIL="test@example.com",
+        )
+        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(work), "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "init"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(work), "tag", tag], env=git_env, check=True)
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(bare)], env=git_env, check=True)
+        return bare
+
+    def test_process_substitution_self_bootstrap_dry_run_and_cleanup(self):
+        """HO-FS-P1-01: `bash <(cat scripts/install_all.sh) --dry-run ...` self-bootstraps and cleans up."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bare = self._make_local_acp_git_repo(root, tag="v2.12.1")
+            fake_home = root / "home"
+            fake_home.mkdir()
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                TMPDIR=str(tmp_dir),
+                ACP_REPO_URL=str(bare),
+                ACP_REF="v2.12.1",
+            )
+            env.pop("ACP_INSTALL_DIR", None)
+            env.pop("_ACP_INSTALL_ALL_BOOTSTRAPPED", None)
+            env.pop("_ACP_INSTALL_ALL_CLEANUP_DIR", None)
+
+            # 1) --help via process substitution exits 0 immediately without cloning
+            hlp = subprocess.run(
+                ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --help'],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(hlp.returncode, 0, hlp.stderr)
+            self.assertIn("Usage:", hlp.stdout)
+            self.assertEqual(list(tmp_dir.glob("acp-install-all.*")), [])
+
+            # 2) --dry-run via process substitution clones, executes, leaves HOME untouched, cleans up temp dir
+            proc = subprocess.run(
+                [
+                    "bash", "-c",
+                    f'bash <(cat "{INSTALL_ALL}") --dry-run --project demo-hub '
+                    '--managed-projects demo-a --region asia-northeast3',
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn("Step 0/4: Resolve pinned Caps API release", proc.stdout)
+            self.assertIn("Unified install complete", proc.stdout)
+            # Existing/default HOME/ai-control-plane must not be created by --dry-run
+            self.assertFalse((fake_home / "ai-control-plane").exists())
+            # Ephemeral bootstrap directory must be cleaned up on exit
+            self.assertEqual(list(tmp_dir.glob("acp-install-all.*")), [])
+            # Teardown hint must not point to deleted ephemeral temp path
+            teardown_section = proc.stdout.split("Teardown (both services):", 1)[-1]
+            self.assertNotIn("acp-install-all.", teardown_section)
+            self.assertIn("git clone --depth 1 --branch v2.12.1", teardown_section)
+
+    def test_process_substitution_preserves_env_and_args_into_install_dir(self):
+        """HO-FS-P1-01: Persistent bootstrap preserves CLI args and env vars (SERVICE_ACCOUNT_SUBJECTS, etc.)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            trace = root / "trace.log"
+            bare = self._make_local_acp_git_repo(
+                root,
+                tag="v2.12.1",
+                deploy_body=(
+                    "#!/usr/bin/env bash\n"
+                    'readonly CAPS_UPGRADE_TAG="v1.11.0"\n'
+                    'readonly CAPS_UPGRADE_COMMIT="0123456789abcdef0123456789abcdef01234567"\n'
+                    f'echo "ENV SA=${{SERVICE_ACCOUNT_SUBJECTS:-}} RPT=${{INSTALL_GUIDE_REPORT_DIR:-}} REF=${{ACP_REF:-}} ARGS=$*" >> "{trace}"\n'
+                ),
+            )
+            fake_caps = root / "caps-api"
+            _write_exe(fake_caps / "scripts" / "install.sh", f'#!/usr/bin/env bash\necho "CAPS $*" >> "{trace}"\n')
+            fake_bin = root / "bin"
+            _write_exe(fake_bin / "gcloud", "#!/usr/bin/env bash\necho https://stub.example.net\n")
+            _write_exe(fake_bin / "curl", "#!/usr/bin/env bash\nprintf '200'\n")
+            install_dir = root / "custom-install-dir"
+            report_dir = root / "reports"
+            report_dir.mkdir()
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                ACP_REPO_URL=str(bare),
+                ACP_REF="v2.12.1",
+                ACP_INSTALL_DIR=str(install_dir),
+                SERVICE_ACCOUNT_SUBJECTS="bot@demo-hub.iam.gserviceaccount.com",
+                INSTALL_GUIDE_REPORT_DIR=str(report_dir),
+            )
+            env.pop("_ACP_INSTALL_ALL_BOOTSTRAPPED", None)
+            proc = subprocess.run(
+                [
+                    "bash", "-c",
+                    f'bash <(cat "{INSTALL_ALL}") --project demo-hub --region asia-northeast3 '
+                    f'--caps-api-dir "{fake_caps}" --yes',
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertTrue((install_dir / "scripts" / "install_all.sh").is_file())
+            lines = trace.read_text(encoding="utf-8").splitlines()
+            env_line = next((l for l in lines if l.startswith("ENV ")), "")
+            self.assertIn("SA=bot@demo-hub.iam.gserviceaccount.com", env_line)
+            self.assertIn(f"RPT={report_dir}", env_line)
+            self.assertIn("REF=v2.12.1", env_line)
+            self.assertIn("--project demo-hub", env_line)
+            self.assertIn("--yes", env_line)
+            # Persistent install teardown hint points directly to install_dir/scripts/teardown.sh
+            self.assertIn(f"bash {install_dir}/scripts/teardown.sh", proc.stdout)
+
+    def test_process_substitution_rejects_invalid_ref_url_and_prevents_recursion(self):
+        """HO-FS-P1-01: Rejects unsafe ACP_REF / ACP_REPO_URL and refuses infinite bootstrap recursion."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # Invalid ACP_REF values must be rejected immediately
+            for bad_ref in ("--upload-pack=x", "../main", "v2.12.1;id", "bad ref", "a" * 81):
+                env = dict(os.environ, ACP_REF=bad_ref)
+                env.pop("_ACP_INSTALL_ALL_BOOTSTRAPPED", None)
+                proc = subprocess.run(
+                    ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --dry-run --project demo-hub'],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected rejection for ACP_REF={bad_ref!r}")
+                self.assertIn("ACP_REF", proc.stderr)
+
+            # Invalid ACP_REPO_URL values must be rejected immediately
+            for bad_url in ("ext::sh -c id", "-u/tmp/evil", "http://insecure.example/repo.git", "ssh://git@example/r.git"):
+                env = dict(os.environ, ACP_REPO_URL=bad_url, ACP_REF="main")
+                env.pop("_ACP_INSTALL_ALL_BOOTSTRAPPED", None)
+                proc = subprocess.run(
+                    ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --dry-run --project demo-hub'],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected rejection for ACP_REPO_URL={bad_url!r}")
+                self.assertIn("ACP_REPO_URL", proc.stderr)
+
+            # Infinite recursion guard: _ACP_INSTALL_ALL_BOOTSTRAPPED=1 must fail fast without calling git
+            fake_bin = root / "bin"
+            git_called = root / "git_called"
+            _write_exe(fake_bin / "git", f'#!/usr/bin/env bash\ntouch "{git_called}"\nexit 0\n')
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                _ACP_INSTALL_ALL_BOOTSTRAPPED="1",
+                ACP_REF="main",
+            )
+            proc = subprocess.run(
+                ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --dry-run --project demo-hub'],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("refusing to recurse", proc.stderr)
+            self.assertFalse(git_called.exists(), "git must never be invoked when recursion guard triggers")
+
+    def test_process_substitution_protects_dirty_checkout_nongit_dir_dryrun_and_old_tag(self):
+        """Gate-2 P1/P2 regressions: never clobber dirty checkouts, non-git dirs, ACP_INSTALL_DIR on dry-run, or old tags."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bare = self._make_local_acp_git_repo(root, tag="v2.12.1")
+            # Add an older tag without scripts/install_all.sh to the bare repo
+            old_work = root / "old_work"
+            git_env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com",
+            )
+            subprocess.run(["git", "clone", "-q", str(bare), str(old_work)], env=git_env, check=True)
+            (old_work / "scripts" / "install_all.sh").unlink()
+            subprocess.run(["git", "-C", str(old_work), "add", "-A"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(old_work), "commit", "-q", "-m", "old"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(old_work), "tag", "v2.11.0"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(old_work), "push", "-q", "origin", "v2.11.0"], env=git_env, check=True)
+
+            # 1) Dirty git checkout in ACP_INSTALL_DIR MUST be refused without overwriting local edits
+            dirty_dir = root / "dirty-checkout"
+            subprocess.run(["git", "clone", "-q", str(bare), str(dirty_dir)], env=git_env, check=True)
+            marker = "# LOCAL EDIT DO NOT WIPE\n"
+            deploy_f = dirty_dir / "scripts" / "deploy.sh"
+            deploy_f.write_text(deploy_f.read_text(encoding="utf-8") + marker, encoding="utf-8")
+            env_dirty = dict(
+                os.environ,
+                ACP_REPO_URL=str(bare),
+                ACP_REF="v2.12.1",
+                ACP_INSTALL_DIR=str(dirty_dir) + "/",
+            )
+            env_dirty.pop("_ACP_INSTALL_ALL_BOOTSTRAPPED", None)
+            p1 = subprocess.run(
+                ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --project demo-hub --yes'],
+                env=env_dirty, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p1.returncode, 0)
+            self.assertIn("uncommitted local changes", p1.stderr)
+            self.assertIn(marker, deploy_f.read_text(encoding="utf-8"))
+
+            # 2) --dry-run with ACP_INSTALL_DIR set to dirty_dir MUST use ephemeral temp dir and leave dirty_dir untouched!
+            p2 = subprocess.run(
+                ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --dry-run --project demo-hub --region asia-northeast3'],
+                env=env_dirty, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertIn(marker, deploy_f.read_text(encoding="utf-8"))
+
+            # 3) Non-empty non-git directory MUST be refused without rm -rf
+            nongit_dir = root / "nongit"
+            nongit_dir.mkdir()
+            secret_file = nongit_dir / "terraform.tfvars"
+            secret_file.write_text("keep=true\n", encoding="utf-8")
+            env_ng = dict(env_dirty, ACP_INSTALL_DIR=str(nongit_dir))
+            p3 = subprocess.run(
+                ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --project demo-hub --yes'],
+                env=env_ng, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p3.returncode, 0)
+            self.assertIn("non-git directory", p3.stderr)
+            self.assertTrue(secret_file.is_file())
+
+            # 4) Fetching an older tag without install_all.sh MUST abort BEFORE hard-resetting a clean checkout
+            clean_dir = root / "clean-checkout"
+            subprocess.run(["git", "clone", "-q", str(bare), str(clean_dir)], env=git_env, check=True)
+            (clean_dir / "deploy.demo-hub.env").write_text("SAVED=1\n", encoding="utf-8")
+            env_old = dict(env_dirty, ACP_INSTALL_DIR=str(clean_dir), ACP_REF="v2.11.0")
+            p4 = subprocess.run(
+                ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --project demo-hub --yes'],
+                env=env_old, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p4.returncode, 0)
+            self.assertIn("does not contain scripts/install_all.sh", p4.stderr)
+            self.assertTrue((clean_dir / "scripts" / "install_all.sh").is_file())
+            self.assertEqual((clean_dir / "deploy.demo-hub.env").read_text(encoding="utf-8"), "SAVED=1\n")
+
+            # 5) Unsafe ACP_INSTALL_DIR=$HOME or / MUST be refused
+            fake_home = root / "safe_home"
+            fake_home.mkdir()
+            for unsafe in ("/", str(fake_home), str(fake_home) + "/"):
+                env_u = dict(env_dirty, HOME=str(fake_home), ACP_INSTALL_DIR=unsafe)
+                pu = subprocess.run(
+                    ["bash", "-c", f'bash <(cat "{INSTALL_ALL}") --project demo-hub --yes'],
+                    env=env_u, capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(pu.returncode, 0, f"Expected refusal for {unsafe}")
+                self.assertIn("unsafe ACP_INSTALL_DIR", pu.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -663,7 +663,7 @@ def _inspect_page(cdp: CdpClient, route: str) -> dict:
     time.sleep(0.35)
     cdp.drain_events(0.15)
     metrics = cdp.eval_js(
-        """(() => {
+        r"""(() => {
             const doc = document.documentElement;
             const text = document.body ? document.body.innerText : '';
             const html = doc ? doc.innerHTML : '';
@@ -691,6 +691,21 @@ def _inspect_page(cdp: CdpClient, route: str) -> dict:
                     brokenSvgs.push(cls || el.outerHTML.slice(0, 80));
                 }
             }
+            const kpiGrid = document.querySelector('.page .kpi-grid');
+            const kpiLabels = Array.from(document.querySelectorAll('.page .kpi-grid .kpi-label-text')).map((el) => {
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return {
+                    text: (el.innerText || el.textContent || '').trim(),
+                    scrollWidth: el.scrollWidth,
+                    clientWidth: el.clientWidth,
+                    width: Math.round(r.width),
+                    height: Math.round(r.height),
+                    whiteSpace: st.whiteSpace,
+                    textOverflow: st.textOverflow,
+                };
+            });
+            const kpiCols = kpiGrid ? window.getComputedStyle(kpiGrid).gridTemplateColumns.trim().split(/\s+/).length : 0;
             return {
                 hash: window.location.hash,
                 lang: doc.lang,
@@ -700,6 +715,8 @@ def _inspect_page(cdp: CdpClient, route: str) -> dict:
                 innerHTML: html,
                 svgCount: svgs.length,
                 brokenSvgs,
+                kpiCols,
+                kpiLabels,
             };
         })()"""
     )
@@ -846,6 +863,23 @@ def run_smoke(*, verbose: bool = False) -> dict:
                 emojis = find_emojis(m["innerText"])
                 if emojis:
                     raise AssertionError(f"[{label} {route}] emoji rendered in DOM: {emojis}")
+                if mobile and route == "#/users":
+                    kpi_labels = m.get("kpiLabels") or []
+                    if len(kpi_labels) < 5:
+                        raise AssertionError(f"[{label} {route}] expected 5 KPI labels, got {len(kpi_labels)}")
+                    if m.get("kpiCols") != 2:
+                        raise AssertionError(
+                            f"[{label} {route}] expected 2-column KPI grid on mobile 390px, got {m.get('kpiCols')} columns"
+                        )
+                    for item in kpi_labels:
+                        if item["scrollWidth"] > item["clientWidth"] + 2 or item["whiteSpace"] == "nowrap":
+                            raise AssertionError(
+                                f"[{label} {route}] mobile KPI label clipped/nowrap: {item}"
+                            )
+                        if item["width"] < 40 or item["height"] < 12 or not item["text"]:
+                            raise AssertionError(
+                                f"[{label} {route}] mobile KPI label collapsed: {item}"
+                            )
                 if verbose:
                     print(f"  PASS [{label}] {route} (svgs={m['svgCount']}, w={m['scrollWidth']}/{m['clientWidth']})")
             summary["profiles"].append(label)

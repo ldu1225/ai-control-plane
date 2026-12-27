@@ -279,12 +279,92 @@ def issue_csrf_token(headers, https, *, rotate=False):
     return token, "; ".join(attrs)
 
 
+def _header_present(headers, name):
+    """Returns the coalesced header value when `name` is present in `headers`, or None when absent."""
+    if headers is None:
+        return None
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        if not values:
+            return None
+        return ", ".join(str(v) for v in values if v is not None)
+    if name in headers:
+        val = headers[name]
+    else:
+        low = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == low:
+                val = v
+                break
+        else:
+            return None
+    if isinstance(val, (list, tuple)):
+        return ", ".join(str(v) for v in val if v is not None)
+    return "" if val is None else str(val)
+
+
+def _normalize_authority(raw, *, default_port):
+    """Parses a host[:port] authority (including IPv6 literals) into (host_lower, port), or None if invalid."""
+    text = (raw or "").strip()
+    if not text or any(ch in text for ch in "/\\?#@ \t\r\n,"):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit("//" + text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    return parsed.hostname.lower(), (default_port if port is None else port)
+
+
+def _origin_valid(headers, https):
+    """Defense-in-depth Origin check when an Origin header is present on a state-changing request."""
+    origin_raw = _header_present(headers, "Origin")
+    if origin_raw is None:
+        return True
+    origin = origin_raw.strip()
+    if not origin or origin.lower() == "null":
+        return False
+    if any(ch in origin for ch in " \t\r\n,?#") or origin.endswith(":"):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+        orig_port = parsed.port
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if https and scheme != "https":
+        return False
+    if (not parsed.hostname or parsed.path or parsed.query or parsed.fragment
+            or parsed.username is not None or parsed.password is not None):
+        return False
+    orig_default = 443 if scheme == "https" else 80
+    orig_pair = (parsed.hostname.lower(), orig_default if orig_port is None else orig_port)
+
+    host_raw = _header_present(headers, "Host")
+    if host_raw is None:
+        return False
+    host_default = 443 if https else orig_default
+    host_pair = _normalize_authority(host_raw, default_port=host_default)
+    if host_pair is None:
+        return False
+    return orig_pair == host_pair
+
+
 def csrf_valid(headers, https):
-    """Validates Content-Type, the X-CSRF-Token header and the CSRF cookie."""
+    """Validates Content-Type, Origin/Sec-Fetch-Site, the X-CSRF-Token header and the CSRF cookie."""
     ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
     if ctype != "application/json":
         return False
     if (headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+        return False
+    if not _origin_valid(headers, https):
         return False
     sent = (headers.get(CSRF_HEADER) or "").strip()
     cookie = read_cookie(headers, csrf_cookie_name(https)) or ""

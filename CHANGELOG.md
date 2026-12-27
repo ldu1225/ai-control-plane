@@ -2,6 +2,17 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.12.1 — 2026-12-27
+
+Pre-customer-handover live verification patch release: `curl` process-substitution self-bootstrap for `scripts/install_all.sh`, defense-in-depth `Origin` host enforcement in CSRF validation, mobile `390px` KPI layout polish, and Terraform hardening (`settings_bucket_force_destroy` opt-in + `gemini-helium` default). Targets Caps API 1.11.1 (`650f807`).
+
+### Fixed & Hardened
+
+- **One-Command Installer `curl` Self-Bootstrap (`scripts/install_all.sh`, `README.md`, `README.en.md`, `tests/unit/test_install_all.py`)**: Enables zero-clone `ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) ...` execution by safely bootstrapping into an ephemeral `umask 077` temp directory on `--dry-run` (leaving `$HOME/ai-control-plane` and `$ACP_INSTALL_DIR` untouched) or into `ACP_INSTALL_DIR` on real installs while refusing dirty checkouts, non-empty non-git directories, unsafe paths (`/`/`$HOME`), shell metacharacters in `ACP_REPO_URL`, and older tags lacking `scripts/install_all.sh`.
+- **Defense-in-Depth Cross-Origin `Origin` Check (`httpkit.py`, `tests/unit/test_security_invariants.py`, `tests/unit/test_security.py`)**: Enforces fail-closed `Origin` vs `Host` matching (rejecting cross-origin, `Origin: null`, missing-`Host` HTTP/1.0, malformed/duplicate headers, and HTTPS-to-HTTP downgrades with HTTP `403`) on all state-changing requests whenever `Origin` is present, while keeping Cloud Run and non-Cloud-Run HTTPS reverse proxies and CLI/no-`Origin` clients working cleanly.
+- **Mobile `390px` `#/users` KPI Grid Polish (`src/web/assets/css/app.css`, `tests/ui/smoke_chrome.py`)**: Fixes CSS specificity override so KPI cards render cleanly in 2 columns with wrapped Korean/English labels at `<=600px` (`0` overflow, `0` 1-character truncation).
+- **Terraform Destroy Ergonomics & Latest Gemini Default (`terraform/variables.tf`, `terraform/main.tf`, `terraform/terraform.tfvars.example`)**: Adds opt-in `settings_bucket_force_destroy` (`default = false` for production safety; `true` allows clean `terraform destroy` even after startup maintenance writes state objects) and updates `ai_default_model` default to `gemini-helium`.
+
 ## 2.12.0 — 2026-12-27
 
 Permanent release safety nets (Global Non-Admin Output Guard middleware, auto-discovery RBAC/CSRF/cache/output-guard meta-tests, headless Chrome CDP UI smoke runner, full-stack live E2E canary), multi-layer "Why Blocked?" explainer UI, and one-command full-stack installer (`scripts/install_all.sh`). Targets Caps API 1.11.0 (`5968cc8`).

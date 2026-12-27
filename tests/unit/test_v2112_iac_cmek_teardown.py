@@ -723,6 +723,36 @@ class TerraformAndDocsTest(unittest.TestCase):
         # Only google_storage_bucket.settings should depend on cmek_gcs.
         self.assertEqual(tf.count("google_kms_crypto_key_iam_member.cmek_gcs"), 1)
 
+    def test_terraform_settings_bucket_force_destroy_and_modern_default_model(self):
+        """P2-TF-ACP-DESTROY & P2-TF-ACP-LEGACY-MODEL: opt-in force_destroy=false default and gemini-helium default."""
+        tf = _read("terraform/main.tf")
+        variables = _read("terraform/variables.tf")
+        example = _read("terraform/terraform.tfvars.example")
+
+        # settings_bucket_force_destroy defaults to false and is wired on google_storage_bucket.settings
+        fd_block = variables[variables.index('variable "settings_bucket_force_destroy"'):]
+        fd_block = fd_block[:fd_block.index("\n}\n") + 3]
+        self.assertRegex(fd_block, r"type\s+=\s+bool")
+        self.assertRegex(fd_block, r"default\s+=\s+false")
+
+        bucket_block = tf[tf.index('resource "google_storage_bucket" "settings"'):]
+        bucket_block = bucket_block[:bucket_block.index("\n}\n") + 3]
+        self.assertRegex(bucket_block, r"force_destroy\s+=\s+var\.settings_bucket_force_destroy")
+        self.assertRegex(example, r"(?m)^settings_bucket_force_destroy\s+=\s+false\b")
+
+        # ai_default_model defaults to gemini-helium and terraform/ has zero legacy gemini-3.8/3.5/2.5 references
+        model_block = variables[variables.index('variable "ai_default_model"'):]
+        model_block = model_block[:model_block.index("\n}\n") + 3]
+        self.assertRegex(model_block, r'default\s+=\s+"gemini-helium"')
+        self.assertRegex(example, r'(?m)^ai_default_model\s+=\s+"gemini-helium"')
+        for tf_path in sorted((pathlib.Path(ROOT) / "terraform").rglob("*")):
+            if tf_path.is_file() and ".terraform" not in tf_path.parts:
+                content = tf_path.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotRegex(
+                    content, r"gemini-(?:3\.8|3\.5|2\.5)",
+                    f"Legacy model reference found in {tf_path.relative_to(ROOT)}",
+                )
+
     def test_docs_security_terraform_iam_note_accurate(self):
         doc = _read("docs/security.md")
         self.assertNotIn("Terraform은 `roles/iap.admin`, `roles/bigquery.user`, `roles/logging.configWriter`, 커스텀 역할을\n  부여하지 않습니다.", doc)

@@ -5,11 +5,19 @@
 # (or Caps API standalone with --caps-only), keeping scripts/install.sh and scripts/deploy.sh intact.
 #
 # Usage:
+#   # Zero-clone one-liner (recommended; pin a release tag via ACP_REF):
+#   ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+#     --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
+#
+#   # Or from an existing local checkout:
 #   bash scripts/install_all.sh --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
 set -euo pipefail
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_URL="${ACP_REPO_URL:-https://github.com/ldu1225/ai-control-plane.git}"
+INSTALL_DIR="${ACP_INSTALL_DIR:-$HOME/ai-control-plane}"
+REPO_REF="${ACP_REF:-main}"
 CAPS_REPO_URL="${CAPS_API_REPO_URL:-https://github.com/ldu1225/gcp-ai-usage-caps-api.git}"
 
 log()  { printf '\n==> %s\n' "$*"; }
@@ -22,6 +30,11 @@ usage() {
 AI Control Plane + Caps API: One-Command Unified Installer
 
 Usage:
+  # Zero-clone one-liner (pin a release tag via ACP_REF):
+  ACP_REF=v2.12.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.12.1/scripts/install_all.sh) \
+    --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
+
+  # Local checkout:
   bash scripts/install_all.sh --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
 
 Options:
@@ -52,6 +65,180 @@ Supply chain:
 HELP
   exit "${1:-0}"
 }
+
+for _arg in "$@"; do
+  [[ "$_arg" == "-h" || "$_arg" == "--help" ]] && usage 0
+done
+
+[[ "$REPO_REF" =~ ^[A-Za-z0-9._/-]{1,80}$ && "$REPO_REF" != -* && "$REPO_REF" != *".."* ]] \
+  || die "ACP_REF must be a branch or tag name such as v2.12.1 (got '${REPO_REF}')"
+export ACP_REF="$REPO_REF"
+[[ "$REPO_URL" =~ ^(https://|file://|/)[^[:space:]\'\"\`\;\&\|\$\\]+$ && "$REPO_URL" != -* ]] \
+  || die "ACP_REPO_URL must be an https://, file://, or absolute local path without spaces or shell metacharacters (got '${REPO_URL}')"
+
+# Detect whether we are running from a local repository checkout or streamed via process substitution / standalone file.
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+ROOT_DIR=""
+if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
+  _cand_root="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd || true)"
+  if [[ -n "$_cand_root" && "$_cand_root" != "/dev" && -f "$_cand_root/scripts/deploy.sh" ]]; then
+    ROOT_DIR="$_cand_root"
+  fi
+fi
+
+if [[ -z "$ROOT_DIR" ]]; then
+  if [[ "${_ACP_INSTALL_ALL_BOOTSTRAPPED:-0}" == "1" ]]; then
+    die "bootstrap failed: scripts/deploy.sh not found after cloning ${REPO_URL} (${REPO_REF}); refusing to recurse"
+  fi
+  command -v git >/dev/null \
+    || die "git is required to download the installer (or unpack a release archive and run scripts/install_all.sh from it)"
+
+  _want_dry_run=0
+  for _arg in "$@"; do
+    [[ "$_arg" == "--dry-run" ]] && _want_dry_run=1
+  done
+
+  if [[ "$_want_dry_run" == "1" ]]; then
+    BOOTSTRAP_TMP="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/acp-install-all.XXXXXX")"
+    log "Downloading AI Control Plane (${REPO_REF}) for dry-run preview"
+    if ! git -c advice.detachedHead=false clone --depth 1 --branch "$REPO_REF" -- "$REPO_URL" "$BOOTSTRAP_TMP"; then
+      rm -rf "$BOOTSTRAP_TMP"
+      die "failed to clone ${REPO_URL} (${REPO_REF}); verify ACP_REF with: git ls-remote --tags ${REPO_URL}"
+    fi
+    if [[ ! -f "$BOOTSTRAP_TMP/scripts/install_all.sh" || ! -f "$BOOTSTRAP_TMP/scripts/deploy.sh" ]]; then
+      rm -rf "$BOOTSTRAP_TMP"
+      die "cloned ${REPO_URL} (${REPO_REF}) does not contain scripts/install_all.sh and scripts/deploy.sh (use v2.12.0 or newer)"
+    fi
+    chmod +x "$BOOTSTRAP_TMP/scripts/"*.sh 2>/dev/null || true
+    export _ACP_INSTALL_ALL_BOOTSTRAPPED=1
+    export _ACP_INSTALL_ALL_CLEANUP_DIR="$BOOTSTRAP_TMP"
+    exec bash "$BOOTSTRAP_TMP/scripts/install_all.sh" ${1+"$@"}
+  fi
+
+  # Normalize INSTALL_DIR and guard against unsafe paths before touching anything on disk.
+  while [[ "$INSTALL_DIR" == */ && "$INSTALL_DIR" != "/" ]]; do INSTALL_DIR="${INSTALL_DIR%/}"; done
+  _home_norm="${HOME:-}"
+  while [[ "$_home_norm" == */ && "$_home_norm" != "/" ]]; do _home_norm="${_home_norm%/}"; done
+  if [[ -z "$INSTALL_DIR" || "$INSTALL_DIR" == "/" || "$INSTALL_DIR" == "." || "$INSTALL_DIR" == ".." \
+        || ( -n "$_home_norm" && "$INSTALL_DIR" == "$_home_norm" ) ]]; then
+    die "refusing unsafe ACP_INSTALL_DIR='${INSTALL_DIR}' (use a dedicated directory such as \$HOME/ai-control-plane)"
+  fi
+
+  # Refuse to overwrite a dirty git checkout or a non-empty non-git directory containing user files.
+  if [[ -d "$INSTALL_DIR/.git" ]]; then
+    _dirty_lines="$(git -C "$INSTALL_DIR" status --porcelain 2>/dev/null || true)"
+    _has_dirty=0
+    while IFS= read -r _line; do
+      [[ -n "$_line" ]] || continue
+      _st="${_line:0:2}"
+      _p="${_line:3}"
+      if [[ "$_st" == "??" && ( "$_p" == deploy.*.env || "$_p" == "deploy.env" || "$_p" == "deploy.env.bak" ) ]]; then
+        continue
+      fi
+      _has_dirty=1
+      break
+    done <<<"$_dirty_lines"
+    if [[ "$_has_dirty" == "1" ]]; then
+      die "existing checkout in ${INSTALL_DIR} has uncommitted local changes; refusing to overwrite (run 'bash ${INSTALL_DIR}/scripts/install_all.sh ...' directly or pass a clean ACP_INSTALL_DIR)"
+    fi
+  elif [[ -d "$INSTALL_DIR" ]]; then
+    _has_other=0
+    while IFS= read -r -d '' _entry; do
+      _base="$(basename "$_entry")"
+      case "$_base" in
+        deploy.*.env|deploy.env|deploy.env.bak) continue ;;
+      esac
+      _has_other=1
+      break
+    done < <(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    if [[ "$_has_other" == "1" ]]; then
+      die "existing non-git directory ${INSTALL_DIR} is not empty; refusing to delete it (choose a clean ACP_INSTALL_DIR)"
+    fi
+  fi
+
+  # Move out of INSTALL_DIR if $PWD is inside it so replacing INSTALL_DIR never orphans $PWD.
+  case "${PWD:-}" in
+    "$INSTALL_DIR"|"$INSTALL_DIR"/*) cd "$HOME" 2>/dev/null || cd /tmp ;;
+  esac
+  if [[ -f "$INSTALL_DIR/deploy.env" ]]; then
+    cp -f "$INSTALL_DIR/deploy.env" "$INSTALL_DIR/deploy.env.bak" 2>/dev/null || true
+    rm -f "$INSTALL_DIR/deploy.env" 2>/dev/null || true
+  fi
+  _updated=0
+  if [[ -d "$INSTALL_DIR/.git" ]]; then
+    log "Updating AI Control Plane in ${INSTALL_DIR} (${REPO_REF})"
+    rm -f "$INSTALL_DIR/.git/index.lock" 2>/dev/null || true
+    # A pinned release (ACP_REF other than main) is fetched as exactly that ref and never falls back to HEAD.
+    if git -C "$INSTALL_DIR" remote set-url origin -- "$REPO_URL" >/dev/null 2>&1 \
+        && (git -C "$INSTALL_DIR" fetch --depth 1 --quiet origin "$REPO_REF" >/dev/null 2>&1 \
+            || { [[ "$REPO_REF" == "main" ]] && git -C "$INSTALL_DIR" fetch --depth 1 --quiet origin HEAD >/dev/null 2>&1; }); then
+      if ! git -C "$INSTALL_DIR" cat-file -e FETCH_HEAD:scripts/install_all.sh >/dev/null 2>&1 \
+          || ! git -C "$INSTALL_DIR" cat-file -e FETCH_HEAD:scripts/deploy.sh >/dev/null 2>&1; then
+        die "fetched ${REPO_URL} (${REPO_REF}) does not contain scripts/install_all.sh and scripts/deploy.sh (use v2.12.0 or newer); existing checkout in ${INSTALL_DIR} was kept untouched"
+      fi
+      if git -C "$INSTALL_DIR" checkout -f -B main FETCH_HEAD >/dev/null 2>&1 \
+          && git -C "$INSTALL_DIR" reset --hard --quiet FETCH_HEAD >/dev/null 2>&1; then
+        _updated=1
+      fi
+    else
+      info "existing checkout could not be fast-updated; performing clean re-clone..."
+    fi
+  fi
+  if [[ "$_updated" != "1" ]]; then
+    _clone_parent="$(dirname "$INSTALL_DIR")"
+    mkdir -p "$_clone_parent" 2>/dev/null || true
+    _clone_tmp="$(umask 077; mktemp -d "${_clone_parent}/.acp-clone.XXXXXX" 2>/dev/null || mktemp -d)"
+    log "Downloading AI Control Plane (${REPO_REF}) into ${INSTALL_DIR}"
+    if ! git -c advice.detachedHead=false clone --depth 1 --branch "$REPO_REF" -- "$REPO_URL" "$_clone_tmp"; then
+      rm -rf "$_clone_tmp"
+      die "failed to clone ${REPO_URL} (${REPO_REF}); existing files in ${INSTALL_DIR} were kept untouched"
+    fi
+    if [[ ! -f "$_clone_tmp/scripts/install_all.sh" || ! -f "$_clone_tmp/scripts/deploy.sh" ]]; then
+      rm -rf "$_clone_tmp"
+      die "cloned ${REPO_URL} (${REPO_REF}) does not contain scripts/install_all.sh and scripts/deploy.sh (use v2.12.0 or newer)"
+    fi
+    if [[ -d "$INSTALL_DIR" ]]; then
+      for _kept in "$INSTALL_DIR"/deploy.*.env "$INSTALL_DIR/deploy.env.bak"; do
+        [[ -f "$_kept" ]] && cp -p "$_kept" "$_clone_tmp/" 2>/dev/null || true
+      done
+      rm -rf "$INSTALL_DIR"
+    fi
+    mv "$_clone_tmp" "$INSTALL_DIR"
+  fi
+  if [[ ! -f "$INSTALL_DIR/scripts/install_all.sh" || ! -f "$INSTALL_DIR/scripts/deploy.sh" ]]; then
+    die "checkout at ${INSTALL_DIR} (${REPO_REF}) does not contain scripts/install_all.sh and scripts/deploy.sh (use v2.12.0 or newer)"
+  fi
+  chmod +x "$INSTALL_DIR/scripts/"*.sh 2>/dev/null || true
+  export _ACP_INSTALL_ALL_BOOTSTRAPPED=1
+  unset _ACP_INSTALL_ALL_CLEANUP_DIR
+  exec bash "$INSTALL_DIR/scripts/install_all.sh" ${1+"$@"}
+fi
+
+TMP_CAPS_CLONE=""
+TMP_PROBE_HDR=""
+EPHEMERAL_ROOT=""
+if [[ -n "${_ACP_INSTALL_ALL_CLEANUP_DIR:-}" \
+      && "$_ACP_INSTALL_ALL_CLEANUP_DIR" == "${TMPDIR:-/tmp}/acp-install-all."* \
+      && "$_ACP_INSTALL_ALL_CLEANUP_DIR" != *".."* \
+      && -d "$_ACP_INSTALL_ALL_CLEANUP_DIR" ]]; then
+  _ephemeral_real="$(cd "$_ACP_INSTALL_ALL_CLEANUP_DIR" 2>/dev/null && pwd -P || true)"
+  _root_real="$(cd "$ROOT_DIR" 2>/dev/null && pwd -P || true)"
+  if [[ -n "$_ephemeral_real" && "$_ephemeral_real" == "$_root_real" ]]; then
+    EPHEMERAL_ROOT="$_ephemeral_real"
+  fi
+fi
+cleanup() {
+  if [[ -n "${TMP_PROBE_HDR:-}" && -f "$TMP_PROBE_HDR" ]]; then
+    rm -f "$TMP_PROBE_HDR"
+  fi
+  if [[ -n "${TMP_CAPS_CLONE:-}" && -d "$TMP_CAPS_CLONE" ]]; then
+    rm -rf "$TMP_CAPS_CLONE"
+  fi
+  if [[ -n "${EPHEMERAL_ROOT:-}" && -d "$EPHEMERAL_ROOT" ]]; then
+    rm -rf "$EPHEMERAL_ROOT"
+  fi
+}
+trap cleanup EXIT
 
 PROJECT_ID=""
 MANAGED_PROJECTS=""
@@ -233,18 +420,6 @@ CAPS_PIN_COMMIT="$(extract_deploy_pin CAPS_UPGRADE_COMMIT)"
 [[ "$CAPS_PIN_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid CAPS_UPGRADE_TAG pin '${CAPS_PIN_TAG}'"
 [[ "$CAPS_PIN_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "invalid CAPS_UPGRADE_COMMIT pin '${CAPS_PIN_COMMIT}'"
 
-TMP_CAPS_CLONE=""
-TMP_PROBE_HDR=""
-cleanup() {
-  if [[ -n "${TMP_PROBE_HDR:-}" && -f "$TMP_PROBE_HDR" ]]; then
-    rm -f "$TMP_PROBE_HDR"
-  fi
-  if [[ -n "${TMP_CAPS_CLONE:-}" && -d "$TMP_CAPS_CLONE" ]]; then
-    rm -rf "$TMP_CAPS_CLONE"
-  fi
-}
-trap cleanup EXIT
-
 # ---------------------------------------------------------------------------
 # Resolve Caps API directory (local checkout or pinned verified clone)
 # ---------------------------------------------------------------------------
@@ -400,8 +575,13 @@ format_acp_teardown_hint() {
   local reg_flag="" lp_flag=""
   [[ -n "${RESOLVED_REGION:-}" ]] && reg_flag=" --region ${RESOLVED_REGION}"
   [[ -n "${MANAGED_PROJECTS:-}" ]] && lp_flag=" --link-projects ${MANAGED_PROJECTS}"
-  printf 'bash %s/scripts/teardown.sh --project %s%s%s' \
-    "$ROOT_DIR" "$PROJECT_ID" "$reg_flag" "$lp_flag"
+  if [[ -n "${EPHEMERAL_ROOT:-}" ]]; then
+    printf 'git clone --depth 1 --branch %s %s /tmp/ai-control-plane && bash /tmp/ai-control-plane/scripts/teardown.sh --project %s%s%s' \
+      "$REPO_REF" "$REPO_URL" "$PROJECT_ID" "$reg_flag" "$lp_flag"
+  else
+    printf 'bash %s/scripts/teardown.sh --project %s%s%s' \
+      "$ROOT_DIR" "$PROJECT_ID" "$reg_flag" "$lp_flag"
+  fi
 }
 
 REGION_DISPLAY="${REGION:-auto}"

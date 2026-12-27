@@ -4066,6 +4066,36 @@ html:lang(ko) .empty-body, html:lang(ko) .banner-text { word-break: keep-all; ov
 @media (max-width: 1100px) { .ov-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) { .ov-kpis { grid-template-columns: minmax(0, 1fr); } }
 
+/* Mobile KPI readability: 2-column grid with wrapped labels so narrow viewports never clip titles to 1-2 chars. */
+@media (max-width: 600px) {
+  .page .kpi-grid,
+  .page .kpi-grid:has(> *),
+  .page .kpi-grid:has(> :nth-child(n):last-child) {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 12px;
+  }
+  .page .kpi-grid > .kpi { padding: 14px; }
+  .page .kpi-grid .kpi-head { align-items: flex-start; }
+  .page .kpi-grid .kpi-label,
+  .ov-kpis .kpi-label {
+    white-space: normal;
+    align-items: flex-start;
+  }
+  .page .kpi-grid .kpi-label > span:first-child,
+  .page .kpi-grid .kpi-label > .kpi-label-text,
+  .ov-kpis .kpi-label > span:first-child,
+  .ov-kpis .kpi-label > .kpi-label-text {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
+    line-height: 1.3;
+  }
+  .page .kpi-grid .kpi-label > .info,
+  .ov-kpis .kpi-label > .info { margin-top: 2px; }
+  .page .kpi-grid .kpi-ico { width: 24px; height: 24px; }
+}
+
 /* Two/three-column rows survive at 1280px; stacking starts at 1100px. */
 @media (min-width: 1101px) and (max-width: 1280px) {
   .span-4 { grid-column: span 4 !important; }

@@ -3,7 +3,7 @@
 
 project_id      = "your-gcp-project-id"
 region          = "us-central1"
-container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/ai-control-plane/ai-control-plane:2.12.0"
+container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/ai-control-plane/ai-control-plane:2.12.1"
 
 # Caps API (required; install it first): per-user usage, caps and their enforcement run there. The API key lives in the
 # existing Secret Manager secret caps_api_key_secret (empty = SERVICE_NAME-caps-api-key, which scripts/deploy.sh issues
@@ -30,7 +30,7 @@ enable_iap   = true
 iap_members  = ["group:ai-governance@example.com"]
 admin_emails = ["admin@example.com"]
 
-ai_default_model = "gemini-3.8-flash"
+ai_default_model = "gemini-helium"
 ai_location      = "global"
 
 # Opt-in: grants roles/resourcemanager.projectIamAdmin to the runtime service account (marker-role clean-up of the
@@ -47,3 +47,7 @@ public_base_url = "" # dashboard URL users open; empty = the run.app URL
 
 # APIs of agent detail traces, Model Armor, Agent Gateway and Google spend caps; false when an organization restricts them.
 enable_optional_apis = true
+
+# Keep false in production to protect saved UI settings; set true for ephemeral/PoC/CI deployments so terraform destroy
+# cleans up startup maintenance objects inside the settings bucket automatically.
+settings_bucket_force_destroy = false

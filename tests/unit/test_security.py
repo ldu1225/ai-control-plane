@@ -144,6 +144,62 @@ class CsrfTest(unittest.TestCase):
         self.assertFalse(httpkit.csrf_valid(self.headers(**{"X-CSRF-Token": short, "Cookie": "cp_csrf=" + short}),
                                             https=False))
 
+    def test_origin_validation(self):
+        https_hdrs = {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": self.TOKEN,
+            "Cookie": "__Host-cp_csrf=%s" % self.TOKEN,
+        }
+        # Same-origin matches (exact port, default port normalization, IPv6, case-insensitivity)
+        self.assertTrue(httpkit.csrf_valid(
+            self.headers(Host="127.0.0.1:8088", Origin="http://127.0.0.1:8088"), https=False,
+        ))
+        self.assertTrue(httpkit.csrf_valid(
+            self.headers(Host="dash.example.com", Origin="http://dash.example.com:80"), https=False,
+        ))
+        self.assertTrue(httpkit.csrf_valid(
+            self.headers(Host="[::1]:8088", Origin="http://[::1]:8088"), https=False,
+        ))
+        self.assertTrue(httpkit.csrf_valid(
+            dict(https_hdrs, Host="dash.example.com", Origin="https://dash.example.com"), https=True,
+        ))
+        self.assertTrue(httpkit.csrf_valid(
+            dict(https_hdrs, Host="dash.example.com:443", Origin="https://DASH.EXAMPLE.COM"), https=True,
+        ))
+        self.assertTrue(httpkit.csrf_valid(
+            dict(https_hdrs, Host="dash.example.com", Origin="https://dash.example.com:443"), https=True,
+        ))
+        # Rejections: evil origin, null, empty, scheme downgrade on https, wrong port, userinfo/path, non-http, bad Host
+        for bad_origin in (
+            "null",
+            "NULL",
+            "",
+            "https://evil.example",
+            "http://127.0.0.1:9999",
+            "http://127.0.0.1:8088/evil",
+            "http://127.0.0.1:8088?x=1",
+            "http://127.0.0.1:8088@evil.example",
+            "javascript:alert(1)",
+            "not-a-url",
+            "http://127.0.0.1:99999",
+        ):
+            self.assertFalse(
+                httpkit.csrf_valid(self.headers(Host="127.0.0.1:8088", Origin=bad_origin), https=False),
+                f"Expected rejection for Origin={bad_origin!r}",
+            )
+        # Mixed-scheme downgrade on HTTPS rejected
+        self.assertFalse(httpkit.csrf_valid(
+            dict(https_hdrs, Host="dash.example.com", Origin="http://dash.example.com"), https=True,
+        ))
+        # Duplicate Origin headers (via HTTPMessage-like get_all) rejected
+        import email.message
+        msg = email.message.Message()
+        for k, v in self.headers(Host="127.0.0.1:8088").items():
+            msg[k] = v
+        msg["Origin"] = "http://127.0.0.1:8088"
+        msg["Origin"] = "https://evil.example"
+        self.assertFalse(httpkit.csrf_valid(msg, https=False))
+
 
 class HeadersTest(unittest.TestCase):
     def test_security_headers(self):
@@ -232,6 +288,38 @@ class StartupBindTest(unittest.TestCase):
     def test_local_on_cloud_run_refuses_to_start(self):
         with self.assertRaises(ValueError):
             self._app({"HOST": "0.0.0.0", "K_SERVICE": "control-plane"}, auth_mode="local")
+
+
+class OriginValidationGate2Test(unittest.TestCase):
+    def _hdrs(self, *, https=False, **extra):
+        tok = "a" * 43
+        cname = httpkit.csrf_cookie_name(https)
+        h = {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": tok,
+            "Cookie": f"{cname}={tok}",
+        }
+        h.update(extra)
+        return h
+
+    def test_origin_fails_closed_when_host_missing_or_malformed(self):
+        # Missing Host with Origin present MUST fail closed (HTTP/1.0 bypass defense).
+        self.assertFalse(httpkit.csrf_valid(self._hdrs(Origin="https://evil.example"), https=False))
+        self.assertFalse(httpkit.csrf_valid(self._hdrs(Origin="https://evil.example"), https=True))
+        # Trailing ?, #, or empty-port : in Origin MUST be rejected.
+        for bad in ("https://dash.example.com?", "https://dash.example.com#x", "https://dash.example.com:"):
+            self.assertFalse(
+                httpkit.csrf_valid(self._hdrs(https=True, Host="dash.example.com", Origin=bad), https=True),
+                bad,
+            )
+
+    def test_origin_allows_same_origin_behind_non_cloud_run_https_proxy(self):
+        self.assertTrue(
+            httpkit.csrf_valid(
+                self._hdrs(https=False, Host="dash.example.com", Origin="https://dash.example.com"),
+                https=False,
+            )
+        )
 
 
 if __name__ == "__main__":

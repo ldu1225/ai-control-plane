@@ -305,7 +305,7 @@ resource "google_storage_bucket" "settings" {
   location                    = var.settings_bucket_location != "" ? var.settings_bucket_location : var.region
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
-  force_destroy               = false
+  force_destroy               = var.settings_bucket_force_destroy
 
   versioning {
     enabled = true
