@@ -118,3 +118,40 @@ def summary(ctx):
             ctx.warn_error(label, res[key][1], "Cloud Audit Logs")
             break
     return out
+
+
+def summary_viewer_view(data):
+    """GET /api/v1/governance/antigravity/agent-activity for viewers and guests: masks workload principals and
+    redacts GCP hierarchy IDs in resource paths without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    from .. import security as _security
+    out = dict(data)
+
+    def _mask_p(val):
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low.endswith(".gserviceaccount.com") or low.startswith("principal://agents.") or low.startswith("serviceaccount:"):
+                return _security.mask_sa_email(val)
+        return val
+
+    if isinstance(data.get("byUser"), list):
+        out["byUser"] = [
+            dict(r, email=_mask_p(r.get("email"))) if isinstance(r, dict) else r
+            for r in data["byUser"]
+        ]
+    if isinstance(data.get("recent"), list):
+        clean_recent = []
+        for r in data["recent"]:
+            if not isinstance(r, dict):
+                clean_recent.append(r)
+                continue
+            item = dict(r)
+            item["email"] = _mask_p(item.get("email"))
+            if isinstance(item.get("resource"), str):
+                item["resource"] = _security.redact_sa_and_agent_in_text(
+                    _security.mask_billing_ids(_security.redact_gcp_resource_ids(item["resource"]))
+                )
+            clean_recent.append(item)
+        out["recent"] = clean_recent
+    return out

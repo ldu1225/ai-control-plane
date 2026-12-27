@@ -296,7 +296,7 @@ class SettingsUpdateTest(unittest.TestCase):
         self.assertEqual(masked["security"]["google_client_id"], "***")
         self.assertEqual(masked["workspace"]["billing"]["account_id"], "***")
         self.assertEqual(masked["governance"]["antigravity"]["scheduler_invokers"],
-                         ["cp***@acme.iam.gserviceaccount.com"])
+                         ["cp***@***.iam.gserviceaccount.com"])
         self.assertEqual(masked["security"]["iap_audience"], eff["security"]["iap_audience"] and "***")
         # A partial override document is masked without gaining keys.
         partial = {"workspace": {"billing": {"account_id": "ABCDEF-123456-ABCDEF"}}}

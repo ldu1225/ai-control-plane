@@ -195,3 +195,41 @@ def summary(ctx):
     else:
         ctx.warn_error(inv_label, inv, "Cloud Monitoring invocation metrics")
     return out
+
+
+def _mask_gateway_principal(value):
+    from .. import security as _security
+    if not isinstance(value, str) or not value:
+        return value
+    low = value.strip().lower()
+    if low.endswith(".gserviceaccount.com") or low.startswith("principal://agents.") or low.startswith("serviceaccount:"):
+        return _security.mask_sa_email(value)
+    return value
+
+
+def summary_viewer_view(data):
+    """GET /api/v1/agent-platform/gateway for viewers and guests: masks workload principals and sensitive text
+    identifiers without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    from .. import security as _security
+    out = dict(data)
+    if isinstance(data.get("topPrincipals"), list):
+        out["topPrincipals"] = [
+            dict(r, principal=_mask_gateway_principal(r.get("principal"))) if isinstance(r, dict) else r
+            for r in data["topPrincipals"]
+        ]
+    if isinstance(data.get("recentFailures"), list):
+        clean_failures = []
+        for r in data["recentFailures"]:
+            if not isinstance(r, dict):
+                clean_failures.append(r)
+                continue
+            item = dict(r)
+            item["principal"] = _mask_gateway_principal(item.get("principal"))
+            if isinstance(item.get("message"), str):
+                item["message"] = _security.redact_sa_and_agent_in_text(
+                    _security.redact_gcp_resource_ids(_security.mask_billing_ids(item["message"])))
+            clean_failures.append(item)
+        out["recentFailures"] = clean_failures
+    return out

@@ -282,7 +282,9 @@ def caps_access_state(email, internal, ctx=None):
         view = caps_governance.caps_row_view(row)
         out = {"state": view["state"], "reason": None, "capsStatus": view["capsStatus"],
                "restoreAt": view["restoreAt"], "blockedServices": view["blockedServices"],
-               "enforcementStatus": view["enforcementStatus"], **caps_rules.unmetered(row)}
+               "enforcementStatus": view["enforcementStatus"], **caps_rules.unmetered(row),
+               **caps_governance.extract_blocking_layers(row, state=view["state"],
+                                                         blocked_services=view["blockedServices"])}
     if caps_governance.is_service_account(email):
         out["serviceAccount"] = True
         if ctx is not None:
@@ -306,7 +308,8 @@ CAP_FIELDS = ("exception", "suspension", "restoreAt", "overCap", "overCapReasons
               "caps", "credit", "ruleSource", "blockSource",
               "effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault",
               "groups", "groupPools", "capScope", "multiProject",
-              "projects", "quotaBreakdown", "licensed", "tier", "assignedProjects")
+              "projects", "quotaBreakdown", "licensed", "tier", "assignedProjects",
+              "blockingLayers", "blockingLayerCount", "multiLayerBlocked")
 
 
 def _blocked_map(ctx):
@@ -354,6 +357,19 @@ def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, *,
             out.update({k: u.get(k) for k in ACCOUNT_FIELDS})
         if ai_block is not None:
             out["aiBlocked"] = ai_block
+            from . import caps_governance
+            merged_bl = caps_governance.extract_blocking_layers(
+                {"blocking_layers": list(out.get("blockingLayers") or [])}
+                if out.get("blockingLayers") is not None else {},
+                state=out.get("state"),
+                block_source=out.get("blockSource"),
+                groups=out.get("groups"),
+                projects=out.get("projects"),
+                susp=out.get("suspension"),
+                over_cap_reasons=out.get("overCapReasons"),
+                ai_blocked=ai_block,
+            )
+            out.update(merged_bl)
         return out
     out = caps_access_state(email, internal, ctx)
     if exceptions_by_email is not None:
@@ -366,6 +382,14 @@ def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, *,
                 out["exception"] = {k: v for k, v in row.items() if k not in ("email", "uid", "state")}
     if ai_block is not None:
         out["aiBlocked"] = ai_block
+        from . import caps_governance
+        out.update(caps_governance.extract_blocking_layers(
+            {"blocking_layers": list(out.get("blockingLayers") or [])}
+            if out.get("blockingLayers") is not None else {},
+            state=out.get("state"),
+            blocked_services=out.get("blockedServices"),
+            ai_blocked=ai_block,
+        ))
     return out
 
 
@@ -884,6 +908,10 @@ def _redact_user_iam(iam, *, null_blocks=False):
                 if bkey in blk:
                     blk[bkey] = []
             cleaned["aiBlocked"] = blk
+    if "groups" in cleaned:
+        cleaned["groups"] = caps_governance._redact_user_groups(cleaned["groups"])  # pylint: disable=protected-access
+    if "blockingLayers" in cleaned:
+        cleaned["blockingLayers"] = caps_governance.sanitize_blocking_layers_viewer(cleaned["blockingLayers"])
     return cleaned
 
 
@@ -911,6 +939,8 @@ def users_viewer_view(data):
                 item["protectedReason"] = None
             if "exception" in item:
                 item["exception"] = caps_governance._redact_exception(item["exception"])  # pylint: disable=protected-access
+            if "blockingLayers" in item:
+                item["blockingLayers"] = caps_governance.sanitize_blocking_layers_viewer(item["blockingLayers"])
             if "iam" in item:
                 item["iam"] = _redact_user_iam(item["iam"])
             redacted_users.append(item)
@@ -931,6 +961,8 @@ def users_viewer_view(data):
                 item["protectedReason"] = None
             if "exception" in item:
                 item["exception"] = caps_governance._redact_exception(item["exception"])  # pylint: disable=protected-access
+            if "blockingLayers" in item:
+                item["blockingLayers"] = caps_governance.sanitize_blocking_layers_viewer(item["blockingLayers"])
             if isinstance(item.get("byModel"), list):
                 item["byModel"] = [
                     dict(m, email=caps_governance._mask_sa_email(m["email"]))  # pylint: disable=protected-access
@@ -964,7 +996,7 @@ def detail_viewer_view(data):
     needs_user_mask = isinstance(user_email, str) and caps_governance._is_workload_principal(user_email)  # pylint: disable=protected-access
     iam = data.get("iam")
     sensitive_iam_keys = ("actions", "isAdminTarget", "projects", "assignedProjects",
-                          "protectedReason", "heldProjects", "exception", "aiBlocked")
+                          "protectedReason", "heldProjects", "exception", "aiBlocked", "blockingLayers", "groups")
     has_iam_sensitive = isinstance(iam, dict) and any(k in iam for k in sensitive_iam_keys)
     has_top_sensitive = bool(data.get("projectsBreakdown")) or bool(data.get("groupsInfo"))
     if not needs_user_mask and not has_iam_sensitive and not has_top_sensitive:
@@ -1060,17 +1092,16 @@ def _detail_iam_from_single(ctx, email, single, groups_info=None, models_all=Non
     from . import caps_governance
     blocked_map = _blocked_map(ctx)
     iam_state = dict(single.get("iamState") or {"state": "UNKNOWN", "reason": None})
-    ai_block = _ai_block_status(email, blocked_map)
-    if ai_block is not None:
-        iam_state["aiBlocked"] = ai_block
+    cap_row = single.get("capRow") if isinstance(single.get("capRow"), dict) else {}
+    has_merged_groups = False
     if isinstance(groups_info, dict):
         if groups_info.get("groups"):
             iam_state["groups"] = list(groups_info["groups"])
+            has_merged_groups = True
         if groups_info.get("sharedPools") and not iam_state.get("groupPools"):
             iam_state["groupPools"] = list(groups_info["sharedPools"])
         # On real legacy Caps API v1.4.12 (HTTP 200 without v1.5.0 fields), single_user_iam ran in parallel
         # with placeholder group stubs; re-derive policy metadata now using the rich groups_info["groups"].
-        cap_row = single.get("capRow") if isinstance(single.get("capRow"), dict) else {}
         lacks_native = (
             cap_row.get("effective_source") not in ("user", "group", "policy")
             or not cap_row.get("matched_group_name")
@@ -1094,6 +1125,47 @@ def _detail_iam_from_single(ctx, email, single, groups_info=None, models_all=Non
         for k in ("effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault"):
             if groups_info.get(k) is not None:
                 iam_state[k] = groups_info[k]
+    ai_block = _ai_block_status(email, blocked_map)
+    if ai_block is not None:
+        iam_state["aiBlocked"] = ai_block
+    has_native_bl = (
+        isinstance(cap_row.get("blocking_layers"), list)
+        or isinstance(cap_row.get("blockingLayers"), list)
+    )
+    if ai_block is not None or (has_merged_groups and not has_native_bl):
+        if has_native_bl or cap_row:
+            merged_bl = caps_governance.extract_blocking_layers(
+                cap_row,
+                state=iam_state.get("state"),
+                block_source=iam_state.get("blockSource"),
+                groups=iam_state.get("groups"),
+                projects=iam_state.get("projects"),
+                susp=iam_state.get("suspension"),
+                blocked_services=iam_state.get("blockedServices"),
+                over_cap_reasons=iam_state.get("overCapReasons"),
+                ai_blocked=ai_block,
+            )
+        else:
+            base_layers = list(iam_state.get("blockingLayers") or [])
+            if has_merged_groups:
+                extra_g = caps_governance.extract_blocking_layers(
+                    {},
+                    groups=iam_state.get("groups"),
+                    blocked_services=iam_state.get("blockedServices"),
+                )
+                base_layers.extend(extra_g.get("blockingLayers") or [])
+            merged_bl = caps_governance.extract_blocking_layers(
+                {"blocking_layers": base_layers} if (base_layers or iam_state.get("blockingLayers") is not None) else {},
+                state=iam_state.get("state"),
+                block_source=iam_state.get("blockSource"),
+                groups=iam_state.get("groups"),
+                projects=iam_state.get("projects"),
+                susp=iam_state.get("suspension"),
+                blocked_services=iam_state.get("blockedServices"),
+                over_cap_reasons=iam_state.get("overCapReasons"),
+                ai_blocked=ai_block,
+            )
+        iam_state.update(merged_bl)
     agy_models = [m for m in models_all or () if m.get("surface") == "antigravity"]
     if isinstance(single.get("capQuota"), dict):
         # The cap row has the quota split of the cap period but not what the usage was priced at.

@@ -1582,7 +1582,10 @@ def mask_settings_for_viewer(effective):
     """Returns the read-only settings view for viewers: e-mail addresses masked (approved accounts and the
     scheduler service accounts), the webhook URL reduced to its host, and deployment identifiers
     (VIEWER_HIDDEN_KEYS) replaced by ***. Policy values such as caps, periods and prices stay visible."""
-    from .security import mask_billing_ids, mask_email  # local import to avoid a cycle
+    from .security import (  # local import to avoid a cycle
+        is_service_account, mask_billing_ids, mask_email, mask_sa_email,
+        redact_gcp_resource_ids, redact_sa_and_agent_in_text,
+    )
     out = copy.deepcopy(effective)
     # The standard billing export table is named after the billing account (hidden below as account_id).
     billing_table = get_path(out, "workspace.billing.table")
@@ -1596,12 +1599,27 @@ def mask_settings_for_viewer(effective):
     for dotted in MEMBER_LIST_KEYS:
         members = get_path(out, dotted)
         if members:  # absent keys stay absent (this also masks partial override documents)
-            set_path(out, dotted, [a if a.startswith("*@") else mask_email(a) for a in members])
+            set_path(out, dotted, [
+                a if a.startswith("*@") else (mask_sa_email(a) if is_service_account(a) else mask_email(a))
+                for a in members
+            ])
     invokers = get_path(out, "governance.antigravity.scheduler_invokers") or []
     if invokers:
-        # mask_email keeps service accounts unchanged, so mask their local part here.
-        set_path(out, "governance.antigravity.scheduler_invokers",
-                 ["%s***@%s" % (str(a).partition("@")[0][:2], str(a).rpartition("@")[2]) for a in invokers])
+        # mask_sa_email hides the project-bearing SA domain (ai***@***.iam.gserviceaccount.com).
+        set_path(out, "governance.antigravity.scheduler_invokers", [mask_sa_email(str(a)) for a in invokers])
+    access_role = get_path(out, "governance.antigravity.access_role")
+    if isinstance(access_role, str) and access_role:
+        set_path(out, "governance.antigravity.access_role", redact_gcp_resource_ids(access_role))
+    for dotted_roles in ("governance.antigravity.privileged_roles", "governance.antigravity.extra_access_roles"):
+        roles = get_path(out, dotted_roles)
+        if isinstance(roles, list) and roles:
+            set_path(out, dotted_roles, [redact_gcp_resource_ids(r) if isinstance(r, str) else r for r in roles])
+    excl = get_path(out, "telemetry.routing.exclusion_filters")
+    if isinstance(excl, list) and excl:
+        set_path(out, "telemetry.routing.exclusion_filters", [
+            redact_sa_and_agent_in_text(mask_billing_ids(redact_gcp_resource_ids(f))) if isinstance(f, str) else f
+            for f in excl
+        ])
     for dotted in VIEWER_HIDDEN_KEYS:
         if get_path(out, dotted):
             set_path(out, dotted, "***")

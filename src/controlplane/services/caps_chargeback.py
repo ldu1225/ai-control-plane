@@ -421,15 +421,28 @@ def governance_billing_report(ctx):
 
 def billing_report_viewer_view(data):
     """GET /api/v1/governance/antigravity/billing-report for viewers and guests: strips per-project breakdown
-    (`users[*].byProject`) without mutating the cached payload."""
+    (`users[*].byProject`) and masks workload principals without mutating the cached payload."""
     if not isinstance(data, dict):
         return data
+    from .. import security as _security
     out = dict(data)
     if isinstance(data.get("users"), list):
-        out["users"] = [
-            dict(u, byProject=[]) if isinstance(u, dict) and "byProject" in u else u
-            for u in data["users"]
-        ]
+        clean_users = []
+        for u in data["users"]:
+            if not isinstance(u, dict):
+                clean_users.append(u)
+                continue
+            item = dict(u)
+            if "byProject" in item:
+                item["byProject"] = []
+            raw_email = item.get("email")
+            if isinstance(raw_email, str) and (
+                raw_email.strip().lower().endswith(".gserviceaccount.com")
+                or raw_email.strip().lower().startswith("principal://agents.")
+            ):
+                item["email"] = _security.mask_sa_email(raw_email)
+            clean_users.append(item)
+        out["users"] = clean_users
     return out
 
 

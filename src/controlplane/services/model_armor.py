@@ -392,3 +392,27 @@ def events(ctx):
     if asrc is not None and attribution_ctes(asrc):
         ctx.add_source(asrc.label)
     return {"items": items, "total": total}
+
+
+def events_viewer_view(data):
+    """GET /api/v1/model-armor/events for viewers and guests: redacts workload principals and sensitive IDs in reason."""
+    if not isinstance(data, dict):
+        return data
+    items = data.get("items")
+    if not isinstance(items, list):
+        return data
+    from ..security import mask_billing_ids, redact_gcp_resource_ids, redact_sa_and_agent_in_text
+    cleaned = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            cleaned.append(raw)
+            continue
+        item = dict(raw)
+        if isinstance(item.get("email"), str):
+            item["email"] = redact_sa_and_agent_in_text(item["email"])
+        if isinstance(item.get("reason"), str):
+            item["reason"] = redact_sa_and_agent_in_text(mask_billing_ids(redact_gcp_resource_ids(item["reason"])))
+        cleaned.append(item)
+    out = dict(data)
+    out["items"] = cleaned
+    return out

@@ -865,3 +865,25 @@ def file_uploads(ctx):
         return {"items": None, "total": None}
     total = to_int(rows[0].get("total")) if rows else 0
     return {"items": file_rows_to_items(rows), "total": total}
+
+
+def file_uploads_viewer_view(data):
+    """GET /api/v1/gemini-enterprise/file-uploads for viewers and guests: redacts non-human principals in items[].email."""
+    if not isinstance(data, dict):
+        return data
+    items = data.get("items")
+    if not isinstance(items, list):
+        return data
+    from ..security import redact_sa_and_agent_in_text
+    cleaned = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            cleaned.append(raw)
+            continue
+        item = dict(raw)
+        if isinstance(item.get("email"), str):
+            item["email"] = redact_sa_and_agent_in_text(item["email"])
+        cleaned.append(item)
+    out = dict(data)
+    out["items"] = cleaned
+    return out

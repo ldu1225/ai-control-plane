@@ -180,6 +180,73 @@ export function reasonLabel(reason) {
   return reason ? t(map[reason] || reason) : null;
 }
 
+const BLOCKING_LAYER_LABELS = {
+  group_block: 'Group block',
+  project_hard_cap: 'Project hard cap',
+  manual_block: 'Manual block',
+  usage_cap: 'Usage cap exceeded',
+  model_policy: 'Model policy violation',
+};
+
+function blockingLayerLabel(layer) {
+  const key = String(layer || '').trim().toLowerCase();
+  return t(BLOCKING_LAYER_LABELS[key] || layer || 'Manual block');
+}
+
+/** Clean "N layers" / "N중 차단" badge shown whenever 2+ blocking layers overlap on a user or service account. */
+export function multiLayerBadge(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const layers = Array.isArray(obj.blockingLayers) ? obj.blockingLayers : [];
+  const count = isNum(obj.blockingLayerCount) ? Math.max(obj.blockingLayerCount, layers.length) : layers.length;
+  const multi = Boolean(obj.multiLayerBlocked) || count >= 2;
+  if (!multi || count < 2) return null;
+  const names = layers.map((l) => blockingLayerLabel(l && l.layer)).filter(Boolean);
+  const tip = names.length
+    ? `${t('Active Blocking Layers')}: ${names.join(', ')}`
+    : t('{n} blocking layers are active. Lifting one layer alone will keep this user blocked until all layers are resolved.', { n: fmt.int(count) });
+  const el = badge(t('{n} layers', { n: fmt.int(count) }), 'danger', { size: 'sm', dot: true, title: tip });
+  el.setAttribute('data-testid', 'multi-layer-badge');
+  return el;
+}
+
+/** Scannable emoji-free "Active Blocking Layers" callout rendered inside the user detail drawer. */
+export function blockingLayersCallout(iam) {
+  if (!iam || typeof iam !== 'object') return null;
+  const layers = Array.isArray(iam.blockingLayers) ? iam.blockingLayers : [];
+  const count = isNum(iam.blockingLayerCount) ? Math.max(iam.blockingLayerCount, layers.length) : layers.length;
+  if (!layers.length && count <= 0) return null;
+  const multi = Boolean(iam.multiLayerBlocked) || count >= 2;
+  const tz = getTimezone();
+  return h('div', {
+    class: ['blocking-layers-callout', multi ? 'is-multi' : 'is-single'],
+    'data-testid': 'blocking-layers-callout',
+    role: 'region',
+    'aria-label': t('Active Blocking Layers'),
+  },
+    h('div', { class: 'blc-head' },
+      h('div', { class: 'blc-title-row' },
+        icon('shield', { size: 15, cls: 'blc-icon' }),
+        h('strong', { class: 'blc-title' }, t('Active Blocking Layers'))),
+      multi
+        ? multiLayerBadge({ blockingLayers: layers, blockingLayerCount: count, multiLayerBlocked: true })
+        : badge(t('1 layer'), 'warning', { size: 'sm' })),
+    multi
+      ? h('p', { class: 'blc-notice', 'data-testid': 'multi-layer-notice' },
+        t('{n} blocking layers are active. Lifting one layer alone will keep this user blocked until all layers are resolved.', { n: fmt.int(count) }))
+      : null,
+    layers.length ? h('ul', { class: 'blc-list' }, layers.map((item) => {
+      const svcs = Array.isArray(item.services) && item.services.length ? serviceNames(item.services) : null;
+      const until = item.until ? t('Until {time}', { time: fmt.dateTimeDay(item.until, tz) }) : null;
+      const projs = Array.isArray(item.projects) && item.projects.length ? item.projects.join(', ') : null;
+      const metaParts = [until, item.source || null, projs, item.reason || null].filter(Boolean);
+      return h('li', { class: 'blc-item', 'data-layer': String(item.layer || '') },
+        h('div', { class: 'blc-item-main' },
+          h('span', { class: 'blc-item-label' }, blockingLayerLabel(item.layer)),
+          svcs ? badge(svcs, 'neutral', { size: 'sm' }) : null),
+        metaParts.length ? h('div', { class: 'blc-item-meta' }, metaParts.join(' \u00b7 ')) : null);
+    })) : null);
+}
+
 export function iamBadge(iam, { surfaceContext } = {}) {
   if (!iam || !iam.state) return badge(DASH, 'neutral', { size: 'sm' });
   if (iam.aiBlocked && iam.aiBlocked.active) {
@@ -1734,6 +1801,7 @@ function iamCard(drawer, d, onChanged) {
       : (wide ? t('Stops or restores the services of the cap policy. Services that are not listed stay available.') : t('Stops or restores Antigravity coding IDE permissions (businessaicode.*) while keeping Gemini Enterprise web chat enabled.')),
     actions: actions.length ? h('div', { class: 'row' }, actions) : null,
     body: h('div', { class: 'stack' },
+      blockingLayersCallout(iam),
       qb && qb.hasSplit ? quotaMiniBar(qb, ccy, { kpi: true }) : null,
       kv([
         [t('State'), iamBadge(iam)],

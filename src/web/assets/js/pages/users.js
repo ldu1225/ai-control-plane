@@ -12,7 +12,7 @@ import {
 import { proportionBar } from '../core/charts.js';
 import {
   pageFlow, fetchRange, rangeText, surfaceMatrix, surfaceLegend, iamBadge, openUserDrawer, IAM_STATE_COLORS, IAM_STATE_LABELS,
-  modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, quotaMiniBar, policySourceBadges, meteringColumns, withMetering,
+  modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, quotaMiniBar, policySourceBadges, meteringColumns, withMetering, multiLayerBadge,
 } from './_shared.js';
 import { accessMembers } from './settings.js';
 import { identityCell, isAgentIdentity } from './_accounts.js';
@@ -372,10 +372,14 @@ function renderPage(ctx, body, d) {
         {
           key: 'iam', label: t('IAM / AI status'),
           render: (u) => {
+            const ml = multiLayerBadge(u.iam);
             const ps = policySourceBadges(u.iam, { compact: true });
-            return ps
-              ? h('div', { class: 'status-cell' }, iamBadge(u.iam, { surfaceContext: 'users' }), ps)
-              : iamBadge(u.iam, { surfaceContext: 'users' });
+            if (ml || ps) {
+              return h('div', { class: 'status-cell' },
+                h('div', { class: 'status-cell-row' }, iamBadge(u.iam, { surfaceContext: 'users' }), ml),
+                ps);
+            }
+            return iamBadge(u.iam, { surfaceContext: 'users' });
           },
           value: (u) => effectiveState(u), csv: (u) => effectiveState(u),
         },

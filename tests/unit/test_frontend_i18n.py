@@ -88,7 +88,7 @@ class FrontendHygieneTest(unittest.TestCase):
         maps = {
             "core/components.js": ("STATUS_TONES",),
             "pages/antigravity.js": ("GATE_TEXT", "REASON_LABELS", "TRIGGER_LABELS", "RULE_HINTS", "PRICE_SOURCE_LABELS", "PERIODS", "WEEKDAYS"),
-            "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS", "COMPARED_TO_DEFAULT_LABELS"),
+            "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS", "COMPARED_TO_DEFAULT_LABELS", "BLOCKING_LAYER_LABELS"),
             "pages/_accounts.js": ("PREVIEW_REASONS", "PROTECTED_REASONS", "ON_LIMIT_LABELS", "ON_LIMIT_HELP"),
             "pages/settings.js": ("PROTECTION_TEXT",),
             "pages/gemini_features.js": ("GROUPS", "FEATURES", "MODEL_GROUPS", "STATE_LABELS", "MODEL_STATE_LABELS",

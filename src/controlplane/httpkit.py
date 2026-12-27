@@ -528,6 +528,8 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     def _reject_method(self):
         self._t0 = getattr(self, "_t0", None) or time.monotonic()
+        self._request_identity = None
+        self._request_settings = None
         self.close_connection = True
         self.send_error_json(ApiError("bad_request", "Method not allowed.", status=405,
                                       headers=[("Allow", "GET, POST")]))
@@ -551,6 +553,8 @@ class BaseHandler(BaseHTTPRequestHandler):
         self._t0 = time.monotonic()
         self._status = 0
         self._sent = False
+        self._request_identity = None
+        self._request_settings = None
         try:
             split = urllib.parse.urlsplit(self.path)
             path = split.path or "/"
@@ -576,6 +580,8 @@ class BaseHandler(BaseHTTPRequestHandler):
             LOG.exception("unhandled error method=%s path=%s", method, self._safe_path())
             self.send_error_json(ApiError("internal", "An internal error occurred."))
         finally:
+            self._request_identity = None
+            self._request_settings = None
             self._log_access(method)
 
     def handle_api(self, method, path, query):  # pragma: no cover - abstract

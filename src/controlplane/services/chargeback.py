@@ -27,7 +27,7 @@ import re
 from .. import config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError
-from ..security import uid_for
+from ..security import redact_sa_and_agent_in_text, uid_for
 from ..settings_store import aux_docs, list_field
 from . import governance, org_model
 from .base import iso
@@ -723,6 +723,27 @@ def summary(ctx):
     out.update({"month": month, "months": months or [cur], "current": month == cur,
                 "status": status, "close": close_meta,
                 "closes": [_public_close(c) for c in reversed(closes)]})
+    return out
+
+
+def summary_viewer_view(data):
+    """GET /api/v1/chargeback/summary for viewers and guests: redacts any service-account actors in close metadata."""
+    if not isinstance(data, dict):
+        return data
+
+    def _clean_close(item):
+        if not isinstance(item, dict):
+            return item
+        cleaned = dict(item)
+        if isinstance(cleaned.get("closedBy"), str):
+            cleaned["closedBy"] = redact_sa_and_agent_in_text(cleaned["closedBy"])
+        return cleaned
+
+    out = dict(data)
+    if isinstance(out.get("close"), dict):
+        out["close"] = _clean_close(out["close"])
+    if isinstance(out.get("closes"), list):
+        out["closes"] = [_clean_close(c) for c in out["closes"]]
     return out
 
 

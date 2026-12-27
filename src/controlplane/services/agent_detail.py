@@ -1130,6 +1130,29 @@ def _monitor(raw):
             "updateTime": iso(parse_rfc3339(raw.get("updateTime")))}
 
 
+def evaluation_viewer_view(data):
+    """GET /api/v1/agent-platform/agent/evaluation for viewers and guests: redacts SA, agent, billing, and
+    GCP hierarchy IDs that may appear in Vertex AI monitor stateDetails messages."""
+    if not isinstance(data, dict):
+        return data
+    monitors = data.get("monitors")
+    if not isinstance(monitors, list):
+        return data
+    from ..security import mask_billing_ids, redact_gcp_resource_ids, redact_sa_and_agent_in_text
+    cleaned = []
+    for raw in monitors:
+        if not isinstance(raw, dict):
+            cleaned.append(raw)
+            continue
+        item = dict(raw)
+        if isinstance(item.get("message"), str):
+            item["message"] = redact_sa_and_agent_in_text(mask_billing_ids(redact_gcp_resource_ids(item["message"])))
+        cleaned.append(item)
+    out = dict(data)
+    out["monitors"] = cleaned
+    return out
+
+
 def _run_targets(raw, t):
     configs = raw.get("inferenceConfigs") if isinstance(raw.get("inferenceConfigs"), dict) else {}
     return any(isinstance(cfg, dict) and _same_engine((cfg.get("agentRunConfig") or {}).get("agentEngine"), t)

@@ -55,6 +55,7 @@ from collections.abc import Mapping
 
 from .. import config, identity
 from ..httpkit import ApiError, now_iso
+from ..security import redact_sa_and_agent_in_text
 from ..settings_store import StoreConflict, StoreError, aux_docs
 
 LOG = logging.getLogger("controlplane.org_model")
@@ -721,6 +722,23 @@ def tree(ctx):
             "counts": {"units": len(model.units), "members": len(model.members), "projects": len(model.projects),
                        "groups": len(model.groups)},
             "units": units}
+
+
+def tree_viewer_view(data):
+    """GET /api/v1/org/tree for viewers and guests: redacts any service-account actor fields while keeping
+    chargeback org-unit parent IDs intact."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if isinstance(out.get("updatedBy"), str):
+        out["updatedBy"] = redact_sa_and_agent_in_text(out["updatedBy"])
+    if isinstance(out.get("source"), dict):
+        src = dict(out["source"])
+        for field in ("importedBy", "savedBy"):
+            if isinstance(src.get(field), str):
+                src[field] = redact_sa_and_agent_in_text(src[field])
+        out["source"] = src
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -88,8 +88,13 @@ def bootstrap(ctx, handler):
                                   "accountId": ws["billing"]["account_id"] if ctx.identity.is_admin else ""},
                       "timezone": ws["timezone"], "defaultRangeDays": ws["default_range_days"],
                       "today": timeutil.today_in(ws["timezone"]).isoformat()},
-        "pricingAlerts": dict(pricing_sync.pricing_alert_summary(ctx.app.settings),
-                              schedule=pricing_sync.schedule_info(s)),
+        "pricingAlerts": (
+            dict(pricing_sync.pricing_alert_summary(ctx.app.settings), schedule=pricing_sync.schedule_info(s))
+            if ctx.identity.is_admin else
+            pricing_sync.pricing_alert_summary_viewer(
+                dict(pricing_sync.pricing_alert_summary(ctx.app.settings), schedule=pricing_sync.schedule_info(s))
+            )
+        ),
         "telemetryRouting": telemetry_routing.alert_summary(ctx.app)
         if (s["modules"].get("telemetry") and ctx.identity.is_admin) else None,
         # AI Analyst is shown to viewers only when they may use it (analyst.available_to).

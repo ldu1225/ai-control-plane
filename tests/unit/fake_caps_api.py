@@ -140,7 +140,9 @@ class FakeCapsState:
         self.rules = {}
         self.blocks = {}
         self.suspensions = {}
+        self.user_blocking_layers = {}
         self.project_caps = {}
+        self.wtu_pools = None
         self.managed_projects = {"demo-project"}
         self.hub_project = "demo-project"
         self.scan_all_projects = True
@@ -808,6 +810,11 @@ class FakeCapsState:
                 row_out["limit_actions"] = {"cost_cap": {"on_limit": row_out["on_limit"], "source": rule_source}}
                 row_out["metered_services"] = (rule or {}).get("metered_services") or sorted(metered)
                 row_out["unapplied_services"] = []
+            if email in self.user_blocking_layers:
+                bl = [dict(x) for x in (self.user_blocking_layers[email] or ()) if isinstance(x, dict)]
+                row_out["blocking_layers"] = bl
+                row_out["blocking_layer_count"] = len(bl)
+                row_out["multi_layer_blocked"] = len(bl) >= 2
             rows.append(row_out)
         return rows
 
@@ -1248,6 +1255,11 @@ def start_fake_caps(state=None):
                         atoms = [a for a in atoms if a["surface"] == surf]
                     payload["totals"] = {"quota_breakdown": state.quota_breakdown(atoms)}
                 self._send(200, payload)
+            elif path == "/v1/wtu/pools":
+                if state.wtu_pools is None:
+                    self._error(404, "not_found", "WTU pools endpoint not enabled.")
+                else:
+                    self._send(200, state.wtu_pools)
             elif path == "/v1/caps/projects":
                 rows = [{"project_id": p, "in_workspace": True, "configured": rec,
                          "iam_deny_cap": {"amount": rec.get("monthly_usd"), "currency": "USD", "state": "CONFIGURED",

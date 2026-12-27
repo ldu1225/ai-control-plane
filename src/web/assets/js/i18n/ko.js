@@ -6030,6 +6030,14 @@ const KO = {
   "Test webhook delivered successfully.": "테스트 웹훅이 정상적으로 전달되었습니다.",
   "Webhook test failed": "테스트 웹훅 전송 실패",
   "Enter a webhook URL first.": "먼저 웹훅 URL을 입력하세요.",
+  "Active Blocking Layers": "활성 차단 사유",
+  "{n} layers": "{n}중 차단",
+  "1 layer": "1중 차단",
+  "Project hard cap": "프로젝트 하드캡",
+  "Manual block": "수동 차단",
+  "Usage cap exceeded": "사용 한도 초과",
+  "Model policy violation": "모델 정책 위반",
+  "{n} blocking layers are active. Lifting one layer alone will keep this user blocked until all layers are resolved.": "현재 {n}개의 차단이 동시에 적용되어 있습니다. 하나만 해제해도 나머지 차단이 풀리기 전까지 접근이 계속 차단됩니다.",
 };
 
 export default KO;

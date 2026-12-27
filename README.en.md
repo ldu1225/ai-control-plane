@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.5-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.12.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -48,10 +48,29 @@ AI Control Plane runs as a Cloud Run service inside your own Google Cloud projec
 
 ## Install
 
-AI Control Plane leaves per-user usage, caps, blocks and enforcement to the **Caps API** ([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api)). **Install the Caps API first, separately**, then install AI Control Plane and pass it the Caps API URL. Run in Cloud Shell or a macOS/Linux terminal.
+AI Control Plane leaves per-user usage, caps, blocks and enforcement to the **Caps API** ([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api)). You can deploy **both together in one command** (`scripts/install_all.sh`), install them **in two separate steps** (`install.sh`), or install the **Caps API standalone** (`--caps-only`). Run in Cloud Shell or a macOS/Linux terminal.
 
 > [!TIP]
 > New to this? Start with the Caps API [quickstart guide](https://github.com/ldu1225/gcp-ai-usage-caps-api/blob/main/docs/quickstart.md) (Korean, with an English summary): which project to use as the hub, prerequisites (permissions, billing, Antigravity metadata logging), installing the Caps API, connecting this dashboard and the customer console each with its own key, and a 5-minute check.
+
+### Option A: One-command unified install (Caps API + AI Control Plane together)
+
+```bash
+# Deploys the pinned Caps API release first, verifies GET /v1/health (HTTP 200),
+# then deploys AI Control Plane wired to it and verifies GET /health (HTTP 200).
+bash scripts/install_all.sh \
+  --project YOUR_PROJECT_ID \
+  --managed-projects SPOKE_A,SPOKE_B \
+  --region asia-northeast3 \
+  --grant-org-roles
+
+# Caps API standalone only (skip AI Control Plane):
+bash scripts/install_all.sh --project YOUR_PROJECT_ID --caps-only --grant-org-roles
+```
+
+Pass `--caps-api-dir PATH` for air-gapped or local-checkout installs, or `--dry-run` to preview the exact plan without modifying cloud resources.
+
+### Option B: Two-step install (Caps API first, then AI Control Plane)
 
 ```bash
 # 1. Install the Caps API (primary project). Granting the organization roles for IAM Deny blocks needs an organization administrator.
@@ -293,7 +312,9 @@ flowchart LR
 |-- Dockerfile                  # container image that runs as a non-root user
 |-- .dockerignore, .gcloudignore
 |-- scripts/
+|   |-- install_all.sh          # one-command unified installer (Caps API + AI Control Plane, or --caps-only)
 |   |-- install.sh              # one-click / one-command bootstrap installer (single or multi-project hub)
+|   |-- live_e2e_canary.sh      # zero-hardcoded-env blank-project canary (install -> verify -> upgrade -> Gate-6 cleanup)
 |   |-- prepare.sh              # before deployment: start collecting logs (sink, Data Access, Gemini Enterprise logs)
 |   |-- deploy.sh               # one-command resilient deployment (from empty project to live readiness probe)
 |   |-- teardown.sh             # deletes the deployed resources
@@ -1110,7 +1131,7 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
 
-**Enterprise security, notifications & compound parity hardening (v2.11.5, Caps API 1.10.4 recommended)**: hardens Direct Cloud Run IAP and dual-header `SIGNATURE_REMOVED_BY_GOOGLE` verification, completes Viewer/Guest RBAC redaction across 10 GET endpoints (including `bootstrap` and `scope/projects` org parent IDs, workload/agent identities, and `meta.warnings`), guards all JSON state loaders and `?refresh=1` admin cache eviction, fixes `budget_alerts` >20 batching and non-USD (`KRW`/`JPY`/`EUR`) FX conversion, adds durable `telemetry_routing` webhook retry, real `scheduler.stale` detection, and Settings webhook test buttons, aligns mixed-currency trend scaling and SA/priority parity with Caps API, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.10.4`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
+**Permanent safety nets, multi-layer explainer UI & one-command installer (v2.12.0, Caps API 1.11.0 recommended)**: adds Global Non-Admin Output Guard middleware (protecting all non-admin `200` and `4xx`/`5xx`/pre-auth JSON envelopes in production fail-closed and CI strict modes), explicit `viewer_view` redaction across all non-admin GET routes, the `Active Blocking Layers` (`N layers`) multi-layer block explainer UI powered by Caps API v1.11.0 `blocking_layers`, the one-command unified installer (`scripts/install_all.sh`, including `--caps-only`), auto-discovery 138-route security invariant meta-tests, and a stdlib-only headless Chrome CDP UI smoke runner, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.11.0`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
 
 ---
 
@@ -1219,7 +1240,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.5 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.0 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform

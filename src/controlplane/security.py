@@ -897,3 +897,232 @@ def guest_scrub(payload, terms=()):
         return node
 
     return walk(payload)
+
+
+# ---------------------------------------------------------------------------
+# Global non-admin output guard (structural fail-closed leak prevention)
+# ---------------------------------------------------------------------------
+
+_RAW_SA_EMAIL_RE = re.compile(
+    r"(?:serviceaccount:)?([A-Za-z0-9._%+\-'*\u2022]+)@([A-Za-z0-9.\-\u2022*]+\.gserviceaccount\.com)\b",
+    re.IGNORECASE,
+)
+_RAW_AGENT_URI_RE = re.compile(r"(principal://agents\.)([^\s\"'<>(),;\[\]{}]{1,512})", re.IGNORECASE)
+_RAW_GCP_HIERARCHY_RE = re.compile(
+    r"(?<![0-9A-Za-z])(organizations|folders)/(?:\d+|\u2022{6,})(?![0-9A-Za-z\u2022])",
+    re.IGNORECASE,
+)
+_RAW_SECRET_RE = re.compile(
+    r"(?:\bgcpai_[A-Za-z0-9_\-]{4,}"
+    r"|\bwhsec_[A-Za-z0-9_\-]{4,}"
+    r"|\bacp-init-[A-Za-z0-9_\-]{4,}"
+    r"|\b(?i:bearer)\s+eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)?"
+    r"|\bsk-(?:ant|proj)-[A-Za-z0-9_\-]{6,})"
+)
+_GCP_PARENT_VALUE_RE = re.compile(r"^(?:organizations|folders)/(?:\d+|\u2022{6,})(?:/|$)", re.IGNORECASE)
+
+FORBIDDEN_NON_ADMIN_KEYS = frozenset({
+    "protectedReason",
+    "heldProjects",
+    "iamGroups",
+    "googleGroup",
+    "unreadableProjects",
+    "anchorProject",
+    "resourceName",
+    "hubProject",
+    "hubRegion",
+    "serviceName",
+    "scopeIds",
+})
+
+
+def mask_sa_email(value):
+    """Masks a service-account email or agent-identity URI so project/org identifiers are never exposed."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    low = cleaned.lower()
+    if low.startswith("principal://agents."):
+        return "principal://agents.***"
+    if "@" not in cleaned:
+        return None
+    local, _, domain = cleaned.rpartition("@")
+    if local.lower().startswith("serviceaccount:"):
+        local = local.split(":", 1)[1].strip()
+    keep = local[:2] if len(local) > 2 else local[:1]
+    dom_low = domain.lower()
+    if dom_low.endswith(".iam.gserviceaccount.com"):
+        return "%s***@***.iam.gserviceaccount.com" % keep
+    if dom_low.endswith(".gserviceaccount.com"):
+        return "%s***@***.gserviceaccount.com" % keep
+    return "%s***@***" % keep
+
+
+def _split_agent_trailing(suffix):
+    """Separates trailing sentence punctuation ('.' / ':') from an agent-identity URI suffix."""
+    core = suffix.rstrip(".:")
+    return core, suffix[len(core):]
+
+
+_mask_sa_email = mask_sa_email
+
+
+def _is_masked_sa(local, domain):
+    """True when both the local part and project/service label of a .gserviceaccount.com address are masked."""
+    if "***" not in local and (BULLET * 3) not in local:
+        return False
+    dom_low = domain.lower()
+    if dom_low.endswith(".iam.gserviceaccount.com"):
+        prefix = dom_low[:-len(".iam.gserviceaccount.com")]
+    elif dom_low.endswith(".gserviceaccount.com"):
+        prefix = dom_low[:-len(".gserviceaccount.com")]
+    else:
+        return False
+    return bool(prefix) and all(ch in ("*", BULLET) for ch in prefix)
+
+
+def redact_sa_and_agent_in_text(text):
+    """Masks raw .gserviceaccount.com addresses and principal://agents.* URIs inside free text."""
+    if not isinstance(text, str) or not text:
+        return text
+    out = text
+    if ".gserviceaccount.com" in out.lower():
+        out = _RAW_SA_EMAIL_RE.sub(
+            lambda m: m.group(0) if _is_masked_sa(m.group(1), m.group(2))
+            else (mask_sa_email(m.group(0)) or "***@***.gserviceaccount.com"),
+            out,
+        )
+    if "principal://agents." in out.lower():
+        def _redact_agent(m):
+            core, trail = _split_agent_trailing(m.group(2))
+            if not core or core in ("***", BULLET * 3):
+                return m.group(0)
+            return "principal://agents.***" + trail
+        out = _RAW_AGENT_URI_RE.sub(_redact_agent, out)
+    return out
+
+
+def _is_non_empty_value(value):
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value)
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return len(value) > 0
+    return True
+
+
+def _empty_like(value):
+    if isinstance(value, (list, tuple)):
+        return []
+    if isinstance(value, dict):
+        return {}
+    return None
+
+
+def sanitize_non_admin_payload(payload, strict=False, *, route=None):
+    """Central fail-closed response sanitizer invoked at the final JSON response boundary for EVERY
+    non-admin (viewer / guest) response.
+
+    Deep-walks dicts, lists, and strings without mutating `payload`, detecting and redacting:
+      1. Raw `.gserviceaccount.com` emails not already masked with `***` -> `mask_sa_email()`.
+      2. Raw `principal://agents.` URIs not already `principal://agents.***` -> `principal://agents.***`.
+      3. Raw `organizations/<id>` or `folders/<id>` strings -> `organizations/***` / `folders/***`.
+      4. Raw Cloud Billing account IDs -> `mask_billing_ids()`.
+      5. Raw secret prefixes (`gcpai_`, `whsec_`, `acp-init-`, `Bearer eyJ...`, `sk-ant-`, `sk-proj-`) -> `[redacted]`.
+      6. Non-empty forbidden admin-only dict keys (`protectedReason`, `heldProjects`, `iamGroups`,
+         `googleGroup`, `unreadableProjects`, `anchorProject`, `resourceName`, `hubProject`, `hubRegion`,
+         `serviceName`, `scopeIds`), plus `parent` ONLY when its value matches `^(organizations|folders)/\\d+`
+         (chargeback org-unit `parent` IDs such as `"u_root"` are preserved untouched).
+
+    In production (`strict=False`): scrubs any hit and logs a structured warning.
+    In CI tests (`strict=True`): raises `AssertionError` detailing every hit so routes implement explicit
+    `viewer_view` redaction instead of relying on fallback scrubbing."""
+    hits = []
+
+    def scrub_str(text, path):
+        out = text
+
+        def _sa_repl(match):
+            local, domain = match.group(1), match.group(2)
+            if _is_masked_sa(local, domain):
+                return match.group(0)
+            hits.append(("sa_email", path))
+            return mask_sa_email(match.group(0)) or "***@***.gserviceaccount.com"
+
+        if ".gserviceaccount.com" in out.lower():
+            out = _RAW_SA_EMAIL_RE.sub(_sa_repl, out)
+
+        def _agent_repl(match):
+            core, trail = _split_agent_trailing(match.group(2))
+            if not core or core in ("***", BULLET * 3):
+                return match.group(0)
+            hits.append(("agent_identity", path))
+            return "principal://agents.***" + trail
+
+        if "principal://agents." in out.lower():
+            out = _RAW_AGENT_URI_RE.sub(_agent_repl, out)
+
+        def _hier_repl(match):
+            hits.append(("gcp_hierarchy", path))
+            return "%s/***" % match.group(1).lower()
+
+        if "organizations/" in out.lower() or "folders/" in out.lower():
+            out = _RAW_GCP_HIERARCHY_RE.sub(_hier_repl, out)
+
+        if len(out) >= 20 and _BILLING_ID_RE.search(out):
+            hits.append(("billing_id", path))
+            out = mask_billing_ids(out)
+
+        if _RAW_SECRET_RE.search(out):
+            hits.append(("secret", path))
+            out = _RAW_SECRET_RE.sub("[redacted]", out)
+
+        return out
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            out = {}
+            for key, value in node.items():
+                key_path = "%s.%s" % (path, key) if path else str(key)
+                if key in GUEST_VERBATIM_KEYS:
+                    out[key] = scrub_str(value, key_path) if isinstance(value, str) else walk(value, key_path)
+                    continue
+                clean_key = scrub_str(key, key_path + "[key]") if isinstance(key, str) else key
+                if clean_key in out and isinstance(clean_key, str) and clean_key != key:
+                    i = 2
+                    while "%s (%d)" % (clean_key, i) in out:
+                        i += 1
+                    clean_key = "%s (%d)" % (clean_key, i)
+                if key in FORBIDDEN_NON_ADMIN_KEYS:
+                    if _is_non_empty_value(value):
+                        hits.append(("forbidden_key:" + key, key_path))
+                        out[clean_key] = _empty_like(value)
+                    else:
+                        out[clean_key] = walk(value, key_path)
+                    continue
+                if key == "parent" and isinstance(value, str) and _GCP_PARENT_VALUE_RE.match(value.strip()):
+                    hits.append(("forbidden_key:parent", key_path))
+                    out[clean_key] = None
+                    continue
+                out[clean_key] = walk(value, key_path)
+            return out
+        if isinstance(node, (list, tuple)):
+            return [walk(item, "%s[%d]" % (path, idx)) for idx, item in enumerate(node)]
+        if isinstance(node, str):
+            return scrub_str(node, path)
+        return node
+
+    sanitized = walk(payload, "")
+    if hits:
+        kinds = sorted({k for k, _ in hits})
+        route_label = str(route or "-")
+        if strict:
+            sample = ", ".join("%s@%s" % (k, p or "<root>") for k, p in hits[:12])
+            raise AssertionError(
+                "viewer_output_guard_violation route=%s count=%d kinds=%s hits=[%s]"
+                % (route_label, len(hits), ",".join(kinds), sample)
+            )
+        LOG.warning("viewer_output_guard_redacted route=%s count=%d kinds=%s",
+                    route_label, len(hits), ",".join(kinds))
+    return sanitized

@@ -27,7 +27,7 @@ from .. import config, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
 from ..schema import SEGMENT_RE, build_expr, expr, quote_ident
-from ..security import uid_for
+from ..security import mask_billing_ids, redact_gcp_resource_ids, redact_sa_and_agent_in_text, uid_for
 from ..settings_store import aux_docs
 from . import agents, base as _base, monitoring, route_snapshots
 from .base import (BUILTIN_PAGES, CORE_TABLES, TRANSIENT_CODES, bucket_or_sentinel, bucket_values, iso, parse_rfc3339,
@@ -1532,6 +1532,97 @@ def list_connectors(ctx):
             item.update({"health": "error", "lastEvent": None, "catalog": _connector_card(ctx, conns[i])})
             out.append(item)
     return {"connectors": out}
+
+
+def _redact_viewer_text(value):
+    if not isinstance(value, str) or not value:
+        return value
+    return redact_sa_and_agent_in_text(mask_billing_ids(redact_gcp_resource_ids(value)))
+
+
+def _redact_viewer_tree(node):
+    if isinstance(node, dict):
+        return {_redact_viewer_text(k) if isinstance(k, str) else k: _redact_viewer_tree(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_redact_viewer_tree(v) for v in node]
+    if isinstance(node, str):
+        return _redact_viewer_text(node)
+    return node
+
+
+def _redact_connector_viewer(raw):
+    if not isinstance(raw, dict):
+        return raw
+    item = dict(raw)
+    for field in ("name", "createdBy", "updatedBy", "bigquerySink"):
+        if isinstance(item.get(field), str):
+            item[field] = _redact_viewer_text(item[field])
+    if isinstance(item.get("bigquery"), dict):
+        bq = dict(item["bigquery"])
+        for field in ("dataset", "table"):
+            if isinstance(bq.get(field), str):
+                bq[field] = _redact_viewer_text(bq[field])
+        item["bigquery"] = bq
+    if isinstance(item.get("logging"), dict):
+        lg = dict(item["logging"])
+        if isinstance(lg.get("filter"), str):
+            lg["filter"] = _redact_viewer_text(lg["filter"])
+        item["logging"] = lg
+    if isinstance(item.get("catalog"), dict):
+        item["catalog"] = _redact_viewer_tree(item["catalog"])
+    if isinstance(item.get("meta"), dict):
+        item["meta"] = _redact_viewer_tree(item["meta"])
+    return item
+
+
+def connectors_viewer_view(data):
+    """GET /api/v1/telemetry/connectors for viewers and guests: redacts SA actors, billing table IDs, and
+    internal resource identifiers across connector config, catalog, and meta trees."""
+    if not isinstance(data, dict):
+        return data
+    items = data.get("connectors")
+    if not isinstance(items, list):
+        return data
+    out = dict(data)
+    out["connectors"] = [_redact_connector_viewer(raw) for raw in items]
+    return out
+
+
+def connector_data_viewer_view(data):
+    """GET /api/v1/telemetry/connectors/data for viewers and guests: redacts connector metadata and any
+    service-account, agent, billing, or hierarchy IDs in topUsers/topOperations/topStatuses/recent rows."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if isinstance(out.get("connector"), dict):
+        out["connector"] = _redact_connector_viewer(out["connector"])
+
+    def _clean_rows(rows, fields):
+        if not isinstance(rows, list):
+            return rows
+        res = []
+        for r in rows:
+            if not isinstance(r, dict):
+                res.append(r)
+                continue
+            item = dict(r)
+            for f in fields:
+                if isinstance(item.get(f), str):
+                    item[f] = _redact_viewer_text(item[f])
+            res.append(item)
+        return res
+
+    if "topUsers" in out:
+        out["topUsers"] = _clean_rows(out["topUsers"], ("user",))
+    if "topOperations" in out:
+        out["topOperations"] = _clean_rows(out["topOperations"], ("operation",))
+    if "topStatuses" in out:
+        out["topStatuses"] = _clean_rows(out["topStatuses"], ("status",))
+    if "recent" in out:
+        out["recent"] = _clean_rows(out["recent"], ("user", "operation", "status"))
+    if isinstance(out.get("valueNames"), dict):
+        out["valueNames"] = _redact_viewer_tree(out["valueNames"])
+    return out
 
 
 def _valid_json_path(path):

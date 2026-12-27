@@ -719,12 +719,15 @@ def summary(ctx):
 
 
 def summary_viewer_view(data):
-    """Strips deployment billing account identifiers from non-admin FinOps responses."""
+    """Strips deployment billing account identifiers and redacts pricing alert actors for non-admin FinOps responses."""
     if not isinstance(data, dict):
         return data
+    from . import pricing_sync
     out = dict(data)
     if out.get("billingAccountId") is not None:
         out["billingAccountId"] = None
+    if isinstance(out.get("pricingMeta"), dict):
+        out["pricingMeta"] = pricing_sync.pricing_alert_summary_viewer(out["pricingMeta"])
     return out
 
 

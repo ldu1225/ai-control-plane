@@ -701,3 +701,61 @@ def deployments(ctx):
     elif not ok:
         ctx.warn_error("bigquery:%s.%s" % (ctx.audit_dataset, AUDIT_DATA_ACCESS), id_rows, "Cloud Audit data access logs")
     return out
+
+
+def _mask_agent_principal(value):
+    from .. import security as _security
+    if not isinstance(value, str) or not value:
+        return value
+    low = value.strip().lower()
+    if low.endswith(".gserviceaccount.com") or low.startswith("principal://agents.") or low.startswith("serviceaccount:"):
+        return _security.mask_sa_email(value)
+    return value
+
+
+def registry_viewer_view(data):
+    """GET /api/v1/agent-platform/registry for viewers and guests: masks workload identities and clears full
+    resourceName paths without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if isinstance(data.get("agents"), list):
+        clean_agents = []
+        for a in data["agents"]:
+            if not isinstance(a, dict):
+                clean_agents.append(a)
+                continue
+            item = dict(a)
+            if "resourceName" in item:
+                item["resourceName"] = None
+            if item.get("identity"):
+                item["identity"] = _mask_agent_principal(item["identity"])
+            if item.get("owner"):
+                item["owner"] = _mask_agent_principal(item["owner"])
+            clean_agents.append(item)
+        out["agents"] = clean_agents
+    if isinstance(data.get("creators"), list):
+        out["creators"] = [
+            dict(c, email=_mask_agent_principal(c.get("email"))) if isinstance(c, dict) else c
+            for c in data["creators"]
+        ]
+    return out
+
+
+def deployments_viewer_view(data):
+    """GET /api/v1/agent-platform/deployments for viewers and guests: masks workload identities without mutating
+    the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if isinstance(data.get("deployments"), list):
+        out["deployments"] = [
+            dict(d, identity=_mask_agent_principal(d.get("identity"))) if isinstance(d, dict) else d
+            for d in data["deployments"]
+        ]
+    if isinstance(data.get("identityUsage"), list):
+        out["identityUsage"] = [
+            dict(r, principal=_mask_agent_principal(r.get("principal"))) if isinstance(r, dict) else r
+            for r in data["identityUsage"]
+        ]
+    return out

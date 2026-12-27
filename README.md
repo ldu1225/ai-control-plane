@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.5-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.12.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -48,10 +48,29 @@ AI Control Plane은 고객의 Google Cloud 프로젝트 안에 Cloud Run 서비�
 
 ## 설치
 
-AI Control Plane은 사용자별 사용량, 한도, 차단, 집행을 **Caps API**([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api))에 맡깁니다. 그래서 **Caps API를 먼저 따로 설치**하고, 그 주소를 넘겨 AI Control Plane을 설치합니다. Cloud Shell 또는 macOS/Linux 터미널에서 실행합니다.
+AI Control Plane은 사용자별 사용량, 한도, 차단, 집행을 **Caps API**([`gcp-ai-usage-caps-api`](https://github.com/ldu1225/gcp-ai-usage-caps-api))에 맡깁니다. **명령 한 줄로 둘을 함께 설치**(`scripts/install_all.sh`)하거나, **2단계로 나눠 설치**(`install.sh`)하거나, **Caps API만 단독 설치**(`--caps-only`)할 수 있습니다. Cloud Shell 또는 macOS/Linux 터미널에서 실행합니다.
 
 > [!TIP]
 > 처음이라면 Caps API 저장소의 [빠른 시작 가이드](https://github.com/ldu1225/gcp-ai-usage-caps-api/blob/main/docs/quickstart.md)를 먼저 보세요. 어떤 프로젝트를 허브로 둘지, 사전 준비(권한, 결제, Antigravity 메타데이터 로깅), Caps API 설치, 이 대시보드와 고객용 콘솔에 각각 전용 키로 연결하는 방법, 5분 동작 확인까지 순서대로 안내합니다.
+
+### 방법 A: 원커맨드 통합 설치 (Caps API + AI Control Plane 일괄 배포)
+
+```bash
+# 검증된 고정 릴리스의 Caps API를 먼저 배포하고 GET /v1/health(HTTP 200)를 확인한 뒤,
+# AI Control Plane을 자동 연결해 배포하고 GET /health(HTTP 200)까지 검증합니다.
+bash scripts/install_all.sh \
+  --project YOUR_PROJECT_ID \
+  --managed-projects SPOKE_A,SPOKE_B \
+  --region asia-northeast3 \
+  --grant-org-roles
+
+# Caps API 단독 설치 (AI Control Plane 생략):
+bash scripts/install_all.sh --project YOUR_PROJECT_ID --caps-only --grant-org-roles
+```
+
+사내망·로컬 체크아웃 환경에서는 `--caps-api-dir PATH`를 넘겨 내려받기 없이 설치할 수 있으며, `--dry-run`으로 변경 없이 실행 계획을 먼저 확인할 수 있습니다.
+
+### 방법 B: 2단계 개별 설치 (Caps API 설치 후 AI Control Plane 연결)
 
 ```bash
 # 1. Caps API 설치 (대표 프로젝트). IAM Deny 차단에 필요한 조직 역할은 조직 관리자 권한으로 부여합니다.
@@ -293,7 +312,9 @@ flowchart LR
 |-- Dockerfile                  # 비루트 사용자로 실행되는 컨테이너 이미지
 |-- .dockerignore, .gcloudignore
 |-- scripts/
+|   |-- install_all.sh          # 원커맨드 통합 설치기 (Caps API + AI Control Plane 일괄 배포 또는 --caps-only)
 |   |-- install.sh              # 원클릭 / 명령 한 줄 자동 부트스트랩 설치기 (단일·멀티 프로젝트 허브·개별 배포)
+|   |-- live_e2e_canary.sh      # 하드코딩 없는 빈 프로젝트 실환경 카나리 (설치 -> 검증 -> 업그레이드 -> Gate-6 정리 증명)
 |   |-- prepare.sh              # 배포 전 준비: 로그 수집 시작 (싱크, Data Access, Gemini Enterprise 로그)
 |   |-- deploy.sh               # 명령 한 번 무중단 배포 (빈 프로젝트 기반 구성부터 헬스체크까지)
 |   |-- teardown.sh             # 배포한 리소스 삭제
@@ -1115,7 +1136,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
 
-**안정성·보안 강화 (v2.11.5, Caps API 1.10.4 권장)**: Cloud Run IAP/이중 헤더 `SIGNATURE_REMOVED_BY_GOOGLE` 차단, 10개 GET 엔드포인트·`meta.warnings`·`bootstrap`/`scope/projects` 조직 부모 ID 포함 뷰어/게스트 RBAC 전수 마스킹, 손상 JSON 상태 로더 방어, 예산 알림 20건 초과 배치 및 비USD(KRW) FX 변환, 텔레메트리 라우팅 재시도·실시간 스케줄러 중단 감지·설정 웹훅 테스트 버튼, 혼합 통화 트렌드 스케일·SA/우선순위 정합성 하드닝을 반영했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.10.4`로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
+**안정성·보안 강화 (v2.12.0, Caps API 1.11.0 권장)**: 글로벌 비관리자 출력 가드 미들웨어(200 및 4xx/5xx/인증 전 에러 응답 전수 보호, 운영 fail-closed + CI `ACP_STRICT_VIEWER_GUARD=1`), 전체 GET 경로 명시적 뷰어 마스킹, 다중 차단 사유(`Active Blocking Layers` / `활성 차단 사유`, `N중 차단` 배지) 설명 UI, 원커맨드 통합 설치기(`scripts/install_all.sh`, `--caps-only` 포함), 138개 라우트 자동 탐색 보안 메타테스트 및 헤드리스 Chrome CDP UI 스모크 러너를 추가했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.11.0`으로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
 
 ---
 
@@ -1224,7 +1245,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.5 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.12.0 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform

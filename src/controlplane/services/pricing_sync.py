@@ -40,6 +40,7 @@ import urllib.request
 from .. import caps_client, config, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
+from ..security import mask_billing_ids, redact_gcp_resource_ids, redact_sa_and_agent_in_text
 from . import models, pricing
 from .base import parse_rfc3339, require_identity_admin, to_float
 
@@ -1223,6 +1224,67 @@ def format_pricing_response(state, settings, new_alerts_count=0, currency=None):
         "schedule": dict(schedule_info(settings), enabled=True),
         "aliases": list(p.get("model_aliases") or []),
     }
+
+
+def _redact_pricing_text_viewer(value):
+    if not isinstance(value, str) or not value:
+        return value
+    return redact_sa_and_agent_in_text(mask_billing_ids(redact_gcp_resource_ids(value)))
+
+
+def _redact_pricing_alerts_viewer(alerts):
+    if not isinstance(alerts, list):
+        return alerts
+    out = []
+    for item in alerts:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        cleaned = dict(item)
+        if isinstance(cleaned.get("acknowledgedBy"), str):
+            cleaned["acknowledgedBy"] = redact_sa_and_agent_in_text(cleaned["acknowledgedBy"])
+        if isinstance(cleaned.get("source"), str):
+            cleaned["source"] = _redact_pricing_text_viewer(cleaned["source"])
+        out.append(cleaned)
+    return out
+
+
+def pricing_alert_summary_viewer(summary):
+    """Viewer-safe copy of pricing_alert_summary (redacts SA/internal actors in alerts and error text)."""
+    if not isinstance(summary, dict):
+        return summary
+    out = dict(summary)
+    if "lastError" in out:
+        out["lastError"] = _redact_pricing_text_viewer(out.get("lastError"))
+    if "alerts" in out:
+        out["alerts"] = _redact_pricing_alerts_viewer(out.get("alerts"))
+    return out
+
+
+def pricing_viewer_view(data):
+    """GET /api/v1/finops/pricing for viewers and guests: redacts service-account actors (syncedBy,
+    alerts[].acknowledgedBy) and any internal resource/billing IDs in diagnostic details."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if isinstance(out.get("syncedBy"), str):
+        out["syncedBy"] = redact_sa_and_agent_in_text(out["syncedBy"])
+    if "lastError" in out:
+        out["lastError"] = _redact_pricing_text_viewer(out.get("lastError"))
+    if "alerts" in out:
+        out["alerts"] = _redact_pricing_alerts_viewer(out.get("alerts"))
+    if isinstance(out.get("sources"), list):
+        sources = []
+        for src in out["sources"]:
+            if not isinstance(src, dict):
+                sources.append(src)
+                continue
+            cleaned = dict(src)
+            if isinstance(cleaned.get("detail"), str):
+                cleaned["detail"] = _redact_pricing_text_viewer(cleaned["detail"])
+            sources.append(cleaned)
+        out["sources"] = sources
+    return out
 
 
 def get_pricing(ctx):

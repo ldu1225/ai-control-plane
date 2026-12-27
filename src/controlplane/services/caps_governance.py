@@ -2570,6 +2570,15 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
             out["unitBudget"] = {"suspend": list(flags.get("suspend") or []), "review": list(flags.get("review") or [])}
         out["resetAt"] = iso(reset_at) if (out["overCap"] and reset_at is not None) else None
         out["restoreAt"] = susp["until"] if susp is not None else None
+        out.update(extract_blocking_layers(
+            row,
+            state=state,
+            block_source=block_source,
+            groups=u_groups,
+            projects=row_projects,
+            susp=susp,
+            over_cap_reasons=out.get("overCapReasons"),
+        ))
         users.append(out)
 
     records = sum(u["requests"] or 0 for u in users) if usage_ok else 0
@@ -2858,6 +2867,16 @@ def _service_account_rows(ctx, service_rows, account_usage, p, mirror, groups_by
         item.update(meta)
         item.update(account_state(ctx, email, row))
         item.update(caps_rules.unmetered(row))
+        item.update(extract_blocking_layers(
+            row,
+            state=state,
+            block_source=row.get("block_source"),
+            groups=groups,
+            projects=projects,
+            susp=item["suspension"],
+            blocked_services=item["blockedServices"],
+            over_cap_reasons=item["overCapReasons"],
+        ))
         out.append(item)
     out.sort(key=lambda r: (-(r["estimatedCost"] or 0), -r["tokens"], r["email"]))
     return out
@@ -3471,6 +3490,16 @@ def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, pr
         "tier": None,
         "assignedProjects": assigned,
         **caps_rules.unmetered(row),
+        **extract_blocking_layers(
+            row,
+            state=state,
+            block_source=block_source,
+            groups=g_list,
+            projects=row_projects,
+            susp=susp,
+            blocked_services=view["blockedServices"],
+            over_cap_reasons=reasons,
+        ),
     }
     if is_service_account(email):
         iam_state.update(serviceAccount=True, **account_state(ctx, email, row))
@@ -4494,25 +4523,269 @@ def redact_legacy_deny_warning(message):
     return _LEGACY_POLICY_WARN_RE.sub("A legacy deny policy that", message)
 
 
+_BLOCKING_LAYER_ALIASES = {
+    "group_block": "group_block",
+    "group_block_rule": "group_block",
+    "group_shared_pool": "group_block",
+    "group": "group_block",
+    "group_cap": "group_block",
+    "group_suspension": "group_block",
+    "project_hard_cap": "project_hard_cap",
+    "project_cap": "project_hard_cap",
+    "project_spend_cap": "project_hard_cap",
+    "project": "project_hard_cap",
+    "manual_block": "manual_block",
+    "user_manual_block": "manual_block",
+    "user_block_rule": "manual_block",
+    "user_block": "manual_block",
+    "admin_block": "manual_block",
+    "block": "manual_block",
+    "all_ai_block": "manual_block",
+    "usage_cap": "usage_cap",
+    "auto_suspension": "usage_cap",
+    "cap_exceeded": "usage_cap",
+    "user_cap": "usage_cap",
+    "suspension": "usage_cap",
+    "over_cap": "usage_cap",
+    "unit_budget": "usage_cap",
+    "model_policy": "model_policy",
+    "model_policy_violation": "model_policy",
+    "model_rule": "model_policy",
+    "model_violation": "model_policy",
+    "forbidden_model": "model_policy",
+}
+
+
+def _normalize_layer_kind(raw):
+    text = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not text:
+        return "manual_block"
+    return _BLOCKING_LAYER_ALIASES.get(text, text)
+
+
+def _norm_layer_services(raw):
+    if isinstance(raw, (list, tuple, set)):
+        return sorted({str(s).strip() for s in raw if isinstance(s, str) and s.strip()})
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+def extract_blocking_layers(row=None, *, state=None, block_source=None, groups=None,
+                            projects=None, susp=None, blocked_services=None,
+                            over_cap_reasons=None, ai_blocked=None):
+    """Normalizes active blocking layers from Caps API `blocking_layers` (with graceful backwards-compatible
+    fallback from `block` / `group_blocks` / `groups` / `projects` / `suspension` / `state` / `aiBlocked`).
+    Returns {"blockingLayers": [...], "blockingLayerCount": int, "multiLayerBlocked": bool}."""
+    row = row if isinstance(row, dict) else {}
+    layers = []
+    seen = set()
+
+    def _add(layer_kind, *, services=None, until=None, source=None, projects_list=None, reason=None, count=None):
+        kind = _normalize_layer_kind(layer_kind)
+        svcs = _norm_layer_services(services)
+        projs = sorted({str(p).strip() for p in (projects_list or ()) if isinstance(p, str) and p.strip()})
+        src_str = str(source).strip() if isinstance(source, str) and source.strip() else None
+        dedup_key = (kind, src_str or "", tuple(projs))
+        if dedup_key in seen:
+            return
+        seen.add(dedup_key)
+        entry = {
+            "layer": kind,
+            "services": svcs,
+            "until": str(until).strip() if isinstance(until, str) and until.strip() else None,
+        }
+        if src_str:
+            entry["source"] = src_str
+        if projs:
+            entry["projects"] = projs
+        if isinstance(reason, str) and reason.strip():
+            entry["reason"] = reason.strip()
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            entry["count"] = count
+        layers.append(entry)
+
+    raw_layers = row.get("blocking_layers") if isinstance(row.get("blocking_layers"), list) else (
+        row.get("blockingLayers") if isinstance(row.get("blockingLayers"), list) else None
+    )
+    if raw_layers is not None:
+        for item in raw_layers:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("layer") or item.get("type") or item.get("kind")
+            _add(
+                kind,
+                services=item.get("services") or item.get("blocked_services") or item.get("blockedServices"),
+                until=item.get("until") or item.get("restore_at") or item.get("restoreAt"),
+                source=item.get("source") or item.get("by") or item.get("group_id") or item.get("groupId"),
+                projects_list=item.get("projects") or ([item["project"]] if item.get("project") else None),
+                reason=item.get("reason") or item.get("note"),
+                count=item.get("count"),
+            )
+    else:
+        default_svcs = _norm_layer_services(
+            blocked_services if blocked_services is not None else _all_blocked_services(row)
+        )
+        blk = row.get("block") if isinstance(row.get("block"), dict) else None
+        raw_status = str(row.get("status") or "").strip().lower()
+        bs = str(block_source if block_source is not None else (row.get("block_source") or "")).strip()
+
+        if blk and blk.get("active", True) is not False:
+            _add(
+                "manual_block",
+                services=blk.get("services") or default_svcs,
+                until=blk.get("until") or row.get("restore_at"),
+                source=blk.get("by") or blk.get("actor") or (bs if bs and not bs.startswith("group:") else "user"),
+                projects_list=blk.get("projects"),
+                reason=blk.get("reason") or blk.get("note"),
+            )
+        elif (state == BLOCKED or raw_status == "blocked") and not bs.startswith("group:") and not bs.startswith("model"):
+            _add(
+                "manual_block",
+                services=default_svcs,
+                until=row.get("restore_at"),
+                source=bs or "admin",
+                reason=row.get("reason"),
+            )
+
+        raw_gblocks = row.get("group_blocks") if isinstance(row.get("group_blocks"), list) else (
+            row.get("groupBlocks") if isinstance(row.get("groupBlocks"), list) else []
+        )
+        for gb in raw_gblocks:
+            if not isinstance(gb, dict) or gb.get("active", True) is False:
+                continue
+            gid = gb.get("group_id") or gb.get("groupId") or gb.get("id") or ""
+            _add(
+                "group_block",
+                services=gb.get("services") or default_svcs,
+                until=gb.get("until"),
+                source=("group:%s" % gid) if gid else (gb.get("source") or "group"),
+                projects_list=gb.get("projects"),
+                reason=gb.get("reason") or gb.get("note"),
+            )
+        if bs.startswith("group:"):
+            _add("group_block", services=default_svcs, until=row.get("restore_at"), source=bs)
+        for g in (groups or ()):
+            if not isinstance(g, dict):
+                continue
+            if g.get("blocked") or g.get("ruleType") == "block":
+                gid = str(g.get("id") or "").strip()
+                _add(
+                    "group_block",
+                    services=g.get("blockedServices") or default_svcs,
+                    until=g.get("blockUntil"),
+                    source=("group:%s" % gid) if gid else "group",
+                )
+
+        reasons = [str(r) for r in (over_cap_reasons if over_cap_reasons is not None
+                                    else (row.get("over_cap_reasons") or ())) if isinstance(r, str)]
+        if state == CAPPED or raw_status == "suspended" or isinstance(susp, dict):
+            until = (susp.get("until") if isinstance(susp, dict) else None) or row.get("restore_at")
+            _add(
+                "usage_cap",
+                services=default_svcs,
+                until=until,
+                source=row.get("rule_source") or "policy",
+                reason=", ".join(reasons) if reasons else None,
+            )
+
+        proj_list = projects if projects is not None else row.get("projects")
+        hard_cap_projects = []
+        hard_cap_svcs = set()
+        for pr in (proj_list or ()):
+            if not isinstance(pr, dict):
+                continue
+            # Per-project user rows in `row["projects"]` carry normal per-project user status/blocked_services;
+            # only infer `project_hard_cap` from explicit project-hard-cap signals (`hard_cap_blocked` etc.).
+            if bool(pr.get("hard_cap_blocked") or pr.get("hardCapBlocked")
+                    or pr.get("project_hard_cap") or pr.get("projectHardCap")):
+                pid = str(pr.get("project") or pr.get("project_id") or "").strip()
+                if pid:
+                    hard_cap_projects.append(pid)
+                p_bs = pr.get("blocked_services") or pr.get("blockedServices") or pr.get("services") or []
+                hard_cap_svcs.update(_norm_layer_services(p_bs))
+        for pc in (row.get("project_caps") or row.get("projectCaps") or ()):
+            if not isinstance(pc, dict):
+                continue
+            pc_st = str(pc.get("status") or "").strip().lower()
+            pc_enf = str(pc.get("enforcement_status") or pc.get("enforcementStatus") or "").strip().lower()
+            if (pc.get("blocked") or pc.get("hard_cap_blocked") or pc.get("hardCapBlocked")
+                    or pc_st in ("blocked", "enforced") or pc_enf == "enforced"):
+                pid = str(pc.get("project") or pc.get("project_id") or "").strip()
+                if pid:
+                    hard_cap_projects.append(pid)
+                hard_cap_svcs.update(_norm_layer_services(
+                    pc.get("blocked_services") or pc.get("blockedServices") or pc.get("services")
+                ))
+        if hard_cap_projects:
+            _add(
+                "project_hard_cap",
+                services=sorted(hard_cap_svcs) or default_svcs,
+                projects_list=hard_cap_projects,
+                source="project:%s" % sorted(set(hard_cap_projects))[0],
+            )
+
+        mv = row.get("model_violation") or row.get("model_policy_blocked")
+        if mv or bs.startswith("model") or any(r in ("model_policy", "forbidden_model", "model_violation") for r in reasons):
+            mv_dict = mv if isinstance(mv, dict) else {}
+            _add(
+                "model_policy",
+                services=mv_dict.get("services") or default_svcs,
+                until=mv_dict.get("until") or row.get("restore_at"),
+                source=mv_dict.get("source") or (bs if bs.startswith("model") else "model_policy"),
+                reason=mv_dict.get("reason"),
+            )
+
+    if isinstance(ai_blocked, dict) and ai_blocked.get("active"):
+        if not any(item["layer"] == "manual_block" for item in layers):
+            _add(
+                "manual_block",
+                services=["antigravity", "gemini_platform", "gemini_enterprise"],
+                source=ai_blocked.get("by") or "admin",
+                reason=ai_blocked.get("note"),
+            )
+
+    raw_count = row.get("blocking_layer_count") if row.get("blocking_layer_count") is not None else row.get("blockingLayerCount")
+    count = len(layers)
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > count:
+        count = raw_count
+    raw_multi = row.get("multi_layer_blocked") if row.get("multi_layer_blocked") is not None else row.get("multiLayerBlocked")
+    multi = bool(raw_multi) or count >= 2
+    return {
+        "blockingLayers": layers,
+        "blockingLayerCount": count,
+        "multiLayerBlocked": multi,
+    }
+
+
+def sanitize_blocking_layers_viewer(layers):
+    """Sanitizes `blockingLayers` for viewers and guests: keeps `layer`, `services`, `until` (and `count` if set);
+    strips admin `source` IDs, `projects`, and `reason` notes."""
+    if not isinstance(layers, list):
+        return layers
+    clean = []
+    for item in layers:
+        if not isinstance(item, dict):
+            continue
+        row = {
+            "layer": item.get("layer"),
+            "services": list(item.get("services") or []),
+            "until": item.get("until"),
+        }
+        if isinstance(item.get("count"), int) and not isinstance(item.get("count"), bool):
+            row["count"] = item["count"]
+        clean.append(row)
+    return clean
+
+
 def _is_workload_principal(value):
     """True for service accounts and agent identities whose raw identifiers embed org/project IDs."""
     return isinstance(value, str) and (is_service_account(value) or principal_type(value) == "agent_identity")
 
 
 def _mask_sa_email(value):
-    if not isinstance(value, str):
-        return None
-    if principal_type(value) == "agent_identity":
-        return "principal://agents.***"
-    if "@" not in value:
-        return None
-    local, _, domain = value.rpartition("@")
-    if local.lower().startswith("serviceaccount:"):
-        local = local.split(":", 1)[1]
-    keep = local[:2] if len(local) > 2 else local[:1]
-    if domain.lower().endswith(".iam.gserviceaccount.com"):
-        return "%s***@***.iam.gserviceaccount.com" % keep
-    return "%s***@***" % keep
+    from .. import security as _security
+    return _security.mask_sa_email(value)
 
 
 def _redact_exception(exc):
@@ -4527,6 +4800,26 @@ def _redact_exception(exc):
                              or _is_workload_principal(out["email"])):
         out["email"] = _mask_sa_email(out["email"])
     return out
+
+
+def _redact_user_groups(groups):
+    """Strips googleGroup email from per-user/SA group summaries without mutating cached dicts."""
+    if not isinstance(groups, list):
+        return groups
+    clean = []
+    for g in groups:
+        if not isinstance(g, dict):
+            clean.append(g)
+            continue
+        row = dict(g)
+        raw_gg = str(g.get("googleGroup") or "").strip().lower()
+        raw_name = str(row.get("name") or "").strip()
+        if raw_gg and raw_gg in raw_name.lower():
+            row["name"] = row.get("id") or "group"
+        if "googleGroup" in row:
+            row["googleGroup"] = None
+        clean.append(row)
+    return clean
 
 
 def status_viewer_view(data):
@@ -4553,6 +4846,10 @@ def status_viewer_view(data):
             item["assignedProjects"] = []
             if "exception" in item:
                 item["exception"] = _redact_exception(item["exception"])
+            if "groups" in item:
+                item["groups"] = _redact_user_groups(item["groups"])
+            if "blockingLayers" in item:
+                item["blockingLayers"] = sanitize_blocking_layers_viewer(item["blockingLayers"])
             redacted_sas.append(item)
         out["serviceAccounts"] = redacted_sas
     if isinstance(data.get("exceptions"), list):
@@ -4605,23 +4902,33 @@ def status_viewer_view(data):
                 item["assignedProjects"] = []
             if "exception" in item:
                 item["exception"] = _redact_exception(item["exception"])
+            if "groups" in item:
+                item["groups"] = _redact_user_groups(item["groups"])
+            if "blockingLayers" in item:
+                item["blockingLayers"] = sanitize_blocking_layers_viewer(item["blockingLayers"])
             redacted_users.append(item)
         out["users"] = redacted_users
     return out
 
 
 def usage_viewer_view(data):
-    """GET .../usage for viewers and guests: redacts per-project topology without mutating cache."""
+    """GET .../usage for viewers and guests: redacts per-project topology and workload principals without mutating cache."""
     if not isinstance(data, dict):
         return data
     out = dict(data)
     if "byProject" in out:
         out["byProject"] = []
     if isinstance(data.get("users"), list):
-        out["users"] = [
-            dict(u, projects=[], byProject=[]) if isinstance(u, dict) else u
-            for u in data["users"]
-        ]
+        clean_users = []
+        for u in data["users"]:
+            if not isinstance(u, dict):
+                clean_users.append(u)
+                continue
+            item = dict(u, projects=[], byProject=[])
+            if isinstance(item.get("email"), str) and _is_workload_principal(item["email"]):
+                item["email"] = _mask_sa_email(item["email"])
+            clean_users.append(item)
+        out["users"] = clean_users
     return out
 
 

@@ -20,7 +20,8 @@ from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, Sta
 from .schema import SchemaRegistry
 from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, LoginThrottle, RateLimiter, \
     anonymous_key, authenticate, guest_scrub, is_loopback_host, mask_billing_ids, mask_for_viewer, \
-    redact_gcp_resource_ids, resolve_auth_mode, scheduler_identity, set_uid_secret
+    redact_gcp_resource_ids, redact_sa_and_agent_in_text, resolve_auth_mode, sanitize_non_admin_payload, \
+    scheduler_identity, set_uid_secret
 from .settings_store import AuxDocStore, SettingsManager, UserDocStore, make_store
 from .services import base as svc_base
 from .services import route_snapshots
@@ -136,7 +137,8 @@ _route("GET", "/api/v1/gemini-enterprise/summary", gemini_enterprise.summary, mo
        cache=True)
 _route("GET", "/api/v1/gemini-enterprise/licenses", gemini_enterprise.licenses, module="gemini_enterprise", cache=True)
 _route("GET", "/api/v1/gemini-enterprise/file-uploads", gemini_enterprise.file_uploads, module="gemini_enterprise",
-       range=True, cache=True, mask={"restrict": ("fileName", "fileId")})
+       range=True, cache=True, mask={"restrict": ("fileName", "fileId")},
+       viewer_view=gemini_enterprise.file_uploads_viewer_view)
 # Feature management & model selection: the feature switches (Engine.features) and model overrides (Engine.modelConfigs)
 # of every Gemini Enterprise app in one matrix, applied to many apps at once (engines.patch, one audit entry per apply),
 # plus project/location-level AI developer tools & Antigravity authorized models (DevToolsConfig v1alpha, read-only).
@@ -151,7 +153,7 @@ _route("GET", "/api/v1/models/usage", models.usage, module="model_usage", range=
 _route("GET", "/api/v1/models/detail", models.detail, module="model_usage", range=True, cache=True)
 _route("GET", "/api/v1/models/catalog", models.catalog, module="model_usage", cache=True)
 _route("GET", "/api/v1/agent-platform/gateway", gateway.summary, module="agent_gateway", range=True, cache=True,
-       mask={"ips": ("callerIp",)})
+       mask={"ips": ("callerIp",)}, viewer_view=gateway.summary_viewer_view)
 # Agent Gateway (the product): gateways with their authorization policies, extensions, telemetry policies and
 # bound workloads; traffic from the gateway request log, access decisions and metrics. The POST routes create,
 # update and delete gateways and switch access authorization; each call is written to the governance audit log.
@@ -169,9 +171,10 @@ _route("POST", "/api/v1/agent-platform/gateways/delete", agent_gateway.delete, m
        rate="governance", mask=False)
 _route("POST", "/api/v1/agent-platform/gateways/access", agent_gateway.access, module="agent_gateway", admin=True,
        rate="governance", mask=False)
-_route("GET", "/api/v1/agent-platform/registry", agents.registry, module="agent_registry", range=True, cache=True)
+_route("GET", "/api/v1/agent-platform/registry", agents.registry, module="agent_registry", range=True, cache=True,
+       viewer_view=agents.registry_viewer_view)
 _route("GET", "/api/v1/agent-platform/deployments", agents.deployments, module="agent_deployments", range=True,
-       cache=True)
+       cache=True, viewer_view=agents.deployments_viewer_view)
 # One Agent Engine deployment: telemetry, models and tools, revisions, traces, topology, evaluation. Each route
 # resolves project, region and engine against the engines the workspace lists (agent_detail.target).
 _route("GET", "/api/v1/agent-platform/agent", agent_detail.overview, module="agent_deployments", cache=True, ttl=60,
@@ -189,14 +192,14 @@ _route("GET", "/api/v1/agent-platform/agent/trace", agent_detail.trace, module="
 _route("GET", "/api/v1/agent-platform/agent/topology", agent_detail.topology, module="agent_deployments",
        range=True, cache=True)
 _route("GET", "/api/v1/agent-platform/agent/evaluation", agent_detail.evaluation, module="agent_deployments",
-       range=True, cache=True)
+       range=True, cache=True, viewer_view=agent_detail.evaluation_viewer_view)
 # Playground: an administrator sends a message to a deployed agent. It runs the agent (model and tool calls),
 # so it is an administrator action with the AI rate limit, and every call is written to the audit log.
 _route("POST", "/api/v1/agent-platform/agent/playground", agent_detail.playground, module="agent_deployments",
        admin=True, rate="ai", mask=False)
 _route("GET", "/api/v1/model-armor/summary", model_armor.summary, module="model_armor", range=True, cache=True)
 _route("GET", "/api/v1/model-armor/events", model_armor.events, module="model_armor", range=True, cache=True,
-       mask={"restrict": ("text",)})
+       mask={"restrict": ("text",)}, viewer_view=model_armor.events_viewer_view)
 _route("GET", "/api/v1/users", users.list_users, module="users", range=True, cache=True,
        viewer_view=users.users_viewer_view)
 # Viewers get no access action flags (viewer_view, after the role-blind cache): they cannot act, and the flags tell
@@ -310,10 +313,11 @@ _route("GET", "/api/v1/governance/antigravity/enforcement", _CAPS(caps_governanc
 _route("GET", "/api/v1/governance/audit-log", _CAPS(caps_governance.audit_log), module="antigravity",
        admin_read=True, cache=True, ttl=30, viewer_view=caps_governance.audit_log_viewer_view)
 _route("GET", "/api/v1/governance/antigravity/agent-activity", agent_activity.summary, module="antigravity", range=True,
-       cache=True)
+       cache=True, viewer_view=agent_activity.summary_viewer_view)
 _route("GET", "/api/v1/finops/summary", finops.summary, module="finops", range=True, cache=True,
        viewer_view=finops.summary_viewer_view)
-_route("GET", "/api/v1/finops/pricing", pricing_sync.get_pricing, module="finops", cache=True, ttl=60)
+_route("GET", "/api/v1/finops/pricing", pricing_sync.get_pricing, module="finops", cache=True, ttl=60,
+       viewer_view=pricing_sync.pricing_viewer_view)
 _route("POST", "/api/v1/finops/pricing/sync", pricing_sync.trigger_sync, module="finops", admin=True,
        rate="governance", scheduler=True)
 _route("POST", "/api/v1/finops/pricing/ack", pricing_sync.acknowledge_alerts, module="finops", admin=True,
@@ -326,7 +330,8 @@ _route("GET", "/api/v1/scope/projects", scope.scope_projects, cache=True, ttl=30
 _route("POST", "/api/v1/scope/projects/exclude", scope.exclude_projects, admin=True, mask=False)
 # Organization chargeback: the organization tree from an HR CSV (dry run, then apply), usage cost by person, project
 # and organization unit, and the month close. The CSV import is the only route with a body above 64 KB.
-_route("GET", "/api/v1/org/tree", org_model.tree, module="chargeback", cache=True, ttl=60)
+_route("GET", "/api/v1/org/tree", org_model.tree, module="chargeback", cache=True, ttl=60,
+       viewer_view=org_model.tree_viewer_view)
 # The body is the JSON {"csv": text}: escaped line breaks and quotes can make it up to about twice the CSV text, so
 # the body limit is above the CSV limit (org_model.MAX_CSV_BYTES, 5 MB) and the CSV check gives the precise answer.
 _route("POST", "/api/v1/org/import", org_model.import_csv, module="chargeback", admin=True, rate="governance",
@@ -337,7 +342,8 @@ _route("POST", "/api/v1/org/import", org_model.import_csv, module="chargeback", 
 _route("GET", "/api/v1/org/editor", org_model.editor, module="chargeback", admin_read=True)
 _route("POST", "/api/v1/org/save", org_model.save_model, module="chargeback", admin=True, rate="governance",
        max_body=4 * 1024 * 1024)
-_route("GET", "/api/v1/chargeback/summary", chargeback.summary, module="chargeback", cache=True, ttl=300)
+_route("GET", "/api/v1/chargeback/summary", chargeback.summary, module="chargeback", cache=True, ttl=300,
+       viewer_view=chargeback.summary_viewer_view)
 _route("GET", "/api/v1/chargeback/report", chargeback.report, module="chargeback", cache=True, ttl=300)
 _route("POST", "/api/v1/chargeback/close", chargeback.close, module="chargeback", admin=True, rate="governance")
 # Monthly budgets of organization units and projects (5,000 budgets are about 850 KB) and the project caps of
@@ -354,7 +360,8 @@ _route("POST", "/api/v1/budgets/spend-caps/lift", _CAPS(caps_budgets.lift_spend_
 # Scope picker: projects, folders and organizations the service identity can see (administrators).
 _route("GET", "/api/v1/scope/candidates", scope.candidates, admin_read=True)
 _route("GET", "/api/v1/telemetry/discover", telemetry.discover, module="telemetry", admin_read=True)
-_route("GET", "/api/v1/telemetry/connectors", telemetry.list_connectors, module="telemetry", cache=True, ttl=60)
+_route("GET", "/api/v1/telemetry/connectors", telemetry.list_connectors, module="telemetry", cache=True, ttl=60,
+       viewer_view=telemetry.connectors_viewer_view)
 _route("POST", "/api/v1/telemetry/connectors", telemetry.save_connector, module="telemetry", admin=True)
 _route("POST", "/api/v1/telemetry/connectors/delete", telemetry.delete_connector, module="telemetry", admin=True)
 _route("POST", "/api/v1/telemetry/sources/override", telemetry.save_override, module="telemetry", admin=True)
@@ -373,7 +380,7 @@ _route("POST", "/api/v1/telemetry/routing/routes/action", telemetry_routing.rout
 _route("POST", "/api/v1/telemetry/routing/enforce", telemetry_routing.enforce, module="telemetry", admin=True,
        rate="governance", scheduler=True)
 _route("GET", "/api/v1/telemetry/connectors/data", telemetry.connector_data, module="telemetry", range=True,
-       cache=True, mask={"nulls": ("payload", "message")})
+       cache=True, mask={"nulls": ("payload", "message")}, viewer_view=telemetry.connector_data_viewer_view)
 # Scheduled maintenance tick: daily price check at the configured time, route budget guard, route upkeep.
 _route("POST", "/api/v1/system/maintenance", maintenance.run, admin=True, rate="governance", scheduler=True)
 # Results can contain free text that the dashboards withhold from viewers: administrators always, viewers
@@ -425,6 +432,9 @@ class App:
                         "UID key (set UID_SECRET for deterministic user UIDs across autoscaled instances)")
         self._uid_secret = uid_secret or None
         set_uid_secret(self._uid_secret)
+        self.strict_viewer_output_guard = str(
+            self.environ.get("ACP_STRICT_VIEWER_GUARD") or ""
+        ).strip().lower() in ("1", "true", "yes", "on")
 
     def on_settings_changed(self):
         self.cache.clear()
@@ -499,6 +509,7 @@ class ControlPlaneHandler(BaseHandler):
         fn, opts = app.router.resolve(method, path)
         app.settings.maybe_reload()
         settings, version = app.settings.snapshot()
+        self._request_settings = settings
         bearer = opts.get("scheduler") and (self.headers.get("Authorization") or "")[:7].lower() == "bearer "
         if bearer:
             # Cloud Scheduler: Google-signed OIDC token of an allowed service account (no cookies).
@@ -510,6 +521,7 @@ class ControlPlaneHandler(BaseHandler):
         else:
             identity = authenticate(self.headers, self.client_ip(), settings, app.verifier, app.environ,
                                     sessions=app.auth, settings_mgr=app.settings)
+        self._request_identity = identity
         guest = identity.auth_mode == GUEST_MODE
         # Signed-in sessions (verified cp_session cookie) get their own general bucket (QA WS4-10).
         session_token = None
@@ -631,18 +643,22 @@ class ControlPlaneHandler(BaseHandler):
         if identity.role != "admin":
             # The billing account ID is an administrator detail (bootstrap, settings view). The standard billing export
             # table is named after it, and that name is part of the source labels and warnings of every cost answer.
-            # Also redact legacy IAM deny policy IDs from cached enforcement warnings.
-            sources = [redact_gcp_resource_ids(mask_billing_ids(s)) for s in sources]
+            # Also redact legacy IAM deny policy IDs and workload principals from cached enforcement warnings.
+            sources = [redact_sa_and_agent_in_text(redact_gcp_resource_ids(mask_billing_ids(s))) for s in sources]
             redacted_warnings = []
             for w in warnings:
                 if isinstance(w, dict):
-                    item = {k: redact_gcp_resource_ids(mask_billing_ids(v)) if isinstance(v, str) else v
+                    item = {k: redact_sa_and_agent_in_text(redact_gcp_resource_ids(mask_billing_ids(v)))
+                            if isinstance(v, str) else v
                             for k, v in w.items()}
                     if item.get("source") == caps_governance.LEGACY_DENY_SOURCE:
                         item["message"] = caps_governance.redact_legacy_deny_warning(item.get("message"))
                     redacted_warnings.append(item)
                 else:
-                    redacted_warnings.append(redact_gcp_resource_ids(mask_billing_ids(w)) if isinstance(w, str) else w)
+                    redacted_warnings.append(
+                        redact_sa_and_agent_in_text(redact_gcp_resource_ids(mask_billing_ids(w)))
+                        if isinstance(w, str) else w
+                    )
             warnings = redacted_warnings
         mask = opts.get("mask")
         if mask is not False and not identity.can_write:
@@ -661,7 +677,43 @@ class ControlPlaneHandler(BaseHandler):
             data, warnings, sources = guest_scrub(data, terms), guest_scrub(warnings, terms), guest_scrub(sources, terms)
         payload = envelope(data, cached=cached, range_meta=rng.meta() if rng else None, sources=sources,
                            warnings=warnings, generated_at=generated)
+        if identity.role != "admin":
+            payload = sanitize_non_admin_payload(
+                payload,
+                strict=bool(getattr(app, "strict_viewer_output_guard", False)),
+                route=path,
+            )
         self.send_json(200, payload, extra_headers)
+
+    def send_error_json(self, err, extra_headers=()):
+        """Applies the global non-admin output guard to ALL non-admin JSON error envelopes (both
+        authenticated viewer/guest errors and pre-auth unauthenticated errors) so upstream error
+        messages/details can never leak raw service accounts, GCP IDs, secrets, or forbidden keys."""
+        payload = {"error": {"code": err.code, "message": err.message}}
+        if getattr(err, "details", None):
+            payload["error"]["details"] = err.details
+        ident = getattr(self, "_request_identity", None)
+        app = getattr(self, "app", None)
+        if ident is None or ident.role != "admin":
+            if ident is not None and ident.auth_mode == GUEST_MODE:
+                settings = getattr(self, "_request_settings", None)
+                terms = ((settings or {}).get("security") or {}).get("guest_redact_terms") or ()
+                payload = guest_scrub(payload, terms)
+            try:
+                payload = sanitize_non_admin_payload(
+                    payload,
+                    strict=bool(getattr(app, "strict_viewer_output_guard", False)),
+                    route=self._safe_path(),
+                )
+            except AssertionError as exc:
+                LOG.error("viewer_output_guard_error_envelope_violation: %s", exc)
+                self.send_json(
+                    500,
+                    {"error": {"code": "internal", "message": "An internal error occurred."}},
+                    list(extra_headers),
+                )
+                return
+        self.send_json(err.status, payload, list(err.headers) + list(extra_headers))
 
     # -- server-handled pages: sign-in page, Google sign-in flow and the access gate --------
     def handle_page(self, method, path, query):

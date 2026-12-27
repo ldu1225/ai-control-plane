@@ -19,7 +19,7 @@ import { proportionBar } from '../core/charts.js';
 import {
   IAM_STATE_COLORS, IAM_STATE_LABELS, REMEDIATION, reasonLabel, openUserDrawer, pageSkeleton, rangeText,
   modelCostCell, costShareCell, filteredCostSummary, capRuleText, capPeriodText, removeExceptionRule, ruleTag,
-  actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, costBasisBadge, policySourceBadges, openCapsOnboardingModal, meteringColumns, meteringLine, sumMetering, withMetering,
+  actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, costBasisBadge, policySourceBadges, openCapsOnboardingModal, meteringColumns, meteringLine, sumMetering, withMetering, multiLayerBadge,
 } from './_shared.js';
 import {
   SERVICE_SETTING, blockAccount, blocksAccounts, confirmPending, editAccountCap, identityBadges, identityCell, isAccount, isAccountEmail, isAgentIdentity,
@@ -760,6 +760,7 @@ function userStatusCell(u, ctx, s) {
   const groupBlock = u.blockSource && String(u.blockSource).startsWith('group:')
     ? badge(t('Group block'), 'danger', { size: 'sm', title: u.blockSource })
     : null;
+  const multiLayer = multiLayerBadge(u);
   // The block was lifted but IAM is still removing the deny entry (Caps "restoring"): say access returns within
   // minutes instead of showing a plain "allowed" while the person still gets 403 (QA WS3-13 / WS1-13).
   const restoring = u.enforcementStatus === 'restoring' ? restoringBadge(u.restorePropagation, tz) : null;
@@ -768,7 +769,7 @@ function userStatusCell(u, ctx, s) {
   const pendingSvcs = (u.unappliedServices || []).length
     ? badge(t('Not denied yet: {services}', { services: serviceNames(u.unappliedServices) }), 'info', { size: 'sm' }) : null;
   return h('div', { class: 'status-cell' },
-    h('div', { class: 'status-cell-row' }, b, planned, groupBlock, restoring, alerted, pendingSvcs),
+    h('div', { class: 'status-cell-row' }, b, multiLayer, planned, groupBlock, restoring, alerted, pendingSvcs),
     u.exception ? ruleTag(u.exception, {
       email: u.email,
       onRevoke: canRevoke ? () => removeException(ctx, s, { ...u.exception, email: u.email }) : null,

@@ -294,21 +294,23 @@ def get_budgets(ctx):
 
 
 def budgets_viewer_view(data):
-    """GET /api/v1/budgets for viewers and guests: redacts project-ID lists in capsProjects."""
+    """GET /api/v1/budgets for viewers and guests: redacts SA actor metadata and project-ID lists in capsProjects."""
     if not isinstance(data, dict):
         return data
-    cp = data.get("capsProjects")
-    if not isinstance(cp, dict):
-        return data
+    from ..security import redact_sa_and_agent_in_text
     out = dict(data)
-    out["capsProjects"] = {
-        "configured": cp.get("configured"),
-        "differ": [],
-        "onlyInCaps": [],
-        "differCount": len(cp.get("differ") or ()),
-        "onlyInCapsCount": len(cp.get("onlyInCaps") or ()),
-        "adminOnly": True,
-    }
+    if isinstance(out.get("updatedBy"), str):
+        out["updatedBy"] = redact_sa_and_agent_in_text(out["updatedBy"])
+    cp = out.get("capsProjects")
+    if isinstance(cp, dict):
+        out["capsProjects"] = {
+            "configured": cp.get("configured"),
+            "differ": [],
+            "onlyInCaps": [],
+            "differCount": len(cp.get("differ") or ()),
+            "onlyInCapsCount": len(cp.get("onlyInCaps") or ()),
+            "adminOnly": True,
+        }
     return out
 
 
