@@ -197,9 +197,10 @@ def summary(ctx):
     def by_user():
         # People only: blocks in automatic runs (session summaries, scheduled runs) are reported separately.
         ctes, _ = armor_ctes(src, start_param="start_ts")
-        sql = ("WITH %s\nSELECT email, COUNT(*) AS blocked, MAX(ts) AS last_blocked FROM ops_attr "
-               "WHERE blocked AND origin = 'user' AND email IS NOT NULL AND %s GROUP BY email "
-               "ORDER BY blocked DESC, email LIMIT 15"
+        sql = ("WITH %s,\n_u AS (SELECT email, COUNT(*) AS blocked, MAX(ts) AS last_blocked FROM ops_attr "
+               "WHERE blocked AND origin = 'user' AND email IS NOT NULL AND %s GROUP BY email)\n"
+               "SELECT email, blocked, last_blocked, COUNT(*) OVER (PARTITION BY LOWER(email)) AS case_variants "
+               "FROM _u ORDER BY blocked DESC, email LIMIT 15"
                % (",\n".join(ctes + attr + [attributed_ops_cte()]), human_sql("email")))
         return ctx.query(sql, armor_params(rng, with_prev=False), "model_armor")
 
@@ -252,8 +253,16 @@ def summary(ctx):
         ok, rows = res["users"]
         if ok:
             ctx.add_source(asrc.label)
-            out["byUser"] = [{"uid": uid_for(r["email"]), "email": r["email"], "blocked": to_int(r.get("blocked")),
-                              "lastBlocked": iso(r.get("last_blocked"))} for r in rows if r.get("email")]
+            from . import caps_governance
+            wif_col = caps_governance.colliding_wif_lower_from_rows(rows, "email")
+            by_user = []
+            for r in rows:
+                if r.get("email"):
+                    disp, p_uid = caps_governance.display_principal_and_uid(
+                        r["email"], colliding_lower=wif_col, case_variants=r.get("case_variants"))
+                    by_user.append({"uid": p_uid, "email": disp, "blocked": to_int(r.get("blocked")),
+                                    "lastBlocked": iso(r.get("last_blocked"))})
+            out["byUser"] = by_user
         else:
             ctx.warn_error(asrc.label, rows, "Gemini Enterprise activity logs")
     elif asrc is not None:
@@ -363,11 +372,14 @@ def events_query(ctx, src, asrc, rng, verdict="blocked", flt=None, limit=100, em
     if email:
         params["email"] = email
     rows = ctx.query(sql, params, "model_armor")
+    from . import caps_governance
+    wif_col = caps_governance.colliding_wif_lower_from_rows(rows, "email")
     items = []
     for r in rows:
         mail = r.get("email")
-        items.append({"id": r.get("id"), "time": iso(r.get("ts")), "uid": uid_for(mail) if mail else None,
-                      "email": mail, "origin": r.get("origin") or "unknown", "inferred": bool(r.get("inferred")),
+        disp, p_uid = caps_governance.display_principal_and_uid(mail, colliding_lower=wif_col) if mail else (None, None)
+        items.append({"id": r.get("id"), "time": iso(r.get("ts")), "uid": p_uid,
+                      "email": disp, "origin": r.get("origin") or "unknown", "inferred": bool(r.get("inferred")),
                       "app": r.get("app"), "operation": r.get("operation") or "other",
                       "verdict": "blocked" if r.get("blocked") else "allowed", "reason": r.get("reason"),
                       "filters": [k for k in FILTER_KEYS if r.get("f_%s" % k)], "text": readable_text(r.get("text")),

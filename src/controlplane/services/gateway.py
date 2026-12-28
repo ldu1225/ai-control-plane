@@ -30,9 +30,10 @@ def gateway_ctes(sources, start_param):
         if not (f["service"] and f["method"]):
             continue
         ctes.append(src.cte("%s_src" % name, start=start_param))
-        parts.append("SELECT %s AS ts, %s AS service, %s AS method, LOWER(%s) AS principal, %s AS code, "
+        p_sql = _identity.sql_case_safe_person_key(f["principal"]) if f["principal"] else NULL_STR
+        parts.append("SELECT %s AS ts, %s AS service, %s AS method, %s AS principal, %s AS code, "
                      "SUBSTR(%s, 1, 300) AS message, %s AS ip FROM %s_src t WHERE %s IN UNNEST(@services)"
-                     % (f["ts"], f["service"], f["method"], f["principal"] or NULL_STR,
+                     % (f["ts"], f["service"], f["method"], p_sql,
                         f["code"] or "CAST(NULL AS INT64)", f["message"] or NULL_STR, f["ip"] or NULL_STR, name,
                         f["service"]))
         labels.append(src.label)
@@ -71,9 +72,11 @@ def summary(ctx):
         methods_sql = ("WITH %s\nSELECT service, method, COUNT(*) AS n, COUNTIF(outcome != 'success') AS errors "
                        "FROM cl GROUP BY service, method ORDER BY n DESC, service, method LIMIT 1000"
                        % ",\n".join(ctes_cur))
-        principals_sql = ("WITH %s\nSELECT principal, COUNT(*) AS n, COUNTIF(outcome != 'success') AS errors, "
-                          "MAX(ts) AS last_seen FROM cl WHERE principal IS NOT NULL GROUP BY principal "
-                          "ORDER BY n DESC, principal LIMIT 15" % ",\n".join(ctes_cur))
+        principals_sql = ("WITH %s,\n_p AS (SELECT principal, COUNT(*) AS n, COUNTIF(outcome != 'success') AS errors, "
+                          "MAX(ts) AS last_seen FROM cl WHERE principal IS NOT NULL GROUP BY principal)\n"
+                          "SELECT principal, n, errors, last_seen, "
+                          "COUNT(*) OVER (PARTITION BY LOWER(principal)) AS case_variants "
+                          "FROM _p ORDER BY n DESC, principal LIMIT 15" % ",\n".join(ctes_cur))
         failures_sql = ("WITH %s\nSELECT ts, principal, service, method, code, outcome, message, ip FROM cl "
                         "WHERE outcome != 'success' ORDER BY ts DESC LIMIT 50" % ",\n".join(ctes_cur))
         tasks["kpi"] = lambda: ctx.query(kpi_sql, params_prev, "agent_gateway")
@@ -134,19 +137,35 @@ def summary(ctx):
             ctx.warn_error(label, rows, "Cloud Audit Logs")
         ok, rows = res["principals"]
         if ok:
+            from . import caps_governance
+            wif_by_lower = {}
+            for row in rows:
+                p_val = row.get("principal")
+                if _identity.is_workforce_key(p_val):
+                    wif_by_lower.setdefault(caps_governance.principal_key(p_val), set()).add(
+                        caps_governance.preserve_principal(p_val))
+            colliding_wif = {k for k, vs in wif_by_lower.items() if len(vs) > 1}
             out["topPrincipals"] = []
             for row in rows:
                 principal = row.get("principal")
                 parsed = _identity.parse(principal)
+                disp = principal
                 if parsed is not None and parsed.kind == _identity.WORKFORCE:
                     ptype = "workforce"
+                    disp = caps_governance.preserve_principal(principal)
+                    is_col = (to_int(row.get("case_variants")) > 1
+                              or caps_governance.principal_key(principal) in colliding_wif)
+                    p_uid = caps_governance.uid_for_principal(parsed.key, disp, colliding=is_col)
                 elif parsed is not None and parsed.kind == _identity.GOOGLE_USER:
                     ptype = "user"
+                    p_uid = uid_for(principal)
                 elif isinstance(principal, str) and principal.lower().startswith("principal://agents."):
                     ptype = "agent_identity"
+                    p_uid = uid_for(principal)
                 else:
                     ptype = "service_account"
-                out["topPrincipals"].append({"uid": uid_for(principal), "principal": principal,
+                    p_uid = uid_for(principal)
+                out["topPrincipals"].append({"uid": p_uid, "principal": disp,
                                              "type": ptype,
                                              "requests": to_int(row.get("n")), "errors": to_int(row.get("errors")),
                                              "lastSeen": iso(row.get("last_seen"))})
@@ -154,7 +173,11 @@ def summary(ctx):
             ctx.warn_error(label, rows, "Cloud Audit Logs")
         ok, rows = res["failures"]
         if ok:
-            out["recentFailures"] = [{"time": iso(r.get("ts")), "principal": r.get("principal"),
+            from . import caps_governance
+            out["recentFailures"] = [{"time": iso(r.get("ts")),
+                                      "principal": (caps_governance.preserve_principal(r.get("principal"))
+                                                    if _identity.is_workforce_key(r.get("principal"))
+                                                    else r.get("principal")),
                                       "service": r.get("service"), "method": r.get("method"),
                                       "code": to_int(r.get("code")) if r.get("code") is not None else None,
                                       "outcome": r.get("outcome"), "message": r.get("message"),

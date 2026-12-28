@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .. import timeutil
+from .. import identity, timeutil
 from ..gcp import GcpError
 from ..schema import expr, quote_ident
 from ..security import uid_for
@@ -14,12 +14,24 @@ PROMPT_METHOD = "google.cloud.notebooklm.v1main.NotebookService.GenerateFreeForm
 
 def audit_fields(src, alias="t"):
     s = src.schema
+    p_email = expr(alias, s, "protopayload_auditlog.authenticationInfo.principalEmail",
+                   "protoPayload.authenticationInfo.principalEmail", cast="STRING")
+    p_subj = expr(alias, s, "protopayload_auditlog.authenticationInfo.principalSubject",
+                  "protoPayload.authenticationInfo.principalSubject", cast="STRING")
+    if p_subj:
+        s_low = "LOWER(%s)" % p_subj
+        subj_expr = (
+            "IF((STARTS_WITH(%s, '%s') OR STARTS_WITH(%s, '%s') OR STARTS_WITH(%s, 'principal://agents.')), %s, NULL)"
+            % (s_low, identity.WORKFORCE_PREFIX, s_low, identity.GOOGLE_SUBJECT_PREFIX, s_low, p_subj)
+        )
+        principal = ("COALESCE(NULLIF(%s, ''), %s)" % (p_email, subj_expr)) if p_email else subj_expr
+    else:
+        principal = p_email
     return {
         "service": expr(alias, s, "protopayload_auditlog.serviceName", "protoPayload.serviceName", cast="STRING"),
         "method": expr(alias, s, "protopayload_auditlog.methodName", "protoPayload.methodName", cast="STRING"),
         "resource": expr(alias, s, "protopayload_auditlog.resourceName", "protoPayload.resourceName", cast="STRING"),
-        "principal": expr(alias, s, "protopayload_auditlog.authenticationInfo.principalEmail",
-                          "protoPayload.authenticationInfo.principalEmail", cast="STRING"),
+        "principal": principal,
         "code": expr(alias, s, "protopayload_auditlog.status.code", "protoPayload.status.code", cast="INT64"),
         "message": expr(alias, s, "protopayload_auditlog.status.message", "protoPayload.status.message",
                         cast="STRING"),
@@ -37,15 +49,17 @@ def nb_ctes(src, start_param="prev_start_ts"):
     if not (f["service"] and f["method"] and f["principal"]):
         return None
     resource = f["resource"] or "CAST(NULL AS STRING)"
-    ok_cond = "(%s IS NULL OR %s = 0)" % (f["code"], f["code"]) if f["code"] else "TRUE"
+    code_expr = f["code"] or "CAST(NULL AS INT64)"
+    ok_cond = "(code IS NULL OR code = 0)" if f["code"] else "TRUE"
+    norm_p = identity.sql_case_safe_person_key(f["principal"])
     ctes = [
         src.cte("da_src", start=start_param),
-        ("nb AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS method, "
-         "REGEXP_EXTRACT(%s, r'notebooks/([^/]+)') AS notebook, "
-         "IF(LOWER(%s) = '%s' AND %s, CONCAT(LOWER(IFNULL(%s, '')), '|', LOWER(IFNULL(%s, '')), '|', CAST(%s AS STRING)), NULL) AS prompt_key "
-         "FROM da_src t WHERE LOWER(%s) = 'discoveryengine.googleapis.com' AND STARTS_WITH(LOWER(%s), 'google.cloud.notebooklm.') "
-         "AND %s)" % (f["ts"], f["principal"], f["method"], resource, f["method"], PROMPT_METHOD.lower(), ok_cond,
-                      resource, f["principal"], f["ts"], f["service"], f["method"], human_sql("LOWER(%s)" % f["principal"]))),
+        ("nb_raw AS (SELECT %s AS ts, %s AS email, %s AS method, %s AS resource, %s AS code "
+         "FROM da_src t WHERE LOWER(%s) = 'discoveryengine.googleapis.com' AND STARTS_WITH(LOWER(%s), 'google.cloud.notebooklm.'))"
+         % (f["ts"], norm_p, f["method"], resource, code_expr, f["service"], f["method"])),
+        ("nb AS (SELECT ts, email, method, REGEXP_EXTRACT(resource, r'notebooks/([^/]+)') AS notebook, "
+         "IF(LOWER(method) = '%s' AND %s, CONCAT(LOWER(IFNULL(resource, '')), '|', IFNULL(email, ''), '|', CAST(ts AS STRING)), NULL) AS prompt_key "
+         "FROM nb_raw WHERE %s)" % (PROMPT_METHOD.lower(), ok_cond, human_sql("email"))),
     ]
     return ctes
 
@@ -87,8 +101,11 @@ def summary(ctx):
 
     def top():
         ctes = nb_ctes(src, start_param="start_ts")
-        sql = ("WITH %s\nSELECT email, COUNT(DISTINCT prompt_key) AS prompts, COUNT(DISTINCT notebook) AS notebooks, "
-               "MAX(ts) AS last_active FROM nb GROUP BY email HAVING prompts > 0 ORDER BY prompts DESC, email LIMIT 25"
+        sql = ("WITH %s,\n_u AS (SELECT email, COUNT(DISTINCT prompt_key) AS prompts, "
+               "COUNT(DISTINCT notebook) AS notebooks, MAX(ts) AS last_active FROM nb GROUP BY email "
+               "HAVING prompts > 0)\nSELECT email, prompts, notebooks, last_active, "
+               "COUNT(*) OVER (PARTITION BY LOWER(email)) AS case_variants FROM _u "
+               "ORDER BY prompts DESC, email LIMIT 25"
                % ",\n".join(ctes))
         return ctx.query(sql, range_params(rng, with_prev=False), "notebooklm")
 
@@ -108,9 +125,16 @@ def summary(ctx):
         ctx.warn_error(src.label, value, "Gemini Notebook audit logs")
     ok, rows = res["top"]
     if ok:
-        out["topUsers"] = [{"uid": uid_for(r["email"]), "email": r["email"], "prompts": to_int(r.get("prompts")),
-                            "notebooks": to_int(r.get("notebooks")), "lastActive": iso(r.get("last_active"))}
-                           for r in rows if r.get("email") and to_int(r.get("prompts")) > 0]
+        from . import caps_governance
+        wif_col = caps_governance.colliding_wif_lower_from_rows(rows, "email")
+        top_users = []
+        for r in rows:
+            if r.get("email") and to_int(r.get("prompts")) > 0:
+                disp, p_uid = caps_governance.display_principal_and_uid(
+                    r["email"], colliding_lower=wif_col, case_variants=r.get("case_variants"))
+                top_users.append({"uid": p_uid, "email": disp, "prompts": to_int(r.get("prompts")),
+                                  "notebooks": to_int(r.get("notebooks")), "lastActive": iso(r.get("last_active"))})
+        out["topUsers"] = top_users
     else:
         ctx.warn_error(src.label, rows, "Gemini Notebook audit logs")
     return out

@@ -295,9 +295,9 @@ def msg_ctes(src, start_param="prev_start_ts", end_param="end_ts"):
     auto = _system_text("(%s)" % t0) if t0 else "FALSE"
     ctes = [
         source_cte(src, "m_src", ("jsonPayload", "trace"), start=start_param, end=end_param),
-        ("msg AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS is_prompt, %s AS is_upload, %s AS is_auto, %s AS trace, "
+        ("msg AS (SELECT %s AS ts, %s AS email, %s AS is_prompt, %s AS is_upload, %s AS is_auto, %s AS trace, "
          "%s AS file_tag, %s AS file_info FROM m_src m)"
-         % (ts, user or NULL_STR, prompt, upload, auto, trace or NULL_STR, t1 or NULL_STR, t2 or NULL_STR)),
+         % (ts, identity.sql_case_safe_person_key(user) if user else NULL_STR, prompt, upload, auto, trace or NULL_STR, t1 or NULL_STR, t2 or NULL_STR)),
     ]
     caps = {"user": bool(user), "prompt": bool(role and t0), "upload": bool(t1), "trace": bool(trace)}
     return ctes, caps
@@ -351,9 +351,9 @@ def act_ctes(src, start_param="prev_start_ts", end_param="end_ts"):
               if method and file_id else "FALSE")
     ctes = [
         source_cte(src, "a_src", ("jsonPayload", "trace", "resource"), start=start_param, end=end_param),
-        ("act_raw AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS method, %s AS q_text, %s AS spec_agent, "
+        ("act_raw AS (SELECT %s AS ts, %s AS email, %s AS method, %s AS q_text, %s AS spec_agent, "
          "%s AS schedule_id, %s AS agent_ref, %s AS agent_name, %s AS token, %s AS trace, %s AS file_id FROM a_src a)"
-         % (ts, user or NULL_STR, method or NULL_STR, text_sql, spec_agent or NULL_STR, schedule or NULL_STR,
+         % (ts, identity.sql_case_safe_person_key(user) if user else NULL_STR, method or NULL_STR, text_sql, spec_agent or NULL_STR, schedule or NULL_STR,
             coalesce(refs), coalesce(names), token or NULL_STR, trace or NULL_STR, file_id or NULL_STR)),
         ("act AS (SELECT ts, email, agent_ref, agent_name, token, trace, file_id, %s AS is_assist, "
          "IF(%s, spec_agent, NULL) AS agent_id, %s AS is_upload, "
@@ -597,13 +597,23 @@ def _top_users(ctx, msrc, asrc, rng):
     if asrc:
         ctes += act_ctes(asrc, start_param="start_ts")[0]
     ctes.append(ev_cte(bool(msrc), bool(asrc)))
-    sql = ("WITH %s\nSELECT email, SUM(prompt) AS prompts, SUM(agent_call) AS agent_calls, SUM(upload) AS uploads, "
-           "MAX(IF(human = 1, ts, NULL)) AS last_active\nFROM ev WHERE %s AND human = 1\nGROUP BY email\n"
+    sql = ("WITH %s,\n_u AS (SELECT email, SUM(prompt) AS prompts, SUM(agent_call) AS agent_calls, "
+           "SUM(upload) AS uploads, MAX(IF(human = 1, ts, NULL)) AS last_active\nFROM ev WHERE %s AND human = 1\n"
+           "GROUP BY email)\nSELECT email, prompts, agent_calls, uploads, last_active, "
+           "COUNT(*) OVER (PARTITION BY LOWER(email)) AS case_variants FROM _u\n"
            "ORDER BY prompts DESC, agent_calls DESC, email\nLIMIT 25" % (",\n".join(ctes), human_sql("email")))
     rows = _run_bq_query(ctx, sql, range_params(rng, with_prev=False), "gemini_enterprise")
-    return [{"uid": uid_for(r["email"]), "email": r["email"], "prompts": to_int(r.get("prompts")),
-             "agentCalls": to_int(r.get("agent_calls")), "fileUploads": to_int(r.get("uploads")),
-             "lastActive": iso(r.get("last_active"))} for r in rows if r.get("email")]
+    from . import caps_governance
+    wif_col = caps_governance.colliding_wif_lower_from_rows(rows, "email")
+    out = []
+    for r in rows:
+        if r.get("email"):
+            disp, p_uid = caps_governance.display_principal_and_uid(
+                r["email"], colliding_lower=wif_col, case_variants=r.get("case_variants"))
+            out.append({"uid": p_uid, "email": disp, "prompts": to_int(r.get("prompts")),
+                        "agentCalls": to_int(r.get("agent_calls")), "fileUploads": to_int(r.get("uploads")),
+                        "lastActive": iso(r.get("last_active"))})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -681,7 +691,9 @@ class LicenseIndex:
     def __init__(self):
         self.ok = False
         self.truncated = False
-        self.people = {}   # person key -> [{"tier", "project", "location", "config"}]
+        self.people = {}          # person key -> [{"tier", "project", "location", "config"}]
+        self.raw_principals = {}  # lower-cased WIF key -> canonical workforcePools/ URI, or None if colliding
+        self.wif_entries = {}     # canonical workforcePools/ URI -> [{"tier", "project", "location", "config"}]
 
     def assignments(self, person):
         return list(self.people.get(person) or ())
@@ -724,7 +736,8 @@ def build_license_index(results, projects, locations):
             for item in items or []:
                 if not isinstance(item, dict) or item.get("licenseAssignmentState") != "ASSIGNED":
                     continue
-                person = identity.person_key(item.get("userPrincipal"))
+                raw_up = str(item.get("userPrincipal") or "").strip()
+                person = identity.person_key(raw_up)
                 if person is None:
                     continue
                 cid = _config_id(item.get("licenseConfig"))
@@ -733,6 +746,15 @@ def build_license_index(results, projects, locations):
                 bucket = index.people.setdefault(person, [])
                 if entry not in bucket:
                     bucket.append(entry)
+                if identity.is_workforce_key(raw_up):
+                    canon = identity.deny_principal(raw_up) or raw_up
+                    wb = index.wif_entries.setdefault(canon, [])
+                    if entry not in wb:
+                        wb.append(entry)
+                    if person not in index.raw_principals:
+                        index.raw_principals[person] = canon
+                    elif index.raw_principals[person] is not None and index.raw_principals[person] != canon:
+                        index.raw_principals[person] = None
     return index
 
 
@@ -1001,12 +1023,12 @@ def activity_upload_sql(asrc, email_filter=False, limit=200, isrc=None):
         i_user = expr("i", isrc.schema, "jsonPayload.user_id", "jsonPayload.user", cast="STRING")
         if i_trace or i_user:
             if i_trace:
-                user_sql = "COALESCE(au.a_email, LOWER(%s))" % i_user if i_user else "au.a_email"
+                user_sql = ("COALESCE(au.a_email, %s)" % identity.sql_case_safe_person_key(i_user)) if i_user else "au.a_email"
                 join_au = "LEFT JOIN act_users au ON au.trace = %s" % i_trace
                 ctes.append("act_users AS (SELECT trace, ANY_VALUE(email) AS a_email FROM act "
                             "WHERE trace IS NOT NULL AND email IS NOT NULL GROUP BY trace)")
             else:
-                user_sql = "LOWER(%s)" % i_user
+                user_sql = identity.sql_case_safe_person_key(i_user)
                 join_au = ""
             ctes.append(source_cte(isrc, "i_src", ("jsonPayload", "trace"), start="start_ts"))
             ctes.append(
@@ -1037,9 +1059,13 @@ ACTIVITY_UPLOAD_NOTE = ("File names are not recorded in the activity log. Enable
 
 
 def file_rows_to_items(rows):
+    from . import caps_governance
+    row_list = list(rows or ())
+    wif_col = caps_governance.colliding_wif_lower_from_rows(row_list, "email")
     items = []
-    for row in rows:
+    for row in row_list:
         email = row.get("email")
+        disp, p_uid = caps_governance.display_principal_and_uid(email, colliding_lower=wif_col) if email else (None, None)
         name = row.get("file_name")
         mime = row.get("mime")
         if name and "." in name:
@@ -1047,7 +1073,7 @@ def file_rows_to_items(rows):
             if not mime or (ext in (".xlsx", ".xls") and mime == "text/csv"):
                 mime = _EXT_MIMES.get(ext, mime)
         category = file_category(name, mime)
-        items.append({"time": iso(row.get("ts")), "uid": uid_for(email) if email else None, "email": email,
+        items.append({"time": iso(row.get("ts")), "uid": p_uid, "email": disp,
                       "fileName": name, "fileId": row.get("file_id"), "mimeType": mime, "category": category,
                       "reviewRecommended": category in ("document", "spreadsheet", "presentation"),
                       "restricted": False})

@@ -567,7 +567,9 @@ def verify_dry_run(ctx, sql, allowlist, max_bytes):
 # ---------------------------------------------------------------------------
 
 SEMANTIC_NOTES = [
-    "Human users: principal contains '@' and does not end with '.gserviceaccount.com' and does not start with 'principal://'.",
+    "Human users: Google accounts whose principal contains '@' (not ending with '.gserviceaccount.com' and not starting with "
+    "'principal://') OR Workforce Identity Federation principals starting with "
+    "'principal://iam.googleapis.com/locations/global/workforcePools/' (match case-sensitively on the '/subject/<SUBJECT>' suffix).",
     "Gemini Enterprise prompts: gen_ai_user_message rows where JSON_VALUE(TO_JSON_STRING(jsonPayload), '$.content.role') = 'user' "
     "and '$.content.parts[0].text' is not null and not like '%session_to_summarize%' or '%For context:%'; the user is '$.user'. "
     "When gen_ai_user_message has no rows in the period, use gemini_enterprise_user_activity rows whose "
@@ -593,7 +595,9 @@ SEMANTIC_NOTES = [
     "automatic-run count in a separate sentence (automatic runs are not a user).",
     "Gemini Notebook prompts: cloudaudit data_access where protopayload_auditlog.serviceName = 'discoveryengine.googleapis.com' and "
     "methodName = 'google.cloud.notebooklm.v1main.NotebookService.GenerateFreeFormStreamed'.",
-    "Audit columns: protopayload_auditlog.serviceName, methodName, resourceName, authenticationInfo.principalEmail, status.code.",
+    "Audit columns: protopayload_auditlog.serviceName, methodName, resourceName, authenticationInfo.principalEmail, "
+    "authenticationInfo.principalSubject (used for Workforce Identity Federation when principalEmail is NULL; use "
+    "COALESCE(NULLIF(authenticationInfo.principalEmail, ''), authenticationInfo.principalSubject) when querying audit callers), status.code.",
     "Billing: usage_start_time, sku.description, service.description, usage.amount, usage.unit, cost, currency, "
     "credits (REPEATED: amount, type, name), project.id.",
     "Product names: Gemini Platform rows carry a former service name in the data: service.description = 'Vertex AI' "

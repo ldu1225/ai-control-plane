@@ -83,9 +83,10 @@ def _long_ctes_with_sources(ctx, start_param="start_ts", caps_api=False):
                          "WHERE prompt_key IS NOT NULL GROUP BY email, prompt_key")
             available.update({"notebooklmActivity", "notebooklmPrompts"})
             if not caps_api:
-                ctes.append("apc AS (SELECT %s AS ts, LOWER(%s) AS email FROM da_src t WHERE %s = "
+                ctes.append("apc AS (SELECT %s AS ts, %s AS email FROM da_src t WHERE %s = "
                             "'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s'))"
-                            % (f["ts"], f["principal"], f["service"], f["method"], MODEL_CALL_METHODS))
+                            % (f["ts"], identity.sql_case_safe_person_key(f["principal"]),
+                               f["service"], f["method"], MODEL_CALL_METHODS))
                 parts.append("SELECT email AS email, 'agentPlatformCalls' AS metric, 1 AS value, ts AS ts FROM apc")
                 available.add("agentPlatformCalls")
     if osrc and act_ok:
@@ -171,6 +172,7 @@ def user_table(ctx, rng):
     available = set()
     bq_truncated = False
     bq_total = 0
+    from . import caps_governance as _cg_ut
     ok_bq, bq_val = sub["bq"]
     if ok_bq:
         rows, parts, labels, available = bq_val
@@ -184,9 +186,14 @@ def user_table(ctx, rng):
                 email = row.get("email")
                 if not email:
                     continue
-                m = {k: to_int(row.get(k)) for k in METRICS + ACTIVITY_METRICS}
-                m["lastActive"] = row.get("last_active")
-                users[email] = m
+                acc_key = _cg_ut.case_safe_person_key(email) if identity.is_workforce_key(email) else email
+                m = users.setdefault(acc_key, {k: 0 for k in METRICS + ACTIVITY_METRICS})
+                m.setdefault("lastActive", None)
+                for k in METRICS + ACTIVITY_METRICS:
+                    m[k] += to_int(row.get(k))
+                last = row.get("last_active")
+                if last is not None and (m.get("lastActive") is None or last > m["lastActive"]):
+                    m["lastActive"] = last
             if len(rows) >= MAX_USERS or bq_total > len(rows):
                 bq_truncated = True
                 ctx.warn(labels[0] if labels else "bigquery", "truncated",
@@ -202,32 +209,71 @@ def user_table(ctx, rng):
 
     caps_truncated = False
     caps_total = 0
+    caps_val_ref = None
     if caps:
         ok_c, caps_val = sub["caps"]
         if not ok_c:
             raise caps_val
+        caps_val_ref = caps_val
         if isinstance(caps_val, dict):
             caps_truncated = bool(caps_val.get("truncated"))
             caps_total = to_int(caps_val.get("total_count"))
-        _merge_caps_users(ctx, rng, users, available, caps_rows=caps_val)
+        _merge_caps_users(ctx, rng, users, available, caps_rows=caps_val, case_safe_wif=True)
         sourced = sourced or bool(available & {"antigravityRequests", "agentPlatformCalls"})
     elif ctx.settings["modules"].get("antigravity", True):
         caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
+    # Unify WIF keys across BQ and Caps in a single collision pass: colliding variants keep canonical
+    # `workforcePools/.../<EXACT>` keys (`rawPrincipals[lkey]=None`); non-colliding WIF users keep their
+    # lower-cased `principal_key` (`rawPrincipals[lkey]=preserve_principal(...)`).
+    wif_variants = {}
+    pre_colliding = set()
+    for k in users:
+        if identity.is_workforce_key(k):
+            wif_variants.setdefault(_cg_ut.principal_key(k), set()).add(_cg_ut.preserve_principal(k))
+    if isinstance(caps_val_ref, dict):
+        for ck, crp in (caps_val_ref.get("rawPrincipals") or {}).items():
+            if not identity.is_workforce_key(ck):
+                continue
+            clk = _cg_ut.principal_key(ck)
+            if clk not in wif_variants:
+                continue
+            if crp is None:
+                pre_colliding.add(clk)
+            else:
+                wif_variants[clk].add(_cg_ut.preserve_principal(crp))
+    colliding_wif = {lk for lk, vs in wif_variants.items() if len(vs) > 1} | pre_colliding
+    final_users = {}
+    raw_principals = {}
+    for k, m in users.items():
+        if identity.is_workforce_key(k):
+            lk = _cg_ut.principal_key(k)
+            canon = _cg_ut.preserve_principal(k)
+            if lk in colliding_wif:
+                final_users[canon] = m
+                raw_principals[lk] = None
+            else:
+                final_users[lk] = m
+                raw_principals[lk] = canon
+        else:
+            final_users[k] = m
+    users = final_users
     if not sourced and not parts and ctx.audit_dataset_ready() and not ctx.has_transient_warning():
         sourced = True
         ctx.add_source("bigquery:%s" % ctx.audit_dataset)
     total_count = max(len(users), bq_total, caps_total)
     truncated = bool(bq_truncated or caps_truncated or total_count > len(users))
-    return {"users": users, "available": sorted(available), "sourced": sourced,
+    return {"users": users, "rawPrincipals": raw_principals, "available": sorted(available), "sourced": sourced,
             "truncated": truncated, "total_count": total_count}
 
 
-def _merge_caps_users(ctx, rng, users, available, caps_rows=None):
+def _merge_caps_users(ctx, rng, users, available, caps_rows=None, *, case_safe_wif=False):
     """Adds the Caps API per-person Antigravity requests / tokens and Gemini Platform calls to user_table rows (in
     place). Nothing is added (and the metrics stay unavailable) when the Caps API cannot be read."""
     caps = caps_rows if caps_rows is not None else caps_usage.user_rows(ctx, rng)
     if caps is None:
         return
+    from . import caps_governance as _cg_mc
+    caps_raw = (caps.get("rawPrincipals") or {}) if isinstance(caps, dict) else {}
     with_agy = ctx.settings["modules"].get("antigravity", True)
     available.add("agentPlatformCalls")
     if with_agy:
@@ -239,7 +285,11 @@ def _merge_caps_users(ctx, rng, users, available, caps_rows=None):
         gp = caps_usage.surface_counts(row, "gemini_platform")
         if not (agy["requests"] or agy["tokens"] or gp["requests"] or _failed_calls(row, with_agy)):
             continue
-        m = users.setdefault(email, {k: 0 for k in METRICS + ACTIVITY_METRICS})
+        target_key = email
+        if case_safe_wif and identity.is_workforce_key(email):
+            raw_rp = caps_raw.get(email) or _cg_mc.row_raw_principal(row) or email
+            target_key = _cg_mc.case_safe_person_key(raw_rp) or email
+        m = users.setdefault(target_key, {k: 0 for k in METRICS + ACTIVITY_METRICS})
         m.setdefault("lastActive", None)
         m["antigravityRequests"] += agy["requests"]
         m["antigravityTokens"] += agy["tokens"]
@@ -292,7 +342,14 @@ def caps_access_state(email, internal, ctx=None):
     if not (internal and internal.get("readable")):
         out = {"state": "UNKNOWN", "reason": "CAPS_API_UNAVAILABLE"}
     else:
-        row = (internal.get("capsRows") or {}).get(email) or (internal.get("capsServiceRows") or {}).get(email)
+        caps_rows_map = internal.get("capsRows") or {}
+        row = caps_rows_map.get(email) or (internal.get("capsServiceRows") or {}).get(email)
+        if row is None and identity.is_workforce_key(email):
+            lk = caps_governance.principal_key(email)
+            canon = caps_governance.preserve_principal(email)
+            raw_rp = (internal.get("rawPrincipals") or {}).get(lk)
+            if raw_rp is not None and caps_governance.preserve_principal(raw_rp) == canon:
+                row = caps_rows_map.get(lk)
         view = caps_governance.caps_row_view(row)
         out = {"state": view["state"], "reason": None, "capsStatus": view["capsStatus"],
                "restoreAt": view["restoreAt"], "blockedServices": view["blockedServices"],
@@ -358,9 +415,17 @@ def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, *,
         if ai_block is not None:
             out["aiBlocked"] = ai_block
         return out
+    def _match_email(candidate):
+        if not candidate:
+            return False
+        if identity.is_workforce_key(email) or identity.is_workforce_key(candidate):
+            from . import caps_governance as _cg_if
+            return _cg_if.case_safe_person_key(candidate) == _cg_if.case_safe_person_key(email)
+        return candidate == email
+
     u = users_by_email.get(email) if users_by_email is not None else next(
         (row for row in (status_payload["users"] or []) + (status_payload.get("serviceAccounts") or [])
-         if row["email"] == email), None
+         if _match_email(row.get("email"))), None
     )
     if u is not None:
         out = {"state": u["state"], "reason": u["reason"]}
@@ -393,7 +458,7 @@ def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, *,
             out["exception"] = {k: v for k, v in row.items() if k not in ("email", "uid", "state")}
     else:
         for row in status_payload.get("exceptions") or []:
-            if row.get("email") == email:
+            if _match_email(row.get("email")):
                 out["exception"] = {k: v for k, v in row.items() if k not in ("email", "uid", "state")}
     if ai_block is not None:
         out["aiBlocked"] = ai_block
@@ -421,12 +486,12 @@ def _agent_platform_models(ctx, rng, email=None):
     if email:
         where += " AND email = @email"
         params["email"] = email
-    sql = ("WITH %s,\nm AS (SELECT LOWER(%s) AS email, REGEXP_EXTRACT(%s, r'models/([^/:@]+)') AS model, %s AS ts "
+    sql = ("WITH %s,\nm AS (SELECT %s AS email, REGEXP_EXTRACT(%s, r'models/([^/:@]+)') AS model, %s AS ts "
            "FROM da_src t WHERE %s = 'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s'))\n"
            "SELECT email, model, COUNT(*) AS requests, MAX(ts) AS last_used FROM m WHERE %s "
            "GROUP BY email, model ORDER BY requests DESC, email, model LIMIT 500"
-           % (dsrc.cte("da_src", start="start_ts"), f["principal"], f["resource"], f["ts"],
-              f["service"], f["method"], MODEL_CALL_METHODS, where))
+           % (dsrc.cte("da_src", start="start_ts"), identity.sql_case_safe_person_key(f["principal"]),
+              f["resource"], f["ts"], f["service"], f["method"], MODEL_CALL_METHODS, where))
     rows = ctx.query(sql, params, "users")
     ctx.add_source(dsrc.label)
     return [{"email": r.get("email"), "model": r.get("model"), "requests": to_int(r.get("requests")),
@@ -508,38 +573,39 @@ def list_users(ctx):
     if caps_rows is not None:
         ccy = caps_rows.get("currency") or None
     out["currency"] = ccy
-    user_models = []
-    models_by_email = {}
-    entries_by_email = {}
-    if caps_rows is not None:
-        for email, crow in caps_rows["rows"].items():
-            if not _identity(email):
-                continue
-            entries = caps_usage.model_entries(crow, prefixes, ccy, email=email, price_map=pmap)
-            if not ctx.settings["modules"].get("antigravity", True):
-                entries = [e for e in entries if e["surface"] != "antigravity"]
-            user_models.extend(entries)
-            models_by_email.setdefault(email, set()).update(e["model"] for e in entries)
-            entries_by_email.setdefault(email, []).extend(entries)
-    if "ap_models" in res and res["ap_models"][0]:
-        ap_entries = _ap_model_entries(res["ap_models"][1], include_user=True)
-        user_models.extend(ap_entries)
-        for e in ap_entries:
-            models_by_email.setdefault(e["email"], set()).add(e["model"])
-            entries_by_email.setdefault(e["email"], []).append(e)
-    user_models.sort(key=_model_sort_key)
-    rows, accounts = [], []
-    total_cost = account_cost = 0.0
-    any_cost = any_account_cost = False
     status_users_by_email = None
     status_exc_by_email = None
-    raw_principals = dict((caps_rows.get("rawPrincipals") if isinstance(caps_rows, dict) else None) or {})
+    table_raw = dict(table.get("rawPrincipals") or {})
+    caps_raw = dict((caps_rows.get("rawPrincipals") if isinstance(caps_rows, dict) else None) or {})
+    internal_raw = dict((internal.get("rawPrincipals") if isinstance(internal, dict) else None) or {})
+    raw_principals = {}
+    _colliding_wif_lower = set()
+
+    def _merge_raw(src):
+        for rk, rrp in (src or {}).items():
+            if not identity.is_workforce_key(rk):
+                continue
+            rlk = caps_governance.principal_key(rk)
+            if rrp is None:
+                raw_principals[rlk] = None
+                _colliding_wif_lower.add(rlk)
+            else:
+                canon = caps_governance.preserve_principal(rrp)
+                if rlk not in raw_principals:
+                    raw_principals[rlk] = canon
+                elif raw_principals[rlk] is not None and raw_principals[rlk] != canon:
+                    raw_principals[rlk] = None
+                    _colliding_wif_lower.add(rlk)
+
+    _merge_raw(table_raw)
+    _merge_raw(caps_raw)
+    _merge_raw(internal_raw)
     if status_payload is not None and internal is not None:
-        for k, rp in (internal.get("rawPrincipals") or {}).items():
-            if rp is None:
-                raw_principals[k] = None
-            elif k not in raw_principals or raw_principals[k] is not None:
-                raw_principals[k] = caps_governance.prefer_principal_case(raw_principals.get(k), rp)
+        for ck in (internal.get("collidingWif") or ()):
+            if identity.is_workforce_key(ck):
+                clk = caps_governance.principal_key(ck)
+                raw_principals[clk] = None
+                _colliding_wif_lower.add(clk)
         status_users_by_email = {}
         for u in (status_payload.get("users") or []) + (status_payload.get("serviceAccounts") or []):
             if isinstance(u, dict) and u.get("email"):
@@ -557,7 +623,53 @@ def list_users(ctx):
         if identity.is_workforce_key(_ek):
             _wif_by_lower.setdefault(caps_governance.principal_key(_ek), set()).add(
                 caps_governance.preserve_principal(_ek))
-    _colliding_wif_lower = {k for k, vs in _wif_by_lower.items() if len(vs) > 1}
+    _colliding_wif_lower |= {k for k, vs in _wif_by_lower.items() if len(vs) > 1}
+    for _ck in _colliding_wif_lower:
+        raw_principals[_ck] = None
+
+    def _table_key(raw_k, *, raw_rp=None):
+        if identity.is_workforce_key(raw_k):
+            canon = caps_governance.preserve_principal(raw_rp or raw_k)
+            lk = caps_governance.principal_key(canon)
+            if canon in table["users"]:
+                return canon
+            if lk in table["users"]:
+                if lk in table_raw:
+                    trp = table_raw[lk]
+                    if trp is not None and caps_governance.preserve_principal(trp) == canon:
+                        return lk
+                    return canon
+                return lk
+            return canon if lk in _colliding_wif_lower else lk
+        return raw_k
+
+    user_models = []
+    models_by_email = {}
+    entries_by_email = {}
+    caps_row_by_tk = {}
+    if caps_rows is not None:
+        for email, crow in caps_rows["rows"].items():
+            if not _identity(email):
+                continue
+            entries = caps_usage.model_entries(crow, prefixes, ccy, email=email, price_map=pmap)
+            if not ctx.settings["modules"].get("antigravity", True):
+                entries = [e for e in entries if e["surface"] != "antigravity"]
+            crow_rp = caps_raw.get(email) or caps_governance.row_raw_principal(crow)
+            tk = _table_key(email, raw_rp=crow_rp)
+            caps_row_by_tk[tk] = crow
+            user_models.extend(entries)
+            models_by_email.setdefault(tk, set()).update(e["model"] for e in entries)
+            entries_by_email.setdefault(tk, []).extend(entries)
+    if "ap_models" in res and res["ap_models"][0]:
+        ap_entries = _ap_model_entries(res["ap_models"][1], include_user=True)
+        user_models.extend(ap_entries)
+        for e in ap_entries:
+            tk = _table_key(e["email"])
+            models_by_email.setdefault(tk, set()).add(e["model"])
+            entries_by_email.setdefault(tk, []).append(e)
+    rows, accounts = [], []
+    total_cost = account_cost = 0.0
+    any_cost = any_account_cost = False
     for email, m in table["users"].items():
         u_models = sorted(entries_by_email.get(email) or (), key=_model_sort_key)
         priced = [e["cost"] for e in u_models if e.get("cost") is not None]
@@ -571,11 +683,21 @@ def list_users(ctx):
         elif est_cost is not None and ptype != "agent_identity":
             total_cost += est_cost
             any_cost = True
-        is_wif_colliding = identity.is_workforce_key(email) and (
-            caps_governance.principal_key(email) in _colliding_wif_lower)
-        display_email = (caps_governance.preserve_principal(email) if is_wif_colliding
-                         else (raw_principals.get(email) or email))
+        is_wif = identity.is_workforce_key(email)
+        is_wif_colliding = is_wif and (caps_governance.principal_key(email) in _colliding_wif_lower)
+        if is_wif_colliding:
+            display_email = caps_governance.preserve_principal(table_raw.get(email) or email)
+        elif is_wif:
+            display_email = caps_governance.preserve_principal(
+                raw_principals.get(email) or table_raw.get(email) or email)
+        else:
+            display_email = raw_principals.get(email) or email
         row_uid = caps_governance.uid_for_principal(email, display_email, colliding=is_wif_colliding)
+        for _me in u_models:
+            if isinstance(_me, dict) and ("uid" in _me or "email" in _me):
+                _me["uid"] = row_uid
+                _me["email"] = display_email
+        iam_lookup = display_email if is_wif_colliding else email
         row = {"uid": row_uid, "email": display_email, "principalType": caps_governance.principal_type(email),
                "surfaces": surfaces_of(m),
                "models": sorted(models_by_email.get(email) or ()),
@@ -591,16 +713,17 @@ def list_users(ctx):
                "armorBlocks": _metric(m, "armorBlocks", available),
                "fileUploads": _metric(m, "fileUploads", available),
                "lastActive": iso(m.get("lastActive")),
-               "iam": iam_for(email, status_payload, internal, ctx=ctx, blocked_map=blocked_map,
+               "iam": iam_for(iam_lookup, status_payload, internal, ctx=ctx, blocked_map=blocked_map,
                               users_by_email=status_users_by_email, exceptions_by_email=status_exc_by_email)}
         if caps:
             # Caps API costs are estimates at list (or contract) price, not billed amounts (FinOps shows those).
-            crow = (caps_rows["rows"].get(email) if caps_rows is not None else None) or {}
+            crow = caps_row_by_tk.get(email) or {}
             qb = caps_usage.summarize_quota(u_models, fallback_cost=est_cost, caps_qb=crow.get("quota_breakdown"))
             row["quotaBreakdown"] = qb
             row.update(caps_usage.sum_metering(u_models))
             row["costBasis"] = qb["costBasis"] if (est_cost is not None or qb["hasIncluded"]) else None
         (accounts if is_account or row["principalType"] == "agent_identity" else rows).append(row)
+    user_models.sort(key=_model_sort_key)
     for listed in (rows, accounts):
         listed.sort(key=lambda r: (-(r["estimatedCost"] if r["estimatedCost"] is not None else -1.0),
                                    -sum(r[k] or 0 for k in ("gePrompts", "agentCalls", "notebooklmPrompts",
@@ -645,7 +768,12 @@ def list_users(ctx):
     out["kpis"]["serviceAccounts"] = sum(1 for r in accounts if r["principalType"] == "service_account")
     out["kpis"]["serviceAccountCost"] = round(account_cost, 6) if any_account_cost else None
     out["userModels"] = user_models
-    active_exact = {e for e, m in table["users"].items() if any(m.get(k) for k in METRICS + ACTIVITY_METRICS)}
+    active_exact = set()
+    for e, m in table["users"].items():
+        if any(m.get(k) for k in METRICS + ACTIVITY_METRICS):
+            active_exact.add(e)
+            if table_raw.get(e):
+                active_exact.add(caps_governance.preserve_principal(table_raw[e]))
     active_keys = {caps_governance.principal_key(e) for e in active_exact if not (
         identity.is_workforce_key(e) and caps_governance.principal_key(e) in _colliding_wif_lower
     )}
@@ -666,30 +794,66 @@ def list_users(ctx):
 def find_email(ctx, uid, rng):
     from . import caps_governance
     table = ctx.memo("user_table", rng, lambda c: user_table(c, rng))
+    table_raw = dict(table.get("rawPrincipals") or {})
+    raw_principals = dict(table_raw)
+    if caps_client.client_for(ctx) is not None:
+        try:
+            cr = caps_usage.user_rows(ctx, rng)
+            if isinstance(cr, dict) and isinstance(cr.get("rawPrincipals"), dict):
+                for rk, rrp in cr["rawPrincipals"].items():
+                    if not identity.is_workforce_key(rk):
+                        continue
+                    rlk = caps_governance.principal_key(rk)
+                    if rrp is None:
+                        raw_principals[rlk] = None
+                    else:
+                        canon = caps_governance.preserve_principal(rrp)
+                        if rlk not in raw_principals:
+                            raw_principals[rlk] = canon
+                        elif raw_principals[rlk] is not None and raw_principals[rlk] != canon:
+                            raw_principals[rlk] = None
+        except Exception:  # pylint: disable=broad-except
+            pass
     wif_by_lower = {}
+    colliding = {
+        caps_governance.principal_key(k)
+        for k, v in raw_principals.items()
+        if v is None and identity.is_workforce_key(k)
+    }
     for e in table["users"]:
         if identity.is_workforce_key(e):
             wif_by_lower.setdefault(caps_governance.principal_key(e), set()).add(caps_governance.preserve_principal(e))
-    colliding = {k for k, vs in wif_by_lower.items() if len(vs) > 1}
+    colliding |= {k for k, vs in wif_by_lower.items() if len(vs) > 1}
     for email in table["users"]:
-        is_col = identity.is_workforce_key(email) and caps_governance.principal_key(email) in colliding
-        if caps_governance.uid_for_principal(email, email, colliding=is_col) == uid or uid_for(email) == uid:
-            return email
+        is_wif = identity.is_workforce_key(email)
+        is_col = is_wif and caps_governance.principal_key(email) in colliding
+        rp = (caps_governance.preserve_principal(table_raw.get(email) or email) if is_col
+              else (raw_principals.get(email) or table_raw.get(email) or email))
+        if is_wif:
+            rp = caps_governance.preserve_principal(rp)
+        if is_col:
+            if caps_governance.uid_for_principal(email, rp, colliding=True) == uid:
+                return rp
+        elif uid_for(email) == uid or (rp != email and uid_for(rp) == uid):
+            return rp
     for email in _blocked_map(ctx):
+        if identity.is_workforce_key(email) and caps_governance.principal_key(email) in colliding:
+            continue
         if uid_for(email) == uid:
-            return email
+            return caps_governance.preserve_principal(email) if identity.is_workforce_key(email) else email
     status_payload, internal = iam_context(ctx)
     if status_payload is not None:
         for u in (status_payload["users"] or []) + (status_payload.get("serviceAccounts") or []):
             if u["uid"] == uid:
-                return u["email"]
+                ue = u["email"]
+                return caps_governance.preserve_principal(ue) if identity.is_workforce_key(ue) else ue
     return None
 
 
 def _hinted_email(ctx, uid):
     """The email the page sent with the uid (the row that was opened) when it is a valid address of exactly that uid.
     Ignored for non-admin callers (viewers and guests) to prevent an email-existence oracle.
-    Preserves canonical mixed-case WIF subject casing when a WIF principal is hinted."""
+    Always returns canonical `workforcePools/` casing when a WIF principal is hinted."""
     from . import caps_governance
     ident = getattr(ctx, "identity", None)
     if ident is not None and not getattr(ident, "can_write", False):
@@ -702,13 +866,10 @@ def _hinted_email(ctx, uid):
         return None
     is_wif = len(trimmed) <= 700 and identity.is_workforce_key(trimmed) and identity.person_key(trimmed) is not None
     if is_wif:
-        parsed = identity.parse(trimmed)
         canon = caps_governance.preserve_principal(trimmed)
-        if uid_for(canon) == uid or caps_governance.uid_for_principal(canon, canon, colliding=True) == uid:
-            # Preserve exact mixed-case WIF subject verbatim; keep lowercased person_key when subject is all-lowercase.
-            if parsed is not None and parsed.display != parsed.display.lower():
-                return canon
-            return parsed.key if parsed is not None else canon
+        if (uid_for(canon) == uid
+                or caps_governance.uid_for_principal(canon, canon, colliding=True) == uid):
+            return canon
         return None
     email = trimmed.lower()
     is_email = len(email) <= 320 and bool(config.EMAIL_RE.match(email))
@@ -736,7 +897,9 @@ def detail(ctx):
     email = hinted or find_email(ctx, uid, rng)
     if not email:
         raise ApiError("not_found", "User not found.")
-    params = dict(range_params(rng, with_prev=False), email=email)
+    from . import caps_governance as _cg_detail
+    sql_email = _cg_detail.case_safe_person_key(email) or email.lower()
+    params = dict(range_params(rng, with_prev=False), email=sql_email)
     tasks = {}
     no_agent_column = False
     msrc = asrc = osrc = None
@@ -769,7 +932,7 @@ def detail(ctx):
             if asql:
                 tasks["files_act"] = lambda: ctx.query(asql, params, "users")
         if osrc and attribution_ctes(asrc):
-            tasks["armor"] = lambda: events_query(ctx, osrc, asrc, rng, verdict="blocked", limit=50, email=email)
+            tasks["armor"] = lambda: events_query(ctx, osrc, asrc, rng, verdict="blocked", limit=50, email=sql_email)
     else:
         parts, labels, available = [], [], set()
     if caps:
@@ -787,7 +950,7 @@ def detail(ctx):
     elif ctx.settings["modules"].get("antigravity", True):
         caps_usage.warn_not_configured(ctx)   # Antigravity usage comes only from the Caps API
     if want_core and not caps:
-        tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng, email=email)
+        tasks["ap_models"] = lambda: _agent_platform_models(ctx, rng, email=sql_email)
         tasks["iam"] = lambda: iam_context(ctx)
     res = ctx.run_composite(tasks)
     metrics = {k: 0 for k in METRICS}
@@ -949,21 +1112,28 @@ def detail(ctx):
     activity_series = ([timeutil.series(k, name, series[k]) for k, name in series_names if k in available]
                        if want_activity else [])
     if hinted:
+        def _same_principal(a, b):
+            if not a or not b:
+                return False
+            if identity.is_workforce_key(a) or identity.is_workforce_key(b):
+                return _cg_detail.case_safe_person_key(a) == _cg_detail.case_safe_person_key(b)
+            return str(a).lower() == str(b).lower()
+
         # Same answer as find_email: an address with no activity, usage, rule, IAM binding or block record is unknown.
         # Only fall back to find_email lazily when the requested part itself produced no trace (avoids 20k-row scans
         # on normal User Drawer loads).
         listed = single_traced or (status_payload is not None and (
-            any(u.get("email") == email for u in (status_payload.get("users") or []) +
+            any(_same_principal(u.get("email"), email) for u in (status_payload.get("users") or []) +
                 (status_payload.get("serviceAccounts") or [])) or
-            any(r.get("email") == email for r in status_payload.get("exceptions") or [])))
-        traced = (listed or email in (blocked_map or {}) or bool(bindings) or last_active is not None or
-                  any(metrics.get(k) for k in METRICS) or any(activity_totals.values()) or bool(models_all) or
-                  bool(agents) or bool(files) or bool(armor) or
-                  bool(projects_breakdown and projects_breakdown.get("projects")) or
-                  bool(groups_info and groups_info.get("groups")))
+            any(_same_principal(r.get("email"), email) for r in status_payload.get("exceptions") or [])))
+        traced = (listed or any(_same_principal(bk, email) for bk in (blocked_map or {})) or bool(bindings)
+                  or last_active is not None or any(metrics.get(k) for k in METRICS) or any(activity_totals.values())
+                  or bool(models_all) or bool(agents) or bool(files) or bool(armor)
+                  or bool(projects_breakdown and projects_breakdown.get("projects"))
+                  or bool(groups_info and groups_info.get("groups")))
         if not traced and part is not None:
             found = find_email(ctx, uid, rng)
-            traced = bool(found == email)
+            traced = bool(found and _same_principal(found, email))
         if not traced:
             raise ApiError("not_found", "User not found.")
     out = {"user": {"uid": uid, "email": email, "lastActive": iso(last_active), "surfaces": surfaces_of(combined)},

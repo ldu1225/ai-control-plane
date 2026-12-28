@@ -2,6 +2,32 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.13.2 — 2026-12-28
+
+Live Entra ID / Okta Workforce Identity Federation (WIF) E2E hardening release across both backend and frontend. Targets Caps API 1.12.1 (`f0c7c3e`).
+
+### Fixed
+
+- **Case-Sensitive Workforce Identity Unification & Collision Isolation (`identity.py`, `users.py`, `caps_governance.py`, `caps_usage.py`, `models.py`, `gemini_enterprise.py`)**:
+  - Added `identity.sql_case_safe_person_key` (keeping `sql_person_key` untouched) to preserve exact WIF subject casing in BigQuery queries while lower-casing Google emails, service accounts, and pool IDs.
+  - Fixed `_collect_wif_collisions` in `caps_governance.py` so non-colliding mixed-case WIF subjects (e.g. Entra `#EXT#` guests, `auth0|...`, 127-byte subjects) are no longer falsely marked as colliding via synthetic lower-cased dict lookup keys; seeded pre-existing `raw_principals` entries and normalized `groups_snap['rawPrincipals']` lookups.
+  - Unified BigQuery and Caps API WIF keys in `users.user_table` and `users.list_users` (including `userModels` sorting after UID/email mutation, `iam_for`, `caps_access_state`, `activeUsers`), matching UIDs identically across `#/users`, `userModels`, `#/antigravity`, `/api/v1/models/detail`, and `/api/v1/agent-platform/gateway`.
+  - Standardized `find_email` and `_hinted_email` to canonical `workforcePools/` URIs, compared WIF identities via `case_safe_person_key` in `users.detail()` (eliminating spurious `404` on `part=core`/`part=activity`), and rejected bare `uid_for` lookups when two WIF subjects collide by case.
+  - Preserved WIF subject casing in `gemini_enterprise.LicenseIndex` (`raw_principals`, `wif_entries`) and `caps_governance.eligible_users` (including direct `principal://.../workforcePools/...` IAM discovery, merging lossy lower-cased license entries without overwriting IAM bindings, tracking `lossyPrincipals`, and case-aware `principal_known`).
+  - Kept colliding WIF UIDs out of `user_action`'s single-user fast path (and blocked `prefer_principal_case` rewrites when a caller supplies canonical `workforcePools/` casing and a legacy row mismatches), skipped shared lower-cased mirror / `auth.blocked` mutations for colliding targets, and rejected mismatched single-variant rows in `caps_usage.user_detail_row`'s 404 fallback.
+  - Fixed `models._model_top_users` so colliding mixed-case/lowercase WIF users are no longer dropped from `/api/v1/models/detail`.
+- **Cloud Audit Logs `principalSubject` Fallback & Cross-Page WIF Parity (`notebooklm.py`, `gateway.py`, `agent_activity.py`, `agents.py`, `model_armor.py`, `analyst.py`, `app.py`)**:
+  - Updated `notebooklm.audit_fields` (shared across NotebookLM, Users, Agents, Gateway, and Agent Activity) to fall back to `authenticationInfo.principalSubject` when `principalEmail` is `NULL` (as emitted by GCP Cloud Audit Logs for WIF principals), and hoisted `norm_p` into a single `nb_raw` CTE (~5.5 KB vs 42 KB).
+  - Added full-set `COUNT(*) OVER (PARTITION BY LOWER(...)) AS case_variants` collision detection and canonical `workforcePools/` display/UID helpers (`colliding_wif_lower_from_rows`, `display_principal_and_uid`) across Gateway, NotebookLM, Agent Activity, Agents, Gemini Enterprise, and Model Armor.
+  - Bypassed the shared `/api/v1/users/detail` route cache (without altering `ROUTE_CACHE_PARAMS`) when an admin passes a whitespace-trimmed WIF `email` hint paired with a non-colliding shared `uid_for`, preventing cross-variant cache poisoning.
+  - Documented `principalSubject` and `workforcePools/` principals in `analyst.SEMANTIC_NOTES`.
+- **Frontend Case-Preserving WIF Handling (`src/web/assets/js/pages/{_accounts,_shared,users,antigravity,gateway,overview,chargeback}.js`)**:
+  - Added shared `isWorkforcePrincipal`, `normalizePrincipal`, and `isPrincipalIdentifier` helpers aligned with backend `preserve_principal` and `identity.WORKFORCE_RE`.
+  - Fixed `openUserDrawer` (`_shared.js`) so mixed-case WIF URIs (including `#EXT#` and subjects without `@` such as OID GUIDs and `auth0|...`) are no longer lower-cased or dropped before calling `/api/v1/users/detail`.
+  - Updated `users.js`, `antigravity.js`, `overview.js`, and `chargeback.js` principal maps, pickers, drilldowns, and manual-entry validators to preserve WIF subject case, and updated `gateway.js` top-caller row click handling to open drawers for `type === 'workforce'` in addition to `type === 'user'`.
+- **Tests (`tests/unit/test_wif_live_fixes.py`, `tests/unit/test_v2111_data_ops_hardening.py`)**:
+  - Added 24 regression tests covering backend SQL, key unification, collision isolation, license/IAM merge, route-cache bypass, `user_action` safety, and frontend JS WIF helpers; updated two `_hinted_email` assertions in `test_v2111_data_ops_hardening.py` to match the canonical `workforcePools/` contract.
+
 ## 2.13.1 — 2026-12-28
 
 Caps API `v1.12.1` (`f0c7c3e`) pin & OpenAPI contract alignment release. Targets Caps API 1.12.1 (`f0c7c3e`).

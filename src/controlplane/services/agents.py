@@ -281,12 +281,13 @@ def creation_events(ctx, rng, asrc):
         return []
     resource = "IFNULL(%s, '')" % f["resource"]
     response = "IFNULL(%s, '')" % f["response"] if f["response"] else "''"
-    sql = ("WITH %s\nSELECT %s AS ts, LOWER(%s) AS principal, "
+    p_sql = _identity.sql_case_safe_person_key(f["principal"]) if f["principal"] else "CAST(NULL AS STRING)"
+    sql = ("WITH %s\nSELECT %s AS ts, %s AS principal, "
            "COALESCE(REGEXP_EXTRACT(%s, r'reasoningEngines/([^/:]+)'), REGEXP_EXTRACT(%s, r'reasoningEngines/([^/\"]+)')) "
            "AS engine, COALESCE(REGEXP_EXTRACT(%s, r'/agents/([^/:]+)'), REGEXP_EXTRACT(%s, r'/agents/([^/\"]+)')) AS agent\n"
            "FROM ac_src t WHERE %s LIKE '%%CreateReasoningEngine%%' OR %s LIKE '%%AgentService.CreateAgent%%' "
            "OR %s LIKE '%%CreateAgent%%'\nORDER BY ts DESC LIMIT 5000"
-           % (asrc.cte("ac_src", start="create_start_ts"), f["ts"], f["principal"] or "CAST(NULL AS STRING)",
+           % (asrc.cte("ac_src", start="create_start_ts"), f["ts"], p_sql,
               resource, response, resource, response, f["method"], f["method"], f["method"]))
     params = range_params(rng, with_prev=False)
     params["create_start_ts"] = min(rng.start_ts(), rng.end_ts() - dt.timedelta(days=400))
@@ -370,11 +371,14 @@ def registry_data(ctx, rng):
     activity_ok = "activity" in succeeded
     engine_calls_ok = "engine_calls" in succeeded
 
+    from . import caps_governance
     owners = {}
     for row in sorted(created, key=lambda r: r.get("ts") or dt.datetime.min.replace(tzinfo=dt.timezone.utc)):
         for key in (("engine", row.get("engine")), ("agent", row.get("agent"))):
             if key[1] and key not in owners:
-                owners[key] = row.get("principal")
+                raw_p = row.get("principal")
+                owners[key] = (caps_governance.preserve_principal(raw_p)
+                               if _identity.is_workforce_key(raw_p) else raw_p)
     today = timeutil.today_in(ctx.tz_name)
     tz = timeutil.get_zone(ctx.tz_name)
     agents = []
@@ -439,13 +443,16 @@ def registry_data(ctx, rng):
 
     created_in_range = [r for r in created if r.get("ts") and rng.start_ts() <= r["ts"] < rng.end_ts()]
     trend_pairs = [(r["ts"].astimezone(tz).date(), 1) for r in created_in_range]
+    from . import caps_governance
+    wif_col = caps_governance.colliding_wif_lower_from_rows(created_in_range, "principal")
     creators = {}
     for row in created_in_range:
         principal = row.get("principal")
         if not principal:
             continue
-        entry = creators.setdefault(principal, {"uid": uid_for(principal), "email": principal, "created": 0,
-                                                "lastCreated": None, "agents": []})
+        disp, p_uid = caps_governance.display_principal_and_uid(principal, colliding_lower=wif_col)
+        entry = creators.setdefault(disp, {"uid": p_uid, "email": disp, "created": 0,
+                                           "lastCreated": None, "agents": []})
         entry["created"] += 1
         when = iso(row.get("ts"))
         entry["lastCreated"] = max(entry["lastCreated"] or when, when)
@@ -527,13 +534,13 @@ def identity_usage(ctx, rng):
     if not (f["service"] and f["method"] and f["resource"] and f["principal"]):
         ctx.warn(dsrc.label, "unsupported_schema", "Audit log fields were not found in the table schema.")
         return None
-    sql = ("WITH %s,\nm AS (SELECT LOWER(%s) AS principal, REGEXP_EXTRACT(%s, r'models/([^/:@]+)') AS model "
+    sql = ("WITH %s,\nm AS (SELECT %s AS principal, REGEXP_EXTRACT(%s, r'models/([^/:@]+)') AS model "
            "FROM da_src t WHERE %s = 'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s'))\n"
            "SELECT principal, model, COUNT(*) AS calls, SUM(COUNT(*)) OVER (PARTITION BY model) AS model_calls "
            "FROM m WHERE model IS NOT NULL AND principal IS NOT NULL GROUP BY principal, model "
            "ORDER BY calls DESC, principal LIMIT 100"
-           % (dsrc.cte("da_src", start="start_ts"), f["principal"], f["resource"], f["service"], f["method"],
-              MODEL_METHOD_RE))
+           % (dsrc.cte("da_src", start="start_ts"), _identity.sql_case_safe_person_key(f["principal"]),
+              f["resource"], f["service"], f["method"], MODEL_METHOD_RE))
     rows = ctx.query(sql, range_params(rng, with_prev=False), "agent_deployments")
     ctx.add_source(dsrc.label)
     return rows
@@ -692,7 +699,9 @@ def deployments(ctx):
                 ptype = "agent_identity"
             else:
                 ptype = "service_account"
-            usage.append({"principal": principal, "type": ptype, "model": key,
+            from . import caps_governance
+            disp_p = caps_governance.preserve_principal(principal) if _identity.is_workforce_key(principal) else principal
+            usage.append({"principal": disp_p, "type": ptype, "model": key,
                           "calls": calls,
                           "allocatedTokens": int(round(tokens * share)) if tokens is not None else None,
                           "allocatedCost": round(cost * share, 4) if cost is not None else None,

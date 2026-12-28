@@ -20,7 +20,7 @@ import {
 } from '../core/components.js';
 import { errorText, noticeText, serverText } from '../core/messages.js';
 import { pageFlow, openUserDrawer, modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, costBasisBadge, meteringColumns, withMetering } from './_shared.js';
-import { showInlineWriteError } from './_accounts.js';
+import { isPrincipalIdentifier, isWorkforcePrincipal, normalizePrincipal, showInlineWriteError } from './_accounts.js';
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const UNASSIGNED = 'u_unassigned';
@@ -39,7 +39,6 @@ const TEMPLATE_ROWS = [
   { principal: 'project:example-analytics-prod', unit_path: 'Example/Engineering/Platform', cost_center: 'CC-2100' },
 ];
 const DIFF_KEYS = ['unitsAdded', 'unitsRemoved', 'membersAdded', 'membersRemoved', 'membersMoved', 'projectsChanged'];
-const EMAIL_RE = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
 /** Candidates shown at once in a picker; the search narrows longer lists. */
 const PICKER_LIMIT = 200;
 
@@ -1688,8 +1687,8 @@ function orgEditor(ctx, data, { onSaved, onCancel }) {
     cancelBtn.addEventListener('click', () => m.close());
     addBtn.addEventListener('click', () => {
       if (manual && manual.value.trim()) {
-        const extra = manual.value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
-        const badOne = extra.find((x) => !EMAIL_RE.test(x) || /gserviceaccount\.com$/.test(x));
+        const extra = manual.value.split(/[\s,;]+/).map((x) => normalizePrincipal(x)).filter(Boolean);
+        const badOne = extra.find((x) => !isPrincipalIdentifier(x) || (!isWorkforcePrincipal(x) && /gserviceaccount\.com$/i.test(x)));
         if (badOne) {
           manualErr.textContent = t('Not a person e-mail address: {v}', { v: badOne });
           manual.focus();

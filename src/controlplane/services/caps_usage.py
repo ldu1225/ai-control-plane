@@ -261,11 +261,30 @@ def user_detail_row(ctx, rng, email, surface=None):
             reply = None
         if reply is None:
             if err.status == 404:
-                fb = user_rows(ctx, rng, email=norm)
+                fb = user_rows(ctx, rng, email=wire)
                 if fb is None:
                     return None
+                if identity.is_workforce_key(wire):
+                    matched_row = fb["rows"].get(wire)
+                    if matched_row is None:
+                        cand = fb["rows"].get(norm)
+                        if isinstance(cand, dict):
+                            cand_rp = str(
+                                (fb.get("rawPrincipals") or {}).get(norm)
+                                or cand.get("raw_principal")
+                                or cand.get("principal")
+                                or cand.get("email")
+                                or ""
+                            ).strip()
+                            if (cand_rp and _wire_principal(cand_rp) == wire) or (
+                                not cand_rp and _wire_principal(norm) == wire
+                            ):
+                                matched_row = cand
+                    row_out = matched_row or {}
+                else:
+                    row_out = fb["rows"].get(wire) or fb["rows"].get(norm) or {}
                 return {
-                    "row": fb["rows"].get(norm) or {},
+                    "row": row_out,
                     "currentCap": None,
                     "timeseries": None,
                     "currency": fb.get("currency"),

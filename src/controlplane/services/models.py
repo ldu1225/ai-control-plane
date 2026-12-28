@@ -1251,9 +1251,18 @@ def _model_top_users(ctx, rng, model_key):
     with_agy = bool((ctx.settings.get("modules") or {}).get("antigravity", True))
     pmap = caps_usage.price_map(ctx)
     ccy = caps.get("currency") or "USD"
+    from . import caps_governance
+    raw_map = caps.get("rawPrincipals") or {}
+    rows_map = caps.get("rows") or {}
+    wif_by_lower = {}
+    for _ek in rows_map:
+        if identity.is_workforce_key(_ek):
+            wif_by_lower.setdefault(caps_governance.principal_key(_ek), set()).add(
+                caps_governance.preserve_principal(_ek))
+    colliding_wif = {k for k, vs in wif_by_lower.items() if len(vs) > 1}
     by_user = {}
-    for email, row in (caps.get("rows") or {}).items():
-        if not identity.is_person_key(email):
+    for email, row in rows_map.items():
+        if identity.person_key(email) is None:
             continue
         user_models = caps_usage.model_entries(row, prefixes, ccy, email=email, price_map=pmap)
         if not with_agy:
@@ -1261,8 +1270,12 @@ def _model_top_users(ctx, rng, model_key):
         matched = [m for m in user_models if normalize_model_id(m["model"]) == model_key]
         if not matched:
             continue
-        rec = by_user.setdefault(email, {
-            "uid": uid_for(email), "email": email, "surfaces": set(),
+        is_col = identity.is_workforce_key(email) and caps_governance.principal_key(email) in colliding_wif
+        display_email = (caps_governance.preserve_principal(email) if is_col
+                         else (raw_map.get(email) or email))
+        row_uid = caps_governance.uid_for_principal(email, display_email, colliding=is_col)
+        rec = by_user.setdefault(display_email, {
+            "uid": row_uid, "email": display_email, "surfaces": set(),
             "requests": 0, "tokens": 0, "promptTokens": 0, "outputTokens": 0, "cachedTokens": 0,
             "cost": 0.0, "hasCost": False, "currency": ccy, "entries": [],
         })

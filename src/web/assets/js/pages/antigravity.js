@@ -23,7 +23,7 @@ import {
 } from './_shared.js';
 import {
   SERVICE_SETTING, blockAccount, blocksAccounts, confirmPending, editAccountCap, identityBadges, identityCell, isAccount, isAccountEmail, isAgentIdentity,
-  groupWarningFields, personFineFields, policyServicesField, resolutionText, patiently, postAction, postConfirmed, showInlineWriteError, stoppedByCap, unmeteredNote, saveGovernance, serviceChecks, serviceNames, ON_LIMIT_LABELS,
+  isPrincipalIdentifier, normalizePrincipal, groupWarningFields, personFineFields, policyServicesField, resolutionText, patiently, postAction, postConfirmed, showInlineWriteError, stoppedByCap, unmeteredNote, saveGovernance, serviceChecks, serviceNames, ON_LIMIT_LABELS,
 } from './_accounts.js';
 import { capRequestsCard } from './_cap_requests.js';
 
@@ -3306,8 +3306,8 @@ async function editException(ctx, s, existing) {
   sync();
   save.addEventListener('click', async () => {
     err.textContent = '';
-    const email = emailIn.value.trim().toLowerCase();
-    if (!EMAIL_RE.test(email)) { err.textContent = t('Enter a valid email address.'); return; }
+    const email = normalizePrincipal(emailIn.value);
+    if (!isPrincipalIdentifier(email)) { err.textContent = t('Enter a valid email address.'); return; }
     const payload = { email, type: state.type, scope: state.type === 'block' ? 'permanent' : state.scope, note: noteIn.value.trim() };
     if (state.type === 'limit') {
       const caps = credit
@@ -3837,8 +3837,8 @@ function policyUsersPanel(ctx, policy) {
   const addBtn = button({
     label: t('Set a cap for a person or service account'), icon: 'plus', variant: 'primary',
     onClick: () => {
-      const email = String(emailIn.value || '').trim().toLowerCase();
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast({ title: t('Enter a valid email address.'), tone: 'warning' }); return; }
+      const email = normalizePrincipal(emailIn.value);
+      if (!isPrincipalIdentifier(email)) { toast({ title: t('Enter a valid email address.'), tone: 'warning' }); return; }
       openFor(email);
     },
   });
@@ -4707,7 +4707,7 @@ function slugifyGroupId(raw) {
 }
 
 function parseEmailList(raw) {
-  return [...new Set(String(raw || '').split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
+  return [...new Set(String(raw || '').split(/[\s,;]+/).map((s) => normalizePrincipal(s)).filter(Boolean))];
 }
 
 function priorityBadge(priority) {
@@ -4890,26 +4890,26 @@ function compactModelPills(models, ccy, maxShow = 3) {
 function resolveGroupDrilldown(g, statusUsers = []) {
   const byEmail = new Map();
   (Array.isArray(statusUsers) ? statusUsers : []).forEach((u) => {
-    const em = String((u && u.email) || '').trim().toLowerCase();
+    const em = normalizePrincipal(u && u.email);
     if (em) byEmail.set(em, u);
   });
 
   const detailByEmail = new Map();
   (Array.isArray(g.memberDetails) ? g.memberDetails : []).forEach((d) => {
-    const em = String((d && d.email) || '').trim().toLowerCase();
+    const em = normalizePrincipal(d && d.email);
     if (em) detailByEmail.set(em, d);
   });
 
   const usageByEmail = new Map();
   (Array.isArray(g.memberUsage) ? g.memberUsage : []).forEach((m) => {
-    const em = String((m && m.email) || '').trim().toLowerCase();
+    const em = normalizePrincipal(m && m.email);
     if (em) usageByEmail.set(em, m);
   });
 
   const allEmails = new Set([
     ...usageByEmail.keys(),
     ...detailByEmail.keys(),
-    ...(Array.isArray(g.effectiveMembers) ? g.effectiveMembers : []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean),
+    ...(Array.isArray(g.effectiveMembers) ? g.effectiveMembers : []).map((x) => normalizePrincipal(x)).filter(Boolean),
   ]);
 
   const rows = [...allEmails].map((em) => {
@@ -5179,7 +5179,7 @@ function openImportIamGroupModal(ctx, s, { policy, onImported }) {
 }
 
 function aggregateInheritedUsage(group, statusUsers) {
-  const members = new Set((group && group.effectiveMembers || []).map((m) => String(m || '').toLowerCase()).filter(Boolean));
+  const members = new Set((group && group.effectiveMembers || []).map((m) => normalizePrincipal(m)).filter(Boolean));
   if (!members.size || !Array.isArray(statusUsers) || !statusUsers.length) return null;
   let requests = 0;
   let tokens = 0;
@@ -5197,7 +5197,7 @@ function aggregateInheritedUsage(group, statusUsers) {
   let excludeInc = false;
   let matched = 0;
   statusUsers.forEach((u) => {
-    const em = String((u && u.email) || '').toLowerCase();
+    const em = normalizePrincipal(u && u.email);
     if (!members.has(em)) return;
     matched += 1;
     requests += Number(u.requests || 0);
@@ -5634,8 +5634,8 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     ruleMode: initRule ? (initRule.type || 'limit') : (prefill && prefill.ruleMode ? prefill.ruleMode : 'limit'),
     pool: (initRule && initRule.pool) || 'per_member',
     scope: (initRule && initRule.scope) || '',
-    members: isInheritedIam ? new Set() : new Set([...(existing ? (existing.members || []) : []), ...(prefill && prefill.members ? prefill.members : [])]),
-    excluded: new Set(existing ? (existing.excluded || []) : []),
+    members: isInheritedIam ? new Set() : new Set([...(existing ? (existing.members || []) : []), ...(prefill && prefill.members ? prefill.members : [])].map((e) => normalizePrincipal(e)).filter(Boolean)),
+    excluded: new Set((existing ? (existing.excluded || []) : []).map((e) => normalizePrincipal(e)).filter(Boolean)),
     search: '',
   };
 
@@ -5704,7 +5704,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
   const addExtraBtn = button({
     label: t('Add'), size: 'sm',
     onClick: () => {
-      const added = parseEmailList(extraEmailsIn.value).filter((e) => EMAIL_RE.test(e));
+      const added = parseEmailList(extraEmailsIn.value).filter((e) => isPrincipalIdentifier(e));
       if (!added.length) return;
       added.forEach((e) => { state.members.add(e); state.excluded.delete(e); });
       extraEmailsIn.value = '';
@@ -5720,8 +5720,10 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     (v) => {
       if (!v) return;
       allUsers.filter((u) => orgUnitName(u.orgUnit) === v && u.email).forEach((u) => {
-        state.members.add(u.email.toLowerCase());
-        state.excluded.delete(u.email.toLowerCase());
+        const em = normalizePrincipal(u.email);
+        if (!em) return;
+        state.members.add(em);
+        state.excluded.delete(em);
       });
       orgPicker.querySelector('select').value = '';
       renderMemberPicker();
@@ -5730,12 +5732,16 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     { 'aria-label': t('Add by Org Unit') },
   ) : null;
 
-  const syncedSet = new Set((existing && existing.syncedMembers) || []);
+  const syncedSet = new Set(((existing && existing.syncedMembers) || []).map((e) => normalizePrincipal(e)).filter(Boolean));
   const allCandidateEmails = () => {
     const map = new Map();
-    allUsers.forEach((u) => { if (u.email) map.set(u.email.toLowerCase(), u); });
+    allUsers.forEach((u) => {
+      const em = normalizePrincipal(u && u.email);
+      if (em) map.set(em, u);
+    });
     [...state.members, ...syncedSet, ...state.excluded].forEach((e) => {
-      if (e && !map.has(e)) map.set(e, { email: e, hasUsage: false });
+      const em = normalizePrincipal(e);
+      if (em && !map.has(em)) map.set(em, { email: em, hasUsage: false });
     });
     return [...map.values()].sort((a, b) => a.email.localeCompare(b.email));
   };
@@ -5744,7 +5750,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     const candidates = allCandidateEmails();
     const q = state.search;
     const shown = q
-      ? candidates.filter((u) => u.email.includes(q) || orgUnitName(u.orgUnit).toLowerCase().includes(q))
+      ? candidates.filter((u) => String(u.email || '').toLowerCase().includes(q) || orgUnitName(u.orgUnit).toLowerCase().includes(q))
       : candidates;
     const effCount = new Set([...state.members, ...syncedSet].filter((e) => !state.excluded.has(e))).size;
     memberCountEl.textContent = t('{manual} manual \u00b7 {synced} synced \u00b7 {eff} effective', {
@@ -5757,7 +5763,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       return;
     }
     mount(memberListEl, shown.map((u) => {
-      const em = u.email.toLowerCase();
+      const em = normalizePrincipal(u.email);
       const isManual = state.members.has(em);
       const isSynced = syncedSet.has(em);
       const ouLabel = orgUnitName(u.orgUnit);
@@ -5786,7 +5792,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
   function renderExcludedPicker() {
     const candidates = allCandidateEmails();
     mount(excludedListEl, candidates.length ? candidates.map((u) => {
-      const em = u.email.toLowerCase();
+      const em = normalizePrincipal(u.email);
       const isEx = state.excluded.has(em);
       const cb = h('input', {
         type: 'checkbox',
@@ -6026,7 +6032,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     if (gg && !EMAIL_RE.test(gg)) { ggIn.setAttribute('aria-invalid', 'true'); err.textContent = t('Enter a valid Google Group email address.'); ggIn.focus(); return; }
 
     // Absorb any un-clicked emails in the extra input box
-    parseEmailList(extraEmailsIn.value).filter((e) => EMAIL_RE.test(e)).forEach((e) => {
+    parseEmailList(extraEmailsIn.value).filter((e) => isPrincipalIdentifier(e)).forEach((e) => {
       state.members.add(e);
       state.excluded.delete(e);
     });
@@ -6773,7 +6779,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
   const flagsOf = (em) => ({ ...accountFlags(accountByEmail.get(em)), unmeteredRequests: incomplete.get(em) || null });
   const userByEmail = new Map();
   statusUsers.forEach((u) => {
-    const em = String((u && u.email) || '').trim().toLowerCase();
+    const em = normalizePrincipal(u && u.email);
     if (em) userByEmail.set(em, u);
   });
   const groupNameById = new Map();
@@ -6791,7 +6797,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
   let users = [];
   if (Array.isArray(p.users) && p.users.length) {
     users = p.users.map((u) => {
-      const em = String(u.email || '').trim().toLowerCase();
+      const em = normalizePrincipal(u && u.email);
       const su = userByEmail.get(em);
       const rawGroups = Array.isArray(u.groups) && u.groups.length ? u.groups : ((su && Array.isArray(su.groups)) ? su.groups : []);
       const groupNames = rawGroups.map((g) => {
@@ -6819,7 +6825,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
       const groupNames = (Array.isArray(su.groups) ? su.groups : []).map((g) => (typeof g === 'string' ? (groupNameById.get(g) || g) : (g && (g.name || g.id)))).filter(Boolean);
       return {
         uid: su.uid || null,
-        email: String(su.email || '').trim().toLowerCase(),
+        email: normalizePrincipal(su && su.email),
         tokens: Number(su.tokens || 0),
         requests: Number(su.requests || 0),
         cost: isNum(su.estimatedCost) ? su.estimatedCost : 0,
@@ -6840,7 +6846,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
   if (Array.isArray(p.groups) && p.groups.length) {
     groups = p.groups.map((g) => {
       const gUsers = (Array.isArray(g.users) ? g.users : []).map((gu) => {
-        const em = String((gu && gu.email) || '').trim().toLowerCase();
+        const em = normalizePrincipal(gu && gu.email);
         const su = userByEmail.get(em);
         const spentVal = isNum(gu.spent) ? gu.spent : (isNum(gu.cost) ? gu.cost : (isNum(gu.estimatedCost) ? gu.estimatedCost : 0));
         return {

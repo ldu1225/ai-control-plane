@@ -15,7 +15,7 @@ import {
   modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, quotaMiniBar, policySourceBadges, meteringColumns, withMetering, multiLayerBadge,
 } from './_shared.js';
 import { accessMembers } from './settings.js';
-import { identityCell, isAgentIdentity } from './_accounts.js';
+import { identityCell, isAgentIdentity, normalizePrincipal } from './_accounts.js';
 
 function userCostCell(row, ccy, costField) {
   return quotaCostCell(row, row.currency || ccy, { showSub: true, costField });
@@ -225,7 +225,7 @@ function renderPage(ctx, body, d) {
   const tableHost = h('div');
   const renderChips = () => mount(chips, SURFACES.map(([v, l]) => chip(t(l), { pressed: filters.surface === v, onClick: () => { filters.surface = v; renderChips(); renderView(); } })));
 
-  const normEmail = (e) => String(e || '').trim().toLowerCase();
+  const normEmail = (e) => normalizePrincipal(e);
   const groupMap = new Map();
   const projectSet = new Set();
   const userByEmail = new Map();

@@ -101,14 +101,17 @@ class UsersAndArmorHardeningTest(unittest.TestCase):
         uid = uid_for(WIF_UUID)
         mixed_case = WIF_UUID.replace("workforcepools", "workforcePools").replace("corp-pool", "Corp-Pool")
         ctx = _make_ctx(params={"email": mixed_case})
-        self.assertEqual(users._hinted_email(ctx, uid), WIF_UUID)
+        self.assertEqual(users._hinted_email(ctx, uid), WIF_UUID.replace("workforcepools", "workforcePools"))
         self.assertIsNone(users._hinted_email(ctx, "0" * 16))
 
         # Long Entra-style WIF URI (>320 chars) is accepted when uid matches.
         long_wif = "principal://iam.googleapis.com/locations/global/workforcepools/corp-pool/subject/" + ("a" * 400)
         self.assertGreater(len(long_wif), 320)
         ctx_long = _make_ctx(params={"email": long_wif})
-        self.assertEqual(users._hinted_email(ctx_long, uid_for(long_wif)), long_wif)
+        self.assertEqual(
+            users._hinted_email(ctx_long, uid_for(long_wif)),
+            long_wif.replace("workforcepools", "workforcePools"),
+        )
 
     def test_new_16_armor_blocks_excludes_automatic_runs(self):
         act_src = mock.Mock(label="bigquery:ge.act")

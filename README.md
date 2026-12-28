@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.13.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.13.2-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -59,14 +59,14 @@ AI Control Plane은 사용자별 사용량, 한도, 차단, 집행을 **Caps API
 # 1) 클론 없이 원라이너 실행 (권장, ACP_REF로 릴리스 태그 고정):
 # 검증된 고정 릴리스의 Caps API를 먼저 배포하고 GET /v1/health(HTTP 200)를 확인한 뒤,
 # AI Control Plane을 자동 연결해 배포하고 GET /health(HTTP 200)까지 검증합니다.
-ACP_REF=v2.13.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.1/scripts/install_all.sh) \
+ACP_REF=v2.13.2 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.2/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID \
   --managed-projects SPOKE_A,SPOKE_B \
   --region asia-northeast3 \
   --grant-org-roles
 
 # Caps API 단독 설치 (AI Control Plane 생략):
-ACP_REF=v2.13.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.1/scripts/install_all.sh) \
+ACP_REF=v2.13.2 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.2/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID --caps-only --grant-org-roles
 
 # 2) 로컬 체크아웃에서 직접 실행 (사내망·오프라인 환경은 --caps-api-dir PATH 함께 지정):
@@ -1145,7 +1145,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
 
-**엔터프라이즈 규모·보안·인프라·UI 일괄 고도화 (v2.13.1, Caps API 1.12.1 권장)**: Caps API `v1.12.1`의 대용량 스트리밍 집계·월간 집계(`/v1/usage/months`)·배치 사용자 작업(`/v1/caps/users/batch`)·대소문자 보존 Workforce ID 주체·409 서비스 계정 확인·`X-Caps-Timeout-Seconds` 대기 전용 예산·`ETag`/`If-Match` 낙관적 잠금·콜드 스타트 `time.monotonic()` 안전 보강과 연동하고, `Gcp.query()`/`telemetry_routing`의 EU(`europe`)·US(`us`)·`global` CMEK 정합성, `SESSION_SECRET_PREVIOUS` 무중단 키 순환, 상태 비저장 `cp_known` 디바이스 신뢰 및 `--reset-admin-password` 비상 복구 토큰, 에어갭 IAP JWKS(`IAP_JWKS_URL`/`IAP_PUBLIC_KEYS_JSON`), AI 애널리스트 `WITH RECURSIVE` 차단·BigQuery `analyst.job_timeout_ms`(기본 60,000 ms 서버 취소)·사용자당 동시 실행 1건 제한, GCS 200버전/30일 수명 주기, SHA 고정 CI 워크플로·해시 고정 `requirements.lock`, 다크 모드·390px 모바일·한/영 i18n 및 17개 전체 경로 헤드리스 Chrome CDP 검증을 적용했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.12.1`로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
+**엔터프라이즈 규모·보안·인프라·UI 일괄 고도화 (v2.13.2, Caps API 1.12.1 권장)**: Caps API `v1.12.1`의 대용량 스트리밍 집계·월간 집계(`/v1/usage/months`)·배치 사용자 작업(`/v1/caps/users/batch`)·대소문자 보존 Workforce ID 주체·409 서비스 계정 확인·`X-Caps-Timeout-Seconds` 대기 전용 예산·`ETag`/`If-Match` 낙관적 잠금·콜드 스타트 `time.monotonic()` 안전 보강과 연동하고, `Gcp.query()`/`telemetry_routing`의 EU(`europe`)·US(`us`)·`global` CMEK 정합성, `SESSION_SECRET_PREVIOUS` 무중단 키 순환, 상태 비저장 `cp_known` 디바이스 신뢰 및 `--reset-admin-password` 비상 복구 토큰, 에어갭 IAP JWKS(`IAP_JWKS_URL`/`IAP_PUBLIC_KEYS_JSON`), AI 애널리스트 `WITH RECURSIVE` 차단·BigQuery `analyst.job_timeout_ms`(기본 60,000 ms 서버 취소)·사용자당 동시 실행 1건 제한, GCS 200버전/30일 수명 주기, SHA 고정 CI 워크플로·해시 고정 `requirements.lock`, 다크 모드·390px 모바일·한/영 i18n 및 17개 전체 경로 헤드리스 Chrome CDP 검증을 적용했으며 `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.12.1`로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
 
 ---
 
@@ -1254,7 +1254,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.13.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.13.2 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform

@@ -20,6 +20,7 @@ import { serverText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, TONES, colorAt } from '../core/charts.js';
 import { countUpText, reveal, REDUCED_MOTION } from '../core/motion.js';
 import { fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer, actionCell } from './_shared.js';
+import { normalizePrincipal } from './_accounts.js';
 import { widgetBoard } from '../core/widgets.js';
 
 export default async function render(ctx) {
@@ -421,7 +422,7 @@ function governanceCenter(ctx, nav) {
     const ccy = pc.currency || policy.currency || 'USD';
     const users = Array.isArray(st.users) ? st.users : [];
     const usersKnown = payload.status !== null && Array.isArray(st.users);
-    const userByEmail = new Map(users.map((u) => [String(u.email || '').toLowerCase(), u]));
+    const userByEmail = new Map(users.map((u) => [normalizePrincipal(u && u.email), u]));
     const projects = Array.isArray(pc.projects) ? pc.projects : [];
     const projById = new Map(projects.map((p) => [String(p.projectId || '').toLowerCase(), p]));
     const projSummary = pc.summary || {};
@@ -813,7 +814,7 @@ function buildExplorer({ ctx, trends, pc, ccy, policy, projById, userByEmail }) 
         const capAmt = isNum(only.capAmount) ? only.capAmount : (pm && isNum(pm.amount) ? pm.amount : null);
         if (isNum(capAmt) && capAmt > 0) refLine = { value: capAmt, label: t('Monthly cap {v}', { v: fmt.currency(capAmt, ccy) }), color: TONES.danger };
       } else if (st.dim === 'user') {
-        const u = userByEmail.get(String(only.key || '').toLowerCase());
+        const u = userByEmail.get(normalizePrincipal(only.key));
         const cap = u ? effectiveUserCostCap(u, policy) : 0;
         if (cap > 0) refLine = { value: cap, label: t('Personal cap {v}', { v: fmt.currency(cap, ccy) }), color: TONES.danger };
       }
@@ -897,7 +898,7 @@ function buildExplorer({ ctx, trends, pc, ccy, policy, projById, userByEmail }) 
             meta = h('span', { class: 'gv-rank-sub tabular' }, `${t('No limit')} \u00b7 ${shareText(share)}`);
           }
         } else if (st.dim === 'user' && !it.isOther) {
-          const u = userByEmail.get(String(it.key || '').toLowerCase());
+          const u = userByEmail.get(normalizePrincipal(it.key));
           const pos = u ? userPosture(u, policy) : null;
           const up = u ? userCapPct(u, policy) : null;
           if (pos === 'blocked') {

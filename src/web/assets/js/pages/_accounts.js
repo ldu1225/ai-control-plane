@@ -78,9 +78,38 @@ export function isAccount(row) {
   return Boolean(row) && (row.principalType ? row.principalType === 'service_account' : isAccountEmail(row.email));
 }
 
+const WORKFORCE_RE = /^principal:\/\/iam\.googleapis\.com\/locations\/global\/workforcepools\/([A-Za-z0-9][A-Za-z0-9-]{1,62})\/subject\/([^\s\x00-\x1f\x7f]{1,512})$/i;
+const WORKFORCE_URI_PREFIX = 'principal://iam.googleapis.com/locations/global/workforcePools/';
+const PERSON_EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
 /** An agent with its own identity: neither a person nor a service account, so there is no drawer or cap for it. */
 export function isAgentIdentity(email) {
   return String(email || '').toLowerCase().startsWith('principal://agents.');
+}
+
+/** True when `raw` is a Workforce Identity Federation principal URI (Entra ID / Okta). */
+export function isWorkforcePrincipal(raw) {
+  return WORKFORCE_RE.test(String(raw || '').trim());
+}
+
+/**
+ * Case-safe principal normalization aligned with backend `caps_governance.preserve_principal`:
+ * lower-cases Google emails and service accounts, while canonicalizing WIF URIs to
+ * `principal://iam.googleapis.com/locations/global/workforcePools/<pool_lower>/subject/<EXACT_SUBJECT>`
+ * so case-sensitive external IdP subjects are never merged or mis-targeted in the browser.
+ */
+export function normalizePrincipal(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = WORKFORCE_RE.exec(s);
+  if (m) return `${WORKFORCE_URI_PREFIX}${m[1].toLowerCase()}/subject/${m[2]}`;
+  return s.toLowerCase();
+}
+
+/** True when `raw` is a valid email address or Workforce Identity Federation principal URI. */
+export function isPrincipalIdentifier(raw) {
+  const s = String(raw || '').trim();
+  return Boolean(s) && (isWorkforcePrincipal(s) || PERSON_EMAIL_RE.test(s));
 }
 
 /**

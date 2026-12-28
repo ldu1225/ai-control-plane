@@ -10,7 +10,7 @@ import sys
 import threading
 import urllib.parse
 
-from . import __version__, caps_client, config, timeutil
+from . import __version__, caps_client, config, identity as _identity_mod, timeutil
 from .ai import AiEngine
 from .auth import (
     GoogleSignIn,
@@ -28,7 +28,7 @@ from .schema import SchemaRegistry
 from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, LoginThrottle, RateLimiter, \
     anonymous_key, authenticate, guest_scrub, is_loopback_host, mask_billing_ids, mask_for_viewer, \
     redact_gcp_resource_ids, redact_sa_and_agent_in_text, resolve_auth_mode, sanitize_non_admin_payload, \
-    scheduler_identity, set_uid_secret
+    scheduler_identity, set_uid_secret, uid_for
 from .settings_store import AuxDocStore, SettingsManager, UserDocStore, make_store
 from .services import base as svc_base
 from .services import route_snapshots
@@ -615,7 +615,14 @@ class ControlPlaneHandler(BaseHandler):
         cached = False
         generated = None
         try:
-            if opts.get("cache") and method == "GET":
+            _wif_raw = params.get("email") if (path == "/api/v1/users/detail" and identity.can_write) else None
+            _wif_hint = _wif_raw.strip() if isinstance(_wif_raw, str) else ""
+            _bypass_wif_cache = bool(
+                _wif_hint
+                and _identity_mod.is_workforce_key(_wif_hint)
+                and uid_for(caps_governance.preserve_principal(_wif_hint)) == (params.get("uid") or "").strip().lower()
+            )
+            if opts.get("cache") and method == "GET" and not _bypass_wif_cache:
                 ttl = opts.get("ttl") or int(settings["server"].get("cache_ttl_seconds") or 0)
                 key = _cache_key(path, params, rng, version)
                 wants_refresh = any(str(params.get(p) or "").lower() in ("1", "true", "yes") for p in REFRESH_PARAMS)

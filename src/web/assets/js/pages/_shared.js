@@ -14,8 +14,9 @@ import {
 import { errorText, serverText, writeErrorToast } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES, chartEmpty } from '../core/charts.js';
 import {
-  ON_LIMIT_LABELS, blockAccount, editAccountCap, editPersonCapModal, identityBadges, isAccountEmail, postAction,
-  postConfirmed, protectedReason, serviceNames, unblockAccount, unmeteredNote,
+  ON_LIMIT_LABELS, blockAccount, editAccountCap, editPersonCapModal, identityBadges, isAccountEmail,
+  isWorkforcePrincipal, normalizePrincipal, postAction, postConfirmed, protectedReason, serviceNames,
+  unblockAccount, unmeteredNote,
 } from './_accounts.js';
 
 export function rangeText(range = null) {
@@ -953,7 +954,8 @@ export function buildPeriodGroups({ initialRange = null, scope = 'all', includeR
  * rolling windows. Closing the drawer cancels what is still loading.
  */
 export function openUserDrawer(uid, { onChanged, email, range, scope = null } = {}) {
-  const known = typeof email === 'string' && email.includes('@') ? email.trim().toLowerCase() : null;
+  const rawEmail = typeof email === 'string' ? email.trim() : '';
+  const known = rawEmail && (isWorkforcePrincipal(rawEmail) || rawEmail.includes('@')) ? normalizePrincipal(rawEmail) : null;
   const monthScope = scope || (range && range.scope) || (range && range.key === 'cap' ? 'antigravity' : 'users');
   const initPreset = range && range.start && range.end
     ? (range.key || range.preset || 'custom')

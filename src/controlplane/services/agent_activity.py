@@ -9,9 +9,8 @@ inference log when configured.
 
 from __future__ import annotations
 
-from .. import timeutil
+from .. import identity, timeutil
 from ..gcp import GcpError
-from ..security import uid_for
 from .base import (AUDIT_ACTIVITY, AUDIT_DATA_ACCESS, bucket_or_sentinel, bucket_values, iso, period_sql,
                    range_params, split_rollup, to_int)
 from .notebooklm import audit_fields
@@ -30,11 +29,12 @@ def activity_ctes(sources, start_param):
         if not (f["service"] and f["method"] and f["agent"]):
             continue
         ctes.append(src.cte("%s_src" % name, start=start_param))
+        p_sql = identity.sql_case_safe_person_key(f["principal"]) if f["principal"] else NULL_STR
         parts.append(
-            "SELECT %s AS ts, %s AS service, %s AS method, LOWER(%s) AS principal, %s AS code, "
+            "SELECT %s AS ts, %s AS service, %s AS method, %s AS principal, %s AS code, "
             "LOWER(REGEXP_EXTRACT(%s, r'%s')) AS agent, '%s' AS kind, SUBSTR(%s, 1, 300) AS resource "
             "FROM %s_src t WHERE REGEXP_CONTAINS(IFNULL(%s, ''), r'agent-name/')"
-            % (f["ts"], f["service"], f["method"], f["principal"] or NULL_STR, f["code"] or "CAST(NULL AS INT64)",
+            % (f["ts"], f["service"], f["method"], p_sql, f["code"] or "CAST(NULL AS INT64)",
                f["agent"], AGENT_RE, kind, f["resource"] or NULL_STR, name, f["agent"]))
         labels.append(src.label)
     if not parts:
@@ -70,9 +70,11 @@ def summary(ctx):
     agents_sql = "WITH %s\nSELECT agent, COUNT(*) AS n FROM aa GROUP BY agent ORDER BY n DESC LIMIT 10" % cur
     api_sql = ("WITH %s\nSELECT service, method, kind, COUNT(*) AS n, COUNTIF(IFNULL(code, 0) != 0) AS errors "
                "FROM aa GROUP BY service, method, kind ORDER BY n DESC LIMIT 25" % cur)
-    users_sql = ("WITH %s\nSELECT principal, COUNT(*) AS n, COUNTIF(kind = 'change') AS changes, MAX(ts) AS last_seen, "
-                 "ARRAY_AGG(DISTINCT agent IGNORE NULLS LIMIT 5) AS agents FROM aa WHERE principal IS NOT NULL "
-                 "GROUP BY principal ORDER BY n DESC, principal LIMIT 20" % cur)
+    users_sql = ("WITH %s,\n_u AS (SELECT principal, COUNT(*) AS n, COUNTIF(kind = 'change') AS changes, "
+                 "MAX(ts) AS last_seen, ARRAY_AGG(DISTINCT agent IGNORE NULLS LIMIT 5) AS agents FROM aa "
+                 "WHERE principal IS NOT NULL GROUP BY principal)\nSELECT principal, n, changes, last_seen, agents, "
+                 "COUNT(*) OVER (PARTITION BY LOWER(principal)) AS case_variants FROM _u "
+                 "ORDER BY n DESC, principal LIMIT 20" % cur)
     recent_sql = ("WITH %s\nSELECT ts, principal, agent, service, method, kind, code, resource FROM aa "
                   "ORDER BY ts DESC LIMIT 50" % cur)
     params_prev = range_params(rng)
@@ -105,12 +107,24 @@ def summary(ctx):
                          "calls": to_int(r.get("n")), "errors": to_int(r.get("errors"))} for r in rows]
     ok, rows = res["users"]
     if ok:
-        out["byUser"] = [{"uid": uid_for(r.get("principal")), "email": r.get("principal"), "calls": to_int(r.get("n")),
-                          "changes": to_int(r.get("changes")), "lastSeen": iso(r.get("last_seen")),
-                          "agents": list(r.get("agents") or [])} for r in rows]
+        from . import caps_governance
+        wif_col = caps_governance.colliding_wif_lower_from_rows(rows, "principal")
+        by_user = []
+        for r in rows:
+            disp, p_uid = caps_governance.display_principal_and_uid(
+                r.get("principal"), colliding_lower=wif_col, case_variants=r.get("case_variants"))
+            by_user.append({"uid": p_uid, "email": disp, "calls": to_int(r.get("n")),
+                            "changes": to_int(r.get("changes")), "lastSeen": iso(r.get("last_seen")),
+                            "agents": list(r.get("agents") or [])})
+        out["byUser"] = by_user
     ok, rows = res["recent"]
     if ok:
-        out["recent"] = [{"time": iso(r.get("ts")), "email": r.get("principal"), "agent": r.get("agent"),
+        from . import caps_governance
+        out["recent"] = [{"time": iso(r.get("ts")),
+                          "email": (caps_governance.preserve_principal(r.get("principal"))
+                                    if isinstance(r.get("principal"), str) and identity.is_workforce_key(r.get("principal"))
+                                    else r.get("principal")),
+                          "agent": r.get("agent"),
                           "service": r.get("service"), "method": r.get("method"), "kind": r.get("kind"),
                           "code": to_int(r.get("code")), "resource": r.get("resource")} for r in rows]
     for key in ("agents", "api", "users", "recent"):

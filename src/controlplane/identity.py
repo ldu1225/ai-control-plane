@@ -183,6 +183,21 @@ def sql_person_key(user_expr):
     return "LOWER(REGEXP_REPLACE(TRIM(%s), r'(?i)^user:', ''))" % user_expr
 
 
+def sql_case_safe_person_key(user_expr):
+    """BigQuery expression: lower-cases Google emails/service accounts (stripping a leading 'user:' or
+    'principal://goog/subject/'), while preserving exact subject case for Workforce Identity Federation
+    principals (prefix and pool ID lower-cased, matching caps_governance.case_safe_person_key)."""
+    trimmed = "REGEXP_REPLACE(TRIM(%s), r'(?i)^(?:user:|principal://goog/subject/)', '')" % user_expr
+    return (
+        "CASE WHEN REGEXP_CONTAINS(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/\\s]+/subject/[^\\s]+$') "
+        "THEN CONCAT('principal://iam.googleapis.com/locations/global/workforcepools/', "
+        "LOWER(REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/([^/\\s]+)/subject/')), "
+        "'/subject/', "
+        "REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/\\s]+/subject/([^\\s]+)$')) "
+        "ELSE LOWER(%(t)s) END" % {"t": trimmed}
+    )
+
+
 def logging_literal(value):
     """A Cloud Logging filter string literal (double quotes, backslash escapes)."""
     return '"%s"' % str(value).replace("\\", "\\\\").replace('"', '\\"')

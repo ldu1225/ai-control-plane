@@ -199,6 +199,90 @@ def is_person_identifier(raw):
     return bool(parsed is not None and parsed.is_person)
 
 
+def _collect_wif_collisions(raw_principals, *, rows, extra_maps=(), member_groups=None, groups_snap=None,
+                            eligible_people=None, eligible_raw=None, eligible_lossy=None):
+    """Records canonical WIF URIs across all contributing sources and returns lower-cased keys of genuine
+    case-distinct WIF collisions (mutating `raw_principals` in place, setting `None` only for real collisions).
+
+    Never treats a synthetic lower-cased dict lookup key `k` as a distinct variant when the row already carries
+    `raw_principal` (or when `groups_snap['rawPrincipals']` / `eligible_raw` carries the canonical URI)."""
+    wif_variants_all = {}
+    pre_colliding = set()
+
+    def _note_wif(rp):
+        if rp and identity.is_workforce_key(rp):
+            lkey = principal_key(rp)
+            canon = preserve_principal(rp)
+            wif_variants_all.setdefault(lkey, set()).add(canon)
+            if lkey not in raw_principals:
+                raw_principals[lkey] = canon
+            elif raw_principals[lkey] is not None:
+                raw_principals[lkey] = prefer_principal_case(raw_principals[lkey], canon)
+
+    # Seed from pre-existing entries in raw_principals so pre-populated callers keep their collision contract.
+    for k, rp in list((raw_principals or {}).items()):
+        if identity.is_workforce_key(k):
+            if rp is None:
+                pre_colliding.add(principal_key(k))
+            else:
+                _note_wif(rp)
+        elif rp and identity.is_workforce_key(rp):
+            _note_wif(rp)
+
+    for k, r in (rows or {}).items():
+        _note_wif(row_raw_principal(r) or k)
+    for src_map in extra_maps or ():
+        for k, srow in (src_map or {}).items():
+            _note_wif(row_raw_principal(srow) or k)
+
+    def _note_member_snap(member_map, snap_raw, lossy_keys=None):
+        snap_raw = snap_raw or {}
+        lossy_set = {principal_key(x) for x in (lossy_keys or ()) if identity.is_workforce_key(x)}
+        raw_by_lkey = {}
+        for rk, rrp in snap_raw.items():
+            if identity.is_workforce_key(rk):
+                rlk = principal_key(rk)
+                if rrp is None:
+                    raw_by_lkey[rlk] = None
+                    pre_colliding.add(rlk)
+                else:
+                    canon = preserve_principal(rrp)
+                    if rlk in raw_by_lkey and raw_by_lkey[rlk] is not None and raw_by_lkey[rlk] != canon:
+                        raw_by_lkey[rlk] = None
+                        pre_colliding.add(rlk)
+                    elif rlk not in raw_by_lkey:
+                        raw_by_lkey[rlk] = canon
+                    _note_wif(canon)
+            elif rrp and identity.is_workforce_key(rrp):
+                _note_wif(rrp)
+        for k in list(member_map or ()):
+            if not identity.is_workforce_key(k):
+                continue
+            lk = principal_key(k)
+            if k in snap_raw:
+                if snap_raw[k] is None:
+                    pre_colliding.add(lk)
+                else:
+                    _note_wif(snap_raw[k])
+            elif k == lk and lk in raw_by_lkey:
+                if raw_by_lkey[lk] is None:
+                    pre_colliding.add(lk)
+                else:
+                    _note_wif(raw_by_lkey[lk])
+            elif k == lk and lk in lossy_set:
+                # Lossy lower-cased license key without exact casing: do not treat as a distinct lowercase subject.
+                continue
+            else:
+                _note_wif(k)
+
+    _note_member_snap(member_groups, (groups_snap or {}).get("rawPrincipals"))
+    _note_member_snap(eligible_people, eligible_raw, lossy_keys=eligible_lossy)
+    colliding = {k for k, vs in wif_variants_all.items() if len(vs) > 1} | pre_colliding
+    for k in colliding:
+        raw_principals[k] = None
+    return colliding
+
+
 def uid_for_principal(key, wire=None, *, colliding=False):
     """Deterministic 16-hex UID for a principal.
 
@@ -210,6 +294,36 @@ def uid_for_principal(key, wire=None, *, colliding=False):
     canon = preserve_principal(wire or key)
     tag = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:8]
     return uid_for("%s|cs:%s" % (principal_key(canon), tag))
+
+
+def colliding_wif_lower_from_rows(rows, field="email"):
+    """Lower-cased keys of WIF principals that appear with >1 distinct subject casing in `rows` (or carry
+    `case_variants > 1` from a BigQuery window function over the full result set)."""
+    variants = {}
+    colliding = set()
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        val = row.get(field)
+        if val and identity.is_workforce_key(val):
+            lk = principal_key(val)
+            variants.setdefault(lk, set()).add(preserve_principal(val))
+            if to_int(row.get("case_variants")) > 1:
+                colliding.add(lk)
+    return colliding | {lk for lk, vs in variants.items() if len(vs) > 1}
+
+
+def display_principal_and_uid(raw, *, colliding_lower=None, case_variants=None):
+    """Returns `(display, uid)` for a principal, normalizing WIF URIs to canonical `workforcePools/` casing and
+    using the colliding-safe UID whenever >1 case-distinct WIF variant exists."""
+    if not raw or not isinstance(raw, str):
+        return raw, (uid_for(raw) if raw else None)
+    if identity.is_workforce_key(raw):
+        canon = preserve_principal(raw)
+        lk = principal_key(canon)
+        is_col = (to_int(case_variants) > 1) or bool(colliding_lower and lk in colliding_lower)
+        return canon, uid_for_principal(lk, canon, colliding=is_col)
+    return raw, uid_for(raw)
 
 
 def prefer_principal_case(a, b):
@@ -1298,6 +1412,7 @@ def eligible_users(ctx, cfg=None):
 
     def compute():
         people = {}
+        wif_variants = {}
         iam_groups = set()
         sources_checked = {"license": False, "iam": False, "org": False}
 
@@ -1314,19 +1429,47 @@ def eligible_users(ctx, cfg=None):
 
         if live:
             lic_ok, lic = sub_res.get("license", (False, None))
+            lossy_lic_people = {}
+
+            def _apply_license_assigns(rec, assigns):
+                rec["licensed"] = True
+                rec["sources"].add("license")
+                for a in assigns or ():
+                    if a.get("tier"):
+                        rec["tiers"].add(str(a["tier"]))
+                    if a.get("project"):
+                        rec["projects"].add(str(a["project"]))
+
             if lic_ok and lic is not None:
                 sources_checked["license"] = bool(getattr(lic, "ok", False))
+                lic_raw = getattr(lic, "raw_principals", None) or {}
+                lic_wif = getattr(lic, "wif_entries", None) or {}
+                handled_lic_wif_lkeys = set()
+                for canon_raw, assigns in lic_wif.items():
+                    if not identity.is_workforce_key(canon_raw) or identity.person_key(canon_raw) is None:
+                        continue
+                    canon = preserve_principal(canon_raw)
+                    lk = principal_key(canon)
+                    handled_lic_wif_lkeys.add(lk)
+                    wif_variants.setdefault(lk, set()).add(canon)
+                    _apply_license_assigns(touch(case_safe_person_key(canon)), assigns)
                 for email, assigns in (getattr(lic, "people", None) or {}).items():
                     if not identity.is_person_key(email):
                         continue
-                    rec = touch(email)
-                    rec["licensed"] = True
-                    rec["sources"].add("license")
-                    for a in assigns or ():
-                        if a.get("tier"):
-                            rec["tiers"].add(str(a["tier"]))
-                        if a.get("project"):
-                            rec["projects"].add(str(a["project"]))
+                    if identity.is_workforce_key(email):
+                        lk = principal_key(email)
+                        if lk in handled_lic_wif_lkeys:
+                            continue
+                        if lk in lic_raw and lic_raw[lk] is not None:
+                            canon = preserve_principal(lic_raw[lk])
+                            wif_variants.setdefault(lk, set()).add(canon)
+                            _apply_license_assigns(touch(case_safe_person_key(canon)), assigns)
+                        else:
+                            lrec = lossy_lic_people.setdefault(
+                                lk, {"licensed": False, "tiers": set(), "projects": set(), "sources": set()})
+                            _apply_license_assigns(lrec, assigns)
+                        continue
+                    _apply_license_assigns(touch(email), assigns)
             elif lic is not None:
                 LOG.debug("eligible license discovery skipped: %s", type(lic).__name__)
 
@@ -1343,10 +1486,18 @@ def eligible_users(ctx, cfg=None):
                     for member in b.get("members") or ():
                         if not isinstance(member, str):
                             continue
-                        low = member.strip().lower()
+                        raw_m = member.strip()
+                        low = raw_m.lower()
                         if low.startswith("user:"):
                             addr = low[5:]
                             if identity.is_person_key(addr):
+                                rec = touch(addr)
+                                rec["sources"].add("iam")
+                                rec["projects"].add(proj)
+                        elif identity.is_workforce_key(raw_m):
+                            if identity.person_key(raw_m) is not None:
+                                addr = case_safe_person_key(raw_m)
+                                wif_variants.setdefault(principal_key(raw_m), set()).add(preserve_principal(raw_m))
                                 rec = touch(addr)
                                 rec["sources"].add("iam")
                                 rec["projects"].add(proj)
@@ -1354,6 +1505,20 @@ def eligible_users(ctx, cfg=None):
                             gaddr = low[6:]
                             if "@" in gaddr:
                                 iam_groups.add(gaddr)
+
+        lossy_only_wif = set()
+        if live:
+            for lk, lrec in lossy_lic_people.items():
+                exact_keys = [pk for pk in people if identity.is_workforce_key(pk) and principal_key(pk) == lk]
+                if len(exact_keys) == 1:
+                    rec = people[exact_keys[0]]
+                    rec["licensed"] = rec["licensed"] or lrec["licensed"]
+                    rec["tiers"].update(lrec["tiers"])
+                    rec["projects"].update(lrec["projects"])
+                    rec["sources"].update(lrec["sources"])
+                elif len(exact_keys) == 0:
+                    people[lk] = lrec
+                    lossy_only_wif.add(lk)
 
         org_units = {}
         org_ok, tree = sub_res.get("org", (False, None))
@@ -1368,17 +1533,46 @@ def eligible_users(ctx, cfg=None):
         elif not org_ok and tree is not None:
             LOG.debug("eligible org lookup skipped: %s", type(tree).__name__)
 
-        final_people = {
-            email: {
+        colliding_wif = {lk for lk, vs in wif_variants.items() if len(vs) > 1}
+        final_people = {}
+        elig_raw_principals = {}
+
+        def _put_final(dest, entry):
+            prev = final_people.get(dest)
+            if prev is None:
+                final_people[dest] = entry
+            else:
+                final_people[dest] = {
+                    "licensed": bool(prev["licensed"] or entry["licensed"]),
+                    "tiers": sorted(set(prev["tiers"]) | set(entry["tiers"])),
+                    "projects": sorted(set(prev["projects"]) | set(entry["projects"])),
+                    "sources": sorted(set(prev["sources"]) | set(entry["sources"])),
+                }
+
+        for email, rec in people.items():
+            entry = {
                 "licensed": rec["licensed"],
                 "tiers": sorted(rec["tiers"]),
                 "projects": sorted(rec["projects"]),
                 "sources": sorted(rec["sources"]),
             }
-            for email, rec in people.items()
-        }
+            if identity.is_workforce_key(email):
+                lk = principal_key(email)
+                canon = preserve_principal(email)
+                if lk in lossy_only_wif and email == lk:
+                    _put_final(lk, entry)
+                elif lk in colliding_wif:
+                    _put_final(canon, entry)
+                    elig_raw_principals[lk] = None
+                else:
+                    _put_final(lk, entry)
+                    elig_raw_principals[lk] = canon
+            else:
+                _put_final(email, entry)
         return {
             "people": final_people,
+            "rawPrincipals": elig_raw_principals,
+            "lossyPrincipals": sorted(lossy_only_wif),
             "iamGroups": sorted(iam_groups),
             "orgUnits": org_units,
             "sourcesChecked": sources_checked,
@@ -2479,47 +2673,61 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     price_map = caps_usage.price_index(pricing)
 
     elig_people = elig.get("people") or {}
+    elig_raw = elig.get("rawPrincipals") or {}
+    elig_lossy = {principal_key(x) for x in (elig.get("lossyPrincipals") or ()) if identity.is_workforce_key(x)}
     org_units = elig.get("orgUnits") or {}
     member_groups = groups_snap.get("memberGroups") or {}
     groups_by_id = groups_snap.get("byId") or {}
     # Collect WIF URIs across all contributing sources and detect case-distinct WIF collisions so two distinct
     # case-sensitive WIF subjects are never merged or rewritten into one another.
-    wif_variants_all = {}
+    colliding_wif_lower = _collect_wif_collisions(
+        raw_principals,
+        rows=rows,
+        extra_maps=[window_rows] + list(seg_rows),
+        member_groups=member_groups,
+        groups_snap=groups_snap,
+        eligible_people=elig_people,
+        eligible_raw=elig_raw,
+        eligible_lossy=elig_lossy,
+    )
 
-    def _note_wif(k, rp):
-        if rp and identity.is_workforce_key(rp):
-            lkey = principal_key(rp)
-            canon = preserve_principal(rp)
-            wif_variants_all.setdefault(lkey, set()).add(canon)
-            if lkey not in raw_principals:
-                raw_principals[lkey] = canon
-            elif raw_principals[lkey] is not None:
-                raw_principals[lkey] = prefer_principal_case(raw_principals[lkey], canon)
-            if identity.is_workforce_key(k):
-                wif_variants_all.setdefault(principal_key(k), set()).add(preserve_principal(k))
-
-    for k, r in (rows or {}).items():
-        _note_wif(k, row_raw_principal(r) or k)
-    for src_map in [window_rows] + list(seg_rows):
-        for k, srow in (src_map or {}).items():
-            _note_wif(k, row_raw_principal(srow) or k)
-    for k in list(member_groups):
-        if identity.is_workforce_key(k):
-            _note_wif(k, k)
-    for k, rp in (groups_snap.get("rawPrincipals") or {}).items():
-        _note_wif(k, rp)
-    colliding_wif_lower = {k for k, vs in wif_variants_all.items() if len(vs) > 1}
-    for k in colliding_wif_lower:
-        raw_principals[k] = None
-
-    def _promote_colliding_map(mapping):
+    def _promote_colliding_map(mapping, raw_hint=None, lossy_keys=None):
         if not colliding_wif_lower or not isinstance(mapping, dict):
             return mapping
+        hint_by_lkey = {}
+        for hk, hv in (raw_hint or {}).items():
+            if identity.is_workforce_key(hk):
+                hlk = principal_key(hk)
+                if hv is None:
+                    hint_by_lkey[hlk] = None
+                else:
+                    hcanon = preserve_principal(hv)
+                    if hlk in hint_by_lkey and hint_by_lkey[hlk] is not None and hint_by_lkey[hlk] != hcanon:
+                        hint_by_lkey[hlk] = None
+                    elif hlk not in hint_by_lkey:
+                        hint_by_lkey[hlk] = hcanon
         promoted = {}
         for k, val in mapping.items():
             if identity.is_workforce_key(k) and principal_key(k) in colliding_wif_lower:
-                canon = preserve_principal(row_raw_principal(val) if isinstance(val, dict) else k)
-                promoted[canon] = val
+                lk = principal_key(k)
+                rp = (row_raw_principal(val) if isinstance(val, dict) else "") or ""
+                if not rp:
+                    if k == lk and lossy_keys and lk in lossy_keys:
+                        continue
+                    if raw_hint and k in raw_hint:
+                        if raw_hint[k] is None:
+                            if k == lk:
+                                continue
+                            rp = k
+                        else:
+                            rp = raw_hint[k]
+                    elif k == lk and lk in hint_by_lkey:
+                        if hint_by_lkey[lk] is None:
+                            continue
+                        rp = hint_by_lkey[lk]
+                    else:
+                        rp = k
+                promoted[preserve_principal(rp)] = val
             else:
                 promoted[k] = val
         return promoted
@@ -2528,7 +2736,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         rows = _promote_colliding_map(rows)
         window_rows = _promote_colliding_map(window_rows)
         seg_rows = [_promote_colliding_map(sr) for sr in seg_rows]
-        member_groups = _promote_colliding_map(member_groups)
+        member_groups = _promote_colliding_map(member_groups, raw_hint=groups_snap.get("rawPrincipals"))
+        elig_people = _promote_colliding_map(elig_people, raw_hint=elig_raw, lossy_keys=elig_lossy)
 
     population = set(rows)
     if credit:
@@ -3598,10 +3807,14 @@ def _find_user(payload, internal, uid=None, email=None):
     raw_map = internal.get("rawPrincipals") or {}
     for key in list(internal.get("capsRows") or {}) + list(accounts) + \
             [e["email"] for e in payload.get("exceptions") or []]:
-        if uid_for(key) == uid:
+        is_key_col = identity.is_workforce_key(key) and principal_key(key) in colliding_wif
+        matched = (uid_for_principal(key, preserve_principal(key), colliding=True) == uid
+                   if is_key_col else uid_for(key) == uid)
+        if matched:
             k = principal_key(key)
-            row = (internal.get("capsRows") or {}).get(k) or accounts.get(k)
-            wire = raw_map.get(k) or preserve_principal(key)
+            caps_rows = internal.get("capsRows") or {}
+            row = caps_rows.get(key) or (None if is_key_col else caps_rows.get(k)) or accounts.get(k)
+            wire = preserve_principal(key) if is_key_col else (raw_map.get(k) or preserve_principal(key))
             return {"uid": uid, "email": wire, "state": caps_state(row), "overCap": None, "exception": None}
     return None
 
@@ -4433,7 +4646,25 @@ def principal_known(ctx, email, row=None):
         return None
     if not isinstance(elig, dict):
         return None
-    if email in (elig.get("people") or {}) or email in (elig.get("orgUnits") or {}):
+    people = elig.get("people") or {}
+    org_units = elig.get("orgUnits") or {}
+    if identity.is_workforce_key(email):
+        canon = preserve_principal(email)
+        lk = principal_key(email)
+        elig_raw = elig.get("rawPrincipals") or {}
+        elig_lossy = set(elig.get("lossyPrincipals") or ())
+        if canon in people or canon in org_units:
+            return True
+        if lk in people:
+            if lk in elig_raw:
+                rp = elig_raw.get(lk)
+                if rp is not None and preserve_principal(rp) == canon:
+                    return True
+            elif lk in elig_lossy or preserve_principal(lk) == canon:
+                return True
+        if lk in org_units and preserve_principal(lk) == canon:
+            return True
+    elif email in people or email in org_units:
         return True
     checked = elig.get("sourcesChecked") or {}
     return False if (checked.get("license") or checked.get("iam")) else None
@@ -4559,8 +4790,8 @@ def exception_save(ctx):
     # scope or per-project caps). Present keys, even null or [], are the new values.
     stored_rule = caps_rules.decoded(stored_rule) or {}
     if kind == "block" and not stored_rule and body.get("confirmUnknown") is not True:
-        if principal_known(ctx, email, check_row) is False:
-            raise ApiError("unknown_principal", UNKNOWN_PRINCIPAL_MESSAGE % email)
+        if principal_known(ctx, wire_email or email, check_row) is False:
+            raise ApiError("unknown_principal", UNKNOWN_PRINCIPAL_MESSAGE % (wire_email or email))
     same_type = stored_rule.get("type") == kind
     if "note" not in body and stored_rule.get("note"):
         note = governance._note(stored_rule.get("note"))
@@ -4735,12 +4966,19 @@ def user_action(ctx):
     raw_email = ctx.body.get("email")
     hint_email = None
     hint_wire = None
+    trimmed_email = ""
     if isinstance(raw_email, str) and raw_email.strip():
-        cand = principal_key(raw_email)
+        trimmed_email = raw_email.strip()
+        cand = principal_key(trimmed_email)
+        cand_wire = preserve_principal(trimmed_email) if identity.is_workforce_key(trimmed_email) else cand
+        # Colliding WIF UIDs intentionally skip the fast path so they always resolve through _require_status/_find_user
+        # and can never be rewritten across case variants by prefer_principal_case.
         if (identity.is_person_key(cand) or is_service_account(cand)) and uid_for(cand) == uid:
             hint_email = cand
-            hint_wire = preserve_principal(raw_email)
+            hint_wire = cand_wire
     raw_map = {}
+    is_colliding_target = False
+    fast_resolved = False
     if hint_email:
         single = _require_single_user_state(ctx, hint_wire, fresh=False)
         try:
@@ -4750,11 +4988,20 @@ def user_action(ctx):
             single = _require_single_user_state(ctx, hint_wire, fresh=True)
         if single["backend"] == "notify_only":
             raise ApiError("conflict", governance.NOTIFY_ONLY_REFUSED)
-        email, state, row = hint_email, single["state"], single["row"]
-        wire_email = prefer_principal_case(hint_wire, row_raw_principal(row)) if identity.is_workforce_key(hint_wire) else hint_wire
-        raw_map[email] = wire_email
-        period_end = single["periodEnd"]
-    else:
+        row = single["row"]
+        row_rp = row_raw_principal(row)
+        row_canon = preserve_principal(row_rp) if (row_rp and identity.is_workforce_key(row_rp)) else ""
+        # When the caller already passed canonical `workforcePools/` casing and a legacy/case-insensitive Caps API
+        # returned a different subject case, never rewrite across variants — fall through to full status resolution.
+        if identity.is_workforce_key(hint_wire) and row_canon and row_canon != hint_wire and identity.WORKFORCE_URI_PREFIX in trimmed_email:
+            fast_resolved = False
+        else:
+            email, state = hint_email, single["state"]
+            wire_email = prefer_principal_case(hint_wire, row_rp) if identity.is_workforce_key(hint_wire) else hint_wire
+            raw_map[email] = wire_email
+            period_end = single["periodEnd"]
+            fast_resolved = True
+    if not fast_resolved:
         payload, internal = _require_status(ctx, fresh=False)
         user = _find_user(payload, internal, uid=uid)
         stale_doubt = user is None
@@ -4773,6 +5020,10 @@ def user_action(ctx):
             raise ApiError("not_found", "User not found.")
         email, state = principal_key(user["email"]), user["state"]
         wire_email = user.get("rawPrincipal") or (internal.get("rawPrincipals") or {}).get(email) or preserve_principal(user["email"])
+        is_colliding_target = identity.is_workforce_key(wire_email) and (
+            email in (internal.get("collidingWif") or ())
+            or (email in (internal.get("rawPrincipals") or {}) and (internal.get("rawPrincipals") or {})[email] is None)
+        )
         raw_map[email] = wire_email
         row = (internal.get("capsServiceRows") or {}).get(email)
         period_end = _period_end(ctx, internal)
@@ -4807,16 +5058,17 @@ def user_action(ctx):
             fw.call("POST", UNBLOCK_PATH, wire_email, {"reason": "Allowed by an administrator."})
     except CapsApiError as err:
         raise fw.fail(action, wire_email, err, {"uid": uid})
-    if exception is not None:
-        _mirror_put(ctx, exception)
-    elif action == "allow":
-        _mirror_remove(ctx, email, "block")
-    if action == "allow" and getattr(ctx.app, "settings", None) is not None and \
-            hasattr(ctx.app.settings, "is_blocked") and ctx.app.settings.is_blocked(email):
-        try:
-            ctx.app.settings.mutate_auth(lambda auth: (auth.get("blocked") or {}).pop(email, None), ctx.identity.email)
-        except ApiError:
-            pass
+    if not is_colliding_target:
+        if exception is not None:
+            _mirror_put(ctx, exception)
+        elif action == "allow":
+            _mirror_remove(ctx, email, "block")
+        if action == "allow" and getattr(ctx.app, "settings", None) is not None and \
+                hasattr(ctx.app.settings, "is_blocked") and ctx.app.settings.is_blocked(email):
+            try:
+                ctx.app.settings.mutate_auth(lambda auth: (auth.get("blocked") or {}).pop(email, None), ctx.identity.email)
+            except ApiError:
+                pass
     after_write(ctx)
     audit_logged = fw.audit(action, {"result": "success", "target": wire_email, "previousState": state,
                                      "newState": new_state, "uid": uid})

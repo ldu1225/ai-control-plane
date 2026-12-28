@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.13.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.13.2-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -59,14 +59,14 @@ AI Control Plane leaves per-user usage, caps, blocks and enforcement to the **Ca
 # 1) Zero-clone one-liner (recommended; pin a release tag via ACP_REF):
 # Deploys the pinned Caps API release first, verifies GET /v1/health (HTTP 200),
 # then deploys AI Control Plane wired to it and verifies GET /health (HTTP 200).
-ACP_REF=v2.13.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.1/scripts/install_all.sh) \
+ACP_REF=v2.13.2 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.2/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID \
   --managed-projects SPOKE_A,SPOKE_B \
   --region asia-northeast3 \
   --grant-org-roles
 
 # Caps API standalone only (skip AI Control Plane):
-ACP_REF=v2.13.1 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.1/scripts/install_all.sh) \
+ACP_REF=v2.13.2 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.2/scripts/install_all.sh) \
   --project YOUR_PROJECT_ID --caps-only --grant-org-roles
 
 # 2) From an existing local checkout (add --caps-api-dir PATH for air-gapped installs):
@@ -1140,7 +1140,7 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
 
-**Enterprise scale, security, CMEK/air-gap infra & full-surface UI hardening (v2.13.1, Caps API 1.12.1 recommended)**: integrates Caps API `v1.12.1` (streaming BigQuery aggregation, `/v1/usage/months`, `/v1/caps/users/batch`, case-sensitive Workforce Identity principals, 409 service-account confirmation, wait-only `X-Caps-Timeout-Seconds`, `ETag`/`If-Match` optimistic locking, and fresh-container `time.monotonic()` hardening), adds BigQuery CMEK EU (`europe`)/US (`us`)/`global` matching across `Gcp.query()`, `telemetry_routing`, Terraform, and `deploy.sh`, zero-downtime `SESSION_SECRET_PREVIOUS` rotation, stateless `cp_known` device trust + `--reset-admin-password` break-glass recovery tokens, air-gapped IAP JWKS (`IAP_JWKS_URL`/`IAP_PUBLIC_KEYS_JSON`), AI Analyst `WITH RECURSIVE` blocking + server-side `analyst.job_timeout_ms` (60,000 ms default with BigQuery cancellation) + 1 running query per user, GCS 200-version/30-day lifecycle, SHA-pinned CI + hash-locked `requirements.lock`, Dark Mode/390px mobile/KO-EN i18n polish with 17-route headless Chrome CDP verification, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.12.1`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
+**Enterprise scale, security, CMEK/air-gap infra & full-surface UI hardening (v2.13.2, Caps API 1.12.1 recommended)**: integrates Caps API `v1.12.1` (streaming BigQuery aggregation, `/v1/usage/months`, `/v1/caps/users/batch`, case-sensitive Workforce Identity principals, 409 service-account confirmation, wait-only `X-Caps-Timeout-Seconds`, `ETag`/`If-Match` optimistic locking, and fresh-container `time.monotonic()` hardening), adds BigQuery CMEK EU (`europe`)/US (`us`)/`global` matching across `Gcp.query()`, `telemetry_routing`, Terraform, and `deploy.sh`, zero-downtime `SESSION_SECRET_PREVIOUS` rotation, stateless `cp_known` device trust + `--reset-admin-password` break-glass recovery tokens, air-gapped IAP JWKS (`IAP_JWKS_URL`/`IAP_PUBLIC_KEYS_JSON`), AI Analyst `WITH RECURSIVE` blocking + server-side `analyst.job_timeout_ms` (60,000 ms default with BigQuery cancellation) + 1 running query per user, GCS 200-version/30-day lifecycle, SHA-pinned CI + hash-locked `requirements.lock`, Dark Mode/390px mobile/KO-EN i18n polish with 17-route headless Chrome CDP verification, and pins `scripts/deploy.sh` auto-upgrade to `Caps API 1.12.1`. Time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
 
 ---
 
@@ -1249,7 +1249,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.13.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.13.2 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
