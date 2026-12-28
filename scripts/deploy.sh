@@ -568,8 +568,8 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.12.0"
-readonly CAPS_UPGRADE_COMMIT="c1dfc80caca7fe581fd1d3926c4df776c42e2ed8"
+readonly CAPS_UPGRADE_TAG="v1.12.1"
+readonly CAPS_UPGRADE_COMMIT="f0c7c3e42be87d6df4ce0044ebffd2303e473c0b"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;

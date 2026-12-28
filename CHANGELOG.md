@@ -2,6 +2,14 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.13.1 — 2026-12-28
+
+Caps API `v1.12.1` (`f0c7c3e`) pin & OpenAPI contract alignment release. Targets Caps API 1.12.1 (`f0c7c3e`).
+
+### Updated
+
+- **Caps API `v1.12.1` Auto-Upgrade Pin & OpenAPI Fixture (`scripts/deploy.sh`, `tests/unit/fixtures/caps_api_openapi.yaml`, `README.md`, `README.en.md`, `docs/install-requirements.md`, `scripts/{install,install_all,release_bundle}.sh`, `terraform/{variables.tf,terraform.tfvars.example}`)**: Updates `CAPS_UPGRADE_TAG="v1.12.1"` and `CAPS_UPGRADE_COMMIT="f0c7c3e42be87d6df4ce0044ebffd2303e473c0b"` to pull in Caps API `v1.12.1`'s fresh-container `time.monotonic()` near-zero sentinel fixes (`usage_events.py`, `auth.py`, `usage.py`), syncs `tests/unit/fixtures/caps_api_openapi.yaml` to `1.12.1`, and aligns release/install pins to `v2.13.1`.
+
 ## 2.13.0 — 2026-12-27
 
 Enterprise-scale BigQuery & Caps API v1.12.0 integration, security & break-glass recovery hardening, full CMEK (including EU/`europe` and US/`us` multi-regions) & internal-ingress/air-gap infrastructure readiness, and 17-route UI/Dark-Mode/mobile/i18n polish. Targets Caps API 1.12.0 (`c1dfc80`).
