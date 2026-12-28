@@ -477,6 +477,8 @@ Every run of the installer (success, preflight blockers or an error in the middl
 To get approvals before install day, run the read-only preflight (exit 0 ready, 1 warnings or checks that could not be verified, 2 blocked). A check that cannot be decided (no read access) is never reported as passed; it is listed as "could not be verified" with the command that verifies it. Follow-up commands in the report pin the release that was installed (`ACP_REF=vX.Y.Z ... /raw/vX.Y.Z/scripts/install.sh`), not `main`.
 
 > **Constrained environments** (organization policies, VPC Service Controls, least-privilege installers, restricted networks, offline installs): see the [pre-install requirements and constrained environment guide](docs/install-requirements.md) (Korean) for the support matrix, the minimum roles, the handling per organization policy, the release archive + checksum procedure and what is not supported.
+>
+> **Microsoft Entra ID (Workforce Identity Federation)**: see [docs/entra-id-wif-guide.md](docs/entra-id-wif-guide.md) for empirically verified platform limits, live M365 E5 tenant 205-group overage results, and Microsoft Graph group sync via `scripts/sync_entra_group.py`.
 
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \

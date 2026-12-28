@@ -480,6 +480,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 설치일 전에 승인부터 받으려면 아무것도 만들지 않는 사전 점검만 실행합니다(종료 코드 0 준비 완료, 1 경고 또는 확인하지 못한 항목 있음, 2 차단). 조회 권한이 없어 판정하지 못한 항목은 통과로 처리하지 않고 **확인하지 못한 항목**으로 확인 명령과 함께 보고합니다.
 
 > **제약 환경(조직 정책, VPC Service Controls, 최소 권한 설치자, 사내망·오프라인)에 설치한다면 먼저 [설치 전 환경 요구사항 및 제약 환경 가이드](docs/install-requirements.md)를 보세요.** 실행 환경 지원 매트릭스, 필요한 최소 권한 표, 조직 정책별 대응, 릴리스 압축 파일 + 체크섬 설치 절차, 보안팀 사전 승인용 요약, 지원하지 않는 환경이 정리되어 있습니다.
+>
+> **Microsoft Entra ID (Workforce Identity Federation) 연동**이라면 [Microsoft Entra ID 연동 가이드](docs/entra-id-wif-guide.md)에서 실측 플랫폼 한도, 실제 M365 E5 테넌트 205-그룹 overage 검증 결과, `scripts/sync_entra_group.py` 동기화 절차를 확인하세요.
 
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
