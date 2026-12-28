@@ -2557,6 +2557,12 @@ class TestWifCaseSensitiveEndToEnd339(unittest.TestCase):
                 if path == caps_usage.PRICING_PATH:
                     return CapsReply({"currency": "USD", "models": []}, False, 0)
                 if path.startswith("/v1/caps/users/"):
+                    subj = (params or {}).get("subject") or ""
+                    if subj:
+                        for row in self.caps_list:
+                            if identity.case_safe_key(row.get("raw_principal") or row.get("email") or "") == identity.case_safe_key(subj):
+                                return CapsReply(dict(row), False, 0)
+                        raise CapsApiError(404, "not_found", "not found")
                     return CapsReply(dict(self.caps_list[0]), False, 0)
                 raise CapsApiError(404, "not_found", "not found")
 
@@ -2627,17 +2633,28 @@ class TestWifCaseSensitiveEndToEnd339(unittest.TestCase):
             self.assertEqual(out_bulk["results"][0]["status"], "applied")
             self.assertEqual(_gov_excs(), [])
 
-        # Case 4: Saving credit terms when BOTH Alice.Cb and alice.cb exist emits wif_case_collision_credit_terms warning!
+        # Case 4: Saving credit terms when BOTH Alice.Cb and alice.cb exist stores TWO isolated tagged entries
+        # in the single settings.json store (no wif_case_collision_credit_terms warning, zero cross-twin bleed).
         app.caps_client = _SingleStoreClient([dict(cap_upper, status="active", rule=None), cap_lower])
         ctx_warn = self._admin_ctx(app=app, body={
             "email": self.WIF_UPPER, "type": "limit", "scope": "permanent",
             "paidBudget": 100.0, "creditMonth": 20.0, "note": "Colliding credit",
         })
+        ctx_low = self._admin_ctx(app=app, body={
+            "email": self.WIF_LOWER, "type": "limit", "scope": "permanent",
+            "paidBudget": 40.0, "creditMonth": 8.0, "note": "Lower credit",
+        })
         with mock.patch.object(caps_governance.governance, "utcnow", return_value=now), \
                 mock.patch.object(caps_governance.governance, "write_audit", return_value=True):
             caps_governance.exception_save(ctx_warn)
-        warns = [w for w in ctx_warn.warnings if w.get("code") == "wif_case_collision_credit_terms"]
-        self.assertEqual(len(warns), 1)
+            caps_governance.exception_save(ctx_low)
+        self.assertEqual([w for w in ctx_warn.warnings if w.get("code") == "wif_case_collision_credit_terms"], [])
+        self.assertEqual(len(_gov_excs()), 2)
+        by_raw = {e.get("rawPrincipal"): e["paidBudget"] for e in _gov_excs()}
+        self.assertEqual(by_raw, {
+            identity.deny_principal(self.WIF_UPPER): 100.0,
+            identity.deny_principal(self.WIF_LOWER): 40.0,
+        })
         # Also confirm ANALYST_JOB_TIMEOUT_MS is completely removed from analyst.py (G2B5-03).
         with open(analyst.__file__, encoding="utf-8") as fh:
             self.assertNotIn("ANALYST_JOB_TIMEOUT_MS", fh.read())

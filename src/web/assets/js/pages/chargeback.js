@@ -1664,7 +1664,7 @@ function orgEditor(ctx, data, { onSaved, onCancel }) {
       }) : h('p', { class: 'muted' }, items.length ? t('No match.') : t('Nothing to pick from yet.')),
       hits.length > shown.length ? h('p', { class: 'muted' }, t('Showing {n} of {total}. Search to narrow the list.', { n: fmt.int(shown.length), total: fmt.int(hits.length) })) : null);
     };
-    const manual = kind === 'members' ? textInput({ attrs: { placeholder: t('Add by e-mail: name@example.com'), 'aria-label': t('E-mail address'), autocomplete: 'off', spellcheck: 'false', maxlength: 254 } }) : null;
+    const manual = kind === 'members' ? textInput({ attrs: { placeholder: t('Add by e-mail: name@example.com'), 'aria-label': t('E-mail address'), autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none', maxlength: 2000 } }) : null;
     const manualErr = h('span', { class: 'field-error' });
     let title = t('Add projects to {unit}', { unit: unitName });
     if (kind === 'members') title = t('Add people to {unit}', { unit: unitName });

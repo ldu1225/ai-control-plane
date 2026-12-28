@@ -387,7 +387,10 @@ class WifLiveFixesTests(unittest.TestCase):
         ):
             res = caps_governance.user_action(ctx)
         mock_fast.assert_not_called()
-        mock_mp.assert_not_called()
+        mock_mp.assert_called_once()
+        mirrored_item = mock_mp.call_args[0][1]
+        self.assertEqual(mirrored_item["email"], alice_low_key)
+        self.assertEqual(mirrored_item["rawPrincipal"], ALICE_LOW)
         self.assertEqual(res["email"], ALICE_LOW)
         self.assertTrue(all(t == ALICE_LOW for _, _, t in called_targets))
 

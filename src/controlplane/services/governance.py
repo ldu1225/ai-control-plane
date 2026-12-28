@@ -1074,8 +1074,31 @@ def _expired(item, now):
     return until is not None and until <= now
 
 
+def exception_key(item):
+    """Case-safe lookup/storage key for one governance exception entry."""
+    if not isinstance(item, dict):
+        return ""
+    raw_p = item.get("rawPrincipal")
+    email = str(item.get("email") or "").strip()
+    em_pk = identity.person_key(email) or email.lower()
+    if isinstance(raw_p, str):
+        raw_s = raw_p.strip()
+        if identity.is_workforce_key(raw_s) and (not em_pk or identity.person_key(raw_s) == em_pk):
+            return identity.case_safe_key(raw_s)
+    return identity.case_safe_key(email) or em_pk
+
+
 def active_exceptions(state, now):
-    return {e["email"]: e for e in state.get("exceptions") or [] if not _expired(e, now)}
+    out = {}
+    for e in state.get("exceptions") or []:
+        if not isinstance(e, dict) or _expired(e, now):
+            continue
+        k = exception_key(e)
+        if not k:
+            continue
+        if k not in out or (e.get("rawPrincipal") and not out[k].get("rawPrincipal")):
+            out[k] = e
+    return out
 
 
 def public_exception(item):
@@ -1363,16 +1386,51 @@ def _note(value):
     return value.strip()
 
 
-def _exception_item(ctx, email, kind, until, note, caps=None):
+def _exception_item(ctx, email, kind, until, note, caps=None, raw_principal=None):
     caps = caps or {}
-    return {"email": email, "type": kind, "until": iso(until) if until else None,
+    em_s = str(email or "").strip()
+    stored_email = identity.person_key(em_s) or em_s.lower()
+    item = {"email": stored_email, "type": kind, "until": iso(until) if until else None,
             "tokenCap": caps.get("tokenCap"), "requestCap": caps.get("requestCap"), "costCap": caps.get("costCap"),
             "paidBudget": caps.get("paidBudget"), "creditMonth": caps.get("creditMonth"),
             "note": note, "createdBy": ctx.identity.email, "createdAt": iso(utcnow())}
+    if identity.is_workforce_key(stored_email):
+        wire = str(raw_principal or "").strip()
+        if wire and identity.is_workforce_key(wire) and identity.person_key(wire) == stored_email:
+            item["rawPrincipal"] = identity.deny_principal(wire)
+        elif identity.is_workforce_key(em_s) and identity.case_safe_key(em_s) != stored_email:
+            item["rawPrincipal"] = identity.deny_principal(em_s)
+    return item
 
 
 def _put_exception(state, item):
-    state["exceptions"] = [e for e in state.get("exceptions") or [] if e["email"] != item["email"]] + [item]
+    existing = [e for e in state.get("exceptions") or [] if isinstance(e, dict)]
+    new_raw = item.get("rawPrincipal")
+    new_key = exception_key(item)
+    new_pk = identity.person_key(item.get("email") or "") or str(item.get("email") or "").strip().lower()
+    if new_raw and identity.is_workforce_key(new_raw):
+        other_tagged = any(
+            e.get("rawPrincipal")
+            and (identity.person_key(e.get("email") or "") or str(e.get("email") or "").strip().lower()) == new_pk
+            and exception_key(e) != new_key
+            for e in existing
+        )
+        kept = []
+        for e in existing:
+            ek = exception_key(e)
+            epk = identity.person_key(e.get("email") or "") or str(e.get("email") or "").strip().lower()
+            if ek == new_key:
+                continue
+            if not other_tagged and not e.get("rawPrincipal") and epk == new_pk:
+                continue
+            kept.append(e)
+        state["exceptions"] = kept + [item]
+    else:
+        state["exceptions"] = [
+            e for e in existing
+            if e.get("rawPrincipal")
+            or (identity.person_key(e.get("email") or "") or str(e.get("email") or "").strip().lower()) != new_pk
+        ] + [item]
 
 
 # ---------------------------------------------------------------------------

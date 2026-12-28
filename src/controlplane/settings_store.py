@@ -261,16 +261,27 @@ def sanitize_governance(state):
     "email" is a person key: an e-mail address or a workforce principal."""
     state = state if isinstance(state, dict) else {}
     exceptions = []
-    seen = set()
+    seen = {}
     for item in list_field(state, "exceptions", "governance"):
         if not isinstance(item, dict):
             continue
         email = _person(item.get("email"))
         kind = item.get("type")
-        if not email or kind not in EXCEPTION_TYPES or email in seen:
+        if not email or kind not in EXCEPTION_TYPES:
             continue
-        seen.add(email)
-        exceptions.append({
+        raw_p = None
+        if identity.is_workforce_key(email):
+            cand = item.get("rawPrincipal")
+            if isinstance(cand, str):
+                cand_s = cand.strip()
+                if len(cand_s) <= 700 and identity.is_workforce_key(cand_s) and identity.person_key(cand_s) == email:
+                    raw_p = identity.deny_principal(cand_s)
+            if raw_p is None and isinstance(item.get("email"), str):
+                raw_em = item.get("email").strip()
+                if len(raw_em) <= 700 and identity.is_workforce_key(raw_em) and identity.case_safe_key(raw_em) != email:
+                    raw_p = identity.deny_principal(raw_em)
+        dedup = identity.case_safe_key(raw_p) if raw_p else email
+        rec = {
             "email": email, "type": kind, "until": _opt_str(item.get("until")),
             "tokenCap": _opt_num(item.get("tokenCap"), 0, 10 ** 12, integer=True) if kind == "limit" else None,
             "requestCap": _opt_num(item.get("requestCap"), 0, 10 ** 9, integer=True) if kind == "limit" else None,
@@ -278,7 +289,15 @@ def sanitize_governance(state):
             "paidBudget": _opt_num(item.get("paidBudget"), 0, 1e9) if kind == "limit" else None,
             "creditMonth": _opt_num(item.get("creditMonth"), 0, 1e6) if kind == "limit" else None,
             "note": str(item.get("note") or "")[:200], "createdBy": str(item.get("createdBy") or "")[:200],
-            "createdAt": _opt_str(item.get("createdAt"))})
+            "createdAt": _opt_str(item.get("createdAt"))}
+        if raw_p is not None:
+            rec["rawPrincipal"] = raw_p
+        if dedup in seen:
+            if raw_p is not None and not exceptions[seen[dedup]].get("rawPrincipal"):
+                exceptions[seen[dedup]] = rec
+            continue
+        seen[dedup] = len(exceptions)
+        exceptions.append(rec)
     suspensions = []
     seen = set()
     for item in list_field(state, "suspensions", "governance"):

@@ -6,7 +6,7 @@
 #
 # Usage:
 #   # Zero-clone one-liner (recommended; pin a release tag via ACP_REF):
-#   ACP_REF=v2.13.2 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.2/scripts/install_all.sh) \
+#   ACP_REF=v2.13.3 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.3/scripts/install_all.sh) \
 #     --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
 #
 #   # Or from an existing local checkout:
@@ -31,7 +31,7 @@ AI Control Plane + Caps API: One-Command Unified Installer
 
 Usage:
   # Zero-clone one-liner (pin a release tag via ACP_REF):
-  ACP_REF=v2.13.2 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.2/scripts/install_all.sh) \
+  ACP_REF=v2.13.3 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.13.3/scripts/install_all.sh) \
     --project HUB [--managed-projects A,B] [--region asia-northeast3] [options]
 
   # Local checkout:
@@ -88,7 +88,7 @@ for _arg in "$@"; do
 done
 
 [[ "$REPO_REF" =~ ^[A-Za-z0-9._/-]{1,80}$ && "$REPO_REF" != -* && "$REPO_REF" != *".."* ]] \
-  || die "ACP_REF must be a branch or tag name such as v2.13.2 (got '${REPO_REF}')"
+  || die "ACP_REF must be a branch or tag name such as v2.13.3 (got '${REPO_REF}')"
 export ACP_REF="$REPO_REF"
 [[ "$REPO_URL" =~ ^(https://|file://|/)[^[:space:]\'\"\`\;\&\|\$\\]+$ && "$REPO_URL" != -* ]] \
   || die "ACP_REPO_URL must be an https://, file://, or absolute local path without spaces or shell metacharacters (got '${REPO_URL}')"

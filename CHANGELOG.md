@@ -2,6 +2,35 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.13.3 — 2026-12-28
+
+Single-store case-safe Workforce Identity Federation (WIF) exception isolation, colliding-WIF write-path fixes, frontend WIF input hardening, and Microsoft Entra ID (SAML 2.0 / OIDC / SCIM / Graph) integration guide. Targets Caps API 1.12.2 (`73ff03a`).
+
+### Fixed
+
+- **Case-Safe Single-Store WIF Exceptions in `settings.json` (`identity.py`, `settings_store.py`, `governance.py`, `caps_governance.py`, `caps_groups.py`)**:
+  - Added optional `rawPrincipal` tagging on `governance.exceptions` entries in `settings.json` (zero new aux docs, zero schema change for Google accounts/service accounts, forged/oversized `rawPrincipal` validation).
+  - Case-colliding WIF twins (e.g. `Alice.Kim@Example.Com` and `alice.kim@example.com`) now store and evaluate independent `paidBudget` / `creditMonth` / `note` / `createdBy` entries with zero cross-twin bleed; removed the `wif_case_collision_credit_terms` warning.
+  - Legacy `v2.13.2` untagged entries match cleanly for single WIF users (upgrading in place on next write) and never bleed into colliding twins.
+  - `_mirror_batch` tracks `dropped_tagged_pks` so deleting a tagged twin does not accidentally drop a coexisting untagged legacy entry.
+  - Rollback note: rolling back from `v2.13.3` to `v2.13.2` while two colliding twins both have entries in `settings.json` will cause `v2.13.2` `sanitize_governance` to keep only the first entry and drop `rawPrincipal`; back up `settings.json` first.
+- **Colliding-WIF Write-Path & Lookup Hardening (`caps_governance.py`, `caps_groups.py`, `identity.py`)**:
+  - `exception_save` and `exception_delete` discard mismatched rows returned by legacy case-insensitive Caps APIs when the caller pinned an explicit canonical `workforcePools/` URI, `uid`, or colliding target (never carrying over the other twin's `token_cap`/`note`/`project_caps`/`services` or rewriting `wire_email`), and return collision-aware `uid_for_principal`.
+  - `exception_save` by `uid` and `_state_of` now look up promoted `capsRows[wire_email]` instead of lower-cased `email` for colliding twins; `_require_single_user_state` legacy 404 fallback checks both canonical and lower-cased keys safely.
+  - `single_user_iam` returns `None` (falling back to `iam_context`) when a legacy Caps API returns a differently cased twin for an explicit canonical `workforcePools/` URI.
+  - `access_action` returns collision-aware `uid_for_principal` and gates lower-cased `auth.blocked`/`auth.revoked` mutations on `not is_col_access` (matching `user_action`).
+  - `bulk_user_action` seeds `colliding_wif` from `internal["collidingWif"]` and `raw_principals[k] is None`, uses `_exact_row` for batch-introduced collisions, promotes `memberGroups` inside `_fallback_caps` (keeping the 3-tuple contract), passes canonical `fb_key` to `_over_without_rule`, and emits collision-aware UIDs in `add_to_group`/`remove_from_group`.
+  - `_reconcile_local_members` passes `colliding` to `mirror_lookup`; tightened `identity.WORKFORCE_RE` anchor from `$` to `\Z`.
+- **Frontend WIF Input & Lookup Hardening (`chargeback.js`, `antigravity.js`, `wtu.js`)**:
+  - Raised `chargeback.js` manual member input `maxlength` from `254` to `2000`.
+  - Changed `antigravity.js` and `wtu.js` personal principal inputs from `type: 'email'` to `type: 'text'` with `maxlength: 700`, `autocomplete: 'off'`, `spellcheck: 'false'`, `autocapitalize: 'none'`.
+  - Normalized principal keys via `normalizePrincipal` in `antigravity.js` `openFor`, `accountByEmail`, and `incomplete`.
+
+### Added
+
+- **Microsoft Entra ID WIF Guide (`docs/entra-id-wif-guide.md`)**: Documents empirically verified GCP platform boundaries (127B `google.subject`, 400-group SAML ceiling, `iamscim.googleapis.com` limits, `principalSet://.../group/<ID>` IAM Deny v2, OIDC/SAML Web SSO) and Microsoft Graph group sync via `gcp-ai-usage-caps-api/scripts/sync_entra_group.py`.
+- **Regression & Fuzz Tests (`tests/unit/test_wif_mirror_case_safety.py`)**: 13 tests including a 500-step randomized state-machine fuzz test across 4 principals (`Alice.Kim`, `alice.kim`, `ALICE.KIM`, `bob@example.com`).
+
 ## 2.13.2 — 2026-12-28
 
 Live Entra ID / Okta Workforce Identity Federation (WIF) E2E hardening release across both backend and frontend. Targets Caps API 1.12.1 (`f0c7c3e`).

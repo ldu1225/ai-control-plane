@@ -3822,17 +3822,18 @@ function policyUsersPanel(ctx, policy) {
   let status = null;
   const nextSignal = createScopedReloadSignal(ctx.signal);
   const subCtx = { ...ctx, rerender: () => { rerenderFresh(ctx); reload(true); } };
-  const emailIn = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
+  const emailIn = textInput({ type: 'text', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email'), autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none', maxlength: 700 } });
   const openFor = (email) => {
+    const target = normalizePrincipal(email) || email;
     const users = [...((status && status.users) || []), ...((status && status.serviceAccounts) || [])];
-    const existing = users.find((u) => u.email === email);
-    if (isAccountEmail(email)) {
+    const existing = users.find((u) => (normalizePrincipal(u.email) || u.email) === target);
+    if (isAccountEmail(target)) {
       if (!((status && status.features) || {}).serviceAccountCaps) { toast({ title: t('Caps for service accounts need Caps API 1.9.0 or newer.'), tone: 'warning' }); return; }
-      editAccountCap(existing || { email, exception: null }, accountOptions(subCtx, { policy: (status && status.policy) || policy }, existing || {}));
+      editAccountCap(existing || { email: target, exception: null }, accountOptions(subCtx, { policy: (status && status.policy) || policy }, existing || {}));
       return;
     }
     editPersonCap(subCtx, { ...(status || {}), policy: (status && status.policy) || policy },
-      existing || { email, exception: null, estimatedCost: null });
+      existing || { email: target, exception: null, estimatedCost: null });
   };
   const addBtn = button({
     label: t('Set a cap for a person or service account'), icon: 'plus', variant: 'primary',
@@ -6773,9 +6774,9 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
   const pid = String((p && p.projectId) || '').trim().toLowerCase();
   const statusUsers = Array.isArray(s && s.users) ? s.users : [];
   const groupsItems = Array.isArray(s && s.groupsSummary && s.groupsSummary.items) ? s.groupsSummary.items : [];
-  const accountByEmail = new Map(((s && s.serviceAccounts) || []).map((u) => [u.email, u]));
+  const accountByEmail = new Map(((s && s.serviceAccounts) || []).map((u) => [normalizePrincipal(u && u.email) || u.email, u]));
   const accountFlags = (u) => (u ? { protected: u.protected, protectedReason: u.protectedReason, onLimit: u.onLimit } : {});
-  const incomplete = new Map(statusUsers.concat((s && s.serviceAccounts) || []).filter((u) => u.unmeteredRequests).map((u) => [u.email, u.unmeteredRequests]));
+  const incomplete = new Map(statusUsers.concat((s && s.serviceAccounts) || []).filter((u) => u.unmeteredRequests).map((u) => [normalizePrincipal(u && u.email) || u.email, u.unmeteredRequests]));
   const flagsOf = (em) => ({ ...accountFlags(accountByEmail.get(em)), unmeteredRequests: incomplete.get(em) || null });
   const userByEmail = new Map();
   statusUsers.forEach((u) => {

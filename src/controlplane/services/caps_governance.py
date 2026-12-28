@@ -980,11 +980,63 @@ def _mirror(ctx, now):
     return governance.active_exceptions(governance.governance_state(ctx), now)
 
 
-def exception_of(email, row, mirror):
+def mirror_lookup(mirror, email, *, raw_principal=None, colliding=False):
+    """Case-safe lookup of `email` inside `mirror` (from `governance.active_exceptions`).
+    When `colliding` is True or `mirror` holds multiple case-distinct WIF variants for the same lower-cased key,
+    only an exact tagged `rawPrincipal` match is returned so rules never bleed across case-distinct subjects."""
+    if not isinstance(mirror, dict) or not mirror:
+        return None
+    cand_raw = raw_principal if (isinstance(raw_principal, str) and raw_principal.strip()) else email
+    if not isinstance(cand_raw, str) or not cand_raw.strip():
+        return None
+    pk = principal_key(cand_raw)
+    ck = case_safe_person_key(cand_raw)
+    if not identity.is_workforce_key(pk):
+        return mirror.get(pk) or (mirror.get(email) if isinstance(email, str) else None)
+    same_pk = [(k, v) for k, v in mirror.items() if isinstance(v, dict) and principal_key(k) == pk]
+    if not same_pk:
+        return None
+    mirror_colliding = len({case_safe_person_key(v.get("rawPrincipal") or k) for k, v in same_pk}) > 1
+    exact = mirror.get(ck)
+    if colliding or mirror_colliding:
+        return exact if (isinstance(exact, dict) and exact.get("rawPrincipal")) else None
+    if exact is not None:
+        return exact
+    if len(same_pk) == 1:
+        _mk, mv = same_pk[0]
+        if not mv.get("rawPrincipal"):
+            return mv
+        if case_safe_person_key(mv["rawPrincipal"]) == ck:
+            return mv
+        # Sole variant for a lower-cased non-colliding lookup key (e.g. `workforcepools/.../alice`).
+        if cand_raw.strip() == pk:
+            return mv
+    return None
+
+
+def _mirror_has_wif_collision(ctx, pk, *, now=None, extra_raws=()):
+    """True when `pk` is a WIF principal with >= 2 distinct case-sensitive variants across `mirror` and `extra_raws`."""
+    if not identity.is_workforce_key(pk):
+        return False
+    variants = set()
+    for raw in extra_raws or ():
+        if isinstance(raw, str) and identity.is_workforce_key(raw.strip()) and principal_key(raw) == pk:
+            variants.add(case_safe_person_key(raw))
+    try:
+        mirror = _mirror(ctx, now or governance.utcnow())
+    except Exception:  # pylint: disable=broad-except
+        mirror = {}
+    for mk, mv in (mirror or {}).items():
+        if isinstance(mv, dict) and principal_key(mk) == pk:
+            rp = mv.get("rawPrincipal")
+            if isinstance(rp, str) and identity.is_workforce_key(rp):
+                variants.add(case_safe_person_key(rp))
+    return len(variants) > 1
+
+
+def exception_of(email, row, mirror, *, raw_principal=None, colliding=False):
     """The exception rule of one person in the control plane's shape (governance.public_exception input), or None."""
-    mine = mirror.get(email)
-    if mine is None and isinstance(email, str):
-        mine = mirror.get(principal_key(email))
+    mine = mirror_lookup(mirror, email, raw_principal=raw_principal, colliding=colliding)
     rule = caps_rules.decoded((row or {}).get("rule"))
     if isinstance(rule, dict) and rule.get("type") in governance.EXCEPTION_TYPES:
         same = mine if (mine and mine.get("type") == rule["type"]) else None
@@ -2680,10 +2732,15 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     groups_by_id = groups_snap.get("byId") or {}
     # Collect WIF URIs across all contributing sources and detect case-distinct WIF collisions so two distinct
     # case-sensitive WIF subjects are never merged or rewritten into one another.
+    mirror_tagged = {
+        preserve_principal(mv["rawPrincipal"]): {"raw_principal": mv["rawPrincipal"]}
+        for mv in (mirror or {}).values()
+        if isinstance(mv, dict) and isinstance(mv.get("rawPrincipal"), str) and identity.is_workforce_key(mv["rawPrincipal"])
+    }
     colliding_wif_lower = _collect_wif_collisions(
         raw_principals,
         rows=rows,
-        extra_maps=[window_rows] + list(seg_rows),
+        extra_maps=[window_rows] + list(seg_rows) + ([mirror_tagged] if mirror_tagged else []),
         member_groups=member_groups,
         groups_snap=groups_snap,
         eligible_people=elig_people,
@@ -2764,7 +2821,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         tiers = lc_val if (lc_ok and isinstance(lc_val, dict)) else governance.license_credits(ctx)
         for email in sorted(population):
             is_col = identity.is_workforce_key(email) and principal_key(email) in colliding_wif_lower
-            exc = exception_of(email, rows.get(email), {} if is_col else mirror)
+            exc = exception_of(email, rows.get(email), mirror,
+                               raw_principal=(email if is_col else raw_principals.get(email)), colliding=is_col)
             tier, tier_credit = tiers.get(email) or (None, None)
             credit_month, budget = governance.credit_terms(ag, exc, tier_credit)
             user_seg_rows = [srows.get(email) for srows in seg_rows]
@@ -2807,7 +2865,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         row = rows.get(email)
         state = caps_state(row)
         is_col = identity.is_workforce_key(email) and principal_key(email) in colliding_wif_lower
-        exc = exception_of(email, row, {} if is_col else mirror)
+        exc = exception_of(email, row, mirror,
+                           raw_principal=(email if is_col else raw_principals.get(email)), colliding=is_col)
         u_groups = list(member_groups.get(email) or [])
         seen_gids = {g["id"] for g in u_groups}
         for raw_gid in (row or {}).get("groups") or ():
@@ -3083,17 +3142,32 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         users.sort(key=lambda u: (-(u["tokens"] or 0), -(u["requests"] or 0), u["email"]))
     review_queue.sort(key=lambda r: (-(r["capUsage"] or 0), r["email"]))
     exception_rows = []
-    exc_candidates = set(population) | set(service_rows) | {
-        m for m in mirror if not (colliding_wif_lower and m in colliding_wif_lower)
-    }
+    exc_candidates = set(population) | set(service_rows)
+    for mk, mv in mirror.items():
+        if not isinstance(mv, dict):
+            continue
+        mpk = principal_key(mk)
+        if colliding_wif_lower and mpk in colliding_wif_lower:
+            if mv.get("rawPrincipal"):
+                exc_candidates.add(preserve_principal(mv["rawPrincipal"]))
+        elif mpk not in population and mpk not in service_rows:
+            if mv.get("rawPrincipal"):
+                raw_principals.setdefault(mpk, preserve_principal(mv["rawPrincipal"]))
+            exc_candidates.add(mpk)
+    seen_exc_keys = set()
     for email in sorted(exc_candidates):
         exc_row = rows.get(email) or service_rows.get(email)
         is_exc_col = identity.is_workforce_key(email) and principal_key(email) in colliding_wif_lower
-        exc = exception_of(email, exc_row, {} if is_exc_col else mirror)
+        disp_exc = preserve_principal(email) if is_exc_col else (raw_principals.get(email) or email)
+        dedup_exc = case_safe_person_key(disp_exc) or disp_exc
+        if dedup_exc in seen_exc_keys:
+            continue
+        exc = exception_of(email, exc_row, mirror,
+                           raw_principal=(email if is_exc_col else raw_principals.get(email)), colliding=is_exc_col)
         if exc is None:
             continue
+        seen_exc_keys.add(dedup_exc)
         state = caps_state(exc_row) if readable else governance.UNKNOWN
-        disp_exc = preserve_principal(email) if is_exc_col else (raw_principals.get(email) or email)
         item = dict(governance.public_exception(exc),
                     uid=uid_for_principal(email, disp_exc, colliding=is_exc_col),
                     email=disp_exc, state=state,
@@ -3823,8 +3897,13 @@ def _state_of(payload, internal, email):
     user = _find_user(payload, internal, email=email)
     if user is not None:
         return user["state"]
+    canon = preserve_principal(email)
     k = principal_key(email)
-    return caps_state((internal.get("capsRows") or {}).get(k) or (internal.get("capsServiceRows") or {}).get(k))
+    colliding_wif = (internal.get("collidingWif") if isinstance(internal, dict) else None) or set()
+    is_col = identity.is_workforce_key(canon) and k in colliding_wif
+    caps_map = (internal.get("capsRows") or {}) if isinstance(internal, dict) else {}
+    svc_map = (internal.get("capsServiceRows") or {}) if isinstance(internal, dict) else {}
+    return caps_state(caps_map.get(canon) or (None if is_col else caps_map.get(k)) or svc_map.get(k))
 
 
 def _drop_local_reads(ctx):
@@ -3883,8 +3962,13 @@ def _require_single_user_state(ctx, email, fresh=False):
     cap_row, supported = u_val
     if not supported:
         payload, internal = _require_status(ctx, fresh=fresh)
-        row = (internal.get("capsRows") or {}).get(email) or (internal.get("capsServiceRows") or {}).get(email)
-        return {"row": row, "state": _state_of(payload, internal, email), "now": internal["now"],
+        canon = preserve_principal(email)
+        pk = principal_key(email)
+        is_col = identity.is_workforce_key(canon) and pk in (internal.get("collidingWif") or ())
+        caps_map = internal.get("capsRows") or {}
+        svc_map = internal.get("capsServiceRows") or {}
+        row = caps_map.get(canon) or caps_map.get(email) or (None if is_col else caps_map.get(pk)) or svc_map.get(pk)
+        return {"row": row, "state": _state_of(payload, internal, canon), "now": internal["now"],
                 "periodEnd": _period_end(ctx, internal), "mode": internal["mode"], "backend": internal["backend"],
                 "policy": internal.get("capsPolicy") or {}, "fallback": True}
     p = {}
@@ -3947,8 +4031,15 @@ def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, pr
         return {"iamState": out_state, "policy": policy_out, "readable": False, "traced": False, "capRow": None}
 
     row = row if isinstance(row, dict) else {}
+    canon_em = preserve_principal(email)
+    explicit_canon = isinstance(email, str) and email.strip().startswith(identity.WORKFORCE_URI_PREFIX)
+    row_rp = row_raw_principal(row)
+    if explicit_canon and row_rp and identity.is_workforce_key(row_rp) and preserve_principal(row_rp) != canon_em:
+        return None   # legacy case-insensitive Caps API returned a different twin -> fall back to iam_context
     mirror = _mirror(ctx, now)
-    exc = exception_of(email, row, mirror)
+    lookup_raw = canon_em if explicit_canon else (row_rp or canon_em)
+    is_col_s = _mirror_has_wif_collision(ctx, principal_key(email), now=now, extra_raws=(lookup_raw, row_rp))
+    exc = exception_of(email, row, mirror, raw_principal=lookup_raw, colliding=is_col_s)
     state = caps_state(row)
     raw_limit = row.get("limit")
     if isinstance(raw_limit, dict):
@@ -4079,10 +4170,12 @@ def _mirror_batch(ctx, puts=(), removes=(), required=False):
     puts = [p for p in (puts or ()) if isinstance(p, dict)]
     norm_removes = []
     for entry in (removes or ()):
-        if isinstance(entry, tuple) and len(entry) == 2:
-            norm_removes.append((principal_key(entry[0]), entry[1]))
-        elif isinstance(entry, str) and entry:
-            norm_removes.append((principal_key(entry), None))
+        if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str) and entry[0].strip():
+            raw_r = entry[0].strip()
+            norm_removes.append((principal_key(raw_r), case_safe_person_key(raw_r) or principal_key(raw_r), entry[1]))
+        elif isinstance(entry, str) and entry.strip():
+            raw_r = entry.strip()
+            norm_removes.append((principal_key(raw_r), case_safe_person_key(raw_r) or principal_key(raw_r), None))
     if not puts and not norm_removes:
         return
 
@@ -4090,13 +4183,41 @@ def _mirror_batch(ctx, puts=(), removes=(), required=False):
         for item in puts:
             governance._put_exception(state, item)
         if norm_removes:
-            existing = state.get("exceptions") or []
-            kept = []
+            existing = [e for e in state.get("exceptions") or [] if isinstance(e, dict)]
+            # First pass: drop exact key matches (case-safe for tagged WIF entries).
+            stage1 = []
+            dropped_tagged_pks = set()
             for exc in existing:
-                ekey = principal_key(exc.get("email") or "")
-                drop = any(ekey == rk and (rkind is None or exc.get("type") == rkind) for rk, rkind in norm_removes)
-                if not drop:
-                    kept.append(exc)
+                ex_key = governance.exception_key(exc)
+                ex_pk = principal_key(exc.get("email") or "")
+                is_wif_tagged = bool(exc.get("rawPrincipal"))
+                drop = any(
+                    (ex_key == rck if (is_wif_tagged or identity.is_workforce_key(rpk)) else ex_pk == rpk)
+                    and (rkind is None or exc.get("type") == rkind)
+                    for rpk, rck, rkind in norm_removes
+                )
+                if drop:
+                    if is_wif_tagged:
+                        dropped_tagged_pks.add(ex_pk)
+                else:
+                    stage1.append(exc)
+            # Second pass: drop any legacy untagged WIF entry for a removed person_key ONLY when no tagged
+            # twin remains AND no exact tagged entry was already dropped in stage 1 (prevents deleting a
+            # coexisting legacy untagged record when removing a specific tagged twin).
+            remaining_tagged_pks = {
+                principal_key(exc.get("email") or "")
+                for exc in stage1 if exc.get("rawPrincipal")
+            }
+            kept = []
+            for exc in stage1:
+                if not exc.get("rawPrincipal") and identity.is_workforce_key(exc.get("email") or ""):
+                    ex_pk = principal_key(exc.get("email") or "")
+                    if ex_pk not in remaining_tagged_pks and ex_pk not in dropped_tagged_pks and any(
+                        ex_pk == rpk and (rkind is None or exc.get("type") == rkind)
+                        for rpk, _rck, rkind in norm_removes
+                    ):
+                        continue
+                kept.append(exc)
             state["exceptions"] = kept
 
     try:
@@ -4746,6 +4867,7 @@ def exception_save(ctx):
         caps_identity.require_account_controls(ctx)
     if email and kind == "block":
         _refuse_lockout(ctx, email)
+    is_col_target = False
     if email:
         # Regular read (this process's cached copies dropped first, the Caps API drops its own on every write): a
         # fresh=true recompute re-reads every deny policy live and exhausted the IAM read quota.
@@ -4756,9 +4878,21 @@ def exception_save(ctx):
         stored_rule = (single.get("row") or {}).get("rule")
         check_row = single.get("row")
         row_rp = row_raw_principal(check_row)
+        raw_req_email = str(ctx.body.get("email") or "").strip() if isinstance(ctx.body, dict) else ""
+        caller_explicit_canon = identity.is_workforce_key(raw_req_email) and raw_req_email.startswith(identity.WORKFORCE_URI_PREFIX)
         if row_rp and identity.is_workforce_key(row_rp):
-            wire_email = prefer_principal_case(wire_email, row_rp)
-            raw_map[email] = wire_email
+            if caller_explicit_canon and preserve_principal(row_rp) != wire_email:
+                # Legacy case-insensitive Caps API returned a different twin's row: discard it so we never
+                # carry over the other twin's caps/note/project_caps/services or overwrite their wire_email.
+                check_row = None
+                stored_rule = None
+                previous = caps_state(None)
+                is_col_target = True
+            elif not caller_explicit_canon:
+                wire_email = prefer_principal_case(wire_email, row_rp)
+                raw_map[email] = wire_email
+        if identity.is_workforce_key(wire_email) and not is_col_target:
+            is_col_target = _mirror_has_wif_collision(ctx, email, now=single["now"], extra_raws=(wire_email, row_rp))
     else:
         payload, internal = _require_status(ctx)
         user = _find_user(payload, internal, uid=uid)
@@ -4767,13 +4901,15 @@ def exception_save(ctx):
         email = principal_key(user["email"])
         wire_email = user.get("rawPrincipal") or (internal.get("rawPrincipals") or {}).get(email) or preserve_principal(user["email"])
         raw_map[email] = wire_email
+        is_col_target = identity.is_workforce_key(wire_email) and email in (internal.get("collidingWif") or ())
         if kind == "block":
             _refuse_lockout(ctx, email)
-        previous = _state_of(payload, internal, email)
+        previous = _state_of(payload, internal, wire_email)
         until = _until_text(_period_end(ctx, internal)) if scope == "period" else None
         auto_mode = _auto_mode(ctx, internal)
-        stored_rule = ((internal.get("capsRows") or {}).get(email) or {}).get("rule")
-        check_row = (internal.get("capsRows") or {}).get(email)
+        caps_map = internal.get("capsRows") or {}
+        check_row = caps_map.get(wire_email) or (None if is_col_target else caps_map.get(email))
+        stored_rule = (check_row or {}).get("rule")
     account = is_service_account(email)
     if account:
         if caps.get("paidBudget") is not None or caps.get("creditMonth") is not None:
@@ -4817,30 +4953,8 @@ def exception_save(ctx):
             if account:   # never blocks unless the administrator chose it
                 rule.setdefault("on_limit", "notify")
         return rule
-    item = governance._exception_item(ctx, email, kind, None, note, caps)
+    item = governance._exception_item(ctx, email, kind, None, note, caps, raw_principal=wire_email)
     item["until"] = until
-    has_credit_terms = kind == "limit" and (caps.get("paidBudget") is not None or caps.get("creditMonth") is not None)
-    if has_credit_terms and identity.is_workforce_key(wire_email):
-        target_csk = case_safe_person_key(wire_email)
-        try:
-            known_rows = caps_rows(ctx)
-        except Exception:  # pylint: disable=broad-except
-            known_rows = {}
-        variants = {target_csk} if target_csk else set()
-        for k, row_item in (known_rows or {}).items():
-            rp = row_raw_principal(row_item) or k
-            if isinstance(rp, str) and identity.is_workforce_key(rp) and principal_key(rp) == email:
-                ck = case_safe_person_key(rp)
-                if ck:
-                    variants.add(ck)
-        if len(variants) > 1 and callable(getattr(ctx, "warn", None)):
-            ctx.warn(
-                "governance:credit",
-                "wif_case_collision_credit_terms",
-                "Multiple workforce identities differ only by letter case. Credit terms (paidBudget / creditMonth) "
-                "stored in settings.json are lower-cased and cannot be applied separately to colliding workforce "
-                "subjects; configure Caps API cost, token, or request caps instead.",
-            )
     action, new_state = None, previous
     enforcement_error = None
     fw = Forwarder(ctx, raw_principals=raw_map)
@@ -4880,8 +4994,9 @@ def exception_save(ctx):
         "result": "success", "target": wire_email, "type": kind, "scope": scope, "until": until, "caps": caps or None,
         "iamAction": action, "previousState": previous, "newState": new_state, "run": (run or {}).get("via"),
         **({"impact": impact} if impact else {})})
-    enforcement = _change_result(uid_for(email), wire_email) if action else None
-    return {"exception": dict(governance.public_exception(item), email=wire_email, uid=uid_for(email), state=new_state),
+    out_uid = uid_for_principal(email, wire_email, colliding=is_col_target)
+    enforcement = _change_result(out_uid, wire_email) if action else None
+    return {"exception": dict(governance.public_exception(item), email=wire_email, uid=out_uid, state=new_state),
             "change": {"action": action, "previousState": previous, "newState": new_state} if action else None,
             "enforcement": enforcement, "enforcementError": enforcement_error, "run": run,
             "auditLogged": audit_logged}
@@ -4893,6 +5008,7 @@ def exception_delete(ctx):
     rule is removed with DELETE /v1/caps/users/{email}."""
     email, wire_email, uid = _caps_target_with_wire(ctx)
     raw_map = {email: wire_email} if (email and wire_email) else {}
+    is_col_del = False
     if not email:
         # A uid (as the review queue and older pages send it) is resolved through the status.
         payload, internal = _require_status(ctx)
@@ -4901,25 +5017,41 @@ def exception_delete(ctx):
             raise ApiError("not_found", "User not found.")
         email = principal_key(user["email"])
         wire_email = user.get("rawPrincipal") or (internal.get("rawPrincipals") or {}).get(email) or preserve_principal(user["email"])
+        is_col_del = identity.is_workforce_key(wire_email) and email in (internal.get("collidingWif") or ())
         raw_map[email] = wire_email
     restore_access = ctx.body.get("restoreAccess", True)
     if not isinstance(restore_access, bool):
         raise ApiError("bad_request", "Field 'restoreAccess' must be true or false.")
     # Regular read first (fast); a fresh read only when it shows no rule, before answering 404.
-    single = _require_single_user_state(ctx, wire_email, fresh=False)
-    current = exception_of(email, single["row"], _mirror(ctx, single["now"]))
+    raw_del_email = str(ctx.body.get("email") or "").strip() if isinstance(ctx.body, dict) else ""
+    caller_explicit_del_canon = identity.is_workforce_key(raw_del_email) and raw_del_email.startswith(identity.WORKFORCE_URI_PREFIX)
+    pinned_target = caller_explicit_del_canon or is_col_del or bool(uid)
+
+    def _read_del_single(fresh_flag):
+        s = _require_single_user_state(ctx, wire_email, fresh=fresh_flag)
+        r = s["row"]
+        rp = row_raw_principal(r)
+        mismatch = False
+        if pinned_target and rp and identity.is_workforce_key(rp) and preserve_principal(rp) != wire_email:
+            r = None
+            mismatch = True
+        col = is_col_del or mismatch or (
+            identity.is_workforce_key(wire_email)
+            and _mirror_has_wif_collision(ctx, email, now=s["now"], extra_raws=(wire_email, rp))
+        )
+        cur = exception_of(email, r, _mirror(ctx, s["now"]), raw_principal=wire_email, colliding=col)
+        return s, r, rp, mismatch, col, cur
+
+    single, cap_row, row_rp, row_mismatch, is_col_del, current = _read_del_single(False)
     if current is None:
-        single = _require_single_user_state(ctx, wire_email, fresh=True)
-        current = exception_of(email, single["row"], _mirror(ctx, single["now"]))
+        single, cap_row, row_rp, row_mismatch, is_col_del, current = _read_del_single(True)
     now = single["now"]
-    cap_row = single["row"]
-    row_rp = row_raw_principal(cap_row)
-    if row_rp and identity.is_workforce_key(row_rp):
+    if row_rp and identity.is_workforce_key(row_rp) and not pinned_target:
         wire_email = prefer_principal_case(wire_email, row_rp)
         raw_map[email] = wire_email
     if current is None:
         raise ApiError("not_found", "No exception rule exists for this user.")
-    previous = single["state"]
+    previous = caps_state(None) if row_mismatch else single["state"]
     change = None
     fw = Forwarder(ctx, raw_principals=raw_map)
     caps_rule = isinstance((cap_row or {}).get("rule"), dict)
@@ -4941,13 +5073,14 @@ def exception_delete(ctx):
             fw.call("DELETE", USER_RULE_PATH, wire_email, ok_statuses=(404,))
     except CapsApiError as err:
         raise fw.fail("exception_delete", wire_email, err, {"type": current["type"]})
-    _mirror_remove(ctx, email)
+    _mirror_remove(ctx, wire_email)
     after_write(ctx)
     run = request_enforcement(ctx) if (current["type"] in ("allow", "limit") and single["mode"] == "auto") else None
     audit_logged = fw.audit("exception_delete", {"result": "success", "target": wire_email, "type": current["type"],
                                                  "iamAction": change["action"] if change else None,
                                                  "run": (run or {}).get("via")})
-    enforcement = _change_result(uid_for(email), wire_email) if change else None
+    out_uid = uid_for_principal(email, wire_email, colliding=is_col_del)
+    enforcement = _change_result(out_uid, wire_email) if change else None
     return {"email": wire_email, "removed": True, "change": change, "enforcement": enforcement, "run": run,
             "auditLogged": audit_logged}
 
@@ -5046,23 +5179,23 @@ def user_action(ctx):
             note = "Disallowed by an administrator."
             fw.call("PUT", USER_RULE_PATH, wire_email, _rule_body("block", None, note))
             fw.call("POST", BLOCK_PATH, wire_email, {"reason": note})
-            exception = governance._exception_item(ctx, email, "block", None, note)
+            exception = governance._exception_item(ctx, email, "block", None, note, raw_principal=wire_email)
         elif state == CAPPED:
             until = _until_text(period_end)
             note = "Restored early by an administrator."
             fw.call("PUT", USER_RULE_PATH, wire_email, _rule_body("allow", until, note))
             fw.call("POST", UNBLOCK_PATH, wire_email, {"reason": note})
-            exception = governance._exception_item(ctx, email, "allow", None, note)
+            exception = governance._exception_item(ctx, email, "allow", None, note, raw_principal=wire_email)
             exception["until"] = until
         else:
             fw.call("POST", UNBLOCK_PATH, wire_email, {"reason": "Allowed by an administrator."})
     except CapsApiError as err:
         raise fw.fail(action, wire_email, err, {"uid": uid})
+    if exception is not None:
+        _mirror_put(ctx, exception)
+    elif action == "allow":
+        _mirror_remove(ctx, wire_email, "block")
     if not is_colliding_target:
-        if exception is not None:
-            _mirror_put(ctx, exception)
-        elif action == "allow":
-            _mirror_remove(ctx, email, "block")
         if action == "allow" and getattr(ctx.app, "settings", None) is not None and \
                 hasattr(ctx.app.settings, "is_blocked") and ctx.app.settings.is_blocked(email):
             try:
@@ -5133,7 +5266,7 @@ def review(ctx):
                 else:
                     text = note or "Allowed for the rest of the period by an administrator."
                     fw.call("PUT", USER_RULE_PATH, wire_email, _rule_body("allow", period_end, text))
-                    item = governance._exception_item(ctx, email, "allow", None, text)
+                    item = governance._exception_item(ctx, email, "allow", None, text, raw_principal=wire_email)
                     item["until"] = period_end
                     mirrored.append(item)
                     if user["state"] == CAPPED:
@@ -6507,6 +6640,7 @@ def access_action(ctx, action, uid=None, email=None, note="", services=None):
     target_wire = preserve_principal(raw_input) if raw_input else ""
     target = principal_key(raw_input) if raw_input else ""
     raw_map = {}
+    is_col_access = False
     if not target:
         payload, internal = _require_status(ctx)
         user = _find_user(payload, internal, uid=uid)
@@ -6516,6 +6650,10 @@ def access_action(ctx, action, uid=None, email=None, note="", services=None):
         else:
             target = principal_key(user["email"])
             target_wire = user.get("rawPrincipal") or (internal.get("rawPrincipals") or {}).get(target) or preserve_principal(user["email"])
+            is_col_access = identity.is_workforce_key(target_wire) and (
+                target in (internal.get("collidingWif") or ())
+                or (target in (internal.get("rawPrincipals") or {}) and (internal.get("rawPrincipals") or {})[target] is None)
+            )
     from .. import config
     if is_service_account(target) and config.EMAIL_RE.match(target):
         return _account_access(ctx, action, target, note, services)
@@ -6524,6 +6662,8 @@ def access_action(ctx, action, uid=None, email=None, note="", services=None):
         raise ApiError("not_found", "User not found.")
     target = parsed.key
     target_wire = identity.deny_principal(target_wire) if parsed.kind == identity.WORKFORCE else target
+    if parsed.kind == identity.WORKFORCE and not is_col_access:
+        is_col_access = _mirror_has_wif_collision(ctx, target, extra_raws=(target_wire,))
     raw_map[target] = target_wire
     me = str(getattr(getattr(ctx, "identity", None), "email", "") or "").strip().lower()
     if me and target == me:
@@ -6545,7 +6685,7 @@ def access_action(ctx, action, uid=None, email=None, note="", services=None):
             fw.call("POST", UNBLOCK_PATH, target_wire, {"reason": note or "All AI access restored by an administrator."})
     except CapsApiError as err:
         raise fw.fail(action, target_wire, err)
-    if mgr is not None:
+    if mgr is not None and not is_col_access:
         if action == "block_all":
             from . import access as access_svc, iap_access
             import time as _time
@@ -6569,11 +6709,14 @@ def access_action(ctx, action, uid=None, email=None, note="", services=None):
             mgr.mutate_auth(lambda auth: (auth.get("blocked") or {}).pop(target, None), ctx.identity.email)
     if action == "block_all":
         _mirror_put(ctx, governance._exception_item(ctx, target, "block", None,
-                                                    note or "All AI access blocked by an administrator."))
+                                                    note or "All AI access blocked by an administrator.",
+                                                    raw_principal=target_wire))
     else:
-        _mirror_remove(ctx, target, "block")
+        _mirror_remove(ctx, target_wire, "block")
     after_write(ctx)
-    audit_logged = fw.audit(action, {"result": "success", "target": target_wire, "uid": uid_for(target),
-                                     "services": list(ALL_SERVICES), "dashboardBlocked": action == "block_all"})
-    return {"uid": uid_for(target), "email": target_wire, "action": action, "aiBlocked": action == "block_all",
-            "principalType": principal_type(target), "dashboardBlocked": action == "block_all", "removedRoles": [], "restoredRoles": restored, "warnings": [], "auditLogged": audit_logged}
+    out_uid = uid_for_principal(target, target_wire, colliding=is_col_access)
+    dash_blocked = action == "block_all" and not is_col_access
+    audit_logged = fw.audit(action, {"result": "success", "target": target_wire, "uid": out_uid,
+                                     "services": list(ALL_SERVICES), "dashboardBlocked": dash_blocked})
+    return {"uid": out_uid, "email": target_wire, "action": action, "aiBlocked": action == "block_all",
+            "principalType": principal_type(target), "dashboardBlocked": dash_blocked, "removedRoles": [], "restoredRoles": restored, "warnings": [], "auditLogged": audit_logged}

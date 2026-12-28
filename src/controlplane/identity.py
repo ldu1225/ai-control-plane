@@ -40,7 +40,7 @@ _SA_EMAIL_RE = re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,127}@[a-z0-9.\-]+\.gservicea
 # Pool ids: letters, digits and hyphens. Subjects: 1 to 512 printable characters without whitespace.
 WORKFORCE_RE = re.compile(
     r"^principal://iam\.googleapis\.com/locations/global/workforcePools/([A-Za-z0-9][A-Za-z0-9\-]{1,62})"
-    r"/subject/([^\s\x00-\x1f\x7f]{1,512})$", re.IGNORECASE)
+    r"/subject/([^\s\x00-\x1f\x7f]{1,512})\Z", re.IGNORECASE)
 # Workforce principals inside free text (masking); stops at whitespace and quotes.
 WORKFORCE_IN_TEXT_RE = re.compile(
     r"(principal://iam\.googleapis\.com/locations/global/workforcePools/[A-Za-z0-9\-]{2,63}/subject/)"
@@ -118,6 +118,19 @@ def is_person_key(key):
 
 def is_workforce_key(key):
     return isinstance(key, str) and key.lower().startswith(WORKFORCE_PREFIX) and WORKFORCE_RE.match(key) is not None
+
+
+def case_safe_key(value):
+    """Case-safe canonical key aligned with Caps API: lower-cased email/SA for Google identities, and
+    `principal://iam.googleapis.com/locations/global/workforcepools/<pool_lower>/subject/<EXACT_SUBJECT>`
+    for Workforce Identity Federation so two WIF subjects differing only by case never collide."""
+    found = parse(value)
+    if found is None:
+        return ""
+    if found.kind == WORKFORCE:
+        pool = found.key[len(WORKFORCE_PREFIX):].split("/subject/", 1)[0]
+        return "%s%s/subject/%s" % (WORKFORCE_PREFIX, pool, found.display)
+    return found.key
 
 
 def _workforce_uri(found):

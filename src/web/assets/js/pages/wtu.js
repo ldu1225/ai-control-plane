@@ -263,7 +263,7 @@ function quotaLookupCard(ctx, asOf = null, refTime = null) {
     mount(host, emptyState({ icon: 'lock', compact: true, title: t('Administrators only'), body: t('Looking up a person\u2019s quota status needs the administrator role.') }));
     return card({ title: t('Personal quota status'), body: host });
   }
-  const input = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
+  const input = textInput({ type: 'text', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email'), autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none', maxlength: 700 } });
   const result = h('div', { 'aria-live': 'polite' });
   let lookupSeq = 0;
   let lookupAc = null;
