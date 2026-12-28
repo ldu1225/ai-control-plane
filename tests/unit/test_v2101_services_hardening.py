@@ -804,7 +804,8 @@ class ModelArmorAndP2HardeningTest(unittest.TestCase):
         fields = {"service": "svc", "method": "m", "principal": "p", "resource": "r", "code": "c", "ts": "ts"}
         with mock.patch.object(notebooklm, "audit_fields", return_value=fields):
             ctes = notebooklm.nb_ctes(src)
-        self.assertIn("(c IS NULL OR c = 0)", ctes[1])
+        self.assertIn("c AS code", ctes[1])
+        self.assertIn("(code IS NULL OR code = 0)", ctes[2])
 
     def test_p2_agent_detail_playground_admin_cycles_and_target_params(self):
         vctx = support.FakeCtx(role="viewer")
