@@ -234,3 +234,30 @@ run "cmek_eu_dataset_rejects_regional_europe_west1_key" {
     error_message = "BigQuery CMEK grant must not be created for mismatched europe-west1 key on EU dataset"
   }
 }
+
+run "enable_iap_false_without_iap_audience_fails_plan" {
+  command = plan
+
+  variables {
+    enable_iap   = false
+    iap_audience = ""
+  }
+
+  expect_failures = [
+    google_cloud_run_v2_service.dashboard,
+  ]
+}
+
+run "enable_iap_false_with_explicit_iap_audience_applies" {
+  command = apply
+
+  variables {
+    enable_iap   = false
+    iap_audience = "/projects/123456789012/global/backendServices/999999999"
+  }
+
+  assert {
+    condition     = local.env["IAP_AUDIENCE"] == "/projects/123456789012/global/backendServices/999999999"
+    error_message = "Explicit iap_audience must be accepted when enable_iap is false"
+  }
+}

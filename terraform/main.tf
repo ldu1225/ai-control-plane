@@ -406,6 +406,10 @@ resource "google_cloud_run_v2_service" "dashboard" {
       condition     = !(var.enable_iap && var.no_invoker_iam_check)
       error_message = "no_invoker_iam_check cannot be true when enable_iap is true."
     }
+    precondition {
+      condition     = var.enable_iap || trimspace(var.iap_audience) != ""
+      error_message = "iap_audience must be set when enable_iap is false (Terraform deploys in AUTH_MODE=iap, which refuses to start on Cloud Run without IAP_AUDIENCE)."
+    }
   }
 
   dynamic "binary_authorization" {
